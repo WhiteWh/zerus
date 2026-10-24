@@ -96,6 +96,16 @@ class Adapter extends LlmAdapter {
       yield {type:'block-end',index:0,block:{type:'tool-call',id:'identity-child-call',name:'bash',arguments:args}};
       yield {type:'finish',reason:{kind:'tool-calls'}};return;
     }
+    if (text.includes('SHELL_GUARD_FIXTURE') && last?.role !== 'tool') {
+      // Harmless even if the guard regresses: an invalid assignment and echo,
+      // never a destructive command against either a fixture or a real home.
+      const name = process.platform === 'win32' ? 'pwsh' : 'bash';
+      const args = JSON.stringify({command: "$home='fixture'; echo guard-should-not-run", description: 'Command guard test'});
+      yield {type:'block-start',index:0,blockType:'tool-call'};
+      yield {type:'tool-call-delta',index:0,id:'guard-call',name,argumentsDelta:args};
+      yield {type:'block-end',index:0,block:{type:'tool-call',id:'guard-call',name,arguments:args}};
+      yield {type:'finish',reason:{kind:'tool-calls'}};return;
+    }
     if ((text.includes('SHELL_BACKGROUND_FIXTURE') || text.includes('SHELL_FOREGROUND_FIXTURE')) && last?.role !== 'tool') {
       const background=text.includes('SHELL_BACKGROUND_FIXTURE');
       const args=JSON.stringify({command:background?"printf 'independent-output\\n'; sleep 30":"printf 'foreground-output\\n'; exit 7",description:'Shell process test',run_in_background:background});

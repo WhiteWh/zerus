@@ -172,6 +172,8 @@ fn compatible_adapter(ping: &Value) -> bool {
 }
 #[cfg(any(unix, windows))]
 const BRIDGE: &str = include_str!("../dsh/bridge.mjs");
+#[cfg(any(unix, windows))]
+const COMMAND_GUARD: &str = include_str!("../dsh/command-guard.mjs");
 fn binding_path(name: &str) -> PathBuf {
     PROVIDER.label_path(name)
 }
@@ -692,6 +694,7 @@ fn ensure_host(record: &Value) -> Result<()> {
         ));
     }
     let script = dir.join("hgs-bridge.mjs");
+    atomic(&dir.join("command-guard.mjs"), COMMAND_GUARD)?;
     atomic(&script, BRIDGE)?;
     let socket = dir.join("host.sock");
     // The startup lock excludes competing HGS starters. Only unlink a stale

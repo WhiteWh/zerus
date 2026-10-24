@@ -383,6 +383,7 @@ fn launch_host(dir: &Path, pinned: &Directory, record: &Value, deadline: Instant
     log.set_len(0).map_err(|_| PRIVATE)?;
     let script = dir.join("hgs-bridge.mjs");
     let overlay = dir.join("hgs.patch.json");
+    pinned.replace_file("command-guard.mjs", COMMAND_GUARD.as_bytes())?;
     pinned.replace_file("hgs-bridge.mjs", BRIDGE.as_bytes())?;
     let config = bridge_config(dir, agent_hint::for_account("native-dsh"));
     pinned.replace_file(

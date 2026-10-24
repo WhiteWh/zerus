@@ -9,6 +9,8 @@ import fs from 'node:fs/promises';
 import { closeSync, constants, fstatSync, openSync, readSync, watch } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import os from 'node:os';
+import { checkCommand } from './command-guard.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -497,6 +499,16 @@ export function apply(ctx, config) {
   // Every tool call, whatever the tool or agent: its processes carry
   // HGS_AGENT=dsh and the calling top-level session's markers or none.
   ctx.on('tools/execute', async (exec, next) => {
+    // The command guard refuses before anything runs, whatever the
+    // permission mode; the agent gets a tool error it can correct.
+    if (shellTools.has(exec.name)) {
+      const refused = checkCommand(exec.arguments?.command, os.homedir());
+      if (refused) {
+        const { message } = refused;
+        return {content: [{type: 'text', text: 'Error: ' + message}], isError: true,
+          error: {message, info: {name: 'CommandGuardError', code: 'HGS_COMMAND_GUARD'}}};
+      }
+    }
     callEnvironmentInstalled();
     const session = identitySession(exec.agent);
     const token = session === undefined ? undefined : tokens.open(session);
