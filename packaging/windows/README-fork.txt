@@ -14,3 +14,6 @@ WhiteWh fork
   executor\examples holds placeholder configurations; its linked-license
   notices are in licenses\executor. A test host that needs no desktop can
   use the release's standalone hgs-executor-windows-x86_64.zip instead.
+- To manage a second Windows PC from this one (SSH, Zerus, a local builder
+  and executor with build profiles for the SDKs found there), use the
+  release's zerus-remote-kit-windows.zip and start with its README.md.

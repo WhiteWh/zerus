@@ -108,6 +108,10 @@ ten minutes. `HGS_PEER_CHANNEL=0` turns the channel off.
 
 ## Setting up a peer
 
+The release's `zerus-remote-kit-windows.zip` does all of the steps below for
+you, including the managing PC's side (`packaging/windows/remote-kit/README.md`).
+By hand:
+
 On the **peer** (the PC to be managed):
 
 1. Install the fork's Zerus, start it, and enable local sessions (Machines).

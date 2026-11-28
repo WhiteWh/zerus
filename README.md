@@ -24,6 +24,17 @@
   <a href="https://opencode.ai/"><kbd><img src="https://www.google.com/s2/favicons?domain=opencode.ai&amp;sz=64" alt="" width="16" valign="middle" /> OpenCode</kbd></a>
 </p>
 
+> **WhiteWh/zerus fork: Windows first.** [Releases](https://github.com/WhiteWh/zerus/releases/latest)
+> carry a self-updating Windows build (`zerus-windows-x86_64.zip`), the
+> **remote machine kit** (`zerus-remote-kit-windows.zip`) that makes a second
+> Windows PC a managed Zerus machine with SSH, a local builder and build
+> profiles for the SDKs found there (Nintendo, PlayStation, Xbox GDK, Android),
+> and the artifact executor for builds on test hosts and devkits, including a
+> host several people share. See [fork updates](docs/fork-updates.md),
+> [Windows peers](docs/fork-windows-peers.md),
+> [the remote machine kit](packaging/windows/remote-kit/README.md) and
+> [the artifact executor](services/artifact-executor/README.md).
+
 Zerus is an **Agent Development Environment (ADE)** where your machines are peers
 in one shared workspace. A project can include folders and agent sessions on
 several hosts. The project catalog, session assignments and shared recovery
