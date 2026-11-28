@@ -193,7 +193,7 @@ if ($Stage -eq 'System') {
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $StageFor
             $principal = New-ScheduledTaskPrincipal -UserId $StageFor -LogonType Interactive -RunLevel Limited
             $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-            Register-ScheduledTask -TaskName $setupTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+            Register-ScheduledTask -TaskName $setupTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
             $signedIn = [bool](Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Where-Object {
                     (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid -eq $TargetSid })
             if ($signedIn) { Start-ScheduledTask -TaskName $setupTask; "started now in $StageFor's session" } else { "runs at $StageFor's next sign-in" }
@@ -214,7 +214,7 @@ if ($Stage -eq 'User') {
     $marker = Join-Path $ExecutorRoot 'installed.ok'
     if ($FromTask -and (Test-Path $marker)) { return }
 
-    $report = [ordered]@{ schema = 3; at = (Get-Date).ToString('o'); computer = $env:COMPUTERNAME; user = "$env:USERDOMAIN\$env:USERNAME"; steps = [ordered]@{} }
+    $report = [ordered]@{ schema = 3; at = (Get-Date).ToString('o'); computer = $env:COMPUTERNAME; user = (Me).Name; steps = [ordered]@{} }
     function Step([string]$name, [scriptblock]$body) {
         Say "== $name" Cyan
         try {
@@ -428,15 +428,16 @@ if ($Stage -eq 'User') {
     }
 
     Step 'executor-autostart' {
-        $me = "$env:USERDOMAIN\$env:USERNAME"
+        # the account name from its SID: over SSH USERDOMAIN can read WORKGROUP
+        $me = (Me).Name
         $action = New-ScheduledTaskAction -Execute $exe -Argument "executor-serve `"$config`"" -WorkingDirectory $ExecutorRoot
         $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $me), (New-ScheduledTaskTrigger -Daily -At 6am))
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
         $name = "$TaskName ($env:USERNAME)"
-        Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
+        Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
         Remove-Item -LiteralPath (Join-Path $ExecutorRoot 'error.json'), (Join-Path $ExecutorRoot 'executor-offer.json') -ErrorAction SilentlyContinue
-        Start-ScheduledTask -TaskName $name
+        Start-ScheduledTask -TaskName $name -ErrorAction Stop
         $deadline = (Get-Date).AddSeconds(30)
         while (-not (Test-Path (Join-Path $ExecutorRoot 'executor-offer.json')) -and -not (Test-Path (Join-Path $ExecutorRoot 'error.json')) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
         if (Test-Path (Join-Path $ExecutorRoot 'error.json')) { throw (Get-Content (Join-Path $ExecutorRoot 'error.json') -Raw) }
