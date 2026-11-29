@@ -266,6 +266,9 @@ jobs:
           cargo +1.100.1 fmt --check --manifest-path crates/team-plan/Cargo.toml
           cargo +1.100.1 clippy --locked --manifest-path crates/team-plan/Cargo.toml --target-dir target --all-targets -- -D warnings
           cargo +1.100.1 test --locked --manifest-path crates/team-plan/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/workflow/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/workflow/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/workflow/Cargo.toml --target-dir target
       - name: Mobile task edit crate (format, lints, tests)
         run: |
           cargo +1.100.1 fmt --check --manifest-path crates/mobile-task-edit/Cargo.toml

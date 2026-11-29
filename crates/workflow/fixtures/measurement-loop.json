@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "nodes": [
+    {"id": "start", "label": "Request", "kind": {"type": "start"}},
+    {"id": "measure-loop", "label": "Until no hotspot", "kind": {"type": "loop", "max_iterations": 3, "on_exhausted": "exit"}},
+    {"id": "measure", "label": "Profile the workload", "parent": "measure-loop",
+     "kind": {"type": "command", "command": "profile", "outcomes": ["ok", "failed"]}},
+    {"id": "hotspot", "label": "Hotspot left?", "parent": "measure-loop",
+     "kind": {"type": "decision", "otherwise": "clear", "rules": [
+       {"when": [
+         {"input": "measure", "field": "interval_ms", "op": ">", "value": 30},
+         {"input": "measure", "field": "share", "op": ">", "value": 0.10}
+       ], "outcome": "found"}
+     ]}},
+    {"id": "fix", "label": "Try a fix", "parent": "measure-loop",
+     "kind": {"type": "agent", "role": "optimizer", "outcomes": ["done", "blocked"]}},
+    {"id": "review", "label": "Person reviews", "kind": {"type": "review", "reviewer": {"type": "person"}, "outcomes": ["accept", "again"]}},
+    {"id": "finish", "label": "Done", "kind": {"type": "finish"}}
+  ],
+  "edges": [
+    {"from": "start", "outcome": "next", "to": "measure-loop"},
+    {"from": "measure-loop", "outcome": "enter", "to": "measure"},
+    {"from": "measure-loop", "outcome": "exit", "to": "review"},
+    {"from": "measure", "outcome": "ok", "to": "hotspot"},
+    {"from": "measure", "outcome": "failed", "to": "measure-loop"},
+    {"from": "hotspot", "outcome": "found", "to": "fix"},
+    {"from": "hotspot", "outcome": "clear", "to": "review"},
+    {"from": "fix", "outcome": "done", "to": "measure-loop"},
+    {"from": "fix", "outcome": "blocked", "to": "review"},
+    {"from": "review", "outcome": "accept", "to": "finish"},
+    {"from": "review", "outcome": "again", "to": "measure-loop"}
+  ]
+}
