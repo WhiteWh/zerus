@@ -12,7 +12,7 @@ import androidx.compose.ui.unit.dp
     val origin = model.pickerDraft ?: return
     val selectionId = model.pickerId
     Column(Modifier.fillMaxWidth()) {
-        val destination = if (target == origin.target) "" else " for ${origin.target.session}"
+        val destination = if (target != null && origin.target.sameDurableIdentity(target)) "" else " for ${origin.target.session}"
         Text(if (model.attachmentImporting) "Saving selected files$destination…" else "File selection is pending$destination.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         TextButton(onClick = { model.cancelAttachmentPick(selectionId) },

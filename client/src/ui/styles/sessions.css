@@ -4,6 +4,8 @@
    list.* group carries the Qt badge, edge and frame colours. No hover changes
    layout: only backgrounds and colours change. */
 .sp-reveal-notice { padding: 6px 12px; color: var(--z-color-muted); font-size: 11px; }
+.sp-listing-issues ul { margin: 4px 0 0; padding-left: 18px; }
+.sp-listing-issues code { overflow-wrap: anywhere; }
 .vrow.locate-pulse-a::after, .vrow.locate-pulse-b::after {
   content: ""; position: absolute; inset: 3px 5px; border-radius: 9px; pointer-events: none; z-index: 2;
   background: color-mix(in srgb, var(--z-color-accent) 22%, transparent); border: 2px solid var(--z-color-accent);
@@ -84,7 +86,7 @@
   body.pointer-dragging, body.pointer-dragging * { cursor: grabbing !important; user-select: none !important; -webkit-user-select: none !important; }
   .drop-line { height: 2px; border-radius: 1px; background: var(--z-color-accent); }
   .drop-box { left: 5px; right: 5px; border: 2px solid var(--z-color-accent); border-radius: 5px; }
-  .rowhit.dragged .scard { opacity: .45; }
+  .rowhit.dragged .scard, .strip-tile.dragged { opacity: .45; }
   .sp-scroll.organizing .rowhit:hover .scard:not(.selected) { background: transparent; }
 
   /* A project is a folder framed in its own colour around the header row alone
@@ -282,6 +284,7 @@
   .scard.compact .sc-supervised { margin-right: 6px; }
   /* A child shown away from its parent names it. */
   .sc-from { flex: 0 0 auto; margin-right: 6px; height: 16px; max-width: 40%; padding: 0 5px; border-radius: 3px; background: var(--z-list-chip); color: var(--z-list-muted); font-size: 10.5px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scard.compact .sc-from { flex-shrink: 1; min-width: 0; max-width: 48%; margin: 0 0 0 6px; }
   button.sc-from:hover { color: var(--z-list-text); text-decoration: underline; }
   button.sc-from:focus-visible { outline: 1px solid var(--z-color-accent); }
   /* Nested child sessions: 26 px per level, a connector from the parent above. */
@@ -294,6 +297,7 @@
   :root[data-tree-lines="indent"] .team-tree { display: none; }
 
   /* Compact (collapsed) row: 40 px row, 30 px card; status, provider, mute and expand at the right. */
+  .scard.tiled, .scard.compact { container: session-row / inline-size; }
   .scard.compact { display: flex; align-items: center; padding: 2px 3px 0 11px; bottom: 6px; }
   .scard.compact .sc-title { flex: 1 1 auto; line-height: 22px; }
   /* An ended parent kept for its live child sessions (zerus-sa9qn.17): dimmed, never a session's live marks. */
@@ -331,8 +335,18 @@
   .cc-team .team-needs { color: var(--z-list-tone-attention); background: color-mix(in srgb, var(--z-list-tone-attention) 16%, transparent); }
   .cc-team .team-errors { color: var(--z-list-tone-error); background: color-mix(in srgb, var(--z-list-edge-error) 14%, transparent); }
   .cc-expand { flex: none; margin-left: 6px; width: 24px; height: 24px; border-radius: 4px; display: grid; place-items: center; color: var(--z-list-muted); }
+  .cc-expand[aria-expanded="true"] { height: 21px; }
   .cc-expand:hover { background: var(--z-list-counter-hover); color: var(--z-list-text); }
-  .cc-expand:focus-visible { outline: 1px solid var(--z-color-accent); }
+  .cc-expand:focus-visible, .sc-refusal:focus-visible { outline: 1px solid var(--z-color-accent); }
+  .sc-refusal { min-width: 0; display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; border-radius: 4px;
+    color: var(--z-list-muted); font-size: 11px; white-space: nowrap; }
+  .sc-refusal.current { color: var(--z-list-tone-error); }
+  .sc-refusal:hover { background: var(--z-list-counter-hover); }
+  .sc-refusal svg { flex: none; }
+  .scard.compact .sc-refusal { margin-left: 4px; }
+  @container session-row (max-width: 265px) {
+    .scard.compact .sbadge, .scard.tiled .sbadge { flex-shrink: 1; }
+  }
   .cc-slot { visibility: hidden; }
   .scard.compact.archived { position: relative; inset: auto; height: 36px; margin: 2px 2px; gap: 8px; }
   .scard.compact.archived .hint { font-size: var(--fs-xs); }
@@ -470,6 +484,7 @@
   :root[data-agent-mark="glyph"] .agent-badge:not(.narrow) { background: transparent; padding-left: 18px; }
   :root[data-agent-mark="glyph"] .agent-badge .ab-label { display: none; }
   /* Set parent… (zerus-sa9qn.9): a bounded, scrolling list of the computer's sessions. */
+  .parent-project-choices { display: grid; gap: 4px; margin: 0; padding: 4px 8px 8px; border: 1px solid var(--z-list-tree-line); }
   .parent-choices { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; }
   .parent-choices .menu-item.on { background: var(--z-color-card-selected); }
   .warn-text { color: var(--z-list-tone-attention); }

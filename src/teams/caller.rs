@@ -102,12 +102,13 @@
 //!
 //! With a session-ID hint, ids/<ID>.json selects one verified record.
 //! Without an index entry, fixed ID-layout and legacy-label paths are both
-//! probed; disagreement refuses. Without a hint only the exact legacy name
-//! route is used. One rename shadow is allowed; launch_label proves the old
-//! name of a renamed ID record. No missing route is an absence proof: when no
-//! record can be reached, or any identity contradicts the claim, admission
-//! refuses. Only an established stale/archived/nonmatching process continues
-//! the walk. No inventory scan, repair or compatibility fallback is used.
+//! probed; disagreement refuses. Without a hint the exact legacy route may
+//! lead to a durable ID through its retained shadow. Multiple legacy hops
+//! must agree on the original binding. The saved launch_label proves the
+//! launch name of a renamed indexed record. An unreachable record or a
+//! contradictory identity refuses admission. Only an established
+//! stale/archived/nonmatching process continues the walk. No inventory scan
+//! or repair is used.
 //! The walk is capped at 64 processes; environments and bindings at 1 MiB,
 //! index entries at 4 KiB. No process environment is changed.
 mod ancestry;

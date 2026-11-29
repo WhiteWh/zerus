@@ -2,7 +2,7 @@
 name = "zerus-replica-ffi"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "The Zerus task replica for the mobile apps, through UniFFI"
 publish = false

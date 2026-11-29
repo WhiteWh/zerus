@@ -14,6 +14,10 @@ vi.hoisted(() => {
 vi.mock("../../bridge", async (importOriginal) => ({
   // Every bridge call the screens import exists; the entries below replace the ones this test drives.
   ...(await importOriginal<typeof import("../../bridge")>()),
+  composerRemoveWaiting: vi.fn(async () => {}),
+  composerDismissCompactionNotice: vi.fn(async () => {}),
+  composerCheckDelivery: vi.fn(async () => {}),
+  terminalShown: vi.fn(async () => {}),
   // The task store reads further board pages through this bridge call.
   readTaskPage: vi.fn(async () => ({ tasks: [], page: { next: null } })),
   // The session entry points also initialize the bounded creation-card store.
@@ -206,7 +210,7 @@ describe("the app's archived Activity", () => {
     expect(followedFor(key)).toEqual({ value: undefined, settled: true });
     // Its recorded Activity stays read-only, while its own draft opens for editing.
     await flush();
-    expect(mocked.composerOpen).toHaveBeenLastCalledWith({ computer: "", key: `archive:${uuid(1)}`, name: "codex/example/a1", archive_id: uuid(1), session_id: null });
+    expect(mocked.composerOpen).toHaveBeenLastCalledWith({ computer: "", key: `archive:${uuid(1)}`, name: "codex/example/a1", archive_id: uuid(1), session_id: null, run_id: "run-a1", conversation_id: "conv-a1" });
     reads[0].resolve({ events: [ev(1, "UserPromptSubmit", "Summarize the notes"), ev(2, "Stop", "Done.")], replace_events: false, conversation_id: "conv-a1", run_id: "run-a1", cleared_conversations: [], cursor: 2, summary: {} });
     await flush();
     expect(archiveActivity.events().map((e) => e.seq)).toEqual([1, 2]);
@@ -225,7 +229,7 @@ describe("the app's archived Activity", () => {
     expect(archiveActivity.events()).toEqual([]);
     await flush();
     expect(mocked.activityPort.follow).toHaveBeenCalledWith(expect.objectContaining({ key: "run:run-live" }));
-    expect(mocked.composerOpen).toHaveBeenLastCalledWith({ computer: "", key: "run:run-live", name: "codex/example/live", archive_id: null, session_id: null });
+    expect(mocked.composerOpen).toHaveBeenLastCalledWith({ computer: "", key: "run:run-live", name: "codex/example/live", archive_id: null, session_id: null, run_id: "run-live", conversation_id: "conv-live" });
     vi.advanceTimersByTime(10_000);
     expect(reads.length).toBe(2);
   });

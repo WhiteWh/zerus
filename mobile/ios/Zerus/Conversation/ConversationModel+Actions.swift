@@ -53,7 +53,7 @@ extension ConversationModel {
         }
         if contextBlocked(target) || normalizedOutgoing.contains(where: { $0.belongs(to: target) && $0.blocksSending }) || preparingTargets.contains(target.key) ||
             compactContinuationActive { return "Resolve the pending delivery or action first." }
-        if messageState.pickerDraft?.target == target || drafts.contains(where: { $0.target == target && ["submitting", "uncertain"].contains($0.status) }) {
+        if messageState.pendingAttachmentSelection(target) || drafts.contains(where: { $0.target == target && ["submitting", "uncertain"].contains($0.status) }) {
             return "Wait for the current answer or file selection."
         }
         return ""
@@ -421,7 +421,7 @@ extension ConversationModel {
         }
         if compactContinuationActive || contextBlocked(target) || normalizedOutgoing.contains(where: { $0.belongs(to: target) && $0.blocksSending }) ||
             preparingTargets.contains(target.key) { return "Resolve the pending delivery or context command first." }
-        if messageState.pickerDraft?.target == target { return "Wait for the selected files to finish importing." }
+        if messageState.pendingAttachmentSelection(target) { return "Wait for the selected files to finish importing." }
         if drafts.contains(where: { $0.target == target && ["submitting", "uncertain"].contains($0.status) }) { return "Wait for the pending answer or interrupt." }
         if activity?.bool(operation + "_supported") != true || activity?.string("activity") != "idle" || activity?.string("phase") != "idle" {
             return "Native context changes are unavailable while the agent is busy or waiting for input."

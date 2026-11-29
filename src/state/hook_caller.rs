@@ -17,6 +17,7 @@ enum Authority {
         pin: Option<(u32, String)>,
         pid: u32,
         birth: String,
+        namespace: Option<dsh::PidNamespace>,
         background: bool,
     },
 }
@@ -84,6 +85,32 @@ fn ancestor(pid: u32) -> Result<String> {
     ))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_namespace(namespace: dsh::PidNamespace, pins: &[u32]) -> bool {
+    !dsh::claims_deepseek() && pins.iter().all(|pid| namespace.contains(*pid))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_native_host(
+    pins: &[u32],
+    expected: Option<dsh::PidNamespace>,
+) -> Result<Option<dsh::PidNamespace>> {
+    match dsh::host_check() {
+        dsh::HostCheck::Outside if expected.is_none() => Ok(None),
+        dsh::HostCheck::NamespaceBoundary(namespace)
+            if expected.is_none_or(|expected| expected == namespace)
+                && local_namespace(namespace, pins) =>
+        {
+            Ok(Some(namespace))
+        }
+        host => Err(refused(
+            &host
+                .sentence()
+                .unwrap_or_else(|| dsh::NAMESPACE_REFUSAL.into()),
+        )),
+    }
+}
+
 pub(super) fn admit(record: &Value) -> Result<Caller> {
     admit_with(record, process_alive)
 }
@@ -107,14 +134,19 @@ fn admit_with(record: &Value, alive: fn(&Value) -> bool) -> Result<Caller> {
             && old_pid
             && old_start
             && record.get("run_identity_version").is_none();
-        match dsh::host_check() {
+        let namespace = match dsh::host_check() {
             dsh::HostCheck::Under | dsh::HostCheck::Unregistered => {
                 return Err(refused("a resident DeepSeek host owns this process tree"));
             }
+            dsh::HostCheck::UnverifiedAncestry(reason) => return Err(refused(&reason)),
             dsh::HostCheck::Unverified(reason) if !legacy => return Err(refused(&reason)),
-            _ => {}
-        }
+            dsh::HostCheck::NamespaceBoundary(namespace) => Some(namespace),
+            _ => None,
+        };
         if legacy {
+            if namespace.is_some() {
+                return Err(refused(dsh::NAMESPACE_REFUSAL));
+            }
             eprintln!(
                 "hgs: legacy Claude hook record has no PID/start pin; retaining existing hook behavior without caller proof"
             );
@@ -132,6 +164,9 @@ fn admit_with(record: &Value, alive: fn(&Value) -> bool) -> Result<Caller> {
         // A held background job has its own process, not the window's PID.
         let job = continuations::caller_job(record, alive);
         let pid = job.unwrap_or(pinned.0);
+        if namespace.is_some_and(|namespace| !local_namespace(namespace, &[pinned.0, pid])) {
+            return Err(refused(dsh::NAMESPACE_REFUSAL));
+        }
         let birth = ancestor(pid)?;
         if !alive(record) {
             return Err(refused("the recorded Claude PID/start pin changed"));
@@ -141,6 +176,7 @@ fn admit_with(record: &Value, alive: fn(&Value) -> bool) -> Result<Caller> {
                 pin: Some(pinned),
                 pid,
                 birth,
+                namespace,
                 background: job.is_some(),
             },
         })
@@ -178,14 +214,13 @@ pub(super) fn channel(record: &Value) -> Result<Caller> {
 pub(super) fn background(pid: u32) -> Result<Caller> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if let Some(reason) = dsh::host_check().sentence() {
-            return Err(refused(&reason));
-        }
+        let namespace = check_native_host(&[pid], None)?;
         Ok(Caller {
             authority: Authority::Native {
                 pin: None,
                 pid,
                 birth: ancestor(pid)?,
+                namespace,
                 background: true,
             },
         })
@@ -198,10 +233,22 @@ pub(super) fn background(pid: u32) -> Result<Caller> {
 }
 
 impl Caller {
+    /// A continued background job may legitimately report to its owning
+    /// window, while its scheduler belongs to a different native process.
+    pub(super) fn foreground_claude(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { matches!(self.authority, Authority::Native { background: false, .. }) }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        { true }
+    }
+
     pub(super) fn bind_owner(&mut self, record: &Value) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Authority::Native {
-            pin: bound, pid, ..
+            pin: bound,
+            pid,
+            namespace,
+            ..
         } = &mut self.authority
         {
             let pinned = pin(record)
@@ -210,6 +257,9 @@ impl Caller {
                 return Err(refused(
                     "the background job no longer belongs to this Claude window",
                 ));
+            }
+            if let Some(namespace) = *namespace {
+                check_native_host(&[pinned.0, *pid], Some(namespace))?;
             }
             *bound = Some(pinned);
         }
@@ -237,12 +287,15 @@ impl Caller {
                 // Once a pin appears, this worker can never downgrade it.
                 if pin(record).is_some() || record.get("run_identity_version").is_some() {
                     *self = admit_with(record, alive)?;
+                } else if matches!(dsh::host_check(), dsh::HostCheck::NamespaceBoundary(_)) {
+                    return Err(refused(dsh::NAMESPACE_REFUSAL));
                 }
             }
             Authority::Native {
                 pin: bound,
                 pid,
                 birth,
+                namespace,
                 background,
             } => {
                 if string(record, "agent") != "claude"
@@ -257,9 +310,8 @@ impl Caller {
                         "the background job is no longer held by this Claude window",
                     ));
                 }
-                if let Some(reason) = dsh::host_check().sentence() {
-                    return Err(refused(&reason));
-                }
+                let owner = bound.as_ref().map(|(pid, _)| *pid).unwrap_or(*pid);
+                check_native_host(&[owner, *pid], *namespace)?;
                 if ancestor(*pid)? != *birth {
                     return Err(refused("the admitted process birth changed"));
                 }

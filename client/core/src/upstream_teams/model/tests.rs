@@ -839,6 +839,196 @@ fn a_page_names_the_cursor_it_was_read_from() {
 }
 
 #[test]
+fn a_queued_page_superseded_before_dispatch_never_borrows_the_new_request() {
+    const A: &str = "00000000-0000-4000-8000-00000000a001";
+    const B: &str = "00000000-0000-4000-8000-00000000b001";
+    let now = Instant::now();
+    let mut model = TeamsModel::default();
+    model.follow(follow_all(TEAM), now);
+    watched(&mut model, now, TEAM);
+    let key = team_key("team", TEAM);
+    assert!(model.page_for(&key, Some("t1.old"), Some(A)));
+    assert!(model.page_for(&key, Some("t1.new"), Some(B)));
+    let selected = model.next(now).unwrap();
+    assert_eq!(
+        selected.after(),
+        Some("t1.new"),
+        "The superseded page must never reach the runner"
+    );
+    assert_eq!(model.queued.len(), 0);
+    let out = model.apply(&selected, Ok(queue(TEAM)), now);
+    assert_eq!(out[0].1.payload()["queue_request"], B);
+    assert_eq!(out[0].1.payload()["after"], "t1.new");
+}
+
+#[test]
+fn an_ordinary_first_page_for_a_new_request_cannot_inherit_the_old_recovery() {
+    const A: &str = "00000000-0000-4000-8000-00000000a001";
+    const B: &str = "00000000-0000-4000-8000-00000000b001";
+    let now = Instant::now();
+    let mut model = TeamsModel::default();
+    model.follow(follow_all(TEAM), now);
+    watched(&mut model, now, TEAM);
+    let key = team_key("team", TEAM);
+    assert!(model.page_for(&key, Some("t1.old"), Some(A)));
+    let old = model.next(now).unwrap();
+    model.apply(
+        &old,
+        Err(TeamError::Refused {
+            code: "invalid_state".into(),
+            message: "Old cursor".into(),
+        }),
+        now,
+    );
+    let recovered = model.next(now).unwrap();
+    let out = model.apply(&recovered, Ok(queue(TEAM)), now);
+    assert!(out[0].1.payload().get("queue_recovery").is_some());
+    // The same request's later status/first-page observations keep its
+    // recovery even if a frame is coalesced before the webview sees it.
+    let poll = recovered.clone();
+    model.apply(&poll, Ok(queue(TEAM)), now);
+    assert!(model.team_view().unwrap().queue_recovery.is_some());
+    assert!(model.page_for(&key, None, Some(B)));
+    let ordinary = model.next(now).unwrap();
+    let out = model.apply(&ordinary, Ok(queue(TEAM)), now);
+    assert_eq!(out[0].1.payload()["queue_request"], B);
+    assert!(
+        out[0].1.payload().get("queue_recovery").is_none(),
+        "An ordinary first page is not A's recovery"
+    );
+}
+
+#[test]
+fn replacement_page_requests_never_adopt_an_older_read_of_the_same_cursor() {
+    const A: &str = "00000000-0000-4000-8000-00000000a001";
+    const B: &str = "00000000-0000-4000-8000-00000000b001";
+    for failed in [false, true] {
+        let now = Instant::now();
+        let mut model = TeamsModel::default();
+        model.follow(follow_all(TEAM), now);
+        watched(&mut model, now, TEAM);
+        let key = team_key("team", TEAM);
+        assert!(model.page_for(&key, Some("t1.shared"), Some(A)));
+        let old = model.next(now).unwrap();
+        assert!(model.page_for(&key, Some("t1.shared"), Some(B)));
+        let reply = if failed {
+            Err(TeamError::Refused {
+                code: "invalid_state".into(),
+                message: "Old cursor".into(),
+            })
+        } else {
+            Ok(queue(TEAM))
+        };
+        assert!(model.apply(&old, reply, now).is_empty());
+        assert_eq!(
+            model.selected.get(&key).map(String::as_str),
+            Some("t1.shared")
+        );
+        let current = model.next(now).unwrap();
+        let out = model.apply(&current, Ok(queue(TEAM)), now);
+        assert_eq!(out[0].1.payload()["queue_request"], B);
+        assert!(out[0].1.payload().get("queue_recovery").is_none());
+    }
+}
+
+#[test]
+fn queued_recovery_retains_its_original_page_request_after_replacement() {
+    const A: &str = "00000000-0000-4000-8000-00000000a001";
+    const B: &str = "00000000-0000-4000-8000-00000000b001";
+    let now = Instant::now();
+    let mut model = TeamsModel::default();
+    model.follow(follow_all(TEAM), now);
+    watched(&mut model, now, TEAM);
+    let key = team_key("team", TEAM);
+    assert!(model.page_for(&key, Some("t1.shared"), Some(A)));
+    let old = model.next(now).unwrap();
+    model.apply(
+        &old,
+        Err(TeamError::Refused {
+            code: "invalid_state".into(),
+            message: "Old cursor".into(),
+        }),
+        now,
+    );
+    let recovered = model.next(now).unwrap();
+    let out = model.apply(&recovered, Ok(queue(TEAM)), now);
+    let held = Sent::new(out[0].0.clone(), out[0].1.clone());
+    assert!(model.page_for(&key, Some("t1.shared"), Some(B)));
+    assert_eq!(held.payload["queue_request"], A);
+    assert_eq!(held.payload["queue_recovery"]["after"], "t1.shared");
+    let new = model.next(now).unwrap();
+    let out = model.apply(&new, Ok(queue(TEAM)), now);
+    assert_eq!(out[0].1.payload()["queue_request"], B);
+}
+
+#[test]
+fn a_coalesced_page_request_keeps_the_new_identity_and_invalid_tokens_change_nothing() {
+    const A: &str = "00000000-0000-4000-8000-00000000a001";
+    const B: &str = "00000000-0000-4000-8000-00000000b001";
+    let now = Instant::now();
+    let mut model = TeamsModel::default();
+    model.follow(follow_all(TEAM), now);
+    watched(&mut model, now, TEAM);
+    let key = team_key("team", TEAM);
+    assert!(!model.page_for(&key, Some("t1.changed"), Some("invalid")));
+    assert!(!model.page_for("list", Some("t1.changed"), Some(A)));
+    assert!(!model.selected.contains_key(&key));
+    assert!(model.queue_request.is_none());
+    assert!(model.page_for(&key, Some("t1.shared"), Some(A)));
+    assert!(model.page_for(&key, Some("t1.shared"), Some(B)));
+    assert_eq!(model.queued.len(), 1);
+    let read = model.next(now).unwrap();
+    let out = model.apply(&read, Ok(queue(TEAM)), now);
+    assert_eq!(out[0].1.payload()["queue_request"], B);
+}
+
+#[test]
+fn status_before_the_queue_is_pending_not_a_completed_empty_board() {
+    let now = Instant::now();
+    let mut model = TeamsModel::default();
+    model.follow(follow_all(TEAM), now);
+    let read = TeamRead::Status { team: TEAM.into() };
+    let out = model.apply(&read, Ok(status(TEAM)), now);
+    let TeamsUpdate::Team(view) = &out[0].1 else {
+        panic!("status-only team view");
+    };
+    assert_eq!(view.bar.id, TEAM);
+    assert!(view.groups.iter().all(|group| group.cards.is_empty()));
+    assert_eq!(
+        serde_json::to_value(view.as_ref()).unwrap()["queue_pending"],
+        true
+    );
+    let mut refreshed = status(TEAM);
+    refreshed["team"]["revision"] = json!(17);
+    let repeated = model.apply(&read, Ok(refreshed.clone()), now);
+    let TeamsUpdate::Team(view) = &repeated[0].1 else {
+        panic!("repeated status-only team view");
+    };
+    assert_eq!(view.queue_pending, Some(true));
+
+    let mut empty = queue(TEAM);
+    empty["rows"] = json!([]);
+    let out = model.apply(
+        &TeamRead::Queue {
+            team: TEAM.into(),
+            after: None,
+        },
+        Ok(empty.clone()),
+        now,
+    );
+    let TeamsUpdate::Team(view) = &out[0].1 else {
+        panic!("completed empty queue view");
+    };
+    assert!(view.groups.iter().all(|group| group.cards.is_empty()));
+    let complete = serde_json::to_value(view.as_ref()).unwrap();
+    assert!(complete.get("queue_pending").is_none());
+    assert_eq!(
+        complete,
+        serde_json::to_value(view::team(&refreshed, &empty)).unwrap()
+    );
+}
+
+#[test]
 fn a_team_view_names_its_queue_page() {
     let now = Instant::now();
     let mut model = TeamsModel::default();

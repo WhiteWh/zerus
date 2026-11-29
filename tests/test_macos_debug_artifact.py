@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import itertools
 from types import SimpleNamespace
@@ -196,9 +197,29 @@ class CliPhases(unittest.TestCase):
             root=Path(folder); script=root/'scripts/ci/cli.sh';script.parent.mkdir(parents=True)
             script.write_bytes((ROOT/'scripts/ci/cli.sh').read_bytes())
             binaries=root/'bin';binaries.mkdir()
+            canonical_tmp = ('from pathlib import Path; import tempfile; '
+                             'print(Path(tempfile.mkdtemp(prefix="zerus-cli-", dir="/tmp")).resolve(strict=True))')
+            self.assertEqual(script.read_text().count(canonical_tmp), 1)
             for name in ('cargo','python3','bash'):
                 path=binaries/name
-                path.write_text('#!/bin/sh\n[ -z "${HGS_SHOULD_NOT_EXIST:-}" ] || exit 88\nprintf "%s:%s\\n" '+name+' "$*" >> "$CALL_LOG"\n')
+                path.write_text(f'''#!{sys.executable}
+import os, sys
+from pathlib import Path
+if {name!r} == 'python3' and sys.argv[1:] == ['-c', {canonical_tmp!r}]:
+    assert os.environ['CLI_PHASE_TEST_SYSTEM'] == 'Darwin'
+    with open(os.environ['CALL_LOG'], 'a') as log:
+        print('python3:canonical-fixture-tmp', file=log)
+    print(os.environ['CLI_PHASE_CANONICAL_TMP'])
+    raise SystemExit(0)
+if os.environ.get('HGS_SHOULD_NOT_EXIST'):
+    raise SystemExit(88)
+if os.environ['CLI_PHASE_TEST_SYSTEM'] == 'Darwin':
+    assert os.environ['TMPDIR'] == os.environ['CLI_PHASE_CANONICAL_TMP']
+if {name!r} == 'python3' and sys.argv[1:] == ['scripts/ci/python-tests.py']:
+    assert os.environ['HGS_TEST_TASK_PHONE_BIN'] == str(Path.cwd()/'target/debug/examples/task_phone_cache')
+with open(os.environ['CALL_LOG'], 'a') as log:
+    print({name!r} + ':' + ' '.join(sys.argv[1:]), file=log)
+''')
                 path.chmod(0o755)
             # Exercise both native branches without depending on the host.
             uname=binaries/'uname'
@@ -208,14 +229,18 @@ class CliPhases(unittest.TestCase):
                 results={}
                 for phase in ('all','debug','remaining','unknown'):
                     log=root/(system+'-'+phase+'.log')
+                    canonical = root/(system+'-'+phase+'-tmp')
+                    canonical.mkdir(mode=0o700)
                     env=dict(os.environ, PATH=str(binaries)+':/usr/bin:/bin', CALL_LOG=str(log),
-                             CLI_PHASE_TEST_SYSTEM=system, HGS_SHOULD_NOT_EXIST='contaminated')
+                             CLI_PHASE_TEST_SYSTEM=system, HGS_SHOULD_NOT_EXIST='contaminated',
+                             CLI_PHASE_CANONICAL_TMP=str(canonical.resolve(strict=True)))
                     result=subprocess.run([selected_bash,str(script),*([phase] if phase!='all' else [])],
                                           env=env,capture_output=True,text=True)
                     with self.subTest(system=system,phase=phase):
                         self.assertEqual(result.returncode, 2 if phase=='unknown' else 0,result.stderr)
                     results[phase]=log.read_text().splitlines() if log.exists() else []
-                debug=['python3:-']
+                prelude=['python3:canonical-fixture-tmp'] if system=='Darwin' else []
+                debug=prelude+['python3:-']
                 if system=='Linux':
                     # zerus-5sl7r: the pinned-image real-child resume test runs
                     # before the full suite, so its failures never hide it.
@@ -233,14 +258,18 @@ class CliPhases(unittest.TestCase):
                 debug += ['cargo:test --locked --bin hgs desktop::task_start_reconcile::tests::'+case+
                           ' -- --ignored --exact --test-threads=1' for case in native_cases]
                 debug.append('cargo:build --locked --example fake_agent')
-                remaining=['python3:-','bash:tests/test_hgs.sh',
-                           'cargo:+1.99.1 test --locked --test voice_recovery_fixture --no-run --target-dir target/speech-recovery --message-format=json',
+                remaining=prelude+['python3:-','bash:tests/test_hgs.sh',
+                           'cargo:+1.100.1 test --locked --test voice_recovery_fixture --no-run --target-dir target/speech-recovery --message-format=json',
                            'python3:scripts/ci/speech-recovery-executable.py artifacts/test-results/speech-recovery-build.jsonl',
+                           'cargo:build --locked --example task_phone_cache',
                            'python3:scripts/ci/python-tests.py','cargo:build --release --locked']
                 with self.subTest(system=system):
                     self.assertEqual(results['debug'],debug)
                     self.assertEqual(results['remaining'],remaining)
-                    self.assertEqual(results['all'],debug+remaining[1:])
+                    self.assertEqual(results['all'],debug+remaining[len(prelude)+1:]+[
+                        'cargo:test --locked --no-run --bin hgs --message-format=json',
+                        'python3:scripts/ci/check-no-person-fixture.py --absent target/debug/hgs target/release/hgs'
+                        ' --cargo-messages artifacts/test-results/unit-tests-build.jsonl'])
                     self.assertEqual(results['unknown'],[])
 
 
@@ -398,8 +427,8 @@ class WorkflowContracts(unittest.TestCase):
     def test_selected_and_full_suite_gate_requires_new_native_even_if_aggregate_is_faked_success(self):
         body=security.job(self.checks,'gate');code=compile(security.inline_python(body),'suite-results','exec')
         mac=('cli-macos-debug','cli-macos-core','cli-macos-native','cli-macos','connector-macos','clippy-macos')
-        windows=('windows-tests','windows-desktop','windows-host','client-native-windows')
-        always=('source','quick','client-frontend','relay','connector','android')
+        windows=('windows-tests','windows-encrypted-runtime','windows-desktop','windows-host','client-native-windows')
+        always=('source','quick','client-core','client-frontend','relay','connector','android')
         for linux,macos,win in itertools.product((False,True),repeat=3):
             results={name:{'result':'success'} for name in always}
             results.update({name:{'result':'success' if macos else 'skipped'} for name in mac})
@@ -411,6 +440,11 @@ class WorkflowContracts(unittest.TestCase):
             results['client-native-macos-tauri']={'result':'success' if macos else 'skipped'}
             env=dict(RESULTS=json.dumps(results),RUN_LINUX=json.dumps(linux),RUN_MACOS=json.dumps(macos),RUN_ARCH='false',RUN_WINDOWS=json.dumps(win),RUN_IOS='false')
             with patch.dict(os.environ,env):exec(code,{})
+            for result in ('failure','cancelled','skipped'):
+                changed=copy.deepcopy(results);changed['client-core']={'result':result}
+                with self.subTest(linux=linux,macos=macos,windows=win,core=result),patch.dict(os.environ,{**env,'RESULTS':json.dumps(changed)}),self.assertRaises(SystemExit):exec(code,{})
+            changed=copy.deepcopy(results);del changed['client-core']
+            with self.subTest(linux=linux,macos=macos,windows=win,core='missing'),patch.dict(os.environ,{**env,'RESULTS':json.dumps(changed)}),self.assertRaises(KeyError):exec(code,{})
             for name in mac[:4]:
                 for result in ('failure','cancelled','skipped' if macos else 'success'):
                     changed=copy.deepcopy(results);changed[name]={'result':result}

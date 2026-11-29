@@ -100,6 +100,13 @@ pub enum Lane {
     Recovery,
 }
 
+/// Only the native Composer outbox constructs these guarded offers.
+fn guarded_outbox_send(action: &Action) -> bool {
+    matches!(action, Action::SendWhenIdle { .. } | Action::SendToCodexQueue { .. }
+        | Action::SendToOrderedCodexTurn { .. } | Action::SendToNativeQueue { .. }
+        | Action::SendWhenNativeAccepts { .. })
+}
+
 impl Lane {
     pub fn of(action: &Action) -> Self {
         match action {
@@ -107,6 +114,7 @@ impl Lane {
             Action::Interrupt { .. } => Self::Interrupt,
             // A late check of a send never runs beside a send of its session.
             Action::Send { .. } | Action::ConfirmSend => Self::Send,
+            action if guarded_outbox_send(action) => Self::Send,
             Action::StopProcess { .. } => Self::Process,
             Action::SendNow { .. } => Self::Queue,
             Action::RemoveQueued { .. } => Self::Inbox,
@@ -209,7 +217,9 @@ impl WriteKind {
     pub fn of(action: &Action) -> Self {
         match action {
             Action::Settings { .. } => Self::Settings,
-            Action::Terminate | Action::Kill | Action::TerminateShell { .. } => Self::Terminate,
+            Action::Terminate | Action::StopSaved | Action::Kill | Action::TerminateShell { .. } => {
+                Self::Terminate
+            }
             Action::ClearContext { .. } => Self::Clear,
             _ => Self::Update,
         }
@@ -1235,7 +1245,7 @@ pub async fn untracked_shell_identity(
         inv.args[at + 1] = i64::MAX.to_string();
         let zerus_client_core::Exit::Code {
             code: 0, stdout, ..
-        } = run_delayed(&default_hgs(), &inv)
+        } = run_delayed(&default_hgs(), &inv, false)
         else {
             return Err(UNVERIFIED.into());
         };
@@ -1268,6 +1278,7 @@ pub async fn run_action(
     // refused at the dispatcher's entry, before any lane, probe or hgs call
     // (`uncaptured_end`, zerus-sa9qn.25).
     let ending = matches!(action, Action::Archive | Action::Terminate);
+    let stop_saved = matches!(action, Action::StopSaved);
     let machine = if ending {
         crate::worktree_cleanup::machine(&source, &target.computer).unwrap_or_default()
     } else {
@@ -1282,7 +1293,7 @@ pub async fn run_action(
             target.clone(),
             action,
             machine.clone(),
-            run_delayed,
+            move |hgs, inv| run_delayed(hgs, inv, stop_saved),
             Some(captured),
             None,
         )
@@ -1396,12 +1407,17 @@ async fn dispatch_end_reserved_with(
 fn run_delayed(
     hgs: &std::path::Path,
     inv: &zerus_client_core::Invocation,
+    stop_saved: bool,
 ) -> zerus_client_core::Exit {
+    use zerus_client_core::Exit;
     zerus_client_core::run_limited(hgs, inv, &[], zerus_client_core::end_action::METADATA_LIMIT)
         .unwrap_or_else(|_| {
-            zerus_client_core::Exit::StartFailed(
-                "The reply is too large. Check the session before retrying.".into(),
-            )
+            let detail = "The reply is too large. Check the session before retrying.";
+            if stop_saved && inv.request_id.is_some() {
+                Exit::Abnormal { stderr: detail.into() }
+            } else {
+                Exit::StartFailed(detail.into())
+            }
         })
 }
 
@@ -1471,6 +1487,65 @@ pub async fn dispatch_as(
         None,
     )
     .await
+}
+
+/// A Composer FIFO offer may still be invalidated while the selector
+/// capability is read. The false-admission result is local to the original
+/// spawn hook. A child's failure or output can never imitate it.
+pub(crate) async fn dispatch_outbox_as(
+    state: &Actions,
+    target: Target,
+    action: Action,
+    request_id: String,
+    admission: crate::composer::OutboxAdmission,
+) -> Result<Option<Outcome>, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if blocked() {
+        return Ok(Some(failed(REPLAY_NEEDS_HGS)));
+    }
+    if !guarded_outbox_send(&action) {
+        return Err("Expected a guarded Send.".into());
+    }
+    let probe = session_selector::probe(&target.computer);
+    let request = request_id.clone();
+    let unoffered = Arc::new(AtomicBool::new(false));
+    let was_unoffered = Arc::clone(&unoffered);
+    let outcome = dispatch_with_plan(
+        state,
+        target,
+        action,
+        request_id,
+        move |hgs, inv, _| {
+            if inv.args == probe.args && inv.request_id.is_none() && inv.stdin.is_none() {
+                return run(hgs, inv);
+            }
+            if inv.request_id.as_deref() != Some(request.as_str()) {
+                return zerus_client_core::Exit::StartFailed("Guarded Send changed.".into());
+            }
+            let admission = admission.clone();
+            let unoffered = Arc::clone(&unoffered);
+            zerus_client_core::run::run_with_admission(hgs, inv, move |start| {
+                match admission.spawn(start) {
+                    Some(started) => started,
+                    None => {
+                        unoffered.store(true, Ordering::Relaxed);
+                        Err(std::io::ErrorKind::Interrupted.into())
+                    }
+                }
+            })
+        },
+        None,
+    )
+    .await?;
+    Ok((!was_unoffered.load(Ordering::Relaxed)).then_some(outcome))
+}
+
+pub(crate) fn check_outbox_receipt(target: &Target, action: &Action, id: &str) -> Option<serde_json::Value> {
+    if blocked() { return None; }
+    let query = zerus_client_core::actions::outbox_status(target, action, id).ok()?;
+    let result = run(&default_hgs(), &query);
+    zerus_client_core::actions::outbox_receipt(target, &query, result)
 }
 
 /// The image seam cannot choose an action or runner. It uses ordinary StageFiles
@@ -1659,7 +1734,7 @@ pub(crate) async fn dispatch_cleanup_reserved(
         uuid::Uuid::new_v4().to_string(),
         move |hgs, inv, _| {
             if bounded {
-                run_delayed(hgs, inv)
+                run_delayed(hgs, inv, false)
             } else {
                 run(hgs, inv)
             }
@@ -1719,7 +1794,7 @@ pub(crate) async fn dispatch_delayed(
         captured.target.clone(),
         captured.action.clone(),
         machine,
-        run_delayed,
+        |hgs, inv| run_delayed(hgs, inv, false),
         Some((captured, claim)),
         Some(request_id),
     )
@@ -1920,17 +1995,17 @@ async fn dispatch_reserved_original(
     .then(|| state.listed_session_id(&target))
     .flatten();
     let selectors = Arc::clone(&state.selectors);
-    let termination: Option<crate::pump::Termination> = (WriteKind::of(&action)
-        == WriteKind::Terminate
-        && !matches!(action, Action::TerminateShell { .. }))
-    .then(|| {
-        state
-            .termination_pump
-            .get()?
-            .upgrade()?
-            .capture_termination(&target)
-    })
-    .flatten();
+    // Only operations that produce an archive need archive move tracking.
+    let termination: Option<crate::pump::Termination> =
+        matches!(action, Action::Terminate | Action::Kill)
+            .then(|| {
+                state
+                    .termination_pump
+                    .get()?
+                    .upgrade()?
+                    .capture_termination(&target)
+            })
+            .flatten();
     let cleanup_receipt = cleanup.clone();
     let delayed_receipt = delayed.as_ref().map(|(captured, _)| captured.clone());
     let native_read = read_call.as_mut().map(crate::readsync::Call::native);
@@ -5418,6 +5493,16 @@ mod tests {
         ] {
             assert_eq!(refused_before_claim(&target, &action), None);
         }
+    }
+
+    #[test]
+    fn ordered_codex_send_is_reserved_for_the_guarded_dispatcher_and_send_lane() {
+        let action = Action::SendToOrderedCodexTurn { text: "ordered".into(), attachments: vec![] };
+        assert!(guarded_outbox_send(&action));
+        assert_eq!(Lane::of(&action), Lane::Send);
+        assert!(!guarded_outbox_send(&Action::SendNow { queue_id: "native".into() }));
+        let encoded = serde_json::to_value(action).unwrap();
+        assert!(serde_json::from_value::<Action>(encoded).is_err());
     }
 
     #[test]

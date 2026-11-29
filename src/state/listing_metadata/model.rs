@@ -63,7 +63,7 @@ impl Key {
                         opencode::native_id(string(record, "conversation_id"), "ses_")
                     }
             }
-            None => record["version"] == 1 && AGENTS.contains(&string(record, "agent")),
+            None => record["version"] == 1 && storage::binding_agent(record),
         };
         schema
             && !string(record, "name").is_empty()
@@ -122,6 +122,8 @@ impl Seed {
             "recovery_cancel_at",
             "keep_warm_prompt_at",
             "turn_started",
+            "auth_required",
+            "reply_at",
             "last_main_progress_at",
             "compaction_started",
             "attention_started",
@@ -369,10 +371,29 @@ impl Seed {
         // overlay; it is never performed by a publisher or from cached pins.
         journal::repair_kimi_main(&mut public);
         journal::repair_claude_internal(&mut public);
-        let digest = storage::label_key(&serde_json::to_string(&public)?);
-        let encoded = serde_json::to_string(
-            &json!({"version":SEED_VERSION,"record":public,"digest":digest}),
-        )?;
+        let encode = |public: &Value| -> anyhow::Result<String> {
+            let digest = storage::label_key(&serde_json::to_string(public)?);
+            Ok(serde_json::to_string(
+                &json!({"version":SEED_VERSION,"record":public,"digest":digest}),
+            )?)
+        };
+        #[cfg(target_os = "linux")]
+        if public["_listing"]["live_public"] == true {
+            use process_index::pins::{FIELD, Pin};
+            if let Some(pin) = Pin::display_seed(record) {
+                public[FIELD] = serde_json::to_value(pin)?;
+            }
+            public["_listing"]["process_pin_checked"] = json!(true);
+            let extended = encode(&public)?;
+            if extended.len() <= SEED_BYTES {
+                return Ok(extended);
+            }
+            // This optional evidence must never invalidate a previously
+            // representable seed. Keep the legacy shape at the byte boundary.
+            public.as_object_mut().unwrap().remove(FIELD);
+            public["_listing"].as_object_mut().unwrap().remove("process_pin_checked");
+        }
+        let encoded = encode(&public)?;
         anyhow::ensure!(
             encoded.len() <= SEED_BYTES,
             "Display seed exceeds its bound"
@@ -385,7 +406,9 @@ impl Seed {
             "Display seed exceeds its bound"
         );
         key.validate()?;
-        let value: Value = serde_json::from_str(encoded)?;
+        Self::checked_value(key, serde_json::from_str(encoded)?)
+    }
+    fn checked_value(key: &Key, value: Value) -> anyhow::Result<Value> {
         anyhow::ensure!(
             value["version"] == SEED_VERSION && key.matches(&value["record"]),
             "Display seed identity changed"
@@ -396,6 +419,19 @@ impl Seed {
             "Display seed checksum mismatch"
         );
         Ok(value)
+    }
+}
+
+// Only the display-page reader accepts the distinct damaged-file envelope.
+// Canonical and selected-binding readers keep Seed::decode's binding contract.
+pub(super) fn display_decode(key: &Key, encoded: &str) -> anyhow::Result<Value> {
+    anyhow::ensure!(encoded.len() <= SEED_BYTES, "Display seed exceeds its bound");
+    key.validate()?;
+    let value: Value = serde_json::from_str(encoded)?;
+    if value.get("damaged").is_some() {
+        super::damage::decode(key, value)
+    } else {
+        Seed::checked_value(key, value)
     }
 }
 fn selected(value: &Value, fields: &[&str]) -> anyhow::Result<Value> {

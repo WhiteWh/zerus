@@ -12,6 +12,7 @@ import { resumeBehind } from "./resumeBehind";
 vi.mock("../bridge", () => ({
   runAction: vi.fn(),
   terminationCleanupConfirm: vi.fn(),
+  terminationCleanupCancel: vi.fn(),
   inspectSession: vi.fn(),
   pendingReadMarks: vi.fn(),
   attentionMarks: vi.fn(async () => ({ marks: {}, replies: {} })),
@@ -51,6 +52,8 @@ beforeEach(() => {
   vi.setSystemTime(1_790_000_000_000);
   mocked.runAction.mockReset();
   mocked.terminationCleanupConfirm.mockReset();
+  mocked.terminationCleanupCancel.mockReset();
+  mocked.terminationCleanupCancel.mockResolvedValue(undefined);
   mocked.inspectSession.mockReset();
   mocked.pendingReadMarks.mockReset();
   mocked.sessionReference.mockReset();
@@ -105,12 +108,67 @@ describe("perform", () => {
     });
   });
 
+  it("binds Switch to the conversation shown when its dialog opened", async () => {
+    await createRoot(async (dispose) => {
+      const a = setup();
+      const original = session();
+      const action: Action = { kind: "switch", agent: "kimi", account_id: "native-kimi", tag: "next", archive: true };
+      a.applyBatch(batchOf({ upserts: [rowOut({ conversation_id: "conv-2" })] }));
+      const out = await a.perform(original, action);
+      expect(out.outcome).toBe("failed");
+      expect(mocked.runAction).not.toHaveBeenCalled();
+      mocked.runAction.mockResolvedValue(done());
+      await a.perform(session({ conversation_id: "conv-2" }), action);
+      expect(mocked.runAction).toHaveBeenCalledOnce();
+      expect(mocked.runAction).toHaveBeenCalledWith(
+        { computer: "", name: original.name, run_id: "run-1", conversation_id: "conv-2" }, action,
+      );
+      dispose();
+    });
+  });
+
+  it("keeps the archive restore hint when Switch's original row disappears before the refusal", async () => {
+    await createRoot(async (dispose) => {
+      const a = setup();
+      const original = session();
+      const action: Action = { kind: "switch", agent: "claude", account_id: "next", tag: "a", archive: true };
+      let finish: (out: Outcome) => void = () => {};
+      mocked.runAction.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+      const pending = a.perform(original, action);
+      a.applyBatch(batchOf({ removes: [{ computer: "", key: original.key }] }));
+      const detail = "hgs: claude/sample-project/a did not start: sharing violation; restore it with hgs resume 'claude/sample-project/a' --archive original-archive";
+      finish({ outcome: "failed", detail });
+      expect(await pending).toEqual({ outcome: "failed", detail });
+      expect(a.notices()).toMatchObject([{ tone: "error", sticky: true, text: detail }]);
+      vi.advanceTimersByTime(ERROR_NOTICE_MS - 1);
+      expect(a.notices()[0].text).toBe(detail);
+      expect(mocked.runAction).toHaveBeenCalledOnce();
+      expect(a.updating("", original.name)).toBe(false);
+      dispose();
+    });
+  });
+
   it("refuses when the row is gone", async () => {
     await createRoot(async (dispose) => {
       const a = setup();
       await a.perform(session({}, "run:zz"), { kind: "pause" });
       expect(mocked.runAction).not.toHaveBeenCalled();
       expect(a.notices()).toHaveLength(1);
+      dispose();
+    });
+  });
+
+  it("shows the unconfirmed result of Archive and Restore", async () => {
+    await createRoot(async (dispose) => {
+      const a = setup();
+      const detail = "Archive receipt unavailable";
+      mocked.runAction.mockResolvedValue({ outcome: "uncertain", detail });
+      const operations: Action[] = [{ kind: "archive" }, { kind: "restore", archive_id: "original" }];
+      for (const action of operations) {
+        await a.perform(session(), action);
+        expect(a.notices()).toMatchObject([{ tone: "warn", sticky: true, text: detail }]);
+        a.dismiss(a.notices()[0].id);
+      }
       dispose();
     });
   });

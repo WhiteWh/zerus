@@ -14,7 +14,8 @@ vi.mock("../../bridge", async (importOriginal) => ({ ...(await importOriginal<ty
 vi.mock("../../store/composer", () => ({ composer: { canAttach: fixture.canAttach, pasteImage: fixture.image, send: fixture.send,
   // store/session opens the selected session's composer and reads its view.
   open: () => undefined, view: () => undefined, receive: () => {} } }));
-vi.mock("../../store/terminal", () => ({
+vi.mock("../../store/terminal", async (original) => ({
+  ...(await original<typeof import("../../store/terminal")>()),
   screenShowsLatest: () => true,
   terminal: { paste: fixture.paste, input: fixture.input, show: fixture.show, hide: fixture.hide, generation: () => fixture.generation(),
     captureImage: (screen: unknown) => { fixture.capture(screen); return { current: () => fixture.imageCurrent, paste: async (png: Uint8Array) => { if (fixture.imageCurrent) await fixture.terminalImage(png); } }; },

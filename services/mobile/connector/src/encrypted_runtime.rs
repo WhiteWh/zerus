@@ -1318,6 +1318,7 @@ mod tests {
                 _temporary: temporary,
             }
         }
+        #[cfg(not(windows))]
         fn bind_native_task(&self) -> (std::path::PathBuf, zerus_replica::TaskDoc) {
             use zerus_replica::{Actor, NewTask, ProjectStore, Stage, Target};
             let profile = workspace::load_active(&self.private_dir).unwrap();
@@ -1405,6 +1406,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn windows_gateway_refuses_task_edits_even_when_the_fixture_advertises_them() {
+        let f = Fixture::new();
+        let mut flags = f.connector.flags.get().windows_local();
+        assert!(!flags.task_admitted_edit);
+        // A claimed capability cannot widen the Windows gateway contract.
+        flags.task_exchange = true;
+        flags.task_admitted_edit = true;
+        f.connector.flags.set(flags);
+        f.connector.state.borrow_mut().snapshot_seen_at = Some(f.connector.clock());
+        let engine = f.engine();
+        let profile = workspace::load_active(&f.private_dir).unwrap();
+        let envelope = serde_json::to_value(f.edit_request(&profile)).unwrap();
+        engine.receive(&profile, envelope.clone()).await.unwrap();
+        let original = f
+            .connector
+            .journal
+            .encrypted_native_receipt(REQUEST)
+            .unwrap()
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&original).unwrap();
+        assert_eq!(receipt["state"], "failed");
+        assert_eq!(
+            receipt["error"],
+            "operation is unavailable on a Windows local gateway"
+        );
+        assert!(f.connector.native.calls.borrow().is_empty());
+        assert!(!f._temporary.path().join("replica").exists());
+        engine.receive(&profile, envelope).await.unwrap();
+        assert_eq!(
+            f.connector
+                .journal
+                .encrypted_native_receipt(REQUEST)
+                .unwrap(),
+            Some(original)
+        );
+        assert!(f.connector.native.calls.borrow().is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
     async fn a_qualified_edit_keeps_unknown_without_native_proof_and_forwards_the_original_envelope(
     ) {
         let f = Fixture::new();
@@ -1450,6 +1491,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_timeout_without_native_proof_stays_unknown_and_is_not_replayed() {
         let f = Fixture::new();
@@ -1525,6 +1567,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn a_revocation_in_the_file_guard_handoff_cannot_issue_a_native_permit() {
         use base64::Engine as _;
@@ -1653,6 +1696,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn the_local_encrypted_route_qualifies_applies_and_replays_no_native_write() {
         use base64::Engine as _;

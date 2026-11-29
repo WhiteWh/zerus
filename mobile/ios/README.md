@@ -128,11 +128,11 @@ and keeps no cookies or cached responses.
 
 ## Build and test
 
-Requires Xcode 26 or later, and Rust 1.99.1 with the Apple targets for the
+Requires Xcode 26 or later, and Rust 1.100.1 with the Apple targets for the
 project task replica, which ZerusKit links:
 
 ```sh
-rustup toolchain install 1.99.1 --profile minimal \
+rustup toolchain install 1.100.1 --profile minimal \
   --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
 mobile/ios/scripts/build-replica.sh             # once, and after the replica's crates change
 cd mobile/ios/ZerusKit && swift test          # core tests on the Mac

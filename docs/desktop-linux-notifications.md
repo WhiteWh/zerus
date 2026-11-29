@@ -592,7 +592,7 @@ RemoveMatch. Message/Data handle clones share their wire allocation.
 | Current fixed outgoing control serialization/scratch | F |
 | Total, counting receive and broadcast separately despite mutual exclusion | 24F = 1,572,864 |
 
-The prebuffer capacity is at most A. The pinned Rust 1.99.1 Vec growth paths
+The prebuffer capacity is at most A. The pinned Rust 1.100.1 Vec growth paths
 keep its default receive capacity at most F (2A <= F); returning Message adopts
 that Vec rather than copying its body. MethodError name/detail byte ranges sum
 to at most F; its pending channel may clone those strings once, while the raw

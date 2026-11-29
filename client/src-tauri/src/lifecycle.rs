@@ -123,6 +123,8 @@ pub fn show_main(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         Some(window) => window,
         None => regular_first(app, || crate::create_main_window(app))?,
     };
+    #[cfg(target_os = "linux")]
+    crate::webview_recovery::offer_if_needed(&window);
     #[cfg(feature = "live")]
     if !std::env::var("ZERUS_CLIENT_PERF").is_ok_and(|mode| mode == "auto")
         && crate::window_layer::show(app, window.clone())

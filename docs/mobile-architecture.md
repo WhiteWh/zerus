@@ -241,7 +241,7 @@ On Windows this is a one-way `STD_INPUT_HANDLE` handoff retained until process
 exit, matching Unix's `dup2`; it adds no helper child or custody keeper. Rust's
 shared stdin buffer is exhausted before the handoff, and its mutex is released
 before native dispatch. Unsupported native operations retain their own refusals.
-The [Rust 1.99.1 Windows stdin implementation](https://github.com/rust-lang/rust/blob/1.99.1/library/std/src/sys/stdio/windows.rs)
+The [Rust 1.100.1 Windows stdin implementation](https://github.com/rust-lang/rust/blob/1.100.1/library/std/src/sys/stdio/windows.rs)
 reads the current [standard handle](https://learn.microsoft.com/en-us/windows/console/setstdhandle)
 for each raw read. Native Windows CI exercises payload reads after envelope EOF.
 Production connector calls use `hgs swarm mobile-peers --json` and

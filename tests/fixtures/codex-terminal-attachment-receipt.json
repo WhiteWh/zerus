@@ -1,0 +1,22 @@
+{
+  "type": "UserPromptSubmit",
+  "source": "hgs_delivery",
+  "message_id": "ccf2dfc5-3cbe-4b85-8595-00eeef1f17a0",
+  "agent_id": "",
+  "at": 100,
+  "detail": "Review [Image #1]",
+  "submitted_text": "Review [Image #1] (Inspect the attached image at \"/synthetic/attachments/message-example/01-report.png\")",
+  "attachments": [
+    {
+      "name": "report.png",
+      "mime": "image/png",
+      "bytes": 68,
+      "reference": "[Image #1]",
+      "request_id": "ccf2dfc5-3cbe-4b85-8595-00eeef1f17a0",
+      "index": 0
+    }
+  ],
+  "codex_terminal": true,
+  "run_id": "r",
+  "conversation_id": "c"
+}

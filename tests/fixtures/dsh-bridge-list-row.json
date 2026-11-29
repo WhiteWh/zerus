@@ -103,6 +103,10 @@
   "ping": {
     "accountPermissions": true,
     "callTokens": false,
+    "fileAttachments": {
+      "child": false,
+      "root": false
+    },
     "generation": "<generation>",
     "inputWitness": true,
     "listJobs": true,
@@ -111,6 +115,8 @@
       "history-search",
       "schedules"
     ],
+    "outboxQueueSend": true,
+    "outboxSend": true,
     "protocol": 1,
     "schedule": false,
     "sessionActions": true,

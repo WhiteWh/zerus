@@ -103,8 +103,8 @@ jobs:
       - name: Build exact CLI with reviewed Rust and at most two jobs
         shell: bash
         run: |
-          rustup toolchain install 1.99.1 --profile minimal
-          cargo +1.99.1 build --locked --bin hgs -j 2
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --bin hgs -j 2
       - name: macOS seven Bash, eight CreateGoal and one ExitPlanMode approval cases on one official latest release
         if: runner.os == 'macOS'
         shell: bash

@@ -273,7 +273,15 @@ pub(super) fn execute(config: &Config, action: &str, args: &[String]) -> Result<
     super::attempts::pause_at(body["id"].as_str().unwrap_or_default(), "start_read");
     {
         let mut meeting = crate::teams::tasks::Meeting::Projects(&store);
-        super::teams::guard(config, &machines, &task, "send", args, &mut meeting)?;
+        super::teams::guard(
+            config,
+            &machines,
+            &mut task,
+            "send",
+            args,
+            &mut meeting,
+            None,
+        )?;
     }
     let current = task.view().map_err(fail)?;
     let (selection, to) = if action == "start-plan" {
@@ -482,7 +490,7 @@ pub(super) fn execute(config: &Config, action: &str, args: &[String]) -> Result<
                 super::attempts::pause_at(&plan.id, "start_managed");
                 let mut meeting = crate::teams::tasks::Meeting::Admitted(&mut *admitted);
                 if let Err(error) =
-                    super::teams::guard(config, &machines, task, "send", args, &mut meeting)
+                    super::teams::guard(config, &machines, task, "send", args, &mut meeting, None)
                 {
                     return refuse("not_sendable", error.message);
                 }
@@ -595,7 +603,15 @@ pub(super) fn execute(config: &Config, action: &str, args: &[String]) -> Result<
         super::attempts::pause_at(&plan.id, "start_legacy");
         {
             let mut meeting = crate::teams::tasks::Meeting::Projects(&store);
-            super::teams::guard(config, &machines, &task, "send", args, &mut meeting)?;
+            super::teams::guard(
+                config,
+                &machines,
+                &mut task,
+                "send",
+                args,
+                &mut meeting,
+                None,
+            )?;
         }
         let current = task.view().map_err(fail)?;
         return legacy(
@@ -834,6 +850,7 @@ mod tests {
             selves: vec![],
             peers: BTreeMap::new(),
             bindings: vec![],
+            bindings_complete: true,
         };
         let result = |state: &str, error: &str, _: &TaskDoc| -> Result<Value> {
             Ok(json!({"state": state, "error": error}))

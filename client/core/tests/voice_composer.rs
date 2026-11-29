@@ -73,7 +73,7 @@ impl Driver {
     fn take(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
-                Effect::Save { token, key, draft } => self.saves.push_back((token, key, draft)),
+                Effect::Save { token, key, draft } => self.saves.push_back((token, key, *draft)),
                 Effect::Call { token, call } => self.calls.push_back((token, call)),
                 Effect::Load { token, key, .. } => self.loads.push_back((token, key)),
                 Effect::Insert {
@@ -1041,6 +1041,7 @@ fn a_voice_draft_moves_once_from_the_name_key() {
     let by_id = Target {
         key: id_key.into(),
         legacy_key: "local\nclaude/p/fix".into(),
+        session_id: "3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f".into(),
         ..target()
     };
     assert_eq!(

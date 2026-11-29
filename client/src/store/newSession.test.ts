@@ -1211,3 +1211,18 @@ describe("task executor admission", () => {
     expect(t.state()).toMatchObject({ submitted: true, error: "Task launch reply lost" });
   });
 });
+
+it("omits retired Antigravity accounts and starts only a supported replacement", async () => {
+  const t = setup((w) => w.flags.add("retired-provider"));
+  await t.open({ computer: "mac", agent: "agy", account: "native-agy", path: "/workspace/example" });
+  expect(t.world.of("launchAccounts").at(-1)?.args).toEqual(["mac", false, null]);
+  expect(t.state().agent).toBe("codex");
+  expect(t.state().accounts.some((row) => row.provider === "agy")).toBe(false);
+  expect(t.state()).toMatchObject({ account: -1, accountId: "", form: { start_enabled: false } });
+  await t.start();
+  expect(t.world.count("creationSubmit")).toBe(0);
+  await t.choose("work");
+  await t.start();
+  expect(t.world.count("creationSubmit")).toBe(1);
+  expect(t.choices()).toMatchObject({ host: "mac", agent: "codex", account: "work" });
+});

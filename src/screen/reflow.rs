@@ -110,8 +110,8 @@ fn join(
     } else if !wrapped {
         target.lines[to].flags &= !LINE_WRAPPED;
     }
-    for i in yy + 1..yy + 1 + lines {
-        gd.lines[i] = dead();
+    for line in &mut gd.lines[yy + 1..yy + 1 + lines] {
+        *line = dead();
     }
     if gd.hscrolled > to + lines {
         gd.hscrolled -= lines;

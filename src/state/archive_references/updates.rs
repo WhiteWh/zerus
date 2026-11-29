@@ -20,8 +20,21 @@ fn key(id: &str) -> Result<String> {
     uuid::Uuid::parse_str(id).map_err(fail)?;
     Ok(format!("{:x}.json", Sha256::digest(id.as_bytes())))
 }
+fn selected_root() -> Result<Directory> {
+    Directory::open(&fs::canonicalize(root()).map_err(fail)?)
+}
+fn publication_lock(root: &Directory) -> Result<storage::Guard> {
+    let file = root.open_private_lock(".archive-reference-writes.lock")?;
+    // Auxiliary hints never wait or change a canonical archive write's result.
+    // Publication and conditional retirement share this short exclusion.
+    fs2::FileExt::try_lock_exclusive(&file).map_err(fail)?;
+    Ok(storage::Guard::held(file))
+}
 fn directory(create: bool) -> Result<Directory> {
-    let root = Directory::open(&fs::canonicalize(root()).map_err(fail)?)?;
+    directory_in(&selected_root()?, create)
+}
+fn directory_in(root: &Directory, create: bool) -> Result<Directory> {
+    root.verify()?;
     let path = root.path.join(DIRECTORY);
     if create {
         #[cfg(unix)]
@@ -65,7 +78,9 @@ pub(super) fn write(metadata: &Metadata, stamp: &Version) -> Result<()> {
     if bytes.len() > CAP {
         return Err(INVALID.into());
     }
-    let directory = directory(true)?;
+    let root = selected_root()?;
+    let _publication = publication_lock(&root)?;
+    let directory = directory_in(&root, true)?;
     let name = key(&metadata.id)?;
     let staging = format!(".{}.{}", name, uuid::Uuid::new_v4());
     directory.verify()?;
@@ -149,6 +164,9 @@ pub(super) fn read(id: &str) -> Result<Option<(Version, Metadata, usize)>> {
         Ok(dir) => dir,
         Err(_) => return Ok(None),
     };
+    read_from(&directory, id)
+}
+fn read_from(directory: &Directory, id: &str) -> Result<Option<(Version, Metadata, usize)>> {
     let path = directory.path.join(key(id)?);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -182,7 +200,25 @@ pub(super) fn read(id: &str) -> Result<Option<(Version, Metadata, usize)>> {
     Ok(Some((update.stamp, update.metadata, bytes.len())))
 }
 pub(super) fn forget(id: &str) -> Result<()> {
-    let directory = directory(false)?;
+    let root = selected_root()?;
+    let _publication = publication_lock(&root)?;
+    forget_from(directory_in(&root, false)?, id)
+}
+pub(super) fn retire_in(root: &Directory, id: &str, stamp: &str, projection: &str) -> Result<()> {
+    let _publication = publication_lock(root)?;
+    let directory = directory_in(root, false)?;
+    let Some((version, metadata, _)) = read_from(&directory, id)? else {
+        return Ok(());
+    };
+    let current = serde_json::to_string(&version).map_err(fail)?;
+    let raw = serde_json::to_string(&metadata).map_err(fail)?;
+    if current != stamp || digest(stamp, &raw) != projection {
+        return Ok(());
+    }
+    // The publisher cannot replace this name between the match and unlink.
+    forget_from(directory, id)
+}
+fn forget_from(directory: Directory, id: &str) -> Result<()> {
     let name = key(id)?;
     directory.verify()?;
     #[cfg(unix)]

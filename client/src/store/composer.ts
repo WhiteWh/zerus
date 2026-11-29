@@ -6,7 +6,7 @@ import { suggestions } from "./suggestions";
 import { anyHidden, documentVisibility, type PageVisibility } from "./visibility";
 import type { Timers } from "./terminal";
 import type { Answer, ClearControl, ColdPrompt, ComposerView, InboxRemoveReply, Inspect, SendReply, SessionRef, StartQuestion } from "../types";
-import { sendErrorText } from "../ui/sessions/send-error";
+import { DRAFT_KEPT, earlierInputDraftStatus, EARLIER_INPUT_PENDING, EARLIER_INPUT_UNOBSERVED, sendErrorText } from "../ui/sessions/send-error";
 import { trNoop, tr } from "../i18n";
 
 // The open composer (Qt MessageComposer) over the Rust hub. The webview owns
@@ -43,7 +43,22 @@ export const TOO_LONG = trNoop("Message exceeds 64 KiB.");
  * what to do. Other core status text keeps its source form.
  */
 export const DRAFTS_NOT_RECORDED = trNoop("Drafts are not being saved: their earlier versions could not be recorded. Check access to the Zerus data folder, then use Retry in Saved drafts.");
-const coreText = (text: string) => (text === DRAFTS_NOT_RECORDED ? tr(DRAFTS_NOT_RECORDED) : sendErrorText(text));
+const QUEUE_SAVE_REFUSED = trNoop("The draft could not be queued. Its text is still in the editor.");
+const QUEUE_FULL = trNoop("The local message queue is full. The draft is still in the editor.");
+const RESTORE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. Restore was refused and the original is still queued.");
+const COMPOSER_STATUS_SOURCES: readonly string[] = [
+  DRAFTS_NOT_RECORDED,
+  trNoop("The compaction result is still unknown. Check Terminal."),
+  QUEUE_SAVE_REFUSED,
+  QUEUE_FULL,
+  trNoop("Checking the session…"),
+  trNoop("This session cannot queue messages in Zerus. Wait for the agent to become ready."),
+  trNoop("The original session changed. The draft is still in the editor."),
+  trNoop("Queued in Codex"),
+  trNoop("Submitted to OpenCode"),
+  trNoop("Update hgs on this computer to queue messages. The draft stays in the editor."),
+];
+const coreText = (text: string) => COMPOSER_STATUS_SOURCES.includes(text) ? tr(text) : sendErrorText(text);
 const TOO_LARGE = trNoop("Image is too large. Use an image below 32 megapixels.");
 const UNREADABLE = trNoop("Could not read the pasted image.");
 /** How long the disabled Send's hint shows (Qt's QToolTip, MessageComposer.cpp:817). */
@@ -57,11 +72,13 @@ export interface ComposerPort {
   attach(handle: number, paths: string[], start: number, end: number): Promise<void>;
   pasteImage(handle: number, png: Uint8Array, start: number, end: number): Promise<void>;
   send(handle: number, rev: number, epoch: number, text: string, position: number, anchor: number): Promise<SendReply>;
+  removeWaiting(handle: number, requestId: string, intent?: import("../types").WaitingRemovalIntent): Promise<ComposerView>;
   push(handle: number, rev: number, epoch: number, text: string, position: number, anchor: number): Promise<SendReply>;
   sendNow(queueId: string | null): Promise<boolean>;
   answer(token: number, answer: Answer): Promise<SendReply>;
   remove(handle: number, index: number): Promise<void>;
   undo(handle: number): Promise<void>;
+  dismissCompactionNotice(handle: number, requestId: string): Promise<void>;
   allowRetry(handle: number): Promise<void>;
   cancelSend(handle: number): Promise<void>;
   /** Resolves to the Stop's number (0 for none) for a later refusal. */
@@ -122,7 +139,7 @@ export type Dialog =
   | { kind: "clear"; control: ClearControl };
 
 /** The status line (Qt's updateControls 1200-1204): text and whether it is in the error colour. */
-export interface StatusLine { text: string; error: boolean }
+export interface StatusLine { text: string; error: boolean; multiline?: boolean; compactionNoticeId?: string }
 
 /**
  * The status line from Rust's view, the composer's own error and the length
@@ -130,13 +147,30 @@ export interface StatusLine { text: string; error: boolean }
  * notice and the attachment reason above the length; the session status and
  * the block reason come after it.
  */
-export function statusLine(v: ComposerView | undefined, own: string | undefined, tooLong: boolean): StatusLine {
+export function statusLine(v: ComposerView | undefined, own: string | undefined, tooLong: boolean, hasDraft = !!(v?.text || v?.attachments.length)): StatusLine {
   if (v?.waiting) return { text: v.status, error: v.status_error };
   if (own) return { text: own, error: true };
   if (!v) return tooLong ? { text: tr(TOO_LONG), error: true } : { text: "", error: false };
   const below = v.status === "" || v.status === TOO_LONG || v.status === v.session_status || v.status === v.unavailable_reason;
-  if (!below) return { text: v.status, error: v.status_error };
+  if (below && hasDraft && v.ordinary_send_block && !v.uncertain && !v.delivery_pending && !tooLong) {
+    return { text: coreText(v.ordinary_send_block), error: false };
+  }
+  if (hasDraft && v.earlier_input_held && !v.uncertain && !v.delivery_pending) {
+    return { text: tr("%1 %2", tr(DRAFT_KEPT), tr(v.previous_message_pending === true ? EARLIER_INPUT_PENDING : EARLIER_INPUT_UNOBSERVED)),
+      error: true, multiline: true };
+  }
+  if (v.compaction_notice_id) return {
+    text: tr("Compaction was not confirmed. Check Terminal; your draft was kept without sending."),
+    error: true, multiline: true, compactionNoticeId: v.compaction_notice_id,
+  };
+  const definiteDraftStatus = hasDraft && v.status_error && !v.uncertain && !v.delivery_pending
+    ? earlierInputDraftStatus(v.status, v.previous_message_pending) : "";
+  if (definiteDraftStatus) return { text: definiteDraftStatus, error: v.previous_message_pending !== false, multiline: true };
+  if (!below) return { text: coreText(v.status), error: v.status_error };
   if (tooLong) return { text: tr(TOO_LONG), error: true };
+  if (hasDraft && v.previous_message_pending === true && !v.offers_native_queue && !v.uncertain && !v.delivery_pending && v.available && !v.session_status) {
+    return { text: tr(EARLIER_INPUT_PENDING), error: false, multiline: true };
+  }
   // Rust's length check may still see older text: the next item then.
   const text = v.status === TOO_LONG ? v.session_status || v.unavailable_reason : v.status;
   return { text, error: text !== "" && text === v.session_status && v.session_status_error };
@@ -159,6 +193,7 @@ function handleSet() {
 export type ClearDriver = (session: SessionRef | undefined, control: ClearControl, execute: (reference: import("./endActionBusy").EndReference, key: string) => Promise<SendReply>) => Promise<SendReply | undefined>;
 export function createComposer(port: ComposerPort, timers: Timers = realTimers, images: Images = browserImages, notices: Notices = appNotices, sent: (key: string) => void = () => {}, delayClear?: ClearDriver) {
   const [view, setView] = createSignal<ComposerView | undefined>();
+  const [removedWaiting, setRemovedWaiting] = createSignal<{ key: string; ids: readonly string[] }>();
   const [text, setText] = createSignal("");
   /** `start` is the anchor and `end` the cursor position (Qt's anchor and position); start may follow end. */
   const [selection, setSelection] = createSignal({ start: 0, end: 0 });
@@ -169,20 +204,20 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   const [dialog, setDialog] = createSignal<Dialog | undefined>();
   /** The epoch a remove, Undo or refused send waits to see exceeded. */
   const [handBack, setHandBack] = createSignal<number | undefined>();
-  /** The composers whose send or answer call is on its way. */
+  /** The composers whose send, Retry or answer call is on its way. */
   const calling = handleSet();
-  /** The local rows whose Retry is on its way, by composer and row: one click sends one Retry. */
-  const retrying = new Set<string>();
   /** Opens under way: the editor stays read-only, so no key is typed into the composer being left. */
   const [opening, setOpening] = createSignal(0);
   /** Quit has asked for the last text: freeze typing while its bounded handshake runs. */
   const [closing, setClosing] = createSignal(false);
   /** Edits already handed to IPC, including a composer left meanwhile. */
   const edits = new Set<Promise<void>>();
+  const editFailures = new Set<number>();
   /** A send started: locked until Rust's view shows it (sending, waiting) or hands the text back. */
   const [starting, setStarting] = createSignal(false);
   /** The disabled Send's hint (Qt shows the status as a tooltip at the editor). */
   const [hint, setHint] = createSignal<string | undefined>();
+  const [queuedAnnouncement, setQueuedAnnouncement] = createSignal<number>();
   let rev = 0;
   let epoch = 0;
   let dirty = false;
@@ -193,6 +228,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   /** The draft key of the session last opened; a view of another composer is an older answer. */
   let expected: string | undefined;
   let openedSession: SessionRef | undefined;
+  const retiredSession = () => !!view() && openedSession?.name.startsWith("agy/") === true;
   let suggestionKey = "";
   let opens = 0;
   let inFlight = 0;
@@ -220,15 +256,20 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   /** Rust may change the text itself: an error, an uncertain mark or a failed local row. */
   const immediate = () => { const v = view(); return !!v && (v.status_error || v.uncertain || v.local.some((row) => row.status === "error")); };
   const hasContent = () => text().trim() !== "" || (view()?.attachments.length ?? 0) > 0;
-  /** Qt's Send state (MessageComposer.cpp:1185), from Rust's view and the text being typed. */
-  const sendEnabled = () => {
+  const ordinaryInputHeld = () => !!view()?.earlier_input_held || view()?.previous_message_pending === true;
+  const waitingMessages = () => opening() > 0 ? [] : view()?.waiting_in_zerus ?? [];
+  const canSubmitDraft = () => {
     const v = view();
-    // A required question card hides Send with the editor (setInputVisible).
-    if (!v || !v.loaded || !v.available || v.uncertain || v.input_visible === false || locked() || tooLong() || !hasContent()) return false;
+    if (!v || retiredSession() || !v.loaded || !v.available || v.uncertain || v.input_visible === false || locked() || tooLong() || !hasContent()) return false;
     return !(v.attachments.length > 0 && !v.attachments_available);
   };
+  const directSendEnabled = () => canSubmitDraft() && !ordinaryInputHeld() && waitingMessages().length === 0;
+  /** Send chooses between immediate submission and the durable local queue in Rust. */
+  const sendEnabled = () => !view()?.ordinary_send_block && (view()?.offers_outbox
+    ? canSubmitDraft() && waitingMessages()[0]?.state !== "reserved"
+    : directSendEnabled());
   /** Qt adds the push action to this message field only (MessageComposer.cpp:841-853). */
-  const pushEnabled = () => !closing() && opening() === 0 && !!view() && !view()?.subagent && view()?.input_visible !== false;
+  const pushEnabled = () => !retiredSession() && !closing() && opening() === 0 && !!view() && !view()?.subagent && view()?.input_visible !== false;
   /** The old session's queue must not remain actionable while its successor opens. */
   const queue = () => opening() > 0 ? null : view()?.queue ?? null;
   /** The message a Compact and continue holds (zerus-pabah): like the queue, the open composer's own, never a successor's while it opens. */
@@ -315,11 +356,11 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
     apply(next);
   }
 
-  async function flush() {
+  async function flush(): Promise<boolean> {
     timer?.();
     timer = undefined;
     const h = handle();
-    if (!dirty || h === undefined) return;
+    if (!dirty || h === undefined) return true;
     dirty = false;
     const s = selection();
     let write: Promise<void> | undefined;
@@ -327,7 +368,8 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       write = port.edit(h, rev, epoch, text(), s.end, s.start);
       edits.add(write);
       await write;
-    } catch { /* outside the app: nothing to keep */ }
+      return true;
+    } catch { editFailures.add(h); return false; }
     finally { if (write) edits.delete(write); }
   }
 
@@ -340,6 +382,8 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
 
   function changed() {
     rev++;
+    const h = handle();
+    if (h !== undefined) editFailures.delete(h);
     dirty = true;
     timer?.();
     timer = undefined;
@@ -367,7 +411,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
    */
   function reply(r: SendReply, h: number, at: number, refused: boolean) {
     if (h !== handle()) {
-      if (r.kind === "notice") notices(r.error ? "error" : "info", r.text, r.error);
+      if (r.kind === "notice") notices(r.error ? "error" : "info", coreText(r.text), r.error);
       else if (r.kind === "cold" || r.kind === "start") void port.answer(r.token, { kind: "cancel" }).catch(() => {});
       return;
     }
@@ -380,11 +424,16 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       case "sending":
         if (epoch === at && !v?.sending && !v?.waiting) setStarting(true);
         break;
+      case "accepted":
+        if (opening() > 0 || r.view.handle !== h) break;
+        if (r.view.text_epoch > epoch) apply(r.view);
+        if (r.waiting) setQueuedAnnouncement(h);
+        break;
       case "cold": setDialog({ kind: "cold", token: r.token, prompt: r.prompt }); break;
       case "start": setDialog({ kind: "start", token: r.token, question: r.question }); break;
       case "clear_context": openClear(); break;
       // Qt's showNotice(text, error): an error stays until dismissed, a plain notice goes (SessionsWindow.cpp:5210).
-      case "notice": notices(r.error ? "error" : "info", r.text, r.error); break;
+      case "notice": notices(r.error ? "error" : "info", coreText(r.text), r.error); break;
     }
   }
 
@@ -408,7 +457,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
 
   /** Panel and window shortcut use this hub command; a push keeps its own handle. */
   async function sendNow(queueId?: string): Promise<boolean> {
-    if (closing() || view()?.subagent) return false;
+    if (closing() || view()?.subagent || retiredSession()) return false;
     if (opening() > 0) {
       notices("info", tr("Nothing queued can be sent now"), false);
       return false;
@@ -417,7 +466,40 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
     catch (e) { notices("error", typeof e === "string" ? e : e instanceof Error ? e.message : String(e), true); return false; }
   }
 
-  /** Ordinary Send and push share the flush, handle guard and reply hand-back. */
+  const skipWaitingBinding = (h: number, requestId: string) => {
+    const current = view(), binding = current?.skip_waiting;
+    return h === handle() && binding?.handle === h && opening() === 0 && binding?.key === current?.key
+      && binding?.queue[0]?.[0] === requestId ? binding : undefined;
+  };
+
+  async function removeWaiting(h: number, requestId: string, intent?: import("../types").WaitingRemovalIntent) {
+    if (h !== handle() || operationLocked()) return;
+    const key = view()?.key;
+    calling.add(h);
+    try {
+      if (intent?.restore) {
+        const refuse = () => notices("error", tr(RESTORE_EDIT_FAILED), true);
+        if (editFailures.has(h)) { refuse(); return; }
+        if (!await flush()) { refuse(); return; }
+        const pending = await Promise.allSettled([...edits]);
+        if (pending.some((edit) => edit.status === "rejected") || editFailures.has(h)) { refuse(); return; }
+        if (h !== handle() || opening() > 0 || key !== view()?.key) return;
+      }
+      const next = intent ? await port.removeWaiting(h, requestId, intent) : await port.removeWaiting(h, requestId);
+      if (h === handle() && opening() === 0 && key === next.key && h === next.handle) batch(() => {
+        if (!next.waiting_in_zerus?.some(row => row.request_id === requestId)) {
+          const prior = removedWaiting();
+          setRemovedWaiting({ key: next.key, ids: [...(prior?.key === next.key ? prior.ids : []), requestId].slice(-64) });
+        }
+        apply(next);
+      });
+    } catch (e) {
+      notices("error", coreText(e instanceof Error ? e.message : String(e)), true);
+    } finally {
+      calling.remove(h);
+    }
+  }
+
   async function sendField(pushing: boolean) {
     const h = handle();
     // Under a required question card the editor is hidden and takes no command (setInputVisible).
@@ -426,14 +508,15 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
     // the captured handle (MessageComposer.cpp:837 carries the field's key).
     const queuePush = pushing && (view()?.sending || !hasContent());
     if (locked() && !queuePush) return;
-    if (!queuePush && !sendEnabled()) {
+    if (!queuePush && !(pushing ? directSendEnabled() : sendEnabled())) {
       // Qt shows the status at the editor when there is something to send (MessageComposer.cpp:814-818).
-      const status = statusLine(view(), error(), tooLong()).text;
+      const status = statusLine(view(), error(), tooLong(), hasContent()).text;
       if (hasContent() && status) showHint(status);
       return;
     }
     hintTimer?.();
     setHint(undefined);
+    setQueuedAnnouncement(undefined);
     // Locked before the flush awaits, so a second Enter meanwhile sends nothing.
     calling.add(h);
     let r: SendReply;
@@ -441,7 +524,10 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
     const captured = { rev, epoch, text: text(), position: selection().end, anchor: selection().start };
     try {
       await flush();
-      if (h !== handle() || opening() > 0) { calling.remove(h); return; }
+      if (h !== handle() || opening() > 0 || (pushing && !queuePush && ordinaryInputHeld())) {
+        calling.remove(h);
+        return;
+      }
       if (!queuePush) sent(suggestionKey);
       setError(undefined);
       if (pushing) {
@@ -460,13 +546,15 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   }
 
   return {
-    view, text, selection, dialog, locked, operationLocked, sendEnabled, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
+    view, text, selection, dialog, locked, operationLocked, ordinaryInputHeld, sendEnabled, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
+    waitingMessages, removeWaiting, skipWaitingBinding, removedWaiting, opening: () => opening() > 0,
+    queuedAnnouncement: () => queuedAnnouncement() !== undefined && queuedAnnouncement() === handle(),
     /** Cancel on a held row: Rust disables it until hgs answers. */
     cancelHeld: (requestId: string) => heldCall((h) => port.heldCancel?.(h, requestId)),
     /** Send it: Enter in Terminal for the draft shown, once. */
     submitDraft: () => heldCall((h) => port.draftSubmit?.(h)),
     /** The status line: Qt's order, with the composer's own error and the typed length. */
-    status: (): StatusLine => statusLine(view(), error(), tooLong()),
+    status: (): StatusLine => statusLine(view(), error(), tooLong(), hasContent()),
     apply, receive,
     async open(session: SessionRef | undefined) {
       if (closing()) return;
@@ -565,11 +653,17 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       const d = dialog();
       const h = handle();
       if (!d || d.kind === "clear" || h === undefined) return;
+      const sends = answer.kind === "cold" && (answer.action === "send" || answer.action === "compact");
+      if (sends && ordinaryInputHeld()) return;
       batch(() => { setDialog(undefined); calling.add(h); });
       let r: SendReply;
       let at = epoch;
       try {
         await flush();
+        if (sends && (h !== handle() || opening() > 0 || ordinaryInputHeld())) {
+          calling.remove(h);
+          return;
+        }
         at = epoch;
         r = await port.answer(d.token, answer);
       } catch {
@@ -603,6 +697,10 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       // view would release it (zerus-fsht5).
       if (r.kind === "sending") return;
       reply(r, h, at, false);
+    },
+    async dismissCompactionNotice(requestId: string) {
+      const v = view();
+      if (v?.compaction_notice_id === requestId) await port.dismissCompactionNotice(v.handle, requestId).catch(() => {});
     },
     async cancelSend() { const h = handle(); if (h !== undefined) await port.cancelSend(h).catch(() => {}); },
     async allowRetry() {
@@ -643,21 +741,20 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
      */
     async localRetry(id: string) {
       const h = handle();
-      if (h === undefined) return;
-      const mark = `${h}\n${id}`;
-      if (retrying.has(mark)) return;
-      retrying.add(mark);
+      if (h === undefined || operationLocked() || ordinaryInputHeld()) return;
+      calling.add(h);
       let r: SendReply;
       let at = epoch;
       try {
         await flush();
+        if (h !== handle() || opening() > 0 || ordinaryInputHeld()) return;
         at = epoch;
         r = await port.localRetry(h, id);
       } catch (e) {
         notices("error", typeof e === "string" ? e : e instanceof Error ? e.message : String(e), true);
         return;
       } finally {
-        retrying.delete(mark);
+        calling.remove(h);
       }
       reply(r, h, at, false);
     },
@@ -690,7 +787,8 @@ export type ComposerStore = ReturnType<typeof createComposer>;
 
 export const composer = createRoot(() => createComposer({
   open: bridge.composerOpen, edit: bridge.composerEdit, pick: bridge.composerPick, attach: (h, paths, start, end) => bridge.composerAttach(h, paths, start, end), pasteImage: bridge.composerPasteImage,
-  send: bridge.sendMessage, push: (...args) => bridge.sendPush(...args), sendNow: (id) => bridge.queueSendNow(id), answer: bridge.sendAnswer, remove: bridge.composerRemove, undo: bridge.composerUndoRemove,
+  send: bridge.sendMessage, removeWaiting: bridge.composerRemoveWaiting, push: (...args) => bridge.sendPush(...args), sendNow: (id) => bridge.queueSendNow(id), answer: bridge.sendAnswer, remove: bridge.composerRemove, undo: bridge.composerUndoRemove,
+  dismissCompactionNotice: bridge.composerDismissCompactionNotice,
   allowRetry: bridge.composerAllowRetry, cancelSend: bridge.sendCancel, interrupted: bridge.sendInterrupted, interruptFailed: bridge.sendInterruptFailed, clear: bridge.clearContext,
   refresh: bridge.composerRefresh, openAttachment: (path) => bridge.attachmentOpenDraft(path), localRetry: bridge.localRetry, localDelete: bridge.localDelete, localInspect: bridge.localInspect,
   // Read at call time: a test's partial bridge mock need not define them.

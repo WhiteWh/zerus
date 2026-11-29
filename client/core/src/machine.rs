@@ -26,8 +26,45 @@ pub struct MachineMeta {
     /// None: an older peer needs the bounded binding poll. Some([]): this
     /// stream carries launch results, and currently has none (HgsClient.cpp:279).
     pub ended_launches: Option<Vec<crate::creation::EndedLaunch>>,
+    /// Bounded display diagnostics. These are never session or action targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_issues: Option<Vec<SessionIssue>>,
     pub metrics: Metrics,
     pub presence: Presence,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionIssue {
+    pub file: String,
+    pub code: String,
+}
+
+fn session_issues(meta: &Value) -> Option<Vec<SessionIssue>> {
+    let values = meta.get("session_issues")?.as_array()?;
+    if values.len() > 16 {
+        return None;
+    }
+    values
+        .iter()
+        .map(|value| {
+            let file = value.get("file")?.as_str()?;
+            let code = value.get("code")?.as_str()?;
+            (code == "invalid_json"
+                && !file.is_empty()
+                && file.len() <= 256
+                && file.ends_with(".json")
+                && file
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+                && file
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != ".."))
+            .then(|| SessionIssue {
+                file: file.into(),
+                code: code.into(),
+            })
+        })
+        .collect()
 }
 
 /// The Windows session host of `local_host`, as `hgs ls --json` reports it.
@@ -129,6 +166,7 @@ impl MachineMeta {
                 .get("ended_launches")
                 .filter(|value| value.is_array())
                 .map(crate::creation::ended_launches),
+            session_issues: session_issues(meta),
             metrics: Metrics {
                 cpu_percent: number(metrics, "cpu_percent"),
                 cpu_count: count(metrics, "cpu_count"),
@@ -156,6 +194,47 @@ impl MachineMeta {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn damaged_source_diagnostics_are_bounded_optional_display_data() {
+        let issue = json!({"file":"sessions/00000000-0000-4000-8000-000000000001.json","code":"invalid_json"});
+        let meta = MachineMeta::project(&json!({"ok":true,"session_issues":[issue.clone()]}));
+        assert_eq!(meta.ok, Some(true));
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap()["session_issues"],
+            json!([issue])
+        );
+        assert_eq!(MachineMeta::project(&json!({})).session_issues, None);
+        assert_eq!(
+            MachineMeta::project(&json!({"session_issues":[]})).session_issues,
+            Some(vec![])
+        );
+        for file in [
+            "../secret.json",
+            "/secret.json",
+            "sessions//x.json",
+            "sessions/x\n.json",
+            "not-a-binding",
+        ] {
+            assert_eq!(
+                MachineMeta::project(
+                    &json!({"session_issues":[{"file":file,"code":"invalid_json"}]})
+                )
+                .session_issues,
+                None,
+                "{file:?}"
+            );
+        }
+        assert_eq!(
+            MachineMeta::project(&json!({"session_issues":[{"file":"a.json","code":"unknown"}]}))
+                .session_issues,
+            None
+        );
+        assert_eq!(
+            MachineMeta::project(&json!({"session_issues":vec![issue;17]})).session_issues,
+            None
+        );
+    }
 
     #[test]
     fn a_meta_projects_to_its_card_and_missing_or_mistyped_fields_are_none() {

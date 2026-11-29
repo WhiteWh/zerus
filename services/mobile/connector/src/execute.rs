@@ -320,11 +320,45 @@ impl<N: Native + 'static> Connector<N> {
                 .unwrap_or_default(),
             request.get("payload"),
         );
+        if request.get("operation").and_then(Value::as_str) == Some("inspect")
+            && validate::valid_session(request.get("session")).is_some()
+        {
+            let payload = request.get("payload");
+            if payload.is_some_and(|payload| self.ambiguous_inspection(payload)) {
+                return receipt(
+                    "failed",
+                    Value::Null,
+                    Some("native live inspection has conflicting session bindings"),
+                );
+            }
+            let route =
+                payload.and_then(|payload| self.listed_inspection(selection.as_ref()?, payload));
+            if let Some((selected, machine)) = route {
+                // The journal fingerprint was already claimed from the
+                // original request. Only this native read uses the new label.
+                let mut routed = request.clone();
+                routed.insert("session".into(), json!(selected.name));
+                let id = selected.id.clone();
+                let guarded = crate::runtime::SESSION_LABEL_SELECTION.scope(
+                    Some(selected),
+                    self.execute_claimed_inner(&routed, request_id, Some((&id, &machine))),
+                );
+                return self.guard_inspection(machine.clone(), guarded).await;
+            }
+        }
         crate::runtime::SESSION_LABEL_SELECTION
-            .scope(selection, self.execute_claimed_inner(request, request_id))
+            .scope(
+                selection,
+                self.execute_claimed_inner(request, request_id, None),
+            )
             .await
     }
-    async fn execute_claimed_inner(&self, request: &Map<String, Value>, request_id: &str) -> Value {
+    async fn execute_claimed_inner(
+        &self,
+        request: &Map<String, Value>,
+        request_id: &str,
+        inspection: Option<(&str, &str)>,
+    ) -> Value {
         if self.flags.get().windows_gateway
             && !request
                 .get("operation")
@@ -335,6 +369,22 @@ impl<N: Native + 'static> Connector<N> {
                 "failed",
                 Value::Null,
                 Some("operation is unavailable on a Windows local gateway"),
+            );
+        }
+        if crate::validate::retired_antigravity_write(
+            request
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            request
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ) {
+            return receipt(
+                "failed",
+                Value::Null,
+                Some(crate::validate::ANTIGRAVITY_RETIRED),
             );
         }
         if crate::media::claims(request) {
@@ -401,6 +451,9 @@ impl<N: Native + 'static> Connector<N> {
                     .await?
             } else if ["task_send", "task_cancel"].contains(&validated.operation.as_str()) {
                 self.task_action(&validated, &mutation_started).await?
+            } else if validated.operation == "inspect" {
+                self.inspect(&validated.session, validated.payload.as_ref(), inspection)
+                    .await?
             } else {
                 self.run(&validated, request_id, &mutation_started).await?
             };
@@ -833,7 +886,6 @@ impl<N: Native + 'static> Connector<N> {
                 self.archive_page(payload.expect("validated"), request_id)
                     .await
             }
-            "inspect" => self.inspect(session, payload).await,
             "process_output" => {
                 self.processes("--output", session, payload.expect("validated"), request_id)
                     .await
@@ -1093,7 +1145,12 @@ impl<N: Native + 'static> Connector<N> {
         }
     }
 
-    async fn inspect(&self, session: &str, payload: Option<&Value>) -> Result<Value, Failure> {
+    async fn inspect(
+        &self,
+        session: &str,
+        payload: Option<&Value>,
+        inspection: Option<(&str, &str)>,
+    ) -> Result<Value, Failure> {
         let field = |key: &str| payload.and_then(|payload| payload.get(key));
         let archive = field("archive_id").and_then(Value::as_str);
         let mut argv = vec!["inspect".to_owned(), session.to_owned()];
@@ -1164,6 +1221,17 @@ impl<N: Native + 'static> Connector<N> {
             }
         }
         let object = object.expect("checked above");
+        if inspection.is_some_and(|(id, machine)| {
+            !is_str(object.get("name"), session)
+                || !is_str(object.get("session_id"), id)
+                || object
+                    .get("machine_id")
+                    .is_some_and(|value| value.as_str() != Some(machine))
+        }) {
+            return Err(Failure::text(
+                "native live inspection session or computer identity did not match",
+            ));
+        }
         if let Some(expected) = field("expected_run_id") {
             let conversation = if agent.is_some() {
                 object.get("parent_conversation_id")

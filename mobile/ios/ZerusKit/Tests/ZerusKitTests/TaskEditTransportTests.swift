@@ -34,7 +34,7 @@ private final class PrivateTaskEndpoint: @unchecked Sendable {
         let binary = target.appendingPathComponent("debug/examples/phone_fixture")
         if FileManager.default.isExecutableFile(atPath: binary.path) { return binary }
         let build = Process(); build.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        build.arguments = ["cargo", "+1.99.1", "build", "--locked", "--manifest-path", repo.appendingPathComponent("crates/mobile-task-edit/Cargo.toml").path,
+        build.arguments = ["cargo", "+1.100.1", "build", "--locked", "--manifest-path", repo.appendingPathComponent("crates/mobile-task-edit/Cargo.toml").path,
                            "--example", "phone_fixture", "--target-dir", target.path, "-j", "4"]
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("HGS_") }
         env["CARGO_INCREMENTAL"] = "0"; env["CARGO_PROFILE_DEV_DEBUG"] = "0"; build.environment = env

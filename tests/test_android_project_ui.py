@@ -254,9 +254,11 @@ class HostedJavaAdmissionTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/android-project-ui.yml").read_text()
         block = textwrap.dedent(workflow.split("python3 -I -B - <<'PY'\n", 1)[1].split("          PY\n", 1)[0])
         for refused, image in ((None, "20261012.334.1"), (None, "20261018.339.1"), (None, "20261023.334.3"),
-                               (None, "20261111.370.1"), ("hosted_image", "20261111.127.1"),
+                               (None, "20261111.370.1"), (None, "20261122.23.1"),
+                               ("hosted_image", "20261122.23.2"), ("hosted_image", "20261111.127.1"),
                                ("hosted_image", "unknown"), ("java_base_build", "20261012.334.1"),
-                               ("java_base_build", "20261111.370.1")):
+                               ("java_base_build", "20261111.370.1"),
+                               ("java_base_build", "20261122.23.1")):
             with self.subTest(refused=refused, image=image), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 java = root / "jdk"
@@ -420,8 +422,8 @@ class NativeToolEnvironmentTests(unittest.TestCase):
                             'cmp "$hosted_rustup" "$CARGO_HOME/bin/rustup"',
                             'export PATH="$JAVA_HOME/bin:$CARGO_HOME/bin:/usr/bin:/bin"',
                             'export CARGO_BUILD_JOBS=2', "'ndk;28.2.13676358'",
-                            "rustup toolchain install 1.99.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android",
-                            "cargo +1.99.1 install cargo-ndk --version 4.1.2 --locked",
+                            "rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android",
+                            "cargo +1.100.1 install cargo-ndk --version 4.1.2 --locked",
                             ":app:rustAndroidLibraries :app:uniffiBindings"):
                 self.assertIn(command, block)
             self.assertLess(workflow.index("Check result and APK admission controls"), workflow.index("Prepare pinned task-replica"))
@@ -448,19 +450,21 @@ class NativeToolEnvironmentTests(unittest.TestCase):
 
 class WorkflowBoundaryTests(unittest.TestCase):
     def test_only_reviewed_images_are_allowed_with_the_same_version_guards(self):
-        self.assertEqual(UI.HOSTED_IMAGES, {"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1"})
-        workflow = (ROOT / ".github/workflows/android-project-ui.yml").read_text()
-        block = textwrap.dedent(workflow.split("python3 -I -B - <<'PY'\n", 1)[1].split("          PY\n", 1)[0])
-        assignment = next(node for node in ast.parse(block).body if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "HOSTED_IMAGES")
-        self.assertEqual(ast.literal_eval(assignment.value.args[0]), UI.HOSTED_IMAGES)
+        self.assertEqual(UI.HOSTED_IMAGES, {"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1"})
+        for name in ("android-project-ui.yml", "android-approval-ui.yml"):
+            workflow = (ROOT / ".github/workflows" / name).read_text()
+            block = textwrap.dedent(workflow.split("python3 -I -B - <<'PY'\n", 1)[1].split("          PY\n", 1)[0])
+            assignment = next(node for node in ast.parse(block).body if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "HOSTED_IMAGES")
+            self.assertEqual(ast.literal_eval(assignment.value.args[0]), UI.HOSTED_IMAGES)
         pins = json.loads((ROOT / "scripts/ci/android-project-ui-pins.json").read_text())
         self.assertEqual({image["version"] for image in pins["hosted_images"]}, UI.HOSTED_IMAGES)
         self.assertEqual(pins["jdk_release"]["version"], "17.0.20.1+1")
         self.assertEqual((pins["jdk_release"]["patch"], pins["jdk_release"]["build"]), (1, 1))
         for image in pins["hosted_images"]:
             self.assertEqual(image["jdk"], "17.0.20.1+1")
-            self.assertEqual(image["sdk"], {"command_line_tools": "12.0", "platform_tools": "37.0.1", "build_tools": "36.0.0", "platform": "android-36"})
-        for unknown in ("20261019.340.1", "20261018.339.2", "20261111.127.1", "20261111.370.2", "ubuntu-latest", "", None):
+            platform_tools = "37.0.3" if image["version"] == "20261122.23.1" else "37.0.1"
+            self.assertEqual(image["sdk"], {"command_line_tools": "12.0", "platform_tools": platform_tools, "build_tools": "36.0.0", "platform": "android-36"})
+        for unknown in ("20261019.340.1", "20261018.339.2", "20261111.127.1", "20261111.370.2", "20261122.23.2", "ubuntu-latest", "", None):
             with self.subTest(image=unknown):
                 self.assertNotIn(unknown, UI.HOSTED_IMAGES)
 
@@ -495,9 +499,12 @@ class WorkflowBoundaryTests(unittest.TestCase):
             shell = textwrap.dedent(selector.split("        run: |\n", 1)[1])
             for environment, image, expected in (
                 ("github-hosted", "20261111.370.1", "provision=true\n"),
+                ("github-hosted", "20261122.23.1", "provision=true\n"),
                 ("github-hosted", "20261023.334.3", ""),
                 ("github-hosted", "20261111.127.1", ""),
+                ("github-hosted", "20261122.23.2", ""),
                 ("github-hosted", "unknown", ""), ("self-hosted", "20261111.370.1", ""),
+                ("self-hosted", "20261122.23.1", ""),
             ):
                 with self.subTest(workflow=name, environment=environment, image=image), tempfile.TemporaryDirectory() as directory:
                     output = Path(directory) / "output"
@@ -516,6 +523,12 @@ class WorkflowBoundaryTests(unittest.TestCase):
             "action": "actions/setup-java", "commit": "d1374f8ac74474200d16ef8ecee22c7ae7a51880",
             "version": "v6.3.0", "java_version": "17.0.20.1+1",
         })
+        current = next(row for row in pins["hosted_images"] if row["version"] == "20261122.23.1")
+        self.assertEqual(current["release_target_commit"], "710e8ff2142ab0ff47974681dba1ae59b2ac4982")
+        self.assertEqual(current["readme_git_blob"], "695c232c4d7884d69b6d0c48fc56fffbba7d499a")
+        self.assertEqual(current["readme_sha256"], "c53c1e6ea2dc1c352669ffbc379834e67adff25e4c957eadf6f1e78a6843c9bb")
+        self.assertEqual(current["runner_summary_jdk"], "17.0.21+2")
+        self.assertEqual(current["java_provisioning"], image["java_provisioning"])
 
 
 if __name__ == "__main__":

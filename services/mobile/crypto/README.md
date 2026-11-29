@@ -203,8 +203,8 @@ timing, routing, membership and delivery/service metadata, and can deny service.
 
 ## Verification
 
-Run `cargo +1.99.1 test --manifest-path services/mobile/crypto/Cargo.toml` and
-`cargo +1.99.1 clippy --manifest-path services/mobile/crypto/Cargo.toml --all-targets -- -D warnings`.
+Run `cargo +1.100.1 test --manifest-path services/mobile/crypto/Cargo.toml` and
+`cargo +1.100.1 clippy --manifest-path services/mobile/crypto/Cargo.toml --all-targets -- -D warnings`.
 `tests/vectors/protocol-v1.json` contains explicitly synthetic public fixture
 private keys, the complete enrollment/bootstrap flow, all canonical byte frames
 and an interoperable ciphertext. `rfc9180.json` is an independent published

@@ -12,7 +12,7 @@ python3 scripts/ci/local-linux.py --sha COMMIT \
 ```
 
 The host needs Python with PyYAML, bubblewrap with unprivileged user namespaces,
-D-Bus, Fish, the Rust 1.99.1 toolchain including rustfmt/clippy, and
+D-Bus, Fish, the Rust 1.100.1 toolchain including rustfmt/clippy, and
 the native build dependencies documented in installation.md. Online mode also
 needs slirp4netns (a private executable can be selected with `--slirp`). The
 CLI job builds its workflow's exact tmux in its private home. Additional private
@@ -186,7 +186,7 @@ try to replace the read-only runner proxies or the owner's Rustup.
 `scripts/ci/local-windows.py` reads the selected exact source's workflow and
 materializes clean Git checkouts from that immutable commit, excluding staged,
 untracked and ignored files, then runs supported Bash bodies with private profiles and verified
-Python3.13.15, Node24 and Rust1.99.1 tools. The private root supplies public tool
+Python3.13.15, Node24 and Rust1.100.1 tools. The private root supplies public tool
 copies; no installer, global PATH or default-toolchain mutation is performed.
 The controller needs PyYAML. For example, within a coordinator-admitted slot:
 

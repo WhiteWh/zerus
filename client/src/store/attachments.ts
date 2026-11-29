@@ -11,24 +11,25 @@ import type { AttachmentRef, Fetched } from "../types";
 // thumbnail, as Qt shows none for a failed read.
 
 export interface PreviewPort {
-  fetch(computer: string, ref: AttachmentRef): Promise<Fetched>;
+  fetch(computer: string, ref: AttachmentRef, expectedDigest?: string): Promise<Fetched>;
   pin(path: string): void;
   unpin(path: string): void;
   url(path: string): string;
 }
 
 export type PreviewState = { kind: "loading" } | { kind: "ready"; url: string; fetched: Fetched } | { kind: "failed" };
+export type PreviewGeneration = { id: string; digest: string };
 
-/** One file of one message of one conversation on one computer (the Fetcher's key). */
-const keyOf = (computer: string, r: AttachmentRef) =>
-  JSON.stringify([computer, r.name, r.conversation_id, r.archive_id, r.agent_id, r.request_id, r.index]);
+/** An exact receipt route. A changed local image gets its own read generation. */
+const keyOf = (computer: string, r: AttachmentRef, generation?: PreviewGeneration) =>
+  JSON.stringify([computer, r.name, r.conversation_id, r.archive_id, r.agent_id, r.request_id, r.index, generation?.id]);
 
 export function createPreviews(port: PreviewPort) {
   const [states, setStates] = createStore<Record<string, PreviewState | undefined>>({});
   /** Replaces a state whole: a path setter would merge the old one's fields into it. */
   const put = (key: string, state: PreviewState | undefined) => setStates({ [key]: state });
   /** The thumbnails shown, with how many views show each and the copy they pinned. */
-  const shown = new Map<string, { computer: string; ref: AttachmentRef; views: number; path?: string; retried: boolean }>();
+  const shown = new Map<string, { computer: string; ref: AttachmentRef; digest?: string; views: number; path?: string; retried: boolean }>();
 
   async function load(key: string) {
     const entry = shown.get(key);
@@ -36,7 +37,7 @@ export function createPreviews(port: PreviewPort) {
     put(key, { kind: "loading" });
     let fetched: Fetched;
     try {
-      fetched = await port.fetch(entry.computer, entry.ref);
+      fetched = await port.fetch(entry.computer, entry.ref, entry.digest);
     } catch {
       if (shown.get(key) === entry) put(key, { kind: "failed" });
       return;
@@ -54,18 +55,18 @@ export function createPreviews(port: PreviewPort) {
   }
 
   return {
-    state: (computer: string, ref: AttachmentRef): PreviewState => states[keyOf(computer, ref)] ?? { kind: "loading" },
+    state: (computer: string, ref: AttachmentRef, generation?: PreviewGeneration): PreviewState => states[keyOf(computer, ref, generation)] ?? { kind: "loading" },
     /** A view shows the thumbnail. */
-    show(computer: string, ref: AttachmentRef) {
-      const key = keyOf(computer, ref);
+    show(computer: string, ref: AttachmentRef, generation?: PreviewGeneration) {
+      const key = keyOf(computer, ref, generation);
       const entry = shown.get(key);
       if (entry) { entry.views++; return; }
-      shown.set(key, { computer, ref, views: 1, retried: false });
+      shown.set(key, { computer, ref, digest: generation?.digest, views: 1, retried: false });
       void load(key);
     },
     /** A view no longer shows it; the last one unpins its copy and forgets it. */
-    hide(computer: string, ref: AttachmentRef) {
-      const key = keyOf(computer, ref);
+    hide(computer: string, ref: AttachmentRef, generation?: PreviewGeneration) {
+      const key = keyOf(computer, ref, generation);
       const entry = shown.get(key);
       if (!entry || --entry.views > 0) return;
       shown.delete(key);
@@ -73,8 +74,8 @@ export function createPreviews(port: PreviewPort) {
       put(key, undefined);
     },
     /** The image could not load the cached copy: read it once more, then show none. */
-    failed(computer: string, ref: AttachmentRef) {
-      const key = keyOf(computer, ref);
+    failed(computer: string, ref: AttachmentRef, generation?: PreviewGeneration) {
+      const key = keyOf(computer, ref, generation);
       const entry = shown.get(key);
       if (!entry) return;
       if (entry.retried) { put(key, { kind: "failed" }); return; }
@@ -85,7 +86,7 @@ export function createPreviews(port: PreviewPort) {
 }
 
 export const previews = createPreviews({
-  fetch: (computer, ref) => bridge.attachmentFetch(computer, ref),
+  fetch: (computer, ref, digest) => bridge.attachmentFetch(computer, ref, digest),
   pin: (path) => bridge.attachmentPin(path),
   unpin: (path) => bridge.attachmentUnpin(path),
   url: (path) => convertFileSrc(path, "zerus-file"),

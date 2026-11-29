@@ -12,8 +12,9 @@ public final class ConversationFiles: Sendable {
         let workspace: Int64
     }
 
-    struct Entry: Sendable {
+    struct Entry: Equatable, Sendable {
         let target: Target
+        let identity: JSONObject
         let payload: Data
         let storedAt: Int64
         let observedAt: Int64
@@ -103,7 +104,7 @@ public final class ConversationFiles: Sendable {
     /// Payload bytes already in memory; no filesystem or decryption work.
     public func memoryPayload(_ target: Target) -> Data? {
         memory.withLock { state in
-            guard !state.blocked(target.connectionId), let entry = state.entries[target.key], validAge(entry.storedAt) else { return nil }
+            guard !state.blocked(target.connectionId), let entry = state.entries[target.key], entry.target.sameDurableIdentity(as: target), validAge(entry.storedAt) else { return nil }
             state.touch(target.key)
             return entry.payload
         }
@@ -112,6 +113,7 @@ public final class ConversationFiles: Sendable {
     static func identity(_ target: Target, _ raw: JSONObject) -> Bool {
         !target.connectionId.isEmpty && !target.computerId.isEmpty && !target.session.isEmpty && target.key.utf8.count <= 16 * 1024 &&
             raw.string("name") == target.session && raw.string("run_id") == target.run && raw.string("conversation_id") == target.conversation &&
+            (target.sessionId == nil || !target.agentId.isEmpty || target.durableSessionID == raw.string("session_id")) &&
             raw.string("archive_id") == target.archiveId && (!target.archiveId.isEmpty || raw.string("state") != "archived") &&
             raw.string("agent_id") == target.agentId && (target.agentId.isEmpty || raw.string("parent_conversation_id") == target.parentConversation)
     }
@@ -159,7 +161,7 @@ public final class ConversationFiles: Sendable {
               let envelope = try? JSONDecoder().decode(Envelope.self, from: opened), envelope.version == 1,
               let identity = envelope.identity.object, Self.name(envelope.target) == url.lastPathComponent,
               Self.identity(envelope.target, identity), envelope.payload.count <= maxPayloadBytes else { return nil }
-        let entry = Entry(target: envelope.target, payload: envelope.payload, storedAt: envelope.storedAt, observedAt: envelope.observedAt)
+        let entry = Entry(target: envelope.target, identity: identity, payload: envelope.payload, storedAt: envelope.storedAt, observedAt: envelope.observedAt)
         guard validAge(entry.storedAt), entry.observedAt > 0, entry.observedAt <= entry.storedAt else { return nil }
         return entry
     }
@@ -189,10 +191,11 @@ public final class ConversationFiles: Sendable {
         guard (try? ensureRoot()) != nil else { return nil }
         prune()
         let url = root.appendingPathComponent(Self.name(target))
-        guard let entry = decode(url), entry.target == target else {
+        guard let entry = decode(url) else {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
+        guard entry.target.sameDurableIdentity(as: target) else { return nil }
         return remember(entry, captured) ? entry.payload : nil
     }
 
@@ -212,32 +215,70 @@ public final class ConversationFiles: Sendable {
             remember(previous, captured)
             return
         }
-        let entry = Entry(target: target, payload: payload, storedAt: now(), observedAt: observed)
-        let envelope = Envelope(version: 1, target: target, identity: .object(identity), payload: payload, storedAt: entry.storedAt, observedAt: observed)
+        let entry = Entry(target: target, identity: identity, payload: payload, storedAt: now(), observedAt: observed)
+        if store(entry, at: url, generation: captured) { prune() }
+    }
+
+    /// The caller holds the disk lock. A migration must read its copy back before pruning or deleting its source.
+    private func store(_ entry: Entry, at url: URL, generation captured: Generation) -> Bool {
+        guard Self.identity(entry.target, entry.identity) else { return false }
+        let envelope = Envelope(version: 1, target: entry.target, identity: .object(entry.identity), payload: entry.payload,
+                                storedAt: entry.storedAt, observedAt: entry.observedAt)
         guard let plain = try? JSONEncoder().encode(envelope), let key = try? keys.key(),
-              let sealed = try? AES.GCM.seal(plain, using: key, authenticating: Data(name.utf8)).combined,
-              sealed.count <= maxFileBytes, Int64(sealed.count) <= maxBytes else { return }
+              let sealed = try? AES.GCM.seal(plain, using: key, authenticating: Data(url.lastPathComponent.utf8)).combined,
+              sealed.count <= maxFileBytes, Int64(sealed.count) <= maxBytes else { return false }
         let temporary = root.appendingPathComponent(".\(UUID().uuidString.lowercased()).part")
         defer { try? FileManager.default.removeItem(at: temporary) }
         guard FileManager.default.createFile(atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600]),
-              let handle = try? FileHandle(forWritingTo: temporary) else { return }
+              let handle = try? FileHandle(forWritingTo: temporary) else { return false }
         do {
             try handle.write(contentsOf: sealed)
             try handle.synchronize()
             try handle.close()
         } catch {
             try? handle.close()
-            return
+            return false
         }
         #if os(iOS)
         try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: temporary.path)
         #endif
-        guard captured == generation(target.connectionId), rename(temporary.path, url.path) == 0 else { return }
-        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(now()) / 1000)], ofItemAtPath: url.path)
+        guard captured == generation(entry.target.connectionId), rename(temporary.path, url.path) == 0 else { return false }
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(entry.storedAt) / 1000)], ofItemAtPath: url.path)
         syncDirectory()
         afterRename.withLock { $0 }?()
-        remember(entry, captured)
-        prune()
+        return remember(entry, captured)
+    }
+
+    func migrate(_ rebind: (Entry) -> Entry?) {
+        disk.lock()
+        defer { disk.unlock() }
+        guard (try? ensureRoot()) != nil else { return }
+        for source in objects() {
+            guard let old = decode(source), let next = rebind(old),
+                  next.target.connectionId == old.target.connectionId else { continue }
+            let connection = old.target.connectionId
+            let captured = generation(connection)
+            guard !memory.withLock({ $0.blocked(connection) }) else { continue }
+            let destination = root.appendingPathComponent(Self.name(next.target))
+            guard destination != source else { continue }
+            if let existing = decode(destination) {
+                guard existing.target.sameDurableIdentity(as: next.target) else { continue }
+                if existing.observedAt < old.observedAt, !store(next, at: destination, generation: captured) { continue }
+            } else {
+                guard !FileManager.default.fileExists(atPath: destination.path),
+                      store(next, at: destination, generation: captured) else { continue }
+            }
+            guard let copy = decode(destination), copy.target.sameDurableIdentity(as: next.target),
+                  copy.observedAt > old.observedAt ||
+                    (copy.observedAt == old.observedAt && copy.payload == next.payload && copy.identity == next.identity),
+                  decode(source) == old else { continue }
+            memory.withLock { state in
+                guard !state.blocked(connection), captured == state.generation(connection),
+                      (try? FileManager.default.removeItem(at: source)) != nil else { return }
+                state.remove { $0.target.key == old.target.key }
+            }
+            syncDirectory()
+        }
     }
 
     func syncDirectory() {
@@ -352,6 +393,24 @@ public final class ConversationCache: Sendable {
         return await Task.detached(priority: .userInitiated) { files.read(target).flatMap(ConversationDisplayCache.decode) }.value
     }
 
+    public func migrate(_ proof: SessionIdentityRebind) async {
+        let files = self.files
+        await Task.detached(priority: .utility) {
+            files.migrate { entry in
+                guard entry.target.sessionId == nil, let next = proof.target(entry.target),
+                      let snapshot = ConversationDisplayCache.decode(entry.payload),
+                      ConversationFiles.identity(entry.target, snapshot.raw),
+                      (entry.identity.string("session_id").nonEmpty ?? next.sessionId) == next.sessionId,
+                      (snapshot.raw.string("session_id").nonEmpty ?? next.sessionId) == next.sessionId else { return nil }
+                var identity = entry.identity
+                identity["name"] = .string(next.session)
+                identity["session_id"] = next.sessionId.map(JSON.string)
+                return ConversationFiles.Entry(target: next, identity: identity, payload: entry.payload,
+                                               storedAt: entry.storedAt, observedAt: entry.observedAt)
+            }
+        }.value
+    }
+
     public func write(_ target: Target, raw: JSONObject, events: [Event], truncated: Bool, observedAt: Int64) async {
         let files = self.files
         let captured = files.generation(target.connectionId)
@@ -414,7 +473,7 @@ public struct CachedHistoryPage: Codable, Hashable, Sendable {
     public func page(for target: Target) throws -> HistoryPage {
         func require(_ condition: Bool) throws { if !condition { throw ZerusError.mismatch("Saved history page is invalid.") } }
         try require((projectionApplied ?? 0) >= 0)
-        try require(self.target == target && !epoch.isEmpty && epoch.count <= 512 && events.count <= 100)
+        try require(self.target.sameDurableIdentity(as: target) && !epoch.isEmpty && epoch.count <= 512 && events.count <= 100)
         try require(events.allSatisfy { $0.historyEpoch == epoch && !$0.historyId.isEmpty && !$0.historyCursor.isEmpty })
         for cursor in [before, after].compactMap({ $0 }) { try require(!cursor.isEmpty && cursor.count <= 8192) }
         return HistoryPage(target: target, epoch: epoch, events: events.map(ActivityNotices.cached), before: before, after: after, hasBefore: hasBefore, hasAfter: hasAfter,
@@ -468,8 +527,17 @@ public enum ConversationPageKeys {
     public static func storageTarget(_ target: Target, mode: String, cursor: String) throws -> Target {
         guard modes.contains(mode), cursor.count <= 8192 else { throw ZerusError.invalid("Invalid history page key.") }
         let digest = SHA256.hash(data: Data(JSON.array([.string(mode), .string(cursor)]).compact.utf8)).map { String(format: "%02x", $0) }.joined()
+        return storageTarget(target, digest: digest)
+    }
+
+    static func storageTarget(_ target: Target, digest: String) -> Target {
         var storage = target
-        storage.session = target.session + "/zerus-private-page/" + digest
+        if target.durableSessionID != nil {
+            storage.session = "zerus-private-page/v2/" + SendReceiptRecovery.hash(target.key) + "/" + digest
+            storage.sessionId = nil
+        } else {
+            storage.session = target.session + "/zerus-private-page/" + digest
+        }
         return storage
     }
 
@@ -495,6 +563,25 @@ public final class ConversationPageCache: Sendable {
         return ConversationPageCache(files: ConversationFiles(root: base.appendingPathComponent("conversation-pages-v1", isDirectory: true),
                                                               keys: KeychainKeyProvider(account: "conversation-pages-v1"),
                                                               maxEntries: 128, maxBytes: 64 * 1024 * 1024))
+    }
+
+    public func migrate(_ proof: SessionIdentityRebind) async {
+        let files = self.files
+        await Task.detached(priority: .utility) {
+            files.migrate { entry in
+                guard var page = try? JSONDecoder().decode(CachedHistoryPage.self, from: entry.payload),
+                      page.target.sessionId == nil, let next = proof.target(page.target),
+                      (try? page.page(for: page.target)) != nil,
+                      let marker = entry.target.session.range(of: "/zerus-private-page/", options: .backwards) else { return nil }
+                let digest = String(entry.target.session[marker.upperBound...])
+                guard NativeSendOutcome.hex(digest), ConversationPageKeys.storageTarget(page.target, digest: digest) == entry.target else { return nil }
+                page.target = next
+                let storage = ConversationPageKeys.storageTarget(next, digest: digest)
+                guard let payload = try? JSONEncoder().encode(page) else { return nil }
+                return ConversationFiles.Entry(target: storage, identity: ConversationPageKeys.identity(next, storage), payload: payload,
+                                               storedAt: entry.storedAt, observedAt: entry.observedAt)
+            }
+        }.value
     }
 
     public func read(_ target: Target, mode: String, cursor: String = "") async throws -> HistoryPage? {

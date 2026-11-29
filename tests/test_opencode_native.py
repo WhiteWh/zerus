@@ -913,6 +913,45 @@ class OpenCodeNative(unittest.TestCase):
         refreshed = self.bind_existing(request)
         self.assertNotEqual(refreshed['identity'], preview['identity'])
 
+    def test_02_cold_launch_waits_for_an_explicit_model(self):
+        self.assertFalse(self.registration_path().exists())
+        config_path = self.workspace / 'opencode.json'
+        original = json.loads((self.root / 'xdg-config/opencode/opencode.json').read_text())
+        provider = original['provider']['fixture']
+        provider['models']['alternate']['variants'] = [
+            {'id': 'high', 'body': {'reasoning_effort': 'high'}},
+        ]
+        config_path.write_text(json.dumps({
+            '$schema': 'https://opencode.ai/v2/config.json',
+            'model': 'fixture/local',
+            'update': 'disable',
+            'plugins': ['-opencode.provider.ollama', '-opencode.provider.lmstudio', '-opencode.provider.vllm'],
+            'providers': {'fixture': {
+                'name': provider['name'], 'package': '@opencode/ai/providers/openai-compatible',
+                'settings': provider['options'], 'env': ['ZERUS_LOCAL_FIXTURE_KEY'], 'models': provider['models'],
+            }},
+        }))
+        self.addCleanup(config_path.unlink)
+        self.env = {**self.env, 'OPENCODE_CONFIG': str(config_path), 'ZERUS_LOCAL_FIXTURE_KEY': FIXTURE_KEY}
+        name = 'cold-catalog-' + uuid.uuid4().hex[:8]
+        self.launch(name, '--model', 'fixture/alternate', '--effort', 'high')
+        created = self.hgs(['inspect', 'opencode/workspace/' + name])
+        self.assertEqual(self.session(created['conversation_id'])['model'],
+                         {'providerID': 'fixture', 'id': 'alternate', 'variant': 'high'})
+
+        unknown = 'unknown-catalog-' + uuid.uuid4().hex[:8]
+        started = time.monotonic()
+        refused = self.launch(unknown, '--model', 'fixture/does-not-exist', success=False)
+        elapsed = time.monotonic() - started
+        self.assertIn('OpenCode model is not offered', refused.stderr)
+        self.assertGreaterEqual(elapsed, 2.8)
+        self.assertLess(elapsed, 8)
+        self.assertFalse(self.binding_path('opencode/workspace/' + unknown).exists())
+        code, sessions = self.api('GET', '/api/session?limit=100')
+        self.assertEqual(code, 200)
+        relevant = [row['title'] for row in sessions['data'] if row.get('title') in (name, unknown)]
+        self.assertEqual(relevant, [name])
+
     def test_03_lost_response_and_queue_never_duplicate(self):
         b = self.create()
         name, conversation = b['name'], b['conversation_id']
@@ -1467,6 +1506,12 @@ class OpenCodeNative(unittest.TestCase):
         self.assertEqual(queued['status'], 'submitted')
         self.assertTrue(queued.get('queued'))
         left_id = queued['native_message_id']
+        before_stop = self.wait(name, lambda v: any(
+            e.get('message_id') == left_id and e.get('delivery_state') == 'queued' for e in v['events']))
+        [native_item] = [item for item in self.inbox(conversation) if item['id'] == left_id]
+        [inbox_row] = [e for e in before_stop['events'] if e.get('message_id') == left_id]
+        self.assertEqual(native_item['sessionID'], conversation)
+        self.assertEqual(inbox_row['queued_at'], native_item['time']['created'] / 1000)
         stop = {'request_id': str(uuid.uuid4()), 'expected_run_id': b['run_id'], 'expected_conversation_id': conversation,
                 'expected_turn_started': working['turn_started']}
         self.hgs(['interrupt', name, '--json'], stop)
@@ -1475,6 +1520,8 @@ class OpenCodeNative(unittest.TestCase):
                             and any(e.get('delivery_state') == 'not_delivered' for e in v['events']))
         self.assertEqual([(e['detail'], e['delivery_state']) for e in stopped['events'] if e.get('message_id') == left_id],
                          [(left_text, 'not_delivered')])
+        self.assertEqual([e['queued_at'] for e in stopped['events'] if e.get('message_id') == left_id],
+                         [inbox_row['queued_at']])
         self.assertIn('remove_queued', stopped['allowed_actions'])
         # Left alone, OpenCode keeps the message queued and never runs it.
         until = time.monotonic() + 3

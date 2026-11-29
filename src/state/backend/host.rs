@@ -831,6 +831,16 @@ impl<C: Connector> TerminalBackend for HostBackend<C> {
         let details = self.details(target).map_err(Failure::message)?;
         Ok(PaneInfo::new(render(&details, fields)))
     }
+    fn pane_info_until(&self, target: Target, fields: &[PaneField], until: Instant) -> Result<PaneInfo> {
+        let wait = until.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Err("Terminal pane information deadline passed".into());
+        }
+        let (_, response) = self.connector.call_within(Op::PaneInfo { target: target_of(target) }, wait);
+        let details = serde_json::from_value::<PaneDetails>(response.map_err(Failure::message)?)
+            .map_err(|error| format!("invalid session host answer: {error}"))?;
+        Ok(PaneInfo::new(render(&details, fields)))
+    }
     fn probe(&self, target: Target, fields: &[PaneField]) -> Option<PaneInfo> {
         self.pane_info(target, fields).ok()
     }
@@ -940,6 +950,33 @@ impl<C: Connector> TerminalBackend for HostBackend<C> {
                 styled: matches!(mode, super::Capture::Styled),
             })
             .map_err(Failure::message)?;
+        Ok(captured.text.into_bytes())
+    }
+    fn capture_until(
+        &self,
+        pane: &str,
+        mode: super::Capture,
+        until: Instant,
+        bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let wait = until.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Err("Terminal capture deadline passed".into());
+        }
+        // The host bounds its wire frame before allocation. The screen itself
+        // must also fit the caller's smaller limit.
+        let (_, response) = self.connector.call_within(
+            Op::Capture {
+                target: protocol::Target::Pane(pane.into()),
+                styled: matches!(mode, super::Capture::Styled),
+            },
+            wait,
+        );
+        let captured: Captured = serde_json::from_value(response.map_err(Failure::message)?)
+            .map_err(|error| format!("invalid session host answer: {error}"))?;
+        if captured.text.len() > bytes {
+            return Err("Terminal snapshot is too large".into());
+        }
         Ok(captured.text.into_bytes())
     }
     fn send(&self, pane: &str, keys: &[Key]) -> Result<()> {

@@ -95,7 +95,7 @@ echo "[1/4] Building..."
     CLIENT_DIR="$(cd "${REPO}/client" && pwd)"
     NPM="$(find_tool npm)" || { echo "hgs-tray: npm not found (brew install node)" >&2; exit 1; }
     export PATH="${HOME}/.cargo/bin:$(dirname "${NPM}"):${PATH}"
-    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.1}"
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.100.1}"
     # The bundle is taken from client/src-tauri/target below, whatever the caller's
     # CARGO_TARGET_DIR; JOBS bounds this build.
     export CARGO_TARGET_DIR="${CLIENT_DIR}/src-tauri/target"
@@ -242,7 +242,7 @@ echo "[1/4] Building..."
     CLIENT_DIR="$(cd "${REPO}/client" && pwd)"
     NPM="$(command -v npm)" || { echo "hgs-tray: npm not found" >&2; exit 1; }
     export PATH="${HOME}/.cargo/bin:$(dirname "${NPM}"):${PATH}"
-    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.1}"
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.100.1}"
     export CARGO_TARGET_DIR="${CLIENT_DIR}/src-tauri/target"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${JOBS}}"
     (cd "${CLIENT_DIR}" && "${NPM}" ci --no-audit --no-fund)

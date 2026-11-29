@@ -179,8 +179,12 @@ export const resolveTaskReference = (project: string, reference: string) => desk
 /** One further page of a board stage after a cursor (`task list --stage --limit --after`). */
 /** One session's view of a stage: its identity (`launch_id:...` or `run_id:...`) on its computer (empty: this one). */
 export type TaskScope = { host: string; sessionId: string };
-export const readTaskPage = (project: string, stage: string, limit: number, after: string | null, scope?: TaskScope, query?: string) =>
-  desktop<unknown>("task_page", { project, stage, limit, after, ...(scope ? { session: scope.sessionId, host: scope.host || null } : {}), ...(query ? { query } : {}) });
+export const readTaskPage = (project: string, stage: string, limit: number, after: string | null, scope?: TaskScope, query?: string, reviewLane?: string, reviewBefore?: string, quickReviewLane?: string) =>
+  desktop<unknown>("task_page", { project, stage, limit, after, ...(scope ? { session: scope.sessionId, host: scope.host || null } : {}), ...(query ? { query } : {}), ...(reviewLane ? { reviewLane } : {}), ...(quickReviewLane ? { quickReviewLane } : {}), ...(reviewLane || quickReviewLane ? { reviewBefore: reviewBefore || null } : {}) });
+export const classifyTaskReview = (project: string, task: string, revision: string, owner: string, criterion: string) =>
+  desktop<void>("task_classify_review", { project, task, revision, owner, criterion });
+export const changeTaskQuickReview = (project: string, task: string, change: import("./ui/screens/quick-review").QuickReviewChange) =>
+  desktop<void>("task_quick_review", { project, task, change });
 export const openTaskAttachment = (path: string) => desktop<string | null>("task_attachment_open", { path });
 /** One file of a task, read when its card needs it, checked against its page and kept in the private cache. */
 export const readTaskAttachment = (project: string, task: string, source: TaskFileSource) =>
@@ -333,6 +337,9 @@ export function normalize(b: Partial<Batch>): Batch {
 
 /** The Activity port of the current source (follow and unfollow). */
 export const activityPort: ActivityPort = {
+  receiptPage: (target, cursor) => invoke<Record<string, unknown>>("codex_receipt_page", {
+    computer: target.computer, key: target.key, run_id: target.runId, conversation_id: target.conversationId, cursor,
+  }),
   follow: (request) => source?.follow(request) ?? Promise.resolve(),
   unfollow: (computer, key) => source?.unfollow(computer, key) ?? Promise.resolve(),
   older: (computer, key, before, limit) => source?.older?.(computer, key, before, limit) ?? Promise.resolve(false),
@@ -386,7 +393,13 @@ export async function setKeepWarm(target: Target, choice: KeepWarmChoice, expect
 }
 
 /** A session's parent link change (zerus-sa9qn.9), checked by its host; resolves with the host's reply. */
-export type ParentChange = { kind: "clear" } | { kind: "set"; session_id: string; name: string; conversation_id: string; run_id: string; replace: boolean };
+export interface ParentProjectConsent {
+  child_id: string; machine_id: string; child_project: string; parent_project: string; default_project: string;
+  previous: { machine: string; session_id: string; conversation_id: string; run_id: string } | null;
+  choice: "keep" | "move";
+}
+export type ParentChange = { kind: "clear" } | { kind: "set"; session_id: string; name: string; conversation_id: string; run_id: string;
+  replace: boolean; project?: ParentProjectConsent };
 export async function setParent(target: Target, change: ParentChange): Promise<Record<string, unknown>> {
   if (!inTauri()) throw new Error("Actions need the desktop app.");
   return actionInvoke<Record<string, unknown>>("set_parent", { target, change });
@@ -591,6 +604,13 @@ export async function copyVerbatim(text: string): Promise<void> {
 
 /** The files copied in a file manager, for a paste into the composer: null when the clipboard holds none (clipboard.rs `clipboard_files`). */
 export const clipboardFiles = (): Promise<string[] | null> => inTauri() ? invoke<string[] | null>("clipboard_files") : Promise.resolve(null);
+/** The clipboard's image as a PNG, for a paste whose WebKitGTK event carried nothing: null without one (clipboard.rs `clipboard_image`). */
+export async function clipboardImage(): Promise<File | null> {
+  if (!inTauri()) return null;
+  const reply = await invoke<ArrayBuffer | number[]>("clipboard_image");
+  const bytes = reply instanceof ArrayBuffer ? reply : Uint8Array.from(reply).buffer;
+  return bytes.byteLength ? new File([bytes], "pasted-image.png", { type: "image/png" }) : null;
+}
 
 /** The clipboard's text for a paste into Terminal: from Rust in the app, the page's clipboard in a browser. */
 export async function pasteText(): Promise<string> {
@@ -865,6 +885,25 @@ export async function accountEditOpen(account: string, profile: string, kind: Ac
   if (!inTauri()) throw new Error(DESKTOP_ONLY);
   return invoke("account_edit_open", { account, profile, kind });
 }
+/** Teams Add member and Swap (zerus-efeo3 G16; #2533 review): a named
+ * account's own catalog, the one Default model and effort reads, or for the
+ * freest account the models every account of the agent lists. Read only,
+ * from the agent's own account rows; the native side keeps each catalog for
+ * the accounts revision it was read at. */
+export interface MemberModels {
+  /** The named account, or "" for the freest. */
+  account: string; revision: string;
+  /** The named account's catalog, or the models every account of the agent lists. */
+  catalog: AccountModelCatalog;
+  /** The named account, or every account of the agent (the launch planner's inputs). */
+  accounts: { id: string; label: string }[];
+  /** The freest account's models that only some accounts list, and which. */
+  on_some: { id: string; label: string; accounts: string[] }[];
+}
+export async function teamMemberModels(agent: string, account: string): Promise<MemberModels> {
+  if (!inTauri()) throw new Error(DESKTOP_ONLY);
+  return invoke("team_member_models", { agent, account });
+}
 export async function accountEditApply(handle: string, values: AccountEditValues): Promise<AccountEditResult> {
   if (!inTauri()) throw new Error(DESKTOP_ONLY);
   return invoke("account_edit_apply", { request: { handle, ...values } });
@@ -1123,11 +1162,11 @@ export function onLaunchAccountsChanged(listener: (computer: ComputerId) => void
 
 const DESKTOP_TERMINAL = "Terminal needs the desktop app.";
 
-export async function terminalConnect(view: string, target: TerminalTarget, cols: number, rows: number, onEvent: (m: TerminalEvent) => void): Promise<TerminalConnected> {
+export async function terminalConnect(view: string, target: TerminalTarget, cols: number, rows: number, onEvent: (m: TerminalEvent) => void, rebindGeneration?: number): Promise<TerminalConnected> {
   if (!inTauri()) throw DESKTOP_TERMINAL;
   const channel = new Channel<TerminalEvent>();
   channel.onmessage = onEvent;
-  return invoke<TerminalConnected>("terminal_connect", { view, target, cols, rows, on_event: channel });
+  return invoke<TerminalConnected>("terminal_connect", { view, target, cols, rows, on_event: channel, rebind_generation: rebindGeneration });
 }
 export async function terminalWrite(view: string, generation: number, bytes: Uint8Array): Promise<void> {
   if (!inTauri()) return;
@@ -1305,6 +1344,8 @@ export async function composerPasteImage(handle: number, png: Uint8Array, start:
 export const composerRemove = (handle: number, index: number) => desktop<void>("composer_remove", { handle, index });
 export const composerUndoRemove = (handle: number) => desktop<void>("composer_undo_remove", { handle });
 export const composerAllowRetry = (handle: number) => desktop<void>("composer_allow_retry", { handle });
+export const composerDismissCompactionNotice = (handle: number, requestId: string) =>
+  desktop<void>("composer_dismiss_compaction_notice", { handle, requestId });
 // The question card (A2-1, A2-2). Every edit names the epoch its fields are based on.
 export const questionEdit = (card: string, epoch: number, edit: QuestionEdit) => desktop<void>("question_edit", { card, epoch, edit });
 export const questionPage = (card: string, page: number) => desktop<void>("question_page", { card, page });
@@ -1329,6 +1370,10 @@ export const composerClearControl = (session: SessionRef) =>
 export const composerTab = (tab: ComposerTab) => (inTauri() ? invoke<void>("composer_tab", { tab }) : Promise.resolve());
 export const sendMessage = (handle: number, rev: number, epoch: number, text: string, position: number, anchor: number) =>
   desktop<SendReply>("send_message", { handle, rev, epoch, text, position, anchor });
+export const composerRemoveWaiting = (handle: number, requestId: string, intent?: import("./types").WaitingRemovalIntent) =>
+  desktop<ComposerView>("composer_remove_waiting", intent ? { handle, request_id: requestId, intent } : { handle, request_id: requestId });
+export const composerCheckDelivery = (handle: number, requestId: string) =>
+  desktop<import("./types").DeliveryObservation>("composer_check_delivery", { handle, request_id: requestId });
 export const sendPush = (handle: number, rev: number, epoch: number, text: string, position: number, anchor: number) =>
   desktop<SendReply>("send_push", { handle, rev, epoch, text, position, anchor });
 export const queueSendNow = (queueId: string | null) => desktop<boolean>("queue_send_now", { queue_id: queueId });
@@ -1352,9 +1397,9 @@ export const inboxRemove = (handle: number, run: string, conversation: string, m
   desktop<import("./types").InboxRemoveReply>("inbox_remove", { handle, run_id: run, conversation_id: conversation, message_id: messageId });
 export const localInspect = (handle: number, id: string) => desktop<Inspect | null>("local_inspect", { handle, id });
 /** Reads an Activity attachment into the private cache, after the reads ahead of it (composer/fetch.rs). */
-export async function attachmentFetch(computer: string, file: AttachmentRef): Promise<Fetched> {
+export async function attachmentFetch(computer: string, file: AttachmentRef, previewDigest?: string): Promise<Fetched> {
   if (!inTauri()) throw "Attachments need the desktop app.";
-  return invoke<Fetched>("attachment_fetch", { computer, file });
+  return invoke<Fetched>("attachment_fetch", { computer, file, previewDigest });
 }
 
 /** A view shows the cached copy at `path`: the cache bound keeps it until it is unpinned. */
@@ -1451,7 +1496,7 @@ export const terminationCleanupManualConfirm = (id: string, confirmation: string
 export const terminationCleanupDismiss = (id: string, revision: number) => desktop<import("./store/terminationCleanup").CleanupView>("termination_cleanup_dismiss", { id, revision });
 export const terminationCleanupKeep = (revision: number) => desktop<import("./store/terminationCleanup").CleanupView>("termination_cleanup_keep", { revision });
 export const terminationCleanupRestore = (source: import("./store/terminationCleanup").RestoreSource) => desktop<Outcome>("termination_cleanup_restore", { source });
-export const terminationCleanupInspect = (id: string, file = "", offset = 0) => desktop<import("./store/terminationCleanup").Inspection>("termination_cleanup_inspect", { id, file, offset });
+export const terminationCleanupInspect = (id: string, file = "", offset = 0, checkStop?: boolean) => desktop<import("./store/terminationCleanup").Inspection>("termination_cleanup_inspect", { id, file, offset, checkStop });
 export const onTerminationCleanupChanged = (changed: () => void) => inTauri() ? listen("termination-cleanup-changed", changed) : Promise.resolve(() => {});
 export const onTerminationFolderRemoved = (changed: (label: string) => void) => inTauri() ? listen<string>("termination-folder-removed", (e) => changed(e.payload)) : Promise.resolve(() => {});
 

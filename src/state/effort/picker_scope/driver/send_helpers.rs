@@ -162,7 +162,11 @@ fn invoke(owner: &Arc<owner::Owner>, form: Form, progress: Arc<send::Progress>) 
         Form::Enter => {
             context::take_kind(owner, context::Kind::SendAfterPaste)?;
         }
-        Form::Paste => {} // Exact own marker commit carries the immediately prior SendReady.
+        Form::Paste => {
+            // The original marker binds the send, and native typing can still
+            // change the composer after that marker was committed.
+            input::checked_send_terminal(&owner.snapshot()?.0)?;
+        }
     }
     let bytes = if matches!(form, Form::Stage) {
         Some(send::pasted(owner)?)

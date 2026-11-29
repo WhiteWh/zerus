@@ -453,9 +453,12 @@ exchanged with the project's computers at once. Send now first exchanges the
 project with the session's computer, then asks it for `task_send`, then
 exchanges again; a failed first exchange sends nothing. A task pinned to a
 session goes to the computer that runs it, an Any session task to the session
-chosen in the chips. A receipt the computer cannot confirm, or a lost answer
-from the relay, says the task may have been sent, and Send now for it waits
-until an exchange with that computer completes. Cancel goes to
+chosen in the chips. When delivery is unconfirmed, the phone says the task
+may have been sent. If a Send request may have reached the relay without a
+terminal answer, subsequent syncs check its original receipt. Send now stays
+blocked until that receipt confirms the outcome and the task is refreshed.
+An explicit uncertain result from the computer holds Send now until an
+exchange with that computer completes. Cancel goes to
 the session's computer, or, while it is out of reach, to another online
 computer of the project, which cancels it there without the cancel message;
 the dialog says which. A session whose computer does not report its native ID
@@ -738,7 +741,7 @@ the complete voice request and result between enrolled endpoints.
 ## Build and install
 
 Install JDK 17 or 21, Android SDK platform 36 / build tools 36.0.0 and NDK
-28.2.13676358, Rust 1.99.1 with the targets `aarch64-linux-android`,
+28.2.13676358, Rust 1.100.1 with the targets `aarch64-linux-android`,
 `armv7-linux-androideabi` and `x86_64-linux-android`, and
 `cargo install cargo-ndk --version 4.1.2 --locked`. Set `JAVA_HOME` and
 `ANDROID_HOME` for those tools. The build compiles the task replica

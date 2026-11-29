@@ -14,14 +14,60 @@ import uuid
 import time
 if os.name == 'posix':
     import fcntl
+    import select
 
 REPO=Path(__file__).resolve().parents[1]
 HGS=Path(os.environ.get('HGS_TEST_BIN',REPO/'target/debug/hgs')).resolve()
 
+class HelperCustody:
+    """An inherited lifetime channel for this fixture's commands and helpers.
+
+    Only the private command receives the writer. The unchanged Unix launcher
+    passes it to detached helpers, including those not yet at lease admission.
+    No helper writes to or explicitly closes it: kernel EOF follows their exit.
+    """
+    def __init__(self):
+        self.reader,self.writer=os.pipe()
+        self.settled=False
+    def run(self,*args,**kwargs):
+        if self.writer is None:
+            raise RuntimeError('The fixture helper scope is already closing')
+        kwargs['pass_fds']=(*kwargs.get('pass_fds',()),self.writer)
+        return subprocess.run(*args,**kwargs)
+    def close_writer(self):
+        if self.writer is not None:
+            writer,self.writer=self.writer,None
+            os.close(writer)
+    def wait_until(self,deadline):
+        self.close_writer()
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            raise TimeoutError('Fixture helpers did not exit before teardown')
+        readable,_,_=select.select([self.reader],[],[],remaining)
+        if not readable or time.monotonic()>deadline:
+            raise TimeoutError('Fixture helpers did not exit before teardown')
+        if os.read(self.reader,1)!=b'':
+            raise RuntimeError('The fixture helper lifetime channel is not EOF')
+        self.settled=True
+    def close(self):
+        try:
+            self.close_writer()
+        finally:
+            if self.reader is not None:
+                reader,self.reader=self.reader,None
+                os.close(reader)
+
+
 class ArchivePages(unittest.TestCase):
+    HELPER_TIMEOUT=30
     def setUp(self):
-        self.temp=tempfile.TemporaryDirectory(prefix='zerus-archive-pages-');self.addCleanup(self.temp.cleanup)
-        self.root=Path(self.temp.name);self.state=self.root/'state';self.archives=self.state/'archives';self.archives.mkdir(parents=True)
+        self.custody=HelperCustody() if os.name=='posix' else None
+        self.cleanup_ready=False
+        # Cleanup owns this root explicitly. An unknown helper lifetime must
+        # retain it; TemporaryDirectory's finalizer would delete it anyway.
+        self.root=Path(tempfile.mkdtemp(prefix='zerus-archive-pages-'))
+        self.addCleanup(self.cleanup_fixture)
+        self.state=self.root/'state';self.archives=self.state/'archives';self.archives.mkdir(parents=True)
         socket=self.root/'tmux-private';socket.mkdir(mode=0o700)
         self.env={k:v for k,v in os.environ.items() if not k.startswith('HGS_') and k not in ('TMUX','TMUX_PANE','TMUX_TMPDIR','CLAUDE_CONFIG_DIR','CODEX_HOME','KIMI_CODE_HOME')}
         self.env.update(HOME=str(self.root),HGS_STATE_DIR=str(self.state),HGS_CONFIG_DIR=str(self.root/'config'),HGS_SELF='archive-fixture',HGS_PEERS='',TMUX_TMPDIR=str(socket))
@@ -37,8 +83,71 @@ class ArchivePages(unittest.TestCase):
             self.launch=open(aux/'launch.lock','a+b',opener=lambda path,flags:os.open(path,flags,0o600))
             self.addCleanup(self.launch.close)
             fcntl.flock(self.launch,fcntl.LOCK_EX)
+    def command(self,*args,**kwargs):
+        return self.custody.run(*args,**kwargs) if self.custody else subprocess.run(*args,**kwargs)
+    def warm_listing(self):
+        # Establish the complete ordinary reader before measuring warm I/O.
+        # Status readiness alone can precede the first complete observation;
+        # that observation may use the existing bounded publication retry.
+        deadline=time.monotonic()+20
+        def remaining():
+            left=deadline-time.monotonic()
+            self.assertGreater(left,0,'Private listing did not become ready before measurement')
+            return left
+        def status():
+            result=self.command([str(HGS),'listing-index','status'],env=self.env,
+                                capture_output=True,text=True,timeout=remaining())
+            self.assertEqual(result.returncode,0,result.stderr)
+            return json.loads(result.stdout)
+        initial=status()
+        self.assertIsInstance(initial.get('qualified'),bool)
+        if initial['qualified']:
+            result=self.command([str(HGS),'listing-index','enable'],env=self.env,
+                                capture_output=True,text=True,timeout=remaining())
+            self.assertEqual(result.returncode,0,result.stderr)
+            while True:
+                current=status()
+                self.assertIs(current['enabled'],True,current)
+                self.assertIs(current['qualified'],True,current)
+                if current['state']=='ready':break
+                if current['state']=='unavailable':
+                    self.assertEqual(current.get('reason'),'The session listing index is still being built. Try again shortly.',current)
+                else:self.assertEqual(current['state'],'building',current)
+        complete=self.command([str(HGS),'ls','--json','--local'],env=self.env,
+                              capture_output=True,text=True,timeout=remaining())
+        self.assertEqual(complete.returncode,0,complete.stderr)
+        self.assertIsInstance(json.loads(complete.stdout)['sessions'],list)
+        remaining()
+    def cleanup_fixture(self):
+        try:
+            if self.cleanup_ready:
+                shutil.rmtree(self.root)
+            else:
+                print(f'Fixture root retained: helper cleanup is unconfirmed: {self.root}',file=sys.stderr)
+        finally:
+            if self.custody:self.custody.close()
+    def tearDown(self):
+        result=self.command([str(HGS),'listing-index','disable'],env=self.env,
+                            capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stderr)
+        if self.custody:
+            # EOF covers pending launch as well as an admitted worker. A free
+            # lease or a delay cannot prove a detached child has exited.
+            try:self.custody.wait_until(time.monotonic()+self.HELPER_TIMEOUT)
+            except (OSError,RuntimeError) as error:self.fail(str(error))
+            coverage=self.state/'listing-coverage-v1'
+            for name in ('launch.lock','certified-worker.lock'):
+                try:fd=os.open(coverage/name,os.O_RDWR)
+                except FileNotFoundError:continue
+                except OSError as error:self.fail(f'listing-metadata {name} is unreadable: {error}')
+                try:
+                    try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except OSError as error:self.fail(f'listing-metadata {name} remains held after helper exit: {error}')
+                    fcntl.flock(fd,fcntl.LOCK_UN)
+                finally:os.close(fd)
+        self.cleanup_ready=True
     def refresh(self):
-        result=subprocess.run([str(HGS),'__state','archive-catalog-worker'],env=self.env,capture_output=True,text=True,timeout=90)
+        result=self.command([str(HGS),'__state','archive-catalog-worker'],env=self.env,capture_output=True,text=True,timeout=90)
         self.assertEqual(result.returncode,0,result.stderr)
     def record(self,index,at=100,**extra):
         ident=str(uuid.UUID(int=index+1));value=dict(version=1,name=f'codex/example/archived-{index}',agent='codex',run_id=f'run-{index}',conversation_id=f'conversation-{index}',state='archived',archive_id=ident,archived_at=at,created=1,cwd='/synthetic/project',**extra)
@@ -46,7 +155,7 @@ class ArchivePages(unittest.TestCase):
         return value
     def run_query(self,query=None,fail=False,bounded=False):
         self.refresh()
-        r=subprocess.run([str(HGS),'archives','--json']+(['--bounded'] if bounded else []),input=json.dumps(query or {}),capture_output=True,text=True,env=self.env,timeout=30)
+        r=self.command([str(HGS),'archives','--json']+(['--bounded'] if bounded else []),input=json.dumps(query or {}),capture_output=True,text=True,env=self.env,timeout=30)
         if fail:self.assertNotEqual(r.returncode,0,r.stdout);return r
         self.assertEqual(r.returncode,0,r.stderr);return json.loads(r.stdout)
     @unittest.skipUnless(os.name=='posix','Private native worker exclusion uses flock')
@@ -59,11 +168,11 @@ class ArchivePages(unittest.TestCase):
         lock=self.state/'archive-catalog-v2/worker.lock'
         with open(lock,'a+b',opener=lambda path,flags:os.open(path,flags,0o600)) as worker:
             fcntl.flock(worker,fcntl.LOCK_EX)
-            result=subprocess.run(command,input='{}',env=self.env,capture_output=True,text=True,timeout=5)
+            result=self.command(command,input='{}',env=self.env,capture_output=True,text=True,timeout=5)
             self.assertNotEqual(result.returncode,0)
             self.assertIn('coverage is incomplete',result.stderr)
             self.assertFalse((self.state/'archive-catalog-v1.sqlite3').exists())
-            preview=subprocess.run([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=5)
+            preview=self.command([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=5)
             self.assertEqual(preview.returncode,0,preview.stderr)
             descriptor=json.loads(preview.stdout)['archive_page']
             self.assertTrue(descriptor['partial']);self.assertTrue(descriptor['total_capped'])
@@ -71,11 +180,11 @@ class ArchivePages(unittest.TestCase):
             self.assertIn('coverage is incomplete',descriptor['error'])
         fcntl.flock(self.launch,fcntl.LOCK_UN)
         try:
-            result=subprocess.run(command,input='{}',env=self.env,capture_output=True,text=True,timeout=5)
+            result=self.command(command,input='{}',env=self.env,capture_output=True,text=True,timeout=5)
             self.assertNotEqual(result.returncode,0,'The cold request must leave bootstrap to its helper')
             deadline=time.monotonic()+15
             while time.monotonic()<deadline:
-                result=subprocess.run(command,input='{}',env=self.env,capture_output=True,text=True,timeout=5)
+                result=self.command(command,input='{}',env=self.env,capture_output=True,text=True,timeout=5)
                 if result.returncode==0:break
                 self.assertIn('coverage is incomplete',result.stderr)
                 time.sleep(.02)
@@ -98,7 +207,7 @@ class ArchivePages(unittest.TestCase):
                   ['inspect',value['name'],'--archive',value['archive_id']])
         for args in commands:
             with self.subTest(command=args):
-                result=subprocess.run([str(HGS),*args],input='{}',capture_output=True,text=True,env=self.env,timeout=30)
+                result=self.command([str(HGS),*args],input='{}',capture_output=True,text=True,env=self.env,timeout=30)
                 self.assertEqual(result.returncode,0,result.stderr)
                 output=json.loads(result.stdout)
                 row=output if args[0]=='inspect' else output['sessions'][0]
@@ -112,7 +221,7 @@ class ArchivePages(unittest.TestCase):
                 self.assertEqual(row['conversation_state'],'active')
                 self.assertEqual(path.read_bytes(),before,'Listing never rewrites the restore source')
         # A name alone selects a current binding, not an archived instance.
-        result=subprocess.run([str(HGS),'inspect',value['name']],capture_output=True,text=True,env=self.env,timeout=30)
+        result=self.command([str(HGS),'inspect',value['name']],capture_output=True,text=True,env=self.env,timeout=30)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertFalse(json.loads(result.stdout)['tracked'])
     def test_thousands_bounded_pages_ties_and_complete_no_duplicates(self):
@@ -181,7 +290,7 @@ class ArchivePages(unittest.TestCase):
     def test_live_poll_excludes_archives_without_opening_their_journals(self):
         for i in range(150):self.record(i,100+i)
         first=self.run_query({'limit':1});self.assertEqual(first['total'],150)
-        result=subprocess.run([str(HGS),'ls','--json','--local','--no-archives'],env=self.env,capture_output=True,text=True,timeout=20)
+        result=self.command([str(HGS),'ls','--json','--local','--no-archives'],env=self.env,capture_output=True,text=True,timeout=20)
         self.assertEqual(result.returncode,0,result.stderr);snapshot=json.loads(result.stdout)
         self.assertTrue(snapshot['archive_paging']);self.assertEqual(snapshot['sessions'],[])
         self.assertNotIn('archive_page',snapshot)
@@ -196,8 +305,9 @@ class ArchivePages(unittest.TestCase):
             argv=[str(HGS),'ls','--json','--local']
             trace=self.root/'listing.trace'
             if shutil.which('strace'):
+                self.warm_listing()
                 argv=['strace','-f','-qq','-e','trace=%file','-o',str(trace),*argv]
-            result=subprocess.run(argv,env=self.env,capture_output=True,text=True,timeout=120)
+            result=self.command(argv,env=self.env,capture_output=True,text=True,timeout=120)
             self.assertEqual(result.returncode,0,result.stderr)
             snapshot=json.loads(result.stdout)
             rows=[row for row in snapshot['sessions'] if row.get('state')=='archived']
@@ -224,7 +334,7 @@ class ArchivePages(unittest.TestCase):
     def test_default_preview_cursor_continues_without_duplicates_after_an_insert(self):
         for index in range(137):self.record(index,100+index//5)
         self.refresh()
-        result=subprocess.run([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=30)
+        result=self.command([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,0,result.stderr);snapshot=json.loads(result.stdout)
         rows=snapshot['sessions'];self.assertEqual(len(rows),50)
         descriptor=snapshot['archive_page'];self.assertTrue(descriptor['total_capped'])
@@ -253,7 +363,7 @@ class ArchivePages(unittest.TestCase):
             archive_path.write_text(json.dumps(archived))
             def listing(*extra):
                 self.refresh()
-                result=subprocess.run([str(HGS),'ls','--json','--local',*extra],env=self.env,capture_output=True,text=True,timeout=30)
+                result=self.command([str(HGS),'ls','--json','--local',*extra],env=self.env,capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
             # The original process birth keeps the binding present across the
             # archive-write/remove-binding crash cut; no real agent is used.
@@ -286,7 +396,7 @@ class ArchivePages(unittest.TestCase):
         mark=dict(reply_id='read-reply',attention_signature=None,at=123)
         (self.state/'read-marks.json').write_text(json.dumps(dict(version=1,sessions={owner:{record['conversation_id']:mark}})))
         self.refresh()
-        result=subprocess.run([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=30)
+        result=self.command([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,0,result.stderr);row=json.loads(result.stdout)['sessions'][0]
         self.assertEqual(row['read'],mark)
         self.assertEqual(row['optional_questions'],{'count':0})
@@ -306,7 +416,7 @@ class ArchivePages(unittest.TestCase):
         record=self.record(0,agent_home=str(home),model='fixture-a',effort='high')
         path=self.archives/(record['archive_id']+'.json');original=path.read_bytes()
         self.refresh()
-        result=subprocess.run([str(HGS),'inspect',record['name'],'--archive',record['archive_id'],
+        result=self.command([str(HGS),'inspect',record['name'],'--archive',record['archive_id'],
                                '--skip-processes'],env=self.env,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr);selected=json.loads(result.stdout)
         self.assertEqual(selected.get('model_options'),choices)
@@ -350,7 +460,7 @@ class ArchivePages(unittest.TestCase):
     def test_exact_lookup_needs_no_catalog_or_transcript_and_rejects_wrong_identity(self):
         row=self.record(0)
         def lookup(value):
-            return subprocess.run([str(HGS),'archives','lookup','--json'],input=json.dumps(value),capture_output=True,text=True,env=self.env,timeout=5)
+            return self.command([str(HGS),'archives','lookup','--json'],input=json.dumps(value),capture_output=True,text=True,env=self.env,timeout=5)
         value={key:row[key] for key in ('name','archive_id')}
         result=lookup(value);self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(json.loads(result.stdout),dict(version=1,**value,run_id=row['run_id'],conversation_id=row['conversation_id']))
@@ -426,19 +536,19 @@ class ArchivePages(unittest.TestCase):
         # The exact reader also continues a bounded page's cursor: it is the same (at, id) keyset.
         self.assertEqual(len(self.run_query({'limit':50,'cursor':bounded['next_cursor']})['sessions']),10)
         for args in (['archives','lookup','--json','--bounded'],['archives','--bounded','--json'],['archives','--json','--bounded','--bounded']):
-            r=subprocess.run([str(HGS),*args],input='{}',capture_output=True,text=True,env=self.env,timeout=30)
+            r=self.command([str(HGS),*args],input='{}',capture_output=True,text=True,env=self.env,timeout=30)
             self.assertNotEqual(r.returncode,0,args)
-        helped=subprocess.run([str(HGS),'--help'],capture_output=True,text=True,env=self.env,timeout=30)
+        helped=self.command([str(HGS),'--help'],capture_output=True,text=True,env=self.env,timeout=30)
         self.assertIn('archive-bounded-pages-v1',[line.strip() for line in helped.stdout.splitlines()])
     def test_a_peer_gets_bounded_pages_only_when_its_cli_lists_the_marker(self):
-        dry=subprocess.run([str(HGS),'--dry-run','@peer','archives','--json','--bounded'],capture_output=True,text=True,env=dict(self.env,HGS_PEERS='peer'),timeout=30)
+        dry=self.command([str(HGS),'--dry-run','@peer','archives','--json','--bounded'],capture_output=True,text=True,env=dict(self.env,HGS_PEERS='peer'),timeout=30)
         self.assertEqual(dry.returncode,0,dry.stderr)
         words=shlex.split(dry.stdout.strip().splitlines()[-1]);script=words[-1].replace(' --dry-run','')
         self.assertEqual(words[words.index('peer')+1:words.index('peer')+3],['sh','-c'])
         for marker,expected in ((True,['archives','--json','--bounded']),(False,['archives','--json'])):
             home=self.root/('peer-new' if marker else 'peer-old');bin_dir=home/'.local'/'bin';bin_dir.mkdir(parents=True)
             stub=bin_dir/'hgs';stub.write_text('#!/bin/sh\nif [ "$1" = --help ]; then echo usage; %s exit 0; fi\nprintf "%%s\\n" "$@" > "$HOME/called"\n' % ('echo "       archive-bounded-pages-v1";' if marker else ''),encoding='utf-8');stub.chmod(0o700)
-            ran=subprocess.run(['sh','-c',script],env={'HOME':str(home),'PATH':'/usr/bin:/bin'},capture_output=True,text=True,timeout=30)
+            ran=self.command(['sh','-c',script],env={'HOME':str(home),'PATH':'/usr/bin:/bin'},capture_output=True,text=True,timeout=30)
             self.assertEqual(ran.returncode,0,ran.stderr)
             self.assertEqual((home/'called').read_text(encoding='utf-8').split(),expected)
 

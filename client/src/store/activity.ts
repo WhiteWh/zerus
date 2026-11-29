@@ -29,6 +29,7 @@ export interface FollowRequest {
 }
 
 export interface ActivityPort {
+  receiptPage?(target: FollowTarget, cursor: string): Promise<Record<string, unknown>>;
   follow(request: FollowRequest): Promise<void>;
   unfollow(computer: ComputerId, key: string): Promise<void>;
   /**
@@ -57,8 +58,16 @@ export const OLDER_PAGE = 100;
 /** A page read that is not answered within this time ends without claiming the history is done. */
 export const OLDER_PAGE_TIMEOUT_MS = 15_000;
 
+/** An OpenCode user message keeps the same identity from inbox through history. */
+export function opencodePromptId(e: ActivityEvent): string | undefined {
+  return e.source === "opencode_native" && e.type === "UserPromptSubmit" && !e.agent_id
+    && typeof e.message_id === "string" && /^msg_[a-zA-Z0-9_-]{1,124}$/.test(e.message_id) ? e.message_id : undefined;
+}
+
 /** A stable identity for an event: its journal seq, else its own keys. */
 export function eventKey(e: ActivityEvent): string {
+  const opencode = opencodePromptId(e);
+  if (opencode) return `p:opencode:${opencode}`;
   if (typeof e.seq === "number" && e.seq > 0) return `s${e.seq}`;
   const voice = e.voice && typeof e.voice.id === "string" ? e.voice.id : "";
   if (e.source === "hgs_voice" && (voice || e.message_id)) return `v${voice || e.message_id}`;
@@ -66,6 +75,20 @@ export function eventKey(e: ActivityEvent): string {
   if (e.message_id && (e.source === "codex_transcript" || e.source === "claude_transcript" || e.source === "kimi_wire" || e.source === "qwen_transcript")) return `p${e.source}:${e.type}:${e.message_id}`;
   if (e.source === "hgs_delivery" && e.message_id) return `r${e.message_id}`;
   return `t${e.type ?? ""}:${e.at ?? ""}:${(e.detail ?? "").slice(0, 48)}`;
+}
+
+function withOpenCodeProof(previous: ActivityEvent | undefined, incoming: ActivityEvent): ActivityEvent {
+  if (!previous
+    || (incoming.run_id !== undefined && previous.run_id !== undefined && incoming.run_id !== previous.run_id)
+    || (incoming.conversation_id !== undefined && previous.conversation_id !== undefined && incoming.conversation_id !== previous.conversation_id)
+    || (incoming.request_id !== undefined && previous.request_id !== undefined && incoming.request_id !== previous.request_id)) return incoming;
+  // A later-arriving inbox snapshot cannot move a witnessed history message
+  // back into the inbox. Keep a request annotation only for this native ID.
+  const row = previous.delivery_state === undefined && incoming.delivery_state !== undefined
+    ? previous : incoming;
+  const other = row === previous ? incoming : previous;
+  return row.request_id === undefined && typeof other.request_id === "string" && other.request_id
+    ? { ...row, request_id: other.request_id } : row;
 }
 
 /** An event's journal seq, when it has one (above 0). */
@@ -100,8 +123,69 @@ export function createActivity(port: ActivityPort) {
   const [target, setTarget] = createSignal<FollowTarget | undefined>();
   const [events, setEvents] = createSignal<readonly ActivityEvent[]>([]);
   const [summary, setSummary] = createSignal<Record<string, unknown> | undefined>();
+  // Transient status needs a state from the current follow. The transcript
+  // can retain its last summary while a replacement follow starts.
+  const [currentSummary, setCurrentSummary] = createSignal<Record<string, unknown> | undefined>();
   const [transcriptSummary, setTranscriptSummary] = createSignal<Record<string, unknown> | undefined>();
   const [displayKey, setDisplayKey] = createSignal<string | undefined>();
+  // Keep at most one earlier receipt page beside the current one.
+  const [receiptPage, setReceiptPage] = createSignal<Record<string, unknown>>();
+  const [receiptLoading, setReceiptLoading] = createSignal(false);
+  const [receiptError, setReceiptError] = createSignal<string>();
+  let receiptGeneration = 0;
+  function nextReceiptCursor() {
+    const t = target(), current = currentSummary();
+    if (!t?.runId || !t.conversationId || current?.run_id !== t.runId
+        || current?.conversation_id !== t.conversationId || !port.receiptPage) return;
+    const meta = (receiptPage() ?? current).codex_queue_projection as Record<string, unknown> | undefined;
+    return meta?.has_more === true && typeof meta.next_cursor === "string" ? meta.next_cursor : undefined;
+  }
+  function resetReceiptPage() {
+    receiptGeneration++;
+    setReceiptPage(undefined);
+    setReceiptError(undefined);
+    setReceiptLoading(false);
+  }
+  async function loadEarlierReceipts() {
+    const t = target(), cursor = nextReceiptCursor();
+    if (!t || !cursor || !port.receiptPage || receiptLoading()) return;
+    const generation = ++receiptGeneration;
+    setReceiptLoading(true);
+    setReceiptError(undefined);
+    try {
+      const page = await port.receiptPage(t, cursor);
+      if (receiptGeneration !== generation) return;
+      if (page.run_id !== t.runId || page.conversation_id !== t.conversationId
+          || !Array.isArray(page.codex_queued_messages)) throw new Error("Invalid message history page");
+      setReceiptPage(page);
+    } catch {
+      if (receiptGeneration === generation) setReceiptError(tr("Could not load earlier sent messages."));
+    } finally {
+      if (receiptGeneration === generation) setReceiptLoading(false);
+    }
+  }
+  function historicalReceipt(row: ActivityEvent): ActivityEvent {
+    if (row?.native_queue_state !== "queued") return row;
+    const { native_queue_state, ...receipt } = row;
+    return receipt;
+  }
+  function displayedTranscript() {
+    const current = transcriptSummary(), page = receiptPage(), t = target();
+    const recent = current?.codex_queued_messages;
+    if (!current || !Array.isArray(recent)) return current;
+    const live = current === currentSummary()
+      && (!t?.runId || current.run_id === t.runId)
+      && (!t?.conversationId || current.conversation_id === t.conversationId);
+    // Retained transcript and earlier pages can preserve their receipts.
+    // Only this follow's current snapshot describes the live native queue.
+    const first = live ? recent : recent.map(historicalReceipt);
+    const older = page?.codex_queued_messages;
+    if (current.run_id !== page?.run_id || current.conversation_id !== page?.conversation_id || !Array.isArray(older)) {
+      return live ? current : { ...current, codex_queued_messages: first };
+    }
+    const ids = new Set(first.map(row => row?.request_id));
+    return { ...current, codex_queued_messages: [...first, ...older.filter(row => !ids.has(row?.request_id)).map(historicalReceipt)] };
+  }
   const [ended, setEnded] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
   const [loadingOlder, setLoadingOlder] = createSignal(false);
@@ -124,6 +208,7 @@ export function createActivity(port: ActivityPort) {
   /** A token for the page read in flight; a retired read's late answers and timers are ignored. */
   let paging: object | undefined;
   let subscribed: FollowTarget | undefined;
+  let observing = false;
   /** Each follow and Retry is one read attempt: a retired one's late timers, failures and steps are ignored. */
   let attempt = 0;
   // One display-only bridge across a run change; routing always uses target().
@@ -190,6 +275,7 @@ export function createActivity(port: ActivityPort) {
   function follow(next: FollowTarget | undefined, opened?: Promise<void>) {
     const prev = target();
     if (prev?.id === next?.id) return;
+    resetReceiptPage();
     const conversation = summary()?.conversation_id || prev?.conversationId;
     const continuing = !!prev && !!next && prev.computer === next.computer && prev.name === next.name
       && typeof conversation === "string" && !!conversation && next.conversationId === conversation;
@@ -199,8 +285,10 @@ export function createActivity(port: ActivityPort) {
     const after = continuing ? newestSeq(retained) : undefined;
     const mine = ++attempt;
     subscribed = undefined;
+    observing = false;
     if (prev) void port.unfollow(prev.computer, prev.key).catch(() => {});
     batch(() => {
+      setCurrentSummary(undefined);
       if (continuing) {
         if (retained !== byKey) { byKey = new Map(retained); setEvents(ordered(byKey)); }
         resuming = { conversation, previous: new Map(retained), incoming: new Map(), page: false, confirmed: false };
@@ -226,15 +314,25 @@ export function createActivity(port: ActivityPort) {
     const subscribe = () => {
       if (!next || target() !== next || attempt !== mine) return;
       subscribed = next;
+      observing = true;
       watchFirstPage(next, mine);
       void port.follow(request(next, after)).catch((reason) => {
-        if (target() === next && attempt === mine) batch(() => { setError(String(reason)); setLoaded(true); });
+        if (target() === next && attempt === mine) followFailed(reason);
       });
     };
     // A failed composer does not prevent read-only Activity. The await orders
     // subscription delivery only; it supplies no native readiness or authority.
     if (opened) void opened.then(subscribe, subscribe);
     else subscribe();
+  }
+
+  function followFailed(reason: unknown) {
+    observing = false;
+    batch(() => {
+      setCurrentSummary(undefined);
+      setError(String(reason));
+      setLoaded(true);
+    });
   }
 
   /** A follow whose first answer does not come in time ends in a visible state, not in reading forever. */
@@ -253,17 +351,35 @@ export function createActivity(port: ActivityPort) {
   function retry() {
     const t = target();
     if (!t || loaded() || !stalled() || subscribed !== t) return;
+    refollow(t, request(t));
+  }
+
+  /** Refresh a checked request's current Activity without dropping its transcript. */
+  function refresh(t: FollowTarget | undefined, run: string, conversation: string): boolean {
+    const state = currentSummary();
+    if (!t || t !== target() || subscribed !== t || !run || !conversation
+      || state?.run_id !== run || state.conversation_id !== conversation
+      || (t.runId && t.runId !== run) || (t.conversationId && t.conversationId !== conversation)) return false;
+    refollow(t, { ...request(t), run_id: run, conversation_id: conversation });
+    return true;
+  }
+
+  function refollow(t: FollowTarget, spec: FollowRequest) {
     const mine = ++attempt;
     const current = () => target() === t && attempt === mine;
-    subscribed = undefined;
+    observing = false;
+    setCurrentSummary(undefined);
     clearTimeout(firstPage);
     setStalled(false);
     const again = () => {
       if (!current()) return;
+      stateRev = -1;
+      revs.clear();
       subscribed = t;
+      observing = true;
       watchFirstPage(t, mine);
-      void port.follow(request(t)).catch((reason) => {
-        if (current()) batch(() => { setError(String(reason)); setLoaded(true); });
+      void port.follow(spec).catch((reason) => {
+        if (current()) followFailed(reason);
       });
     };
     void port.unfollow(t.computer, t.key).then(again, again);
@@ -339,8 +455,10 @@ export function createActivity(port: ActivityPort) {
             const { events: list } = payloadEvents(out.payload);
             for (const e of list) {
               if (keepWarmEvent(e)) continue;
-              byKey.set(eventKey(e), e);
-              resuming?.incoming.set(eventKey(e), e);
+              const key = eventKey(e);
+              const row = opencodePromptId(e) ? withOpenCodeProof(byKey.get(key), e) : e;
+              byKey.set(key, row);
+              resuming?.incoming.set(key, row);
             }
             if (resuming) { resuming.page = true; settleResume(); }
             changed = true;
@@ -367,7 +485,11 @@ export function createActivity(port: ActivityPort) {
           case "replace": {
             const { events: all } = payloadEvents(out.payload);
             const list = all.filter((e) => !keepWarmEvent(e));
-            const incoming = new Map(list.map((e) => [eventKey(e), e]));
+            const incoming = new Map<string, ActivityEvent>();
+            for (const e of list) {
+              const key = eventKey(e);
+              incoming.set(key, opencodePromptId(e) ? withOpenCodeProof(incoming.get(key) ?? byKey.get(key), e) : e);
+            }
             if (resuming) {
               resuming.incoming = incoming;
               resuming.page = list.length > 0;
@@ -391,19 +513,25 @@ export function createActivity(port: ActivityPort) {
             const rev = typeof p.rev === "number" ? p.rev : 0;
             if ((revs.get(p.id) ?? -1) >= rev) break;
             revs.set(p.id, rev);
-            const existing = [...byKey.entries()].find(([, e]) => e.id === p.id || e.activity_key === p.id);
-            const key = existing ? existing[0] : `i${p.id}`;
-            byKey.set(key, p.event);
-            if (resuming) { resuming.incoming.set(key, p.event); resuming.page = true; settleResume(); }
+            const native = opencodePromptId(p.event);
+            const existing = native ? undefined : [...byKey.entries()].find(([, e]) => e.id === p.id || e.activity_key === p.id);
+            const key = native ? eventKey(p.event) : existing?.[0] ?? `i${p.id}`;
+            const row = native ? withOpenCodeProof(byKey.get(key), p.event) : p.event;
+            byKey.set(key, row);
+            if (resuming) { resuming.incoming.set(key, row); resuming.page = true; settleResume(); }
             changed = true;
             break;
           }
           case "state": {
+            // A retiring route may still have state in flight. Keep the
+            // transcript and wait for the replacement route to be ready.
+            if (subscribed === t && !observing) break;
             const p = (out.payload ?? {}) as { value?: Record<string, unknown>; rev?: number };
             const rev = typeof p.rev === "number" ? p.rev : stateRev + 1;
             if (rev < stateRev) break;
             stateRev = rev;
             setSummary(p.value);
+            if (observing && subscribed === t) setCurrentSummary(p.value);
             if (resuming && typeof p.value?.conversation_id === "string" && p.value.conversation_id) {
               if (p.value.conversation_id !== resuming.conversation) {
                 byKey = resuming.incoming;
@@ -421,6 +549,8 @@ export function createActivity(port: ActivityPort) {
             // Transport replacement can restart native state revisions. Keep
             // the last transcript visible until its native snapshot arrives.
             stateRev = -1;
+            observing = p.ready === true && p.pending !== true;
+            setCurrentSummary(undefined);
             if (!p.pending) setError(p.ready ? undefined : tr("Activity is unavailable from the desktop service. Retry to reconnect."));
             if (!p.ready && !p.pending) {
               setLoaded(true);
@@ -432,6 +562,8 @@ export function createActivity(port: ActivityPort) {
             break;
           }
           case "ended":
+            observing = false;
+            setCurrentSummary(undefined);
             setEnded(true);
             setLoaded(true);
             break;
@@ -451,7 +583,7 @@ export function createActivity(port: ActivityPort) {
     return { computer: t.computer, name: t.name, conversation_id: conversation, archive_id: null };
   };
 
-  return { target, displayKey, events, summary, transcriptSummary, ended, loaded, loadingOlder, olderDone, error, stalled, retry, follow, loadOlder, applyActivity, attachmentScope };
+  return { target, displayKey, events, summary, currentSummary, transcriptSummary: displayedTranscript, nextReceiptCursor, loadEarlierReceipts, receiptLoading, receiptError, hasReceiptPage: () => !!receiptPage(), resetReceiptPage, ended, loaded, loadingOlder, olderDone, error, stalled, retry, refresh, follow, loadOlder, applyActivity, attachmentScope };
 }
 
 export type ActivityStore = ReturnType<typeof createActivity>;

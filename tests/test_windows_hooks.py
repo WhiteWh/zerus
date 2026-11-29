@@ -234,7 +234,7 @@ class TrackedHooks(LifecycleCase):
         powershell = f'& "{self.stable}" __state hook; exit $LASTEXITCODE'
         settings = json.loads((self.homes["claude"] / "settings.json").read_text(encoding="utf-8"))
         for event, groups in settings["hooks"].items():
-            expected = [{"hooks": [{"type": "command", "command": self.stable, "args": ["__state", "hook"], "timeout": 5}]}]
+            expected = [{"hooks": [{"type": "command", "command": self.stable, "args": ["__state", "hook"], "timeout": 15}]}]
             if event == "PermissionRequest":
                 # Beside it the answer channel, in the same exec form, for every tool.
                 expected.append({"hooks": [{"type": "command", "command": self.stable,
@@ -243,12 +243,12 @@ class TrackedHooks(LifecycleCase):
         hooks = json.loads((self.homes["codex"] / "hooks.json").read_text(encoding="utf-8"))
         for event, groups in hooks["hooks"].items():
             self.assertEqual(groups, [{"hooks": [{"type": "command", "command": shell,
-                                                  "commandWindows": powershell, "timeout": 5}]}], event)
+                                                  "commandWindows": powershell, "timeout": 15}]}], event)
         # Qwen Code gets the PowerShell form and runs it with that shell: its
         # default `cmd /d /s /c` receives the quotes escaped.
         qwen = json.loads((self.homes["qwen"] / "settings.json").read_text(encoding="utf-8"))
         for event, groups in qwen["hooks"].items():
-            self.assertEqual(groups, [{"hooks": [{"type": "command", "command": powershell, "timeout": 5,
+            self.assertEqual(groups, [{"hooks": [{"type": "command", "command": powershell, "timeout": 15,
                                                   "shell": "powershell"}]}], event)
         kimi = (self.homes["kimi"] / "config.toml").read_text(encoding="utf-8")
         self.assertEqual(kimi.count("# BEGIN hgs session tracking"), 1)

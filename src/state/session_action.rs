@@ -16,7 +16,7 @@ pub(super) use status::dispatch as status_dispatch;
 pub(crate) use status::machine as status_machine;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use status::observe_held;
-pub(crate) use status::observe_original;
+pub(crate) use status::{observe_original, ReceiptEvidence, ReceiptRoot};
 
 const INPUT_LIMIT: usize = 8192;
 
@@ -43,6 +43,7 @@ pub(super) struct Scope {
     name: String,
     run: String,
     conversation: String,
+    original_session_id: String,
     archive: Option<String>,
     changed: Cell<bool>,
     /// OpenCode service diagnostics are excluded from durable action errors.
@@ -50,10 +51,30 @@ pub(super) struct Scope {
     target: RefCell<Option<Value>>,
 }
 impl Scope {
+    /// An internal composition keeps the original incarnation through each
+    /// existing guarded leaf; it grants no durable action/replay receipt.
+    pub(super) fn for_record(record: &Value) -> Self {
+        Self {
+            name: string(record, "name").into(),
+            run: string(record, "run_id").into(),
+            conversation: string(record, "conversation_id").into(),
+            original_session_id: string(record, "session_id").into(),
+            archive: record["archive_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            changed: Cell::new(false),
+            opencode_error: Cell::new(false),
+            target: RefCell::new(None),
+        }
+    }
+
     pub(super) fn check_base(&self, record: &Value) -> Result<()> {
         if string(record, "name") != self.name
             || string(record, "run_id") != self.run
             || string(record, "conversation_id") != self.conversation
+            || (!self.original_session_id.is_empty()
+                && string(record, "session_id") != self.original_session_id)
         {
             return Err("Session identity changed; no replacement session was selected".into());
         }
@@ -103,6 +124,7 @@ impl Scope {
             name: name.into(),
             run: run.into(),
             conversation: conversation.into(),
+            original_session_id: String::new(),
             archive: None,
             changed: Cell::new(false),
             opencode_error: Cell::new(false),
@@ -132,6 +154,9 @@ pub(super) fn summary(
     archive_name_taken: Option<bool>,
 ) -> Value {
     let archived = !string(record, "archive_id").is_empty();
+    if archived && record["backend"] == "opencode" {
+        return opencode::archives::capabilities(record, archive_name_taken);
+    }
     let terminating = terminating::pending(record);
     let changing = record.get("pausing").is_some() || record["resume_pending"] == true;
     let confirmed = !string(record, "conversation_id").is_empty();
@@ -178,6 +203,7 @@ pub(super) fn summary(
             !changing && fork::summary(record, live_pane)["fork_supported"] == true,
         ),
         ("terminate", !archived),
+        (terminate::saved::ACTION, !archived && live_pane && !changing && terminate::saved::supported(record)),
         ("restore", restorable && conversation),
         ("forget", !changing && !restore_pending && !native_pending),
     ];
@@ -197,6 +223,7 @@ pub(super) fn summary(
                     "restore" if !conversation => NO_CONVERSATION,
                     "restore" => "Restore requires an archive recipe and an unused session name",
                     "terminate" => "An archive has no running session to terminate",
+                    terminate::saved::ACTION => "Stop into Saved requires a verified, resumable running session on this computer",
                     "fork" => "This session cannot fork its confirmed native context yet",
                     "forget" =>
                         "Wait for the active pause or restore before forgetting this session",
@@ -265,6 +292,7 @@ fn validate(request: &Request, name: &str) -> Result<()> {
             | "rename"
             | "fork"
             | "terminate"
+            | terminate::saved::ACTION
             | "restore"
             | "forget"
             | "remove_queued"
@@ -306,6 +334,9 @@ fn validate(request: &Request, name: &str) -> Result<()> {
 }
 
 fn perform(request: &Request, name: &str, scope: &Scope) -> Result<()> {
+    if retired_agy::named(name) {
+        return Err(retired_agy::RETIRED.into());
+    }
     if request.action == "terminate_shell" {
         return untracked_shell::terminate(
             name,
@@ -316,8 +347,11 @@ fn perform(request: &Request, name: &str, scope: &Scope) -> Result<()> {
             scope,
         );
     }
-    if opencode::exists(name) {
+    if request.archive_id.is_none() && opencode::exists(name) {
         scope.opencode_error();
+        if request.action == "archive" {
+            return opencode::archives::archive(name, false, Some(scope)).map(|_| ());
+        }
         return opencode::session_action(name, &request.action, request.new_name.as_deref(), request.message_id.as_deref(), scope);
     }
     if request.action == "remove_queued" {
@@ -372,6 +406,9 @@ fn perform(request: &Request, name: &str, scope: &Scope) -> Result<()> {
         "terminate" => {
             terminate::dispatch_scoped(&[name.into()], false, Some(scope), false)?;
         }
+        terminate::saved::ACTION => {
+            terminate::saved::dispatch(&[name.into()], Some(scope))?;
+        }
         "forget" => {
             if let Some(id) = &request.archive_id {
                 archive::forget_scoped(name, id, false, Some(scope))?;
@@ -412,7 +449,7 @@ where
     }
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label, before anything is claimed.
-    if request.archive_id.is_some() && name.starts_with("dsh/") {
+    if request.archive_id.is_some() && (name.starts_with("dsh/") || name.starts_with("opencode/")) {
         let _ = session_id::take_deferred(name);
     } else {
         expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
@@ -422,6 +459,7 @@ where
         name: name.into(),
         run: request.expected_run_id.clone(),
         conversation: request.expected_conversation_id.clone(),
+        original_session_id: String::new(),
         archive: request.archive_id.clone(),
         changed: Cell::new(false),
         opencode_error: Cell::new(false),
@@ -537,6 +575,22 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_composed_scope_keeps_the_original_session_run_and_conversation() {
+        let original = serde_json::json!({
+            "name":"claude/example/original", "session_id":"session-1",
+            "run_id":"run-1", "conversation_id":"conversation-1",
+        });
+        let scope = super::Scope::for_record(&original);
+        assert!(scope.check(&original).is_ok());
+        for key in ["session_id", "run_id", "conversation_id", "name"] {
+            let mut replacement = original.clone();
+            replacement[key] = serde_json::json!("replacement");
+            assert!(scope.check(&replacement).is_err(), "{key}");
+        }
+        assert!(!scope.was_changing());
+    }
+
     use super::*;
     fn request() -> Request {
         serde_json::from_value(json!({"request_id":"11111111-1111-4111-8111-111111111111",

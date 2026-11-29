@@ -18,11 +18,11 @@ import time
 
 SPEC = importlib.util.spec_from_file_location('local_ci', Path(__file__).with_name('local-linux.py'))
 CI = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(CI)
-SUPPORTED = {'windows-tests', 'windows-desktop', 'windows-host', 'client-native-windows'}
+SUPPORTED = {'windows-tests', 'windows-encrypted-runtime', 'windows-desktop', 'windows-host', 'client-native-windows'}
 TOOLCHAINS = {
     'rustup toolchain install stable --profile minimal && rustup default stable',
-    'rustup toolchain install 1.99.1 --profile minimal --component clippy',
-    'rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.99.1 --profile minimal --component clippy',
+    'rustup toolchain install 1.100.1 --profile minimal --component clippy',
+    'rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.100.1 --profile minimal --component clippy',
 }
 
 
@@ -66,7 +66,7 @@ def plan(workflow, selected=None):
             if body.rstrip('\n') in TOOLCHAINS:
                 row.update(status='local', reason='verified pinned private Rust toolchain; no host default changes')
                 continue
-            if body.rstrip('\n') in {CI.RUST_CACHE.format(toolchain=t) for t in ('', ' +1.99.1')}:
+            if body.rstrip('\n') in {CI.RUST_CACHE.format(toolchain=t) for t in ('', ' +1.100.1')}:
                 row.update(status='local', reason='exclusive local cache; no GitHub cache key')
                 continue
             unsafe = ('outside-job.py', 'test_windows_installer_survival', 'ensure-webview2.py',
@@ -178,7 +178,7 @@ class Runner:
         self.sdk = vc_environment(self.root)
         self.report['tool_versions'] = {}
         for name, command in {'python': [str(self.python), '--version'], 'node': [str(self.node / 'node.exe'), '--version'],
-                              'rust': [str(self.cargo / 'bin/rustc.exe'), '+1.99.1', '-Vv']}.items():
+                              'rust': [str(self.cargo / 'bin/rustc.exe'), '+1.100.1', '-Vv']}.items():
             result = subprocess.run(command, env=self.environment(self.output / 'probe-home'), capture_output=True, text=True, timeout=30)
             self.report['tool_versions'][name] = dict(exit_code=result.returncode, version=result.stdout.strip())
             if result.returncode:
@@ -215,7 +215,7 @@ class Runner:
         env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home / 'AppData/Roaming'),
                    LOCALAPPDATA=str(home / 'AppData/Local'), TEMP=str(temporary), TMP=str(temporary),
                    PATH=';'.join(map(str, paths)), CARGO_HOME=str(self.cargo), RUSTUP_HOME=str(self.root / 'rustup'),
-                   RUSTUP_TOOLCHAIN='1.99.1', CARGO_TARGET_DIR=str(self.target), CARGO_BUILD_JOBS='4',
+                   RUSTUP_TOOLCHAIN='1.100.1', CARGO_TARGET_DIR=str(self.target), CARGO_BUILD_JOBS='4',
                    CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_TEST_DEBUG='0',
                    RUST_TEST_THREADS='4', RAYON_NUM_THREADS='4', ZERUS_PYTHON_JOBS='4', ZERUS_TEST_JOBS='4',
                    PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1',
@@ -326,7 +326,7 @@ def main():
     runner = Runner(args, report)
     try:
         runner.prepare()
-        order = {'windows-tests': 0, 'client-native-windows': 1, 'windows-desktop': 2, 'windows-host': 3}
+        order = {'windows-encrypted-runtime': 0, 'windows-tests': 1, 'client-native-windows': 2, 'windows-desktop': 3, 'windows-host': 4}
         for job in sorted(report['jobs'], key=lambda j: order.get(j['id'], 9)):
             if any('body' in step for step in job['steps']):runner.run_job(job)
         report['completed'] = True

@@ -1,0 +1,858 @@
+{
+  "details": [
+    {
+      "attachments": [],
+      "author": {
+        "kind": "person"
+      },
+      "cancel_reason": "",
+      "cancelled_at": null,
+      "created_at": 1,
+      "dispatch_id": "started:3",
+      "history_next": null,
+      "history_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+      "history_schema": 1,
+      "id": "T-aaaa00",
+      "log": [],
+      "log_total": 0,
+      "project": "example-project",
+      "quick_review_status": "unclassified",
+      "review_assignment": {
+        "criterion": "Check the fixture",
+        "owner": "person"
+      },
+      "review_editable": true,
+      "review_lane": "person",
+      "review_report_id": "cid:9@1:Map",
+      "session": {
+        "machine": "example-computer",
+        "session": "codex/example/worker",
+        "session_id": "run_id:example"
+      },
+      "stage": "review",
+      "stage_at": 5,
+      "start_confirmed": true,
+      "summary": "Finished",
+      "target": {
+        "kind": "any"
+      },
+      "text": "Check the sample",
+      "title": "Person",
+      "uuid": "00000000-0000-4000-8000-000000000100",
+      "writable": true
+    },
+    {
+      "attachments": [],
+      "author": {
+        "kind": "person"
+      },
+      "cancel_reason": "",
+      "cancelled_at": null,
+      "created_at": 1,
+      "dispatch_id": "started:3",
+      "history_next": null,
+      "history_revision": "0000000000000000000000000000000000000000000000000000000000000001",
+      "history_schema": 1,
+      "id": "T-aaaa01",
+      "log": [],
+      "log_total": 0,
+      "project": "example-project",
+      "quick_review_status": "unclassified",
+      "review_assignment": {
+        "criterion": "Check the fixture",
+        "owner": "technical"
+      },
+      "review_editable": true,
+      "review_lane": "technical",
+      "review_report_id": "cid:9@2:Map",
+      "session": {
+        "machine": "example-computer",
+        "session": "codex/example/worker",
+        "session_id": "run_id:example"
+      },
+      "stage": "review",
+      "stage_at": 5,
+      "start_confirmed": true,
+      "summary": "Finished",
+      "target": {
+        "kind": "any"
+      },
+      "text": "Check the sample",
+      "title": "Technical",
+      "uuid": "00000000-0000-4000-8000-000000000101",
+      "writable": true
+    },
+    {
+      "attachments": [],
+      "author": {
+        "kind": "person"
+      },
+      "cancel_reason": "",
+      "cancelled_at": null,
+      "created_at": 1,
+      "dispatch_id": "started:3",
+      "history_next": null,
+      "history_revision": "0000000000000000000000000000000000000000000000000000000000000002",
+      "history_schema": 1,
+      "id": "T-aaaa02",
+      "log": [],
+      "log_total": 0,
+      "project": "example-project",
+      "quick_review_status": "unclassified",
+      "review_editable": true,
+      "review_lane": "triage",
+      "review_report_id": "cid:9@3:Map",
+      "session": {
+        "machine": "example-computer",
+        "session": "codex/example/worker",
+        "session_id": "run_id:example"
+      },
+      "stage": "review",
+      "stage_at": 5,
+      "start_confirmed": true,
+      "summary": "Finished",
+      "target": {
+        "kind": "any"
+      },
+      "text": "Check the sample",
+      "title": "Legacy",
+      "uuid": "00000000-0000-4000-8000-000000000102",
+      "writable": true
+    },
+    {
+      "attachments": [],
+      "author": {
+        "kind": "person"
+      },
+      "cancel_reason": "",
+      "cancelled_at": null,
+      "created_at": 1,
+      "dispatch_id": "started:3",
+      "history_next": null,
+      "history_revision": "0000000000000000000000000000000000000000000000000000000000000003",
+      "history_schema": 1,
+      "id": "T-aaaa03",
+      "log": [],
+      "log_total": 0,
+      "project": "example-project",
+      "quick_review_status": "team",
+      "review_lane": "team",
+      "session": {
+        "machine": "example-computer",
+        "session": "codex/example/worker",
+        "session_id": "run_id:example"
+      },
+      "stage": "review",
+      "stage_at": 5,
+      "start_confirmed": true,
+      "summary": "Finished",
+      "target": {
+        "kind": "any"
+      },
+      "team": {
+        "home": "22222222-2222-4222-8222-222222222222",
+        "team": "11111111-1111-4111-8111-111111111111"
+      },
+      "text": "Check the sample",
+      "title": "Team",
+      "uuid": "00000000-0000-4000-8000-000000000103",
+      "writable": true
+    },
+    {
+      "attachments": [],
+      "author": {
+        "kind": "person"
+      },
+      "cancel_reason": "",
+      "cancelled_at": null,
+      "created_at": 1,
+      "dispatch_id": "11111111-1111-4111-8111-111111111111",
+      "execution": {
+        "attempts": 2,
+        "conflict": true,
+        "current": {
+          "at": 3,
+          "began_at": null,
+          "executor": {
+            "host": null,
+            "machine": "example-computer",
+            "resolved": true,
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "generation": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "legacy": false,
+          "origin": "send",
+          "phase": "ready",
+          "progress_at": null,
+          "request_id": "11111111-1111-4111-8111-111111111111",
+          "requirement": 1
+        },
+        "has_unexplained": false,
+        "has_unknown": false,
+        "requirement": 1
+      },
+      "history_next": null,
+      "history_revision": "0000000000000000000000000000000000000000000000000000000000000004",
+      "history_schema": 1,
+      "id": "T-aaaa04",
+      "log": [],
+      "log_total": 0,
+      "project": "example-project",
+      "quick_review_status": "unresolved",
+      "review_assignment": {
+        "criterion": "Check the fixture",
+        "owner": "person"
+      },
+      "review_lane": "triage",
+      "session": {
+        "machine": "example-computer",
+        "session": "codex/example/worker",
+        "session_id": "run_id:example"
+      },
+      "stage": "review",
+      "stage_at": 5,
+      "start_confirmed": false,
+      "summary": "Finished",
+      "target": {
+        "kind": "any"
+      },
+      "text": "Check the sample",
+      "title": "Conflict",
+      "uuid": "00000000-0000-4000-8000-000000000104",
+      "writable": true
+    },
+    {
+      "attachments": [],
+      "author": {
+        "kind": "person"
+      },
+      "cancel_reason": "",
+      "cancelled_at": null,
+      "created_at": 1,
+      "dispatch_id": "11111111-1111-4111-8111-111111111111",
+      "execution": {
+        "attempts": 2,
+        "conflict": true,
+        "current": {
+          "at": 3,
+          "began_at": null,
+          "executor": {
+            "host": null,
+            "machine": "example-computer",
+            "resolved": true,
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "generation": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "legacy": false,
+          "origin": "send",
+          "phase": "ready",
+          "progress_at": null,
+          "request_id": "11111111-1111-4111-8111-111111111111",
+          "requirement": 1
+        },
+        "has_unexplained": false,
+        "has_unknown": true,
+        "requirement": 1
+      },
+      "history_next": null,
+      "history_revision": "0000000000000000000000000000000000000000000000000000000000000005",
+      "history_schema": 1,
+      "id": "T-aaaa05",
+      "log": [],
+      "log_total": 0,
+      "project": "example-project",
+      "quick_review_status": "unresolved",
+      "review_assignment": {
+        "criterion": "Check the fixture",
+        "owner": "person"
+      },
+      "review_lane": "triage",
+      "session": {
+        "machine": "example-computer",
+        "session": "codex/example/worker",
+        "session_id": "run_id:example"
+      },
+      "stage": "review",
+      "stage_at": 5,
+      "start_confirmed": false,
+      "summary": "Finished",
+      "target": {
+        "kind": "any"
+      },
+      "text": "Check the sample",
+      "title": "Unknown",
+      "unknown_attempts": [
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "uuid": "00000000-0000-4000-8000-000000000105",
+      "writable": true
+    }
+  ],
+  "search": {
+    "counts": {
+      "active": 0,
+      "backlog": 0,
+      "done": 0,
+      "review": 6,
+      "todo": 0
+    },
+    "page": {
+      "next": null,
+      "schema": 1,
+      "stage": "review"
+    },
+    "query": "sample",
+    "revision": null,
+    "tasks": [
+      {
+        "author": {
+          "kind": "person"
+        },
+        "cancel_reason": "",
+        "cancelled_at": null,
+        "created_at": 1,
+        "dispatch_id": "started:3",
+        "history_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "id": "T-aaaa00",
+        "project": "example-project",
+        "quick_review_status": "unclassified",
+        "rank": "U",
+        "review_assignment": {
+          "criterion": "Check the fixture",
+          "owner": "person"
+        },
+        "review_editable": true,
+        "review_lane": "person",
+        "review_report_id": "cid:9@1:Map",
+        "schema": 4,
+        "session": {
+          "machine": "example-computer",
+          "session": "codex/example/worker",
+          "session_id": "run_id:example"
+        },
+        "stage": "review",
+        "stage_at": 5,
+        "summary": "Finished",
+        "target": {
+          "kind": "any"
+        },
+        "text": "Check the sample",
+        "title": "Person",
+        "uuid": "00000000-0000-4000-8000-000000000100",
+        "writable": true
+      },
+      {
+        "author": {
+          "kind": "person"
+        },
+        "cancel_reason": "",
+        "cancelled_at": null,
+        "created_at": 1,
+        "dispatch_id": "started:3",
+        "history_revision": "0000000000000000000000000000000000000000000000000000000000000001",
+        "id": "T-aaaa01",
+        "project": "example-project",
+        "quick_review_status": "unclassified",
+        "rank": "V",
+        "review_assignment": {
+          "criterion": "Check the fixture",
+          "owner": "technical"
+        },
+        "review_editable": true,
+        "review_lane": "technical",
+        "review_report_id": "cid:9@2:Map",
+        "schema": 4,
+        "session": {
+          "machine": "example-computer",
+          "session": "codex/example/worker",
+          "session_id": "run_id:example"
+        },
+        "stage": "review",
+        "stage_at": 5,
+        "summary": "Finished",
+        "target": {
+          "kind": "any"
+        },
+        "text": "Check the sample",
+        "title": "Technical",
+        "uuid": "00000000-0000-4000-8000-000000000101",
+        "writable": true
+      },
+      {
+        "author": {
+          "kind": "person"
+        },
+        "cancel_reason": "",
+        "cancelled_at": null,
+        "created_at": 1,
+        "dispatch_id": "started:3",
+        "history_revision": "0000000000000000000000000000000000000000000000000000000000000002",
+        "id": "T-aaaa02",
+        "project": "example-project",
+        "quick_review_status": "unclassified",
+        "rank": "W",
+        "review_editable": true,
+        "review_lane": "triage",
+        "review_report_id": "cid:9@3:Map",
+        "schema": 4,
+        "session": {
+          "machine": "example-computer",
+          "session": "codex/example/worker",
+          "session_id": "run_id:example"
+        },
+        "stage": "review",
+        "stage_at": 5,
+        "summary": "Finished",
+        "target": {
+          "kind": "any"
+        },
+        "text": "Check the sample",
+        "title": "Legacy",
+        "uuid": "00000000-0000-4000-8000-000000000102",
+        "writable": true
+      },
+      {
+        "author": {
+          "kind": "person"
+        },
+        "cancel_reason": "",
+        "cancelled_at": null,
+        "created_at": 1,
+        "dispatch_id": "started:3",
+        "history_revision": "0000000000000000000000000000000000000000000000000000000000000003",
+        "id": "T-aaaa03",
+        "project": "example-project",
+        "quick_review_status": "team",
+        "rank": "X",
+        "review_lane": "team",
+        "schema": 4,
+        "session": {
+          "machine": "example-computer",
+          "session": "codex/example/worker",
+          "session_id": "run_id:example"
+        },
+        "stage": "review",
+        "stage_at": 5,
+        "summary": "Finished",
+        "target": {
+          "kind": "any"
+        },
+        "team": {
+          "home": "22222222-2222-4222-8222-222222222222",
+          "team": "11111111-1111-4111-8111-111111111111"
+        },
+        "text": "Check the sample",
+        "title": "Team",
+        "uuid": "00000000-0000-4000-8000-000000000103",
+        "writable": true
+      },
+      {
+        "author": {
+          "kind": "person"
+        },
+        "cancel_reason": "",
+        "cancelled_at": null,
+        "created_at": 1,
+        "dispatch_id": "11111111-1111-4111-8111-111111111111",
+        "execution": {
+          "attempts": 2,
+          "conflict": true,
+          "current": {
+            "at": 3,
+            "began_at": null,
+            "executor": {
+              "host": null,
+              "machine": "example-computer",
+              "resolved": true,
+              "session": "codex/example/worker",
+              "session_id": "run_id:example"
+            },
+            "generation": 1,
+            "id": "11111111-1111-4111-8111-111111111111",
+            "legacy": false,
+            "origin": "send",
+            "phase": "ready",
+            "progress_at": null,
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "requirement": 1
+          },
+          "has_unexplained": false,
+          "has_unknown": false,
+          "requirement": 1
+        },
+        "history_revision": "0000000000000000000000000000000000000000000000000000000000000004",
+        "id": "T-aaaa04",
+        "project": "example-project",
+        "quick_review_status": "unresolved",
+        "rank": "Y",
+        "review_assignment": {
+          "criterion": "Check the fixture",
+          "owner": "person"
+        },
+        "review_lane": "triage",
+        "schema": 7,
+        "session": {
+          "machine": "example-computer",
+          "session": "codex/example/worker",
+          "session_id": "run_id:example"
+        },
+        "stage": "review",
+        "stage_at": 5,
+        "summary": "Finished",
+        "target": {
+          "kind": "any"
+        },
+        "text": "Check the sample",
+        "title": "Conflict",
+        "uuid": "00000000-0000-4000-8000-000000000104",
+        "writable": true
+      },
+      {
+        "author": {
+          "kind": "person"
+        },
+        "cancel_reason": "",
+        "cancelled_at": null,
+        "created_at": 1,
+        "dispatch_id": "11111111-1111-4111-8111-111111111111",
+        "execution": {
+          "attempts": 2,
+          "conflict": true,
+          "current": {
+            "at": 3,
+            "began_at": null,
+            "executor": {
+              "host": null,
+              "machine": "example-computer",
+              "resolved": true,
+              "session": "codex/example/worker",
+              "session_id": "run_id:example"
+            },
+            "generation": 1,
+            "id": "11111111-1111-4111-8111-111111111111",
+            "legacy": false,
+            "origin": "send",
+            "phase": "ready",
+            "progress_at": null,
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "requirement": 1
+          },
+          "has_unexplained": false,
+          "has_unknown": true,
+          "requirement": 1
+        },
+        "history_revision": "0000000000000000000000000000000000000000000000000000000000000005",
+        "id": "T-aaaa05",
+        "project": "example-project",
+        "quick_review_status": "unresolved",
+        "rank": "Z",
+        "review_assignment": {
+          "criterion": "Check the fixture",
+          "owner": "person"
+        },
+        "review_lane": "triage",
+        "schema": 7,
+        "session": {
+          "machine": "example-computer",
+          "session": "codex/example/worker",
+          "session_id": "run_id:example"
+        },
+        "stage": "review",
+        "stage_at": 5,
+        "summary": "Finished",
+        "target": {
+          "kind": "any"
+        },
+        "text": "Check the sample",
+        "title": "Unknown",
+        "uuid": "00000000-0000-4000-8000-000000000105",
+        "writable": true
+      }
+    ]
+  },
+  "stream": {
+    "computer": "",
+    "key": "example-project",
+    "kind": "list",
+    "payload": {
+      "damaged": [],
+      "digest": "review-fixture",
+      "project": {
+        "accessible": true,
+        "id": "example-project",
+        "name": "Example"
+      },
+      "tasks": [
+        {
+          "author": {
+            "kind": "person"
+          },
+          "cancel_reason": "",
+          "cancelled_at": null,
+          "created_at": 1,
+          "dispatch_id": "started:3",
+          "history_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+          "id": "T-aaaa00",
+          "project": "example-project",
+          "quick_review_status": "unclassified",
+          "rank": "U",
+          "review_assignment": {
+            "criterion": "Check the fixture",
+            "owner": "person"
+          },
+          "review_editable": true,
+          "review_lane": "person",
+          "review_report_id": "cid:9@1:Map",
+          "schema": 4,
+          "session": {
+            "machine": "example-computer",
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "stage": "review",
+          "stage_at": 5,
+          "summary": "Finished",
+          "target": {
+            "kind": "any"
+          },
+          "text": "Check the sample",
+          "title": "Person",
+          "uuid": "00000000-0000-4000-8000-000000000100",
+          "writable": true
+        },
+        {
+          "author": {
+            "kind": "person"
+          },
+          "cancel_reason": "",
+          "cancelled_at": null,
+          "created_at": 1,
+          "dispatch_id": "started:3",
+          "history_revision": "0000000000000000000000000000000000000000000000000000000000000001",
+          "id": "T-aaaa01",
+          "project": "example-project",
+          "quick_review_status": "unclassified",
+          "rank": "V",
+          "review_assignment": {
+            "criterion": "Check the fixture",
+            "owner": "technical"
+          },
+          "review_editable": true,
+          "review_lane": "technical",
+          "review_report_id": "cid:9@2:Map",
+          "schema": 4,
+          "session": {
+            "machine": "example-computer",
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "stage": "review",
+          "stage_at": 5,
+          "summary": "Finished",
+          "target": {
+            "kind": "any"
+          },
+          "text": "Check the sample",
+          "title": "Technical",
+          "uuid": "00000000-0000-4000-8000-000000000101",
+          "writable": true
+        },
+        {
+          "author": {
+            "kind": "person"
+          },
+          "cancel_reason": "",
+          "cancelled_at": null,
+          "created_at": 1,
+          "dispatch_id": "started:3",
+          "history_revision": "0000000000000000000000000000000000000000000000000000000000000002",
+          "id": "T-aaaa02",
+          "project": "example-project",
+          "quick_review_status": "unclassified",
+          "rank": "W",
+          "review_editable": true,
+          "review_lane": "triage",
+          "review_report_id": "cid:9@3:Map",
+          "schema": 4,
+          "session": {
+            "machine": "example-computer",
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "stage": "review",
+          "stage_at": 5,
+          "summary": "Finished",
+          "target": {
+            "kind": "any"
+          },
+          "text": "Check the sample",
+          "title": "Legacy",
+          "uuid": "00000000-0000-4000-8000-000000000102",
+          "writable": true
+        },
+        {
+          "author": {
+            "kind": "person"
+          },
+          "cancel_reason": "",
+          "cancelled_at": null,
+          "created_at": 1,
+          "dispatch_id": "started:3",
+          "history_revision": "0000000000000000000000000000000000000000000000000000000000000003",
+          "id": "T-aaaa03",
+          "project": "example-project",
+          "quick_review_status": "team",
+          "rank": "X",
+          "review_lane": "team",
+          "schema": 4,
+          "session": {
+            "machine": "example-computer",
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "stage": "review",
+          "stage_at": 5,
+          "summary": "Finished",
+          "target": {
+            "kind": "any"
+          },
+          "team": {
+            "home": "22222222-2222-4222-8222-222222222222",
+            "team": "11111111-1111-4111-8111-111111111111"
+          },
+          "text": "Check the sample",
+          "title": "Team",
+          "uuid": "00000000-0000-4000-8000-000000000103",
+          "writable": true
+        },
+        {
+          "author": {
+            "kind": "person"
+          },
+          "cancel_reason": "",
+          "cancelled_at": null,
+          "created_at": 1,
+          "dispatch_id": "11111111-1111-4111-8111-111111111111",
+          "execution": {
+            "attempts": 2,
+            "conflict": true,
+            "current": {
+              "at": 3,
+              "began_at": null,
+              "executor": {
+                "host": null,
+                "machine": "example-computer",
+                "resolved": true,
+                "session": "codex/example/worker",
+                "session_id": "run_id:example"
+              },
+              "generation": 1,
+              "id": "11111111-1111-4111-8111-111111111111",
+              "legacy": false,
+              "origin": "send",
+              "phase": "ready",
+              "progress_at": null,
+              "request_id": "11111111-1111-4111-8111-111111111111",
+              "requirement": 1
+            },
+            "has_unexplained": false,
+            "has_unknown": false,
+            "requirement": 1
+          },
+          "history_revision": "0000000000000000000000000000000000000000000000000000000000000004",
+          "id": "T-aaaa04",
+          "project": "example-project",
+          "quick_review_status": "unresolved",
+          "rank": "Y",
+          "review_assignment": {
+            "criterion": "Check the fixture",
+            "owner": "person"
+          },
+          "review_lane": "triage",
+          "schema": 7,
+          "session": {
+            "machine": "example-computer",
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "stage": "review",
+          "stage_at": 5,
+          "summary": "Finished",
+          "target": {
+            "kind": "any"
+          },
+          "text": "Check the sample",
+          "title": "Conflict",
+          "uuid": "00000000-0000-4000-8000-000000000104",
+          "writable": true
+        },
+        {
+          "author": {
+            "kind": "person"
+          },
+          "cancel_reason": "",
+          "cancelled_at": null,
+          "created_at": 1,
+          "dispatch_id": "11111111-1111-4111-8111-111111111111",
+          "execution": {
+            "attempts": 2,
+            "conflict": true,
+            "current": {
+              "at": 3,
+              "began_at": null,
+              "executor": {
+                "host": null,
+                "machine": "example-computer",
+                "resolved": true,
+                "session": "codex/example/worker",
+                "session_id": "run_id:example"
+              },
+              "generation": 1,
+              "id": "11111111-1111-4111-8111-111111111111",
+              "legacy": false,
+              "origin": "send",
+              "phase": "ready",
+              "progress_at": null,
+              "request_id": "11111111-1111-4111-8111-111111111111",
+              "requirement": 1
+            },
+            "has_unexplained": false,
+            "has_unknown": true,
+            "requirement": 1
+          },
+          "history_revision": "0000000000000000000000000000000000000000000000000000000000000005",
+          "id": "T-aaaa05",
+          "project": "example-project",
+          "quick_review_status": "unresolved",
+          "rank": "Z",
+          "review_assignment": {
+            "criterion": "Check the fixture",
+            "owner": "person"
+          },
+          "review_lane": "triage",
+          "schema": 7,
+          "session": {
+            "machine": "example-computer",
+            "session": "codex/example/worker",
+            "session_id": "run_id:example"
+          },
+          "stage": "review",
+          "stage_at": 5,
+          "summary": "Finished",
+          "target": {
+            "kind": "any"
+          },
+          "text": "Check the sample",
+          "title": "Unknown",
+          "uuid": "00000000-0000-4000-8000-000000000105",
+          "writable": true
+        }
+      ],
+      "truncated": false
+    }
+  }
+}

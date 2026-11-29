@@ -117,15 +117,44 @@ pub(crate) fn caller_binding_reads() -> usize {
     caller_binding::reads()
 }
 
+/// This machine's ID for a receipt's attribution. Receipts are written under
+/// the state lock. Read the existing catalog without its lock. At first use,
+/// acquire the catalog only if immediately available, so optional attribution
+/// cannot wait on a writer that is itself waiting for the state lock.
 fn machine() -> Option<String> {
     let config = crate::config::Config::load().ok()?;
-    crate::swarm::local_node_id(&config).ok()
+    if let Some(machine) = crate::swarm::existing_local_node_id(&config) {
+        return Some(machine);
+    }
+    if config.dir.join("swarm/catalog.json").exists() {
+        return None;
+    }
+    crate::swarm::try_local_node_id(&config).ok()
 }
 
 /// A verified native target is useful even when an older caller has no source
 /// attribution. Do not add it to an old receipt on replay.
 pub(crate) fn target_receipt(record: &Value) -> Option<Value> {
     target_receipt_for_machine(record, &machine()?)
+}
+
+/// Test/debug builds only: a test may hold the input writer here, under the
+/// state lock, right before its receipt's attribution reads this machine's
+/// ID (`HGS_TEST_RECEIPT_PAUSE`, a folder for its `ready` and `release`
+/// files).
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn receipt_pause() {
+    let Some(folder) = std::env::var_os("HGS_TEST_RECEIPT_PAUSE") else {
+        return;
+    };
+    let folder = std::path::PathBuf::from(folder);
+    if std::fs::write(folder.join("ready"), b"held").is_err() {
+        return;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !folder.join("release").exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 /// The same target from an already verified, existing machine identity.
@@ -138,6 +167,31 @@ pub(crate) fn target_receipt_for_machine(record: &Value, machine: &str) -> Optio
 
 pub(crate) fn send_origin() -> Option<Value> {
     target_receipt(&owned_record()?)
+}
+
+/// Check the native caller using bounded saved identity reads. The direct CLI
+/// has already excluded hosted ancestry. No presentation or graph refresh.
+#[cfg(target_os = "linux")]
+pub(crate) fn has_proven_send_origin() -> Result<bool> {
+    if let (Some(name), Some(run)) = (nonempty_env("HGS_SESSION"), nonempty_env("HGS_RUN_ID")) {
+        let by_name = storage::read_metadata(&name).ok()
+            .filter(|record| string(record, "run_id") == run);
+        let record = if by_name.is_some() {
+            by_name
+        } else {
+            let mut matches = session_index::metadata_records_unrepaired()?.into_iter()
+                .filter(|record| string(record, "run_id") == run);
+            let found = matches.next();
+            if matches.next().is_some() {
+                return Err("Caller run identity is ambiguous; use the ordinary send route".into());
+            }
+            found
+        };
+        if record.as_ref().is_some_and(|record| bound_ancestor(record).is_some()) {
+            return Ok(true);
+        }
+    }
+    continuations::background_session_metadata().map(|record| record.is_some())
 }
 
 /// The live binding whose native agent is an actual ancestor of this CLI, or
@@ -162,9 +216,6 @@ fn token_record() -> Option<Value> {
             .flatten();
     }
     let record = read_run(&name, &run).ok()??;
-    if !process_alive(&record) || record["state"] == "archived" {
-        return None;
-    }
     // Ancestry through a recorded DeepSeek host proves no other agent's
     // session (zerus-ppd26.15).
     if crate::state::dsh::host_check() != crate::state::dsh::HostCheck::Outside {
@@ -173,9 +224,19 @@ fn token_record() -> Option<Value> {
     proven(record)
 }
 
+/// Upstream's guard: the session is not archived and this process belongs to it.
+fn bound_ancestor(record: &Value) -> Option<()> {
+    proven(record.clone()).map(|_| ())
+}
+
 /// The record when this process belongs to its session: a descendant of its
 /// owner, or (task #33) in that very session by the host's word.
 fn proven(record: Value) -> Option<Value> {
+    // Upstream: an archived session proves no caller. A live owner is proven by
+    // the ancestry walk itself; the host's word covers a broken chain.
+    if record["state"] == "archived" {
+        return None;
+    }
     let owner = u32::try_from(record["pid"].as_u64()?).ok()?;
     if descends_from(owner) {
         return Some(record);
@@ -706,6 +767,25 @@ mod receipt_tests {
         let endpoint=Endpoint::from_record(&machine,&record).unwrap();
         assert_eq!(value,json!({"schema":1,"node":endpoint.key(),"endpoint":endpoint,"name":record["name"],"run_id":record["run_id"]}));
         assert!(!catalog.exists() && !root().join("graph").exists(),"read-only factory created state");
+        // The optional first receipt must not wait behind a writer that
+        // holds the catalog lock before it publishes its initial catalog.
+        let held = crate::swarm::lock_catalog_for_tests(&config);
+        assert!(!catalog.exists());
+        let (send, receive) = std::sync::mpsc::channel();
+        let candidate = record.clone();
+        let contender = std::thread::spawn(move || {
+            send.send(target_receipt(&candidate)).unwrap();
+        });
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("receipt attribution waited for a busy catalog"),
+            None
+        );
+        contender.join().unwrap();
+        assert!(!catalog.exists());
+        drop(held);
+
         let old=target_receipt(&record).unwrap();
         assert!(catalog.exists(),"ordinary wrapper stopped initializing machine identity");
         let bytes=fs::read(&catalog).unwrap();

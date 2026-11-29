@@ -70,16 +70,17 @@ fn voice_step(
                 key,
                 legacy,
                 session,
+                ownership,
             } => {
                 // As the driver does: a draft under the name key moves once first.
-                if !legacy.is_empty() {
-                    store.adopt(&legacy, &key, &session, |_| {});
+                if let Some(ownership) = ownership.filter(|_| !legacy.is_empty()) {
+                    store.adopt(&legacy, &key, &session, &ownership, |_| {});
                 }
                 composer.loaded(token, Some(load(store, &key)))
             }
             Effect::Save { token, key, draft } => {
                 let (tx, rx) = mpsc::channel();
-                store.save_durable(&key, draft, move |v| {
+                store.save_durable(&key, *draft, move |v| {
                     tx.send(v).unwrap();
                 });
                 assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());

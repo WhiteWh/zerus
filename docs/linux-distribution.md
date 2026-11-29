@@ -207,9 +207,9 @@ root:
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_tray_update*.py' -v
-cargo +1.99.1 clippy --locked --manifest-path client/media/Cargo.toml \
+cargo +1.100.1 clippy --locked --manifest-path client/media/Cargo.toml \
   --all-targets -- -D warnings
-cargo +1.99.1 test --locked --manifest-path client/media/Cargo.toml --features video
+cargo +1.100.1 test --locked --manifest-path client/media/Cargo.toml --features video
 bash -n packaging/desktop/install.sh
 ```
 

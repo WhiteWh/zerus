@@ -37,6 +37,7 @@ on:
       - 'scripts/ci/agent-compatibility.json'
       - 'scripts/ci/kimi-native.py'
       - 'scripts/ci/kimi-native-manifests/**'
+      - 'scripts/ci/check-no-person-fixture.py'
       - 'scripts/ci/install-tmux.sh'
       - 'tests/test_teams_native.py'
       - 'tests/teams_native_fixture.py'
@@ -63,6 +64,7 @@ on:
       - 'scripts/ci/agent-compatibility.json'
       - 'scripts/ci/kimi-native.py'
       - 'scripts/ci/kimi-native-manifests/**'
+      - 'scripts/ci/check-no-person-fixture.py'
       - 'scripts/ci/install-tmux.sh'
       - 'tests/test_teams_native.py'
       - 'tests/teams_native_fixture.py'
@@ -106,12 +108,27 @@ jobs:
       - name: Build the exact CLI with pinned Rust and at most two jobs
         shell: bash
         run: |
-          rustup toolchain install 1.99.1 --profile minimal
-          RUSTUP_TOOLCHAIN=1.99.1 cargo build --locked --bin hgs
+          rustup toolchain install 1.100.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.100.1 cargo build --locked --bin hgs
+          RUSTUP_TOOLCHAIN=1.100.1 cargo test --locked --no-run --bin hgs --message-format=json \
+            > "$RUNNER_TEMP/unit-tests-build.jsonl"
+      # The person's create, stop and task intake run by the unit-test executable's contract
+      # entry (zerus-63rru.182). It is test-only: the hgs under test never holds it.
+      - name: The person fixture is only in the unit-test executable
+        shell: bash
+        run: |
+          mkdir -p artifacts/test-results/teams-native
+          python3 scripts/ci/check-no-person-fixture.py --absent target/debug/hgs \
+            --cargo-messages "$RUNNER_TEMP/unit-tests-build.jsonl" \
+            | tee artifacts/test-results/teams-native/person-fixture-check.json
+          unit_tests=$(python3 scripts/ci/check-no-person-fixture.py --print-unit-tests \
+            --cargo-messages "$RUNNER_TEMP/unit-tests-build.jsonl")
+          echo "HGS_TEAMS_PERSON_BIN=$unit_tests" >> "$GITHUB_ENV"
       - name: One latest Claude Code and Codex release each, Teams contract
         shell: bash
         run: |
           python3 scripts/ci/agent-compatibility.py --contract teams --hgs "$GITHUB_WORKSPACE/target/debug/hgs" \
+            --person-bin "$HGS_TEAMS_PERSON_BIN" \
             --results "$GITHUB_WORKSPACE/artifacts/test-results/teams-native" </dev/null
       - name: Retain the Teams evidence and raw logs
         if: always()
@@ -155,8 +172,22 @@ jobs:
       - name: Build the exact CLI with pinned Rust and at most two jobs
         shell: bash
         run: |
-          rustup toolchain install 1.99.1 --profile minimal
-          RUSTUP_TOOLCHAIN=1.99.1 cargo build --locked --bin hgs
+          rustup toolchain install 1.100.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.100.1 cargo build --locked --bin hgs
+          RUSTUP_TOOLCHAIN=1.100.1 cargo test --locked --no-run --bin hgs --message-format=json \
+            > "$RUNNER_TEMP/unit-tests-build.jsonl"
+      # The person's native Team actions run by the unit-test executable's contract entry
+      # (zerus-63rru.182). It is test-only: the hgs under test never holds it.
+      - name: The person fixture is only in the unit-test executable
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/kimi-person"
+          python -s -B scripts/ci/check-no-person-fixture.py --absent "$CARGO_TARGET_DIR/debug/hgs" \
+            --cargo-messages "$RUNNER_TEMP/unit-tests-build.jsonl" \
+            | tee "$RUNNER_TEMP/kimi-person/person-fixture-check.json"
+          unit_tests=$(python -s -B scripts/ci/check-no-person-fixture.py --print-unit-tests \
+            --cargo-messages "$RUNNER_TEMP/unit-tests-build.jsonl")
+          echo "HGS_TEAMS_PERSON_BIN=$unit_tests" >> "$GITHUB_ENV"
       - name: One official latest Kimi release, Teams contract in its own child
         shell: bash
         env:
@@ -164,6 +195,7 @@ jobs:
         run: |
           python -s -B scripts/ci/kimi-native.py --teams --source-sha "$SOURCE_SHA" \
             --hgs "$CARGO_TARGET_DIR/debug/hgs" --tmux "$RUNNER_TEMP/kimi-tmux/bin/tmux" \
+            --person-bin "$HGS_TEAMS_PERSON_BIN" \
             --output "$GITHUB_WORKSPACE/artifacts/test-results/kimi-teams" </dev/null
       - name: Retain exact native results and raw logs
         if: always()

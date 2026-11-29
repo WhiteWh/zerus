@@ -146,7 +146,7 @@ QJsonArray activityEvents(int count, const QString &salt)
             QString body = QString("## Result %1\n\nThe change keeps **object identity** of unchanged rows and `reconcile` by key.\n\n").arg(i);
             for (int k = 0; k < 4; ++k)
                 body += QString("- Preserve `field_%1_%2` and `example/cache/catalog.json` beside wrapped prose that continues across lines.\n").arg(i).arg(k);
-            body += "\n```sh\ncargo +1.99.1 test --manifest-path client/core/Cargo.toml\n```\n\nSee https://example.com/docs for details.";
+            body += "\n```sh\ncargo +1.100.1 test --manifest-path client/core/Cargo.toml\n```\n\nSee https://example.com/docs for details.";
             events.append(journalEvent(i, "Stop", body));
         }
         }

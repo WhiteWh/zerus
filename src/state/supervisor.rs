@@ -110,6 +110,9 @@ pub(super) fn finish(name: &str, run_id: &str, child_id: u32, status: ExitStatus
             .signal
             .or(if signal == 0 { None } else { Some(signal) }));
     record["exited_at"] = json!(now());
+    if terminate::saved::completed(&record) {
+        return write(&mut record);
+    }
     record["completion_source"] = json!("supervisor");
     let paused = record.get("pausing").is_some() || record["paused"].as_bool().unwrap_or(false);
     let clean = status.success()

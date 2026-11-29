@@ -2,7 +2,7 @@
 name = "zerus-mobile-endpoint"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Shared private mobile endpoint authorization and custody"
 

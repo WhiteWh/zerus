@@ -96,18 +96,27 @@ object SendReceiptRecovery {
         it.connectionId==target.connectionId && it.id==target.computerId && it.online && !it.lastKnown
     }
     fun freeze(target:Target,id:String,text:String,provider:String,machineId:String,sessionId:String,encoding:String,compactionId:String?=null):SendIntent? = runCatching {
+        require(target.sessionId.isBlank() || target.sessionId == sessionId)
         val p=target.json().put("request_id",id).put("text",text).put("attachments",JSONArray())
         compactionId?.let { p.put("expected_compaction_id",it) }
         val value=JSONObject().put("schema",1).put("computer_id",target.computerId).put("machine_id",machineId).put("session_id",sessionId)
             .put("session",target.session).put("provider",provider).put("native_encoding",encoding).put("payload",p)
         validateIntent(value);val canonical=encode(value);SendIntent(canonical,hash(canonical))
     }.getOrNull()
-    fun matches(message:OutgoingMessage,intent:SendIntent):Boolean {
-        val value=intent.value() ?: return false;val p=value.getJSONObject("payload");val target=message.target
-        return message.attachments.isEmpty() && exactString(p,"request_id")==message.requestId && exactString(p,"text")==message.text &&
-            exactString(value,"computer_id")==target.computerId && exactString(value,"session")==target.session && target.archiveId.isEmpty() &&
-            exactString(p,"expected_run_id")==target.run && exactString(p,"expected_conversation_id")==(if(target.agentId.isEmpty()) target.conversation else target.parentConversation) &&
-            p.string("agent_id")==target.agentId
+    fun matches(message: OutgoingMessage, intent: SendIntent): Boolean = boundSessionId(message, intent) != null
+    internal fun boundSessionId(message: OutgoingMessage, intent: SendIntent): String? {
+        val value = intent.value() ?: return null
+        val payload = value.getJSONObject("payload")
+        val target = message.target
+        val conversation = if (target.agentId.isEmpty()) target.conversation else target.parentConversation
+        return exactString(value, "session_id").takeIf { id ->
+            (target.sessionId.isBlank() || target.sessionId == id) &&
+                message.attachments.isEmpty() && exactString(payload, "request_id") == message.requestId &&
+                exactString(payload, "text") == message.text && exactString(value, "computer_id") == target.computerId &&
+                exactString(value, "session") == target.session && target.archiveId.isEmpty() &&
+                exactString(payload, "expected_run_id") == target.run &&
+                exactString(payload, "expected_conversation_id") == conversation && payload.string("agent_id") == target.agentId
+        }
     }
     fun request(id:String,intent:SendIntent) = JSONObject().put("schema",1).put("request_id",id)
         .put("intent",intent.value() ?: error("Original intent is unavailable")).put("intent_sha256",intent.intentSha256)

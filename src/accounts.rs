@@ -20,6 +20,7 @@ use crate::{
     cli::{Error, Result},
     config::Config,
     platform,
+    state::retired_agy,
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -79,18 +80,18 @@ fn decode(bytes: &[u8]) -> Result<Catalog> {
         validate(id, p)?;
     }
     for (id, label) in &catalog.native_labels {
-        if !["native-codex", "native-claude", "native-kimi", "native-qwen", "native-dsh", "native-opencode"].contains(&id.as_str()) {
+        if id != retired_agy::ACCOUNT && !native_id(id) {
             return Err(Error::new(1, "Invalid native account label."));
         }
         validate_label(label)?;
     }
     for id in &catalog.hidden_profiles {
-        if !native_id(id) && !catalog.profiles.contains_key(id) {
+        if id != retired_agy::ACCOUNT && !native_id(id) && !catalog.profiles.contains_key(id) {
             return Err(Error::new(1, "Invalid removed account profile."));
         }
     }
     for (id, mode) in &catalog.permission_modes {
-        if !native_id(id) && !catalog.profiles.contains_key(id) {
+        if id != retired_agy::ACCOUNT && !native_id(id) && !catalog.profiles.contains_key(id) {
             return Err(Error::new(1,"Invalid account permission mode."));
         }
         permission_catalog::check_stored_mode(mode)?;
@@ -101,6 +102,9 @@ fn decode(bytes: &[u8]) -> Result<Catalog> {
         }
     }
     for (provider, id) in &catalog.defaults {
+        if provider == "agy" && id == retired_agy::ACCOUNT {
+            continue;
+        }
         if !["codex", "claude", "kimi", "qwen", "hermes"].contains(&provider.as_str())
             || catalog.hidden_profiles.contains(id)
             || (id != &format!("native-{provider}") && catalog.profiles.get(id).is_none_or(|p| &p.provider != provider)) {
@@ -193,6 +197,9 @@ fn profile_home(config: &Config, id: &str) -> PathBuf {
     config.dir.join("accounts").join(id)
 }
 fn lookup(config: &Config, id: &str) -> Result<(Profile, PathBuf, bool)> {
+    if id == retired_agy::ACCOUNT {
+        return Err(Error::new(1, retired_agy::RETIRED));
+    }
     let catalog = decode(&read(config)?)?;
     if let Some(provider) = id.strip_prefix("native-") {
         if !["dsh","opencode"].contains(&provider) {
@@ -518,10 +525,10 @@ fn row(config: &Config, id: &str, p: &Profile, native: bool) -> Value {
     } else {
         profile_home(config, id)
     };
-    let found = credential_file(&home, &p.provider);
+    let (status, revision, kimi_found) = inspection::catalog_snapshot(config, id, &p.provider, &home);
+    let found = kimi_found.unwrap_or_else(|| credential_file(&home, &p.provider));
     let mut row = json!({"id":id,"provider":p.provider,"label":p.label,"home":home,"native":native,
-        "account_status":inspection::catalog_status(config,id,&p.provider,&home),
-        "auth_revision":inspection::signature(&home,&p.provider),
+        "account_status":status,"auth_revision":revision,
         "credential_file":found,"auth_status":if found {"credential_file"} else {"unknown"},
         "portable":p.provider!="claude","installed":platform::available(&p.provider)});
     // A local model's account: where its agent sends requests, so a client can
@@ -532,10 +539,21 @@ fn row(config: &Config, id: &str, p: &Profile, native: bool) -> Value {
     row
 }
 fn list(config: &Config) -> Result<Value> {
+    listing(config, None)
+}
+/// Every provider's accounts, or only `only`'s (`account ls --provider P`):
+/// Teams' member model pickers read one agent's accounts and never run or ask
+/// OpenCode or another provider's host for it. The revision is the whole
+/// catalog's either way.
+fn listing(config: &Config, only: Option<&str>) -> Result<Value> {
+    let wanted = |provider: &str| only.is_none_or(|only| only == provider);
     let bytes = read(config)?;
     let catalog = decode(&bytes)?;
     let mut rows = Vec::new();
-    for provider in ["codex", "claude", "kimi"] {
+    for provider in ["codex", "claude", "kimi"]
+        .into_iter()
+        .filter(|p| wanted(p))
+    {
         rows.push(row(
             config,
             &format!("native-{provider}"),
@@ -551,7 +569,7 @@ fn list(config: &Config) -> Result<Value> {
         ));
     }
     // Qwen Code's own account wherever it is installed or was removed by hand.
-    if platform::available("qwen") || catalog.hidden_profiles.contains("native-qwen") {
+    if wanted("qwen") && (platform::available("qwen") || catalog.hidden_profiles.contains("native-qwen")) {
         let id = "native-qwen";
         rows.push(row(config, id, &Profile {
             provider: "qwen".into(),
@@ -559,23 +577,27 @@ fn list(config: &Config) -> Result<Value> {
         }, true));
     }
     // WhiteWh fork: Hermes Agent's own configuration, wherever it is installed.
-    if platform::available("hermes") || catalog.hidden_profiles.contains("native-hermes") {
+    if wanted("hermes") && (platform::available("hermes") || catalog.hidden_profiles.contains("native-hermes")) {
         let id = "native-hermes";
         rows.push(row(config, id, &Profile {
             provider: "hermes".into(),
             label: catalog.native_labels.get(id).cloned().unwrap_or_else(|| default_label("hermes").into()),
         }, true));
     }
-    for (id, p) in &catalog.profiles {
+    for (id, p) in catalog.profiles.iter().filter(|(_, p)| wanted(&p.provider)) {
         rows.push(row(config, id, p, false));
     }
-    if platform::available("dsh") || catalog.hidden_profiles.contains("native-dsh") {
+    if wanted("dsh")
+        && (platform::available("dsh") || catalog.hidden_profiles.contains("native-dsh"))
+    {
         let home = native_home(config, "dsh");
         rows.push(json!({"id":"native-dsh","provider":"dsh","label":catalog.native_labels.get("native-dsh").map(String::as_str).unwrap_or(default_label("dsh")),"home":home,
-            "account_status":inspection::catalog_status(config,"native-dsh","dsh",&home),
+            "account_status":inspection::catalog_snapshot(config,"native-dsh","dsh",&home).0,
             "native":true,"credential_file":false,"auth_status":"unknown","portable":false,"installed":platform::available("dsh")}));
     }
-    if platform::available("opencode") || catalog.hidden_profiles.contains("native-opencode") {
+    if wanted("opencode")
+        && (platform::available("opencode") || catalog.hidden_profiles.contains("native-opencode"))
+    {
         let row=json!({"id":"native-opencode","provider":"opencode","label":catalog.native_labels.get("native-opencode").map(String::as_str).unwrap_or(default_label("opencode")),"home":native_home(config,"opencode"),"native":true,"credential_file":false,"auth_status":"native_configuration","portable":false,"installed":false,"permission_mode_supported":false});
         #[cfg(unix)]
         let row = {
@@ -626,8 +648,10 @@ fn list(config: &Config) -> Result<Value> {
             .hidden_profiles
             .contains(r["id"].as_str().unwrap_or(""))
     });
+    let mut defaults = catalog.defaults;
+    defaults.remove("agy");
     Ok(
-        json!({"host":config.host(),"profiles":visible,"removed_profiles":removed,"defaults":catalog.defaults,"revision":revision(&bytes),"setup_revision":true,"copy_revision":true,"permission_scope_supported":true,"marks_supported":true}),
+        json!({"host":config.host(),"profiles":visible,"removed_profiles":removed,"defaults":defaults,"revision":revision(&bytes),"setup_revision":true,"copy_revision":true,"permission_scope_supported":true,"marks_supported":true}),
     )
 }
 pub const AUTH_ENV: &[&str] = &[
@@ -910,6 +934,36 @@ pub(crate) fn labels(config: &Config) -> BTreeMap<String, String> {
     labels
 }
 
+/// Whether account `id` exists for `provider`, checked as a launch checks
+/// it, without changing this process's environment.
+pub(crate) fn check(config: &Config, id: &str, provider: &str) -> Result<()> {
+    let (profile, home, native) = lookup(config, id)?;
+    if profile.provider != provider {
+        return Err(Error::new(1, "The selected account belongs to a different agent."));
+    }
+    if !native && !home.is_dir() {
+        return Err(Error::new(1, "Account profile home is missing; create the profile or log in first."));
+    }
+    Ok(())
+}
+
+/// The profile a launch with account `id` gives `provider`, as `select`
+/// chooses it, without changing this process: the folder the agent reads its
+/// conversations from, and the home a session records ("" for the native
+/// default, which the launch leaves unset).
+pub(crate) fn launch_profile(config: &Config, id: &str, provider: &str) -> Result<(PathBuf, String)> {
+    let (profile, home, native) = lookup(config, id)?;
+    if profile.provider != provider {
+        return Err(Error::new(1, "The selected account belongs to a different agent."));
+    }
+    if !native && !home.is_dir() {
+        return Err(Error::new(1, "Account profile home is missing; create the profile or log in first."));
+    }
+    let unset = env::var(home_var(provider)?).ok().is_none_or(|s| s.is_empty());
+    let recorded = if native && unset { String::new() } else { home.to_string_lossy().into_owned() };
+    Ok((home, recorded))
+}
+
 pub fn select(config: &Config, id: &str, provider: &str) -> Result<Vec<String>> {
     let (profile, home, native) = lookup(config, id)?;
     if profile.provider != provider {
@@ -1044,6 +1098,13 @@ fn check_revision(bytes: &[u8], args: &[String]) -> Result<()> {
     }
     Ok(())
 }
+/// `account model-settings ID`'s reply, for tests of its readers.
+#[cfg(test)]
+pub(crate) fn model_settings(config: &Config, id: &str) -> Result<Value> {
+    model_defaults::inspect(config, id)
+}
+/// The providers `account ls --provider` accepts.
+const PROVIDERS: [&str; 5] = ["codex", "claude", "kimi", "dsh", "opencode"];
 pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
     let dry = dry || args.iter().any(|arg| arg == "--dry-run");
     let operation = args.first().map(String::as_str).unwrap_or("ls");
@@ -1067,7 +1128,14 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         check_revision(&read(config)?, args)?;
     }
     match operation {
-        "ls"=>{println!("{}",list(config)?);},
+        "ls"=>{
+            let only=match args.iter().position(|x|x=="--provider") {
+                None=>None,
+                Some(i)=>Some(args.get(i+1).map(String::as_str).filter(|p|PROVIDERS.contains(p))
+                    .ok_or_else(||Error::new(2,"Choose --provider codex, claude, kimi, dsh or opencode."))?),
+            };
+            println!("{}",listing(config,only)?);
+        },
         "inspect"=>{println!("{}",inspection::inspect(config,args)?);},
         "model-settings"=>{println!("{}",model_defaults::inspect(config,id)?);},
         "model-defaults"=>{println!("{}",model_defaults::set(config,args,dry)?);},
@@ -1762,6 +1830,19 @@ pub(crate) fn kimi_compact_on_expiry(config: &Config, id: &str, home: &Path) -> 
 #[cfg(test)]
 mod permission_tests {
     use super::*;
+
+    #[test]
+    fn retired_native_account_metadata_preserves_other_accounts_and_round_trips() {
+        let raw = json!({
+            "profiles":{"testing":{"provider":"codex","label":"Test"}},
+            "native_labels":{"native-agy":"Retained label"},
+            "hidden_profiles":["native-agy"],
+            "permission_modes":{"native-agy":"provider"},
+            "defaults":{"agy":"native-agy","codex":"testing"}
+        });
+        let catalog = decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(catalog).unwrap(), raw);
+    }
 
     #[test]
     fn selecting_an_account_clears_the_inspection_test_seam() {

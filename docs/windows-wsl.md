@@ -26,7 +26,7 @@ Build Windows and Linux artifacts into different target directories. For example
 inside the selected WSL environment and source checkout:
 
 ```sh
-CARGO_TARGET_DIR="$HOME/.cache/zerus-wsl-build" cargo +1.99.1 build --locked
+CARGO_TARGET_DIR="$HOME/.cache/zerus-wsl-build" cargo +1.100.1 build --locked
 ```
 
 Use the resulting absolute Linux executable path in the profile. Both ends must

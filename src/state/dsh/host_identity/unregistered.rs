@@ -1,23 +1,72 @@
 //! Negative caller evidence for resident DeepSeek hosts that have no matching
 //! native record. Nothing here adopts a host or reconstructs call authority.
+use super::super::{HostCheck, PidNamespace};
 use super::{argv, recorded};
-use recorded::{Ancestor, Recorded, Refusal};
+use recorded::{Ancestor, Host, Recorded, Refusal};
 use std::{io::Read, path::Path};
 
 const MANIFEST_BYTES: u64 = 64 << 10;
 
-/// Existing records retain their ordinary proof. Only a native ancestor with
-/// a DeepSeek CLI entry and server arguments adds the new refusal. The same
-/// 64-step birth/owner walk and bounded argv reader serve both checks.
-/// An error AFTER observing a host is uncertainty, never an outside answer.
-pub(crate) fn ancestor() -> Result<bool, Refusal> {
-    let records = recorded::observable_records();
-    let Ok(chain) = recorded::walk(std::process::id(), recorded::inspect) else {
-        return Ok(false); // No new evidence about an ordinary sandboxed person.
+/// Use one bounded native ancestry for the unregistered and recorded checks.
+/// A failed recheck refuses before either decision can authorize a caller.
+pub(crate) fn check() -> HostCheck {
+    let state = crate::state::storage::root();
+    check_with(
+        std::process::id(),
+        &recorded::observable_records(),
+        recorded::recorded_hosts,
+        recorded::inspect,
+        recorded::namespace_init,
+        argv::read,
+        |chain| recorded::host_by_process(chain, &state, argv::read),
+    )
+}
+
+fn check_with(
+    pid: u32,
+    observable: &[Recorded],
+    records: impl FnOnce() -> Result<Vec<Recorded>, Refusal>,
+    inspect: impl Fn(u32) -> Result<recorded::Inspection, ()>,
+    namespace_init: impl Fn() -> Option<PidNamespace>,
+    mut read: impl FnMut(u32) -> Option<Vec<Vec<u8>>>,
+    process: impl FnOnce(&[Ancestor]) -> Option<Host>,
+) -> HostCheck {
+    let decide = || -> Result<HostCheck, Refusal> {
+        let (chain, namespace) = recorded::walk_to_boundary(pid, &inspect, &namespace_init)?;
+        let recheck = || {
+            recorded::unchanged(&chain, &inspect)?;
+            if namespace.is_some() && namespace != namespace_init() {
+                return Err(Refusal::UnreadableAncestry);
+            }
+            Ok(())
+        };
+        let mut visible_argv_readable = true;
+        let read = |pid| {
+            let args = read(pid);
+            if namespace.is_some() {
+                visible_argv_readable &= args
+                    .as_ref()
+                    .is_some_and(|args| args.first().is_some_and(|entry| !entry.is_empty()));
+            }
+            args
+        };
+        if detect(observable, &chain, read, native_host, recheck)? {
+            return Ok(HostCheck::Unregistered);
+        }
+        let found = recorded::observe(records(), &chain, process);
+        recheck()?;
+        Ok(match (found, namespace) {
+            (Ok(None), Some(namespace)) if visible_argv_readable => {
+                HostCheck::NamespaceBoundary(namespace)
+            }
+            (Ok(None), Some(_)) => return Err(Refusal::UnreadableAncestry),
+            (Ok(None), None) => HostCheck::Outside,
+            (Ok(Some(_)), _) => HostCheck::Under,
+            (Err(refusal), Some(_)) => return Err(refusal),
+            (Err(refusal), None) => HostCheck::Unverified(refusal.sentence()),
+        })
     };
-    detect(&records, &chain, argv::read, native_host, || {
-        recorded::unchanged(&chain, recorded::inspect)
-    })
+    decide().unwrap_or_else(|refusal| HostCheck::UnverifiedAncestry(refusal.sentence()))
 }
 
 fn detect(

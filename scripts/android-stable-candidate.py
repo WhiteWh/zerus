@@ -86,9 +86,21 @@ def validate_ci(run, workflow, jobs, request):
             workflow['id'] == run.get('workflow_id'), 'Wrong qualification workflow identity.')
     attempt = run.get('run_attempt')
     require(type(attempt) is int and attempt > 0, 'Unknown qualification attempt.')
-    names = ['Resolve commit', 'Quick checks (source and Rust 1.99)',
+    # Keep retries of already-qualified older sources usable. A run must
+    # name exactly one complete reviewed Rust gate pair, never a mixture.
+    rust_pairs = {
+        version: [prefix + ' / Quick checks (source and Rust ' + version + ')',
+                  prefix + ' / Rust mobile connector (Rust ' + version + ' and black-box suites)']
+        for version in ('1.99', '1.100.1')
+    }
+    known = [name for pair in rust_pairs.values() for name in pair]
+    observed = [j.get('name') for j in jobs if j.get('name') in known]
+    versions = [version for version, pair in rust_pairs.items() if sorted(observed) == sorted(pair)]
+    require(len(versions) == 1, 'Full qualification must name one complete reviewed Rust gate pair.')
+    rust = versions[0]
+    names = ['Resolve commit', 'Quick checks (source and Rust ' + rust + ')',
              'Rust relay (v1, PostgreSQL and connector contracts)',
-             'Rust mobile connector (Rust 1.99 and black-box suites)',
+             'Rust mobile connector (Rust ' + rust + ' and black-box suites)',
              'Rust mobile connector on macOS (smoke)', 'iOS core tests and simulator build',
              'Android unit tests and lint', 'CLI (ubuntu-24.04)', 'CLI (macos-15)',
              'Arch package',

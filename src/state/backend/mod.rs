@@ -452,6 +452,15 @@ pub(crate) trait TerminalBackend: Sync {
     fn pane_info(&self, _target: Target, _fields: &[PaneField]) -> Result<PaneInfo> {
         Err(UNSUPPORTED.into())
     }
+    /// Read pane metadata within a caller's existing observation deadline.
+    fn pane_info_until(
+        &self,
+        _target: Target,
+        _fields: &[PaneField],
+        _until: std::time::Instant,
+    ) -> Result<PaneInfo> {
+        Err(UNSUPPORTED.into())
+    }
     /// `pane_info` where only the answer matters: None when the terminal gives
     /// none, its message discarded.
     fn probe(&self, _target: Target, _fields: &[PaneField]) -> Option<PaneInfo> {
@@ -502,6 +511,16 @@ pub(crate) trait TerminalBackend: Sync {
         Err(UNSUPPORTED.into())
     }
     fn capture(&self, _pane: &str, _mode: Capture) -> Result<Vec<u8>> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Optional display capture with a deadline and a hard output limit.
+    fn capture_until(
+        &self,
+        _pane: &str,
+        _mode: Capture,
+        _until: std::time::Instant,
+        _bytes: usize,
+    ) -> Result<Vec<u8>> {
         Err(UNSUPPORTED.into())
     }
     /// Make the window of `pane` `rows` tall, keeping its width, only while no

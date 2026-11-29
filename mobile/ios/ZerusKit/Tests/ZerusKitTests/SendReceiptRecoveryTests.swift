@@ -131,6 +131,25 @@ final class SendReceiptRecoveryTests: XCTestCase {
         XCTAssertEqual(envelope.object("payload")?.object("intent")?.object("payload")?.string("request_id"), original)
         XCTAssertEqual(StubProtocol.requests.map(\.method), ["GET", "POST"])
     }
+
+    func testLegacyCheckUsesOnlyOriginalReceiptEvenGivenAReconstructedIntent() async throws {
+        let original = original
+        StubProtocol.reset { request in
+            if request.method == "GET" {
+                return StubProtocol.json(200, #"{"request_id":"\#(original)","state":"uncertain"}"#)
+            }
+            return StubProtocol.json(404, "{}")
+        }
+        let connection = Connection(id: "gateway", label: "Fixture", url: "https://gateway.example.test", token: "synthetic")
+        var legacy = message()
+        legacy.sendIntent = nil
+        guard case .unconfirmed = try await StubProtocol.client().checkDelivery(connection, message: legacy, intent: intent(),
+                                                                                limit: .seconds(1)) else {
+            return XCTFail("A lookup reconstructed after Send was accepted as proof")
+        }
+        XCTAssertEqual(StubProtocol.requests.map(\.method), ["GET"])
+        XCTAssertEqual(StubProtocol.requests.first?.url.path, "/v1/requests/" + original)
+    }
     func testBoundsAndOldGatewaysFailClosed() {
         XCTAssertNil(SendReceiptRecovery.freeze(target: target, id: original, text: String(repeating: "x", count: 65537), provider: "codex", machineId: machine, sessionId: session, encoding: "compact"))
         XCTAssertNil(SendReceiptRecovery.freeze(target: target, id: original, text: "exact\r\ntext", provider: "codex", machineId: machine, sessionId: session, encoding: "compact"))

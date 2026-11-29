@@ -24,7 +24,7 @@ from local_container import Container
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ".github/workflows/checks.yml"
-RUST = "1.99.1"
+RUST = "1.100.1"
 SUPPORTED = {"quick", "client-core", "client-frontend", "cli", "client-native-linux", "connector", "relay", "arch-package", "android"}
 RUST_CACHE = ('echo "rustc=$(rustc{toolchain} -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"\n'
               'echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"')
@@ -106,11 +106,11 @@ def infrastructure(step, online=False):
     body = step.get("run", "")
     exact = body.rstrip("\n")
     disk = re.fullmatch(r"python3 scripts/ci/ubuntu-disk\.py (?:prepare|relay-before-image|report [a-z0-9-]+)", exact)
-    cache = exact in {RUST_CACHE.format(toolchain=toolchain) for toolchain in ("", " +1.99.1")}
+    cache = exact in {RUST_CACHE.format(toolchain=toolchain) for toolchain in ("", " +1.100.1")}
     cache |= exact == 'echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"'
     if disk or cache:
         return "local", "hosted disk/cache maintenance excluded; local disk floor enforced"
-    toolchain = re.fullmatch(r"rustup toolchain install 1\.99\.1 --profile minimal"
+    toolchain = re.fullmatch(r"rustup toolchain install 1\.100\.1 --profile minimal"
                             r"(?: --component rustfmt)?(?: --component clippy)?", exact)
     if toolchain or exact == "rustup toolchain install stable --profile minimal && rustup default stable":
         return "local", "preinstalled pinned toolchain; no host toolchain mutation"

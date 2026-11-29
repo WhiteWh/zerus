@@ -67,6 +67,25 @@ pub(super) struct Facts {
     pub planning_paused: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ObservationDisposition {
+    ManualArchive,
+    OriginalProcessesPresent,
+    ConfirmedExit,
+}
+
+impl ObservationDisposition {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::ManualArchive => "The exact member run was deliberately archived or terminated.",
+            Self::OriginalProcessesPresent => {
+                "The original member process and supervisor are still present."
+            }
+            Self::ConfirmedExit => "The original member process exit was confirmed.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Ownership {
     pub folder: String,
@@ -98,6 +117,18 @@ pub(super) struct Plan {
     pub parent: Option<String>,
 }
 
+impl Plan {
+    pub(super) fn audit_kind(&self) -> crate::approval_log::TeamKind {
+        use crate::approval_log::TeamKind;
+        match self.kind {
+            Kind::Trust => TeamKind::FolderTrust,
+            Kind::Brief if self.parent.is_none() => TeamKind::LaunchBrief,
+            Kind::Brief => TeamKind::ResumeBrief,
+            Kind::Resume | Kind::Notice => TeamKind::Resume,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Audit {
@@ -121,6 +152,20 @@ pub(super) struct Record {
     pub card_request: String,
     pub card_done: bool,
     pub at: i64,
+}
+
+/// Pending Codex hooks, each key with its current hash, as Codex lists them
+/// (zerus-f67qp).
+pub(in crate::desktop::teams) type Grant = Vec<(String, String)>;
+
+/// One owed feed line of a member launch (zerus-f67qp).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Note {
+    pub key: String,
+    pub team: String,
+    pub member: String,
+    pub person: String,
+    pub text: String,
 }
 
 pub(super) enum Outcome {

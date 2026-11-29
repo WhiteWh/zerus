@@ -1,4 +1,5 @@
 import { TextInput } from "../lib/TextField";
+import { ListingIssues } from "./ListingIssues";
 import { steadyTitle } from "../lib/steady-title";
 import { inspectSession, setKeepWarm, windowVisibility } from "../../bridge";
 import { sessionTerminalEntry } from "../../store/sessionTerminal";
@@ -9,9 +10,9 @@ import { createVirtualizer } from "@tanstack/solid-virtual";
 import { Icon } from "../lib/icons";
 import { tr, trNoop } from "../../i18n";
 import { listRows, membersByGroup, rowHeight, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, type Container, type Row } from "./model";
-import {
+import { parentBadgeText,
   SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, StatusBadge, badgeKind, statusCaption, stripCaption,
-  emphasis, childStatus, captionText, gitTooltip, paletteIndex, folderOf, ProviderGlyph,
+  emphasis, childStatus, captionText, openCodeAvailabilityCaption, refusalCaption, gitTooltip, paletteIndex, folderOf, ProviderGlyph,
 } from "./SessionCard";
 import { agentKind, catalog, computerFresh, computerOffline } from "../../store/catalog";
 import { StateRefusalDetail, TakeoverRefusalDetail, servicePausedEmpty, stateRefusal, takeoverRefused } from "../components/DesktopServiceStatus";
@@ -30,7 +31,7 @@ import { running } from "../../store/batch";
 import { grouping, headerOf, moveProject, setProjectCollapsed, setProjectToShow, sortProject } from "../../store/organization";
 import { TOOL_WIDTH, clearArchiveMenuEntry, machineMenu, moveRefusal, runSelection, selectedRows, selectionContextMenu, selectionCount } from "./selection-live";
 import { anyUnmuted, barTools, splitTools, toolEntry } from "./selection-ui";
-import { actionEntries, copyEntries, freshActionEntry, muteEntry } from "./ActionDialogs";
+import { actionEntries, copyEntries, freshActionEntry, muteEntry, switchEntry } from "./ActionDialogs";
 import { markAllEntry, markAllTip, markEntry, markProjectEntry, runMarkAll } from "./mark-entries";
 import { keepWarmOf } from "./keep-warm";
 import { confirmKeepWarm, currentKeepWarm, keepWarmTarget } from "./keep-warm-state";
@@ -65,6 +66,7 @@ import type { ClearControl, SessionRef } from "../../types";
 import { motionReduced } from "../motion";
 import { composer } from "../../store/composer";
 import { composerClearControl } from "../../bridge";
+import { flag } from "../../store/settings";
 import { bulkSelect, clearMulti, multiCount, rangeStep, setAnchor, type RangeKey, dragItem, setDragItem, drop, setDrop, endDrag, placement, applyDrop, SESSION_MIME, type DragItem, type Drop } from "./organize";
 import { POINTER_DRAG, pointerDrag } from "../lib/pointerDrag";
 import { listReveal, setListReveal, listRevealPulse, setListRevealPulse, listRevealNotice, setListRevealNotice } from "../../store/listReveal";
@@ -200,7 +202,7 @@ function clearReadFor(s: Session) {
     if (!catalog.rows[s.key] || !online) {
       clearRead = { id, checking: false };
     } else {
-      const session: SessionRef = { computer: s.computer, key: s.catalogKey, name: s.name, archive_id: s.archiveId ?? null, session_id: s.sessionId ?? null };
+      const session: SessionRef = { computer: s.computer, key: s.catalogKey, name: s.name, archive_id: s.archiveId ?? null, session_id: s.sessionId ?? null, run_id: s.runId ?? "", conversation_id: s.conversationId ?? "" };
       const read = clearRead;
       read.pending = composerClearControl(session).then((control) => {
         read.checking = false;
@@ -234,7 +236,7 @@ function clearEntry(s: Session, prepared?: ClearRead): MenuEntry {
       if (catalog.rows[s.key]?.state !== s.state) { notify("error", tr(STATE_CHANGED), true); return; }
       if (selected) { composer.openClear(); return; }
       if (!read?.control?.enabled || clearRead?.id !== read.id) return;
-      const session: SessionRef = { computer: s.computer, key: s.catalogKey, name: s.name, archive_id: s.archiveId ?? null, session_id: s.sessionId ?? null };
+      const session: SessionRef = { computer: s.computer, key: s.catalogKey, name: s.name, archive_id: s.archiveId ?? null, session_id: s.sessionId ?? null, run_id: s.runId ?? "", conversation_id: s.conversationId ?? "" };
       const control = read.control;
       setSelectedKey(s.key);
       setSubagentOpen(undefined);
@@ -292,13 +294,15 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
     ...(fresh ? [fresh] : archived ? [] : [clearEntry(s, preparedClear)]),
     act.rename,
     moveEntry(s),
+    ...(archived ? [] : [switchEntry(s)]),
     { separator: true },
     ...(act.archive ? [act.archive] : []),
+    ...(act.stopSaved ? [act.stopSaved] : []),
     act.end,
   ];
 }
 
-/** Read only the capabilities needed by this opening; folders and Fork live in the header menu. */
+/** Read only the capabilities needed by this opening; folders and Fork live in the header menu, Switch in both. */
 function openSessionMenu(e: MouseEvent, s: Session) {
   let details = s.key === selectedKey() && !subagentOpen() ? detailsFor(s, !computerOffline(s.computer), followedFor(s.key)) : undefined;
   const items = sessionMenu(s, details), read = clearRead?.id === clearReadIdentity(s) ? clearRead : undefined;
@@ -721,11 +725,11 @@ export function SessionList() {
   // has been outside for 350 ms. Menus and an active search keep it open.
   let enterTimer: number | undefined, leaveTimer: number | undefined;
   let hoverOpened = false;
-  const keepOpen = () => !!menu() || searchFocused() || search().length > 0 || datePanelOpen();
+  const keepOpen = () => !!menu() || !!dragItem() || searchFocused() || search().length > 0 || datePanelOpen();
   const onStripEnter = () => {
     clearTimeout(leaveTimer);
     if (!stripMode() || peek() || !expandSessionsOnHover()) return;
-    enterTimer = window.setTimeout(() => { if (stripMode() && !peek()) { hoverOpened = true; setPeek(true); } }, 150);
+    enterTimer = window.setTimeout(() => { if (stripMode() && !peek() && expandSessionsOnHover()) { hoverOpened = true; setPeek(true); } }, 150);
   };
   const onSectionEnter = () => clearTimeout(leaveTimer);
   const onSectionLeave = () => {
@@ -868,6 +872,7 @@ export function SessionList() {
           <ScopeButton icon="accounts" label="accounts" selected={selectedFilterAccounts().map((a) => a.id)} set={chooseFilterAccounts} choices={accountChoices()} total={[...pickerCounts().account.values()].reduce((n, v) => n + v, 0)} open={refreshAccounts} />
         </div>
         <FilterChips />
+        <ListingIssues />
         <Show when={listRevealNotice()}>{(notice) => <div class="sp-reveal-notice" role="status">{notice()}</div>}</Show>
         <Show when={folderFilter()}>{(folder) => <div class="filter-chips"><button class="fchip-sel" title={`${native(folder().path, folder().style)}${tr("\nClear folder filter")}`} onClick={clearFolderScope}>{tr("Folder: %1", leaf(folder().path, folder().style))}<Icon name="x" size={11} /></button></div>}</Show>
 
@@ -937,7 +942,7 @@ export function ResizeHandle() {
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
 function startDrag(e: DragEvent, item: DragItem) {
-  if (stripMode() || !e.dataTransfer) return;
+  if (!e.dataTransfer) return;
   e.dataTransfer.setData(SESSION_MIME, JSON.stringify(item));
   e.dataTransfer.effectAllowed = "move";
   setDragItem(item);
@@ -973,8 +978,8 @@ function placementAt(list: RowSource, scroller: HTMLElement, x: number, y: numbe
 
 /** The same organisation by a pointer drag where the webview gets no HTML5 drag events (lib/pointerDrag). */
 function pointerOrganize(e: PointerEvent, item: DragItem, list: RowSource) {
-  if (!POINTER_DRAG || stripMode()) return;
-  const scroller = (e.currentTarget as Element).closest<HTMLElement>(".sp-scroll");
+  if (!POINTER_DRAG) return;
+  const scroller = (e.currentTarget as Element).closest<HTMLElement>(".sp-scroll, .strip-scroll");
   if (!scroller) return;
   const stop = () => { endDrag(); document.body.classList.remove("pointer-dragging"); };
   pointerDrag(e, {
@@ -1015,8 +1020,10 @@ export function sessionRowName(row: Row | undefined): string | undefined {
   if (row.type === "container") return [row.container.title, row.container.state === "archived" ? tr("Archived") : tr("Ended"), row.container.machine,
     row.team ? tr(row.team.collapsed ? "%1 child sessions, collapsed" : "%1 child sessions, expanded", row.team.total) : ""].filter(Boolean).join(", ");
   const s = row.session;
-  const state = computerOffline(s.computer) ? tr("Offline") : s.status === "ready" && s.draft ? tr("Draft") : captionText(s.caption);
-  return [s.title, state, folderOf(s) || s.project, s.machine,
+  const state = s.providerRefusal === "current" ? statusCaption(s, false)
+    : computerOffline(s.computer) ? tr("Offline") : s.status === "ready" && s.draft ? tr("Draft") : openCodeAvailabilityCaption(s) ?? captionText(s.caption);
+  const refusal = refusalCaption(s);
+  return [s.title, state, refusal === state ? "" : refusal, folderOf(s) || s.project, s.machine,
     row.team ? tr(row.team.collapsed ? "%1 child sessions, collapsed" : "%1 child sessions, expanded", row.team.total) : "",
     s.subagents?.length ? tr("Subagents: %1", s.subagents.length) : ""].filter(Boolean).join(", ");
 }
@@ -1024,7 +1031,8 @@ export function sessionRowName(row: Row | undefined): string | undefined {
 function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
-  if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
+  if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
+  else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {
     parts.push(row.team.collapsed ? tr("%1 child sessions, collapsed", row.team.total) : tr("%1 child sessions, expanded", row.team.total));
     parts.push(...teamSummary(row.team));
@@ -1036,6 +1044,7 @@ function cardDescription(row: Row | undefined): string | undefined {
 function ListRow(props: { id: string; list: RowSource }) {
   const row = () => props.list.byId().get(props.id);
   const top = () => props.list.startOf().get(props.id) ?? 0;
+  const openActivity = () => { setSelectedKey(props.id); setSubagentOpen(undefined); showLatestActivity(); };
   const pulse = () => listRevealPulse()?.row === props.id ? listRevealPulse() : undefined;
   return (
     <div class="vrow" data-type={row()?.type} data-key={props.id} style={{ transform: `translateY(${top()}px)`, height: `${props.list.heightOf(props.id)}px` }}
@@ -1085,7 +1094,8 @@ function ListRow(props: { id: string; list: RowSource }) {
             onContextMenu={(e) => sessionContextMenu(e, v().session)}
             onDblClick={(e) => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey) setRowCompact(v().session.key, !compactRows[v().session.key]); }}>
             <Show when={!v().compactRow} fallback={<CompactCard session={v().session} selected={selectedKey() === v().session.key || !!multi[v().session.key]} onExpand={() => setRowCompact(v().session.key, false)}
-              fromParent={v().fromParent} team={v().team} onToggleTeam={() => setTeamCollapsed(v().session.key, !v().team!.collapsed)} />}>
+              fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} onOpenActivity={openActivity}
+              team={v().team} onToggleTeam={() => setTeamCollapsed(v().session.key, !v().team!.collapsed)} />}>
               <SessionCard session={v().session} selected={(selectedKey() === v().session.key && !subagentOpen()) || !!multi[v().session.key]} expandable={v().expandable}
                 expanded={v().teamSummary ? !teamsCollapsed(v().teamSummary!.id) : !!expandedChildren[v().session.key]}
                 onToggleChildren={() => setExpandedChildren(v().session.key, !expandedChildren[v().session.key])}
@@ -1093,7 +1103,7 @@ function ListRow(props: { id: string; list: RowSource }) {
                 team={v().team} onToggleTeam={() => setTeamCollapsed(v().session.key, !v().team!.collapsed)}
                 teamSummary={v().teamSummary} teamMembersShown={v().teamMembersShown} onToggleMembers={() => v().teamSummary && setTeamsCollapsed(v().teamSummary!.id, !teamsCollapsed(v().teamSummary!.id))}
                 member={v().teamFirst !== undefined} depth={v().depth} teamFirst={v().teamFirst} teamLast={v().teamLast}
-                fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} />
+                fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} onOpenActivity={openActivity} />
             </Show>
           </div>
           </>
@@ -1188,9 +1198,11 @@ function Strip(props: { onEnter: () => void; onToggle: () => void; onGitRows: (r
           </button>
         )}</For>
       </div>
-      <div class="strip-scroll" ref={list.ref}>
+      <div class="strip-scroll" ref={list.ref}
+        onDragOver={(e) => organizeOver(e, list)} onDrop={(e) => organizeDrop(e)} onDragLeave={(e) => { if (!(e.currentTarget as Element).contains(e.relatedTarget as Node)) setDrop(undefined); }}>
         <div style={{ height: `${list.virtualizer.getTotalSize()}px`, position: "relative" }}>
           <For each={list.keys()}>{(id) => <StripRow id={id} list={list} />}</For>
+          <DropIndicator />
         </div>
       </div>
       <div class="strip-count tabular">{shownSummary().shown + creationCount()}</div>
@@ -1206,8 +1218,8 @@ function StripRow(props: { id: string; list: RowSource }) {
   const row = () => props.list.byId().get(props.id);
   const top = () => props.list.startOf().get(props.id) ?? 0;
   return (
-    <div class="vrow" style={{ transform: `translateY(${top()}px)`, height: `${props.list.heightOf(props.id)}px` }}>
-      <Show when={row()?.type === "header" ? (row() as Extract<Row, { type: "header" }>) : undefined}>{(h) => <StripBand row={h()} />}</Show>
+    <div class="vrow" data-key={props.id} style={{ transform: `translateY(${top()}px)`, height: `${props.list.heightOf(props.id)}px` }}>
+      <Show when={row()?.type === "header" ? (row() as Extract<Row, { type: "header" }>) : undefined}>{(h) => <StripBand row={h()} list={props.list} />}</Show>
       <Show when={row()?.type === "child" ? (row() as Extract<Row, { type: "child" }>) : undefined}>
         {(c) => (
           <button class="strip-child" title={`${c().child.name}\n${stripChildStatus(c()).caption}`}
@@ -1217,20 +1229,23 @@ function StripRow(props: { id: string; list: RowSource }) {
           </button>
         )}
       </Show>
-      <Show when={row()?.type === "card" ? (row() as Extract<Row, { type: "card" }>) : undefined}>{(v) => <StripTile row={v()} />}</Show>
+      <Show when={row()?.type === "card" ? (row() as Extract<Row, { type: "card" }>) : undefined}>{(v) => <StripTile row={v()} list={props.list} />}</Show>
       <Show when={row()?.type === "creation" ? (row() as Extract<Row, { type: "creation" }>) : undefined}>{(v) => <CreationTile card={v().creation} />}</Show>
     </div>
   );
 }
 
 /** Header band in the strip: one counter (attention > unread > working > total), name in the rest. */
-function StripBand(props: { row: Extract<Row, { type: "header" }> }) {
+function StripBand(props: { row: Extract<Row, { type: "header" }>; list: RowSource }) {
   const name = () => props.row.name;
   const counter = () => props.row.attention ? { text: `! ${props.row.attention}`, cls: "hot" } : props.row.unread ? { text: `● ${props.row.unread}`, cls: "hot" }
     : props.row.working ? { text: `● ${props.row.working}`, cls: "working" } : { text: String(props.row.total), cls: "total" };
   return (
     <button class="group-band strip-band entity" style={{ "--entity": projectColor(props.row) }} title={name()}
-      onClick={() => setProjectCollapsed(props.row.project, !props.row.collapsed)}>
+      draggable={POINTER_DRAG ? undefined : "true"} onDragStart={(e) => startDrag(e, { kind: "group", id: props.row.project })}
+      onPointerDown={(e) => pointerOrganize(e, { kind: "group", id: props.row.project }, props.list)}
+      onClick={() => setProjectCollapsed(props.row.project, !props.row.collapsed)}
+      onContextMenu={(e) => openMenu(e, headerMenu(props.row.project))}>
       <span class="ell">{name()}</span>
       <span class={`gb-count ${counter().cls}`}>{counter().text}</span>
     </button>
@@ -1238,7 +1253,7 @@ function StripBand(props: { row: Extract<Row, { type: "header" }> }) {
 }
 
 /** A square tile: status and provider marks, name on up to two lines, state; the frame carries the state colour. */
-function StripTile(props: { row: Extract<Row, { type: "card" }> }) {
+function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource }) {
   const s = () => props.row.session;
   const optionalCount = () => optionalQuestionCount(s(), computerFresh(s().computer));
   const kind = () => badgeKind(s());
@@ -1246,7 +1261,9 @@ function StripTile(props: { row: Extract<Row, { type: "card" }> }) {
   // A tooltip: no live seconds, and it holds still under the pointer (zerus-5ryrx).
   const tip = steadyTitle(() => [`${s().name}: ${statusCaption(s(), false)}`, s().summary, `${folderOf(s())}${s().branch ? ` / ${s().branch}` : ""} on ${s().machine}`, s().git ? gitTooltip(s(), now() * 1000) : "", optionalCount() ? `${optionalCount()} optional question(s) waiting` : ""].filter(Boolean).join("\n"));
   return (
-    <button class="strip-tile" classList={{ selected: selectedKey() === s().key, "context-target": visibleMenu()?.sessionKey === s().key }} data-frame={frame()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave} onClick={() => selectSession(s().key)}
+    <button class="strip-tile" classList={{ selected: selectedKey() === s().key, "context-target": visibleMenu()?.sessionKey === s().key, dragged: dragItem()?.id === s().key }} data-frame={frame()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave} onClick={() => selectSession(s().key)}
+      draggable={POINTER_DRAG ? undefined : "true"} onDragStart={(e) => startDrag(e, { kind: "session", id: s().key })}
+      onPointerDown={(e) => pointerOrganize(e, { kind: "session", id: s().key }, props.list)}
       onContextMenu={(e) => sessionContextMenu(e, s())}>
       <span class="st-block">
         <span class="st-top">

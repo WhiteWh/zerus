@@ -98,6 +98,8 @@ struct RecentMap<Value> {
 final class ConversationModel {
     @ObservationIgnored unowned let app: AppModel
     @ObservationIgnored let cache: ConversationCache?
+    @ObservationIgnored var cacheMigration: Task<Void, Never>?
+    @ObservationIgnored private var catalogIdentity: SessionIdentityRebind?
     @ObservationIgnored let pages: ConversationPageCache?
 
     // MARK: Selection
@@ -252,6 +254,25 @@ final class ConversationModel {
 
     // MARK: Opening
 
+    func rebindCatalogIdentity(_ proof: SessionIdentityRebind, rows: [Session]) {
+        editRead { proof.reading($0) }
+        if catalogIdentity != proof {
+            catalogIdentity = proof
+            let prior = cacheMigration, cache = self.cache, pages = self.pages
+            prior?.cancel()
+            cacheMigration = Task {
+                await prior?.value
+                guard !Task.isCancelled else { return }
+                async let display: Void? = cache?.migrate(proof)
+                async let history: Void? = pages?.migrate(proof)
+                _ = await (display, history)
+            }
+        }
+        guard let old = selected?.target, let target = proof.target(old), target != old,
+              let current = rows.first(where: { $0.target == target }) else { return }
+        open(current, preserveProject: true)
+    }
+
     func open(_ session: Session, preserveProject: Bool = false) {
         contextNotice = ""
         firstUnreadEventId = ""
@@ -290,13 +311,24 @@ final class ConversationModel {
         let following = readState.record(session.target)?.viewport?.following == true
         if following { historyWindows[key] = nil }
         if historyWindows[key] == nil { currentHistoryHeads.remove(ConversationReadPolicies.key(session.target)) }
-        let warm: ConversationFrame? = frames.touch(key).flatMap { frame in
+        if var window = historyWindows[key], window.target.sameDurableIdentity(as: session.target) {
+            window.target = session.target
+            historyWindows[key] = window
+        }
+        let warm = frames.touch(key).flatMap { frame -> ConversationFrame? in
+            guard frame.target.sameDurableIdentity(as: session.target) else { return nil }
             if frame.observedAt == 0 { return cache?.memory(frame.target) != nil ? frame : nil }
             let age = Clock.milliseconds() - frame.observedAt
             return (0...(7 * 24 * 60 * 60 * 1000)).contains(age) ? frame : nil
         }.map { frame in
-            following ? frame.with(events: frame.inspectedEvents.isEmpty ? frame.events : frame.inspectedEvents,
-                                   truncated: frame.truncated, window: nil, indexComplete: false, indexing: false) : frame
+            if frame.target != session.target {
+                // The previous label's history can render while the new route is inspected.
+                return ConversationFrame(target: session.target, raw: frame.raw, events: frame.events, questions: frame.questions,
+                                         observedAt: frame.observedAt, bytes: frame.bytes, truncated: frame.truncated,
+                                         window: historyWindows[key], inspectedEvents: frame.inspectedEvents)
+            }
+            return following ? frame.with(events: frame.inspectedEvents.isEmpty ? frame.events : frame.inspectedEvents,
+                                          truncated: frame.truncated, window: nil, indexComplete: false, indexing: false) : frame
         }
         if warm == nil { frames[key] = nil }
         if let warm {
@@ -304,7 +336,9 @@ final class ConversationModel {
         } else if !demo, let cache {
             let navigation = navigationId
             Task {
-                guard let decoded = await cache.read(session.target) else { return }
+                await cacheMigration?.value
+                guard navigationId == navigation, selected?.target == session.target,
+                      let decoded = await cache.read(session.target) else { return }
                 let raw = decoded.raw, rows = decoded.events
                 let frame = await Task.detached(priority: .userInitiated) {
                     let inspected = NativeEvents.events(raw)
@@ -484,17 +518,18 @@ final class ConversationModel {
 
     /// One shared inspection per exact target; at most four at a time.
     func inspectOnce(_ connection: Connection, _ target: Target, fresh: Bool = false, current: @MainActor () -> Bool = { true }) async throws -> Task<ConversationFrame, Error> {
-        if fresh, let existing = inspections[target.key] {
+        let key = JSON([target.key, target.session]).compact
+        if fresh, let existing = inspections[key] {
             _ = try? await existing.task.value
             try Task.checkCancellation()
         }
         if fresh && !current() { throw CancellationError() }
-        while inspections.count >= 4 && inspections[target.key] == nil {
+        while inspections.count >= 4 && inspections[key] == nil {
             if let first = inspections.values.first { _ = try? await first.task.value }
             try Task.checkCancellation()
         }
         if fresh && !current() { throw CancellationError() }
-        if !fresh, let existing = inspections[target.key] { return existing.task }
+        if !fresh, let existing = inspections[key] { return existing.task }
         let observedAt = Clock.milliseconds()
         let client = app.client
         let task = Task<ConversationFrame, Error> { [weak self] in
@@ -530,7 +565,11 @@ final class ConversationModel {
                 frame = frame.with(events: guarded?.events ?? frame.events, truncated: frame.truncated, window: guarded,
                                    indexComplete: self.historyComplete && !changed, indexing: self.historyIndexing)
             }
+            try Task.checkCancellation()
             guard self.app.connections.contains(where: { $0.id == connection.id }) else { throw CancellationError() }
+            if let selection = self.selected?.target, selection.sameDurableIdentity(as: target), selection != target {
+                throw CancellationError()
+            }
             if frame.window == nil { self.currentHistoryHeads.remove(ConversationReadPolicies.key(resolved)) }
             if let window = frame.window {
                 self.historyWindows[resolved.key] = window
@@ -546,10 +585,10 @@ final class ConversationModel {
             }
             return frame
         }
-        inspections[target.key] = (target, task)
+        inspections[key] = (target, task)
         Task { [weak self] in
             _ = try? await task.value
-            if let self, self.inspections[target.key]?.task == task { self.inspections[target.key] = nil }
+            if let self, self.inspections[key]?.task == task { self.inspections[key] = nil }
         }
         return task
     }
@@ -686,7 +725,7 @@ final class ConversationModel {
             if let message = messages.last(where: { $0.status == "uncertain" && !merged.recordedRequestIds.contains($0.requestId) }),
                self.outgoingReceiptProbe.claim(target, navigation: self.navigationId, message: message,
                                                busy: self.deliveryFlights.contains(message.requestId) || self.receiptFlights.contains("outgoing:\(message.requestId)")) {
-                Task { await self.checkOutgoing(message, automatic: true) }
+                Task { await self.checkOutgoing(message, automatic: true, currentTarget: target) }
             }
             // Last: opening a child replaces this parent presentation.
             self.openPendingAgent()
@@ -715,6 +754,7 @@ final class ConversationModel {
         let name = raw.string("name")
         return raw.string("run_id") == target.run && raw.string("conversation_id") == target.conversation && raw.string("archive_id").isEmpty &&
             raw.string("state") != "archived" && raw.string("agent_id") == target.agentId &&
+            (target.sessionId == nil || !target.agentId.isEmpty || target.durableSessionID == raw.string("session_id")) &&
             (target.agentId.isEmpty || raw.string("parent_conversation_id") == target.parentConversation) && (name.isEmpty || name == target.session)
     }
 

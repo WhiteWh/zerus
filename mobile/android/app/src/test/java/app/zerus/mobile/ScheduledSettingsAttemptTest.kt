@@ -36,4 +36,34 @@ class ScheduledSettingsAttemptTest {
         assertEquals("attempt",state.sessionActions.first { it.requestId == "original" }.applyAttemptId)
         assertThrows(IllegalStateException::class.java) { ScheduledSettingsAttempt.begin(state,source,attempt.copy(requestId="second")) }
     }
+
+    @Test fun renameCarriesTheDurableIdThroughRetryDispatch() {
+        val a=Target("computer","session","run","conversation","workspace",sessionId="00000000-0000-4000-8000-000000000073")
+        val b=a.copy(session="renamed")
+        val pending="00000000-0000-4000-8000-000000000074"
+        val original=SessionAction("original",a,"settings",JSONObject().put("model","synthetic").toString(),status="scheduled",pendingId=pending,applyAttemptId="child")
+        val child=SessionAction("child",a,"settings",JSONObject().put("model","synthetic").put("expected_pending_id",pending).toString(),status="scheduled",pendingId=pending)
+        val attemptB=SessionAction("attempt",b,"settings",JSONObject().put("model","synthetic").put("effort","high").put("expected_pending_id",pending).toString())
+        val tracker=ScheduledSettingsRetry()
+        val receipt=JSONObject().put("request_id",child.requestId).put("name",a.session).put("run_id",a.run).put("conversation_id",a.conversation)
+            .put("status","scheduled").put("apply_when","ready").put("pending_settings_id",pending).put("model","synthetic").put("effort","high")
+        assertTrue(tracker.register(original,child,1,receipt))
+        val raw=JSONObject().put("name",b.session).put("session_id",b.sessionId).put("run_id",b.run).put("conversation_id",b.conversation)
+            .put("pending_settings_id",pending).put("pending_model","synthetic").put("pending_effort","high")
+            .put("phase","idle").put("activity","idle").put("settings_change_supported",true).put("settings_apply_when","ready")
+        assertNull(tracker.inspect(original,child,b,raw,2,3,true,true))
+        val grant=tracker.inspect(original,child,b,raw.put("settings_apply_when","now"),4,5,true,true)!!
+        val consumed=tracker.consume(grant)!!
+        val applied=ScheduledSettingsAttempt.begin(MessageState(sessionActions=listOf(original,child)),original,attemptB,consumed)
+        assertEquals("attempt",applied.sessionActions.first { it.requestId==original.requestId }.applyAttemptId)
+    }
+
+    @Test fun firstApplicationAfterResumeAdmitsANewRun() {
+        val before=target.copy(run="run-before",sessionId="00000000-0000-4000-8000-000000000075")
+        val after=before.copy(run="run-after")
+        val sourceR=SessionAction("original",before,"settings",JSONObject().put("model","synthetic").toString(),status="scheduled",pendingId="pending")
+        val attemptR=SessionAction("attempt",after,"settings",JSONObject().put("model","synthetic").put("expected_pending_id","pending").toString())
+        val applied=ScheduledSettingsAttempt.begin(MessageState(sessionActions=listOf(sourceR)),sourceR,attemptR)
+        assertEquals("attempt",applied.sessionActions.first { it.requestId==sourceR.requestId }.applyAttemptId)
+    }
 }

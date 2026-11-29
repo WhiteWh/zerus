@@ -188,6 +188,18 @@ OWN_MESSAGE_NAVIGATION_UPDATES_SHA = "87314c128a991071a27ae0387d61f327792f478d0c
 NATIVE_SEND_OUTCOME_UPDATES = ROOT / "tests/fixtures/question-availability-native-send-outcome-updates.patch"
 NATIVE_SEND_OUTCOME_UPDATES_SHA = "aab31e263d2c41b7f992d27a606d5c4f087c086403dea9ba31377b65947427b5"
 NATIVE_SEND_OUTCOME_FILES = ("ZerusViewModel.kt",)
+# Exact cbe7e63ea -> 224dc8ca1 delta of already merged task-editor/media,
+# Terminal recovery and durable rename changes. Reverse only these pinned
+# hunks before the historical chain; original reconstruction and writer pins
+# remain unchanged. The availability observer uses the same renamed-session
+# pending-action predicate as contextBlocked.
+REVIEWED_MAIN_UPDATES = ROOT / "tests/fixtures/question-availability-reviewed-main-20261128.patch"
+REVIEWED_MAIN_UPDATES_SHA = "242feb2496cac8afcf5d593b482cd03412b6506848408b712f1bfa067b8c2067"
+# Exact 224dc8ca1..35f188ad8 reviewed scheduled-settings route delta.
+# Preserve every older projection and all original policy/writer hashes.
+SCHEDULED_SETTINGS_UPDATES = ROOT / "tests/fixtures/question-availability-scheduled-settings-main.patch"
+SCHEDULED_SETTINGS_UPDATES_SHA = "80a5edf3b5e5521358137e5c9d5c7d2fc170b31f671105008354050f0d9fc3a4"
+SCHEDULED_SETTINGS_FILES = ("ZerusViewModel.kt",)
 WORKSPACE_BASE_SHA = {
     "ZerusViewModel.kt": "5932d92ca74ccf37da9595a580bcb1457c93c83951976606c8defa8d1ee83326",
     "MainActivity.kt": "f68902349d1e0ac939582e9e139548663f5763c430a3c566f8823d9f045645f0",
@@ -196,6 +208,8 @@ BOTH_FILES = ("ZerusViewModel.kt", "MainActivity.kt")
 # Every reviewed update, newest first: reverse_reviewed_updates reverses them in
 # this order, and each fixture's duplicated-hunk check reverses the newer ones.
 REVIEWED_CHAIN = (
+    (SCHEDULED_SETTINGS_UPDATES, SCHEDULED_SETTINGS_UPDATES_SHA, SCHEDULED_SETTINGS_FILES),
+    (REVIEWED_MAIN_UPDATES, REVIEWED_MAIN_UPDATES_SHA, BOTH_FILES),
     (NATIVE_SEND_OUTCOME_UPDATES, NATIVE_SEND_OUTCOME_UPDATES_SHA, NATIVE_SEND_OUTCOME_FILES),
     (OWN_MESSAGE_NAVIGATION_UPDATES, OWN_MESSAGE_NAVIGATION_UPDATES_SHA, BOTH_FILES),
     (QUESTION_ROUTE_PERSON_REVISION_UPDATES, QUESTION_ROUTE_PERSON_REVISION_UPDATES_SHA, QUESTION_ROUTE_PERSON_REVISION_FILES),
@@ -341,6 +355,18 @@ def reverse_reviewed_updates(name, source, chain=REVIEWED_CHAIN):
     return source
 
 
+def source_before_reviewed(name, fixture):
+    """The exact historical source state just before one named reversal."""
+    at = [entry[0] for entry in REVIEWED_CHAIN].index(fixture)
+    current = reverse_host_state_presentation(name, reverse_fork_presentation(name, (MAIN / name).read_text()))
+    return reverse_reviewed_updates(name, current, REVIEWED_CHAIN[:at])
+
+
+def chain_after_reviewed(fixture):
+    at = [entry[0] for entry in REVIEWED_CHAIN].index(fixture)
+    return REVIEWED_CHAIN[at + 1:]
+
+
 def reconstructed(name, source, chain=REVIEWED_CHAIN):
     return strip_availability(reverse_reviewed_updates(name, source, chain))
 
@@ -364,8 +390,48 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
         line = "                    DesktopBadgeKind.Cooling, DesktopBadgeKind.Cold -> Box(Modifier.size(5.dp).background(Color(colors.foreground), CircleShape))\n"
         self.assertFalse(original_source("MainActivity.kt", source.replace(line, line + line, 1)))
 
+    def test_scheduled_settings_delta_refuses_changed_missing_or_duplicated_hunks(self):
+        name = "ZerusViewModel.kt"
+        source = (MAIN / name).read_text()
+        self.assertTrue(original_source(name, source))
+        raw = SCHEDULED_SETTINGS_UPDATES.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), SCHEDULED_SETTINGS_UPDATES_SHA)
+        # Cover every exact postimage, including the hunk that only removes
+        # the old unscoped observeScheduledSettings call.
+        hunks = re.split(r"(?m)^@@[^\n]*\n", raw.decode())[1:]
+        self.assertEqual(len(hunks), 3)
+        for hunk in hunks:
+            postimage = "".join(line[1:] for line in hunk.splitlines(keepends=True) if line[0] in " +")
+            self.assertEqual(source.count(postimage), 1)
+            for replacement in ("", postimage + postimage,
+                                postimage.rstrip("\n") + " // changed reviewed hunk\n"):
+                with self.subTest(hunk=hunk.splitlines()[0], replacement=replacement):
+                    changed = source.replace(postimage, replacement, 1)
+                    with self.assertRaises(AssertionError):
+                        reverse_reviewed_patch(name, changed, SCHEDULED_SETTINGS_UPDATES,
+                                               SCHEDULED_SETTINGS_UPDATES_SHA, SCHEDULED_SETTINGS_FILES)
+                    self.assertFalse(original_source(name, changed))
+
+    def test_reviewed_main_delta_refuses_changed_missing_or_duplicated_hunks(self):
+        for name, addition in (
+            ("MainActivity.kt", "    val pendingSelection = model.hasPendingAttachmentSelection(target)\n"),
+            ("ZerusViewModel.kt", "            val actionBlocked = messageState.hasPendingSessionAction(target)\n"),
+            ("ZerusViewModel.kt", "            if(connections == originalConnections) historyCache.migrate(preparedSessions)\n"),
+            ("ZerusViewModel.kt", "                { state -> state.enqueue(original, id, at, frozen, nativeIntent, currentTarget = target) },\n"),
+        ):
+            source = (MAIN / name).read_text()
+            self.assertEqual(source.count(addition), 1)
+            self.assertTrue(original_source(name, source))
+            self.assert_refuses_duplicated_hunk(name, REVIEWED_MAIN_UPDATES, addition)
+            for replacement in (addition.rstrip("\n") + " // changed reviewed addition\n", "", addition + addition):
+                with self.subTest(source=name, replacement=replacement):
+                    self.assertFalse(original_source(name, source.replace(addition, replacement, 1)))
+
     def test_native_send_outcome_projection_refuses_changed_missing_or_duplicate_hunks(self):
-        source = (MAIN / "ZerusViewModel.kt").read_text()
+        source = source_before_reviewed("ZerusViewModel.kt", NATIVE_SEND_OUTCOME_UPDATES)
+        native_at = [entry[0] for entry in REVIEWED_CHAIN].index(NATIVE_SEND_OUTCOME_UPDATES)
+        native_chain = REVIEWED_CHAIN[native_at:]
+        self.assertTrue(original_source("ZerusViewModel.kt", source, native_chain))
         for addition in (
                 "                submitOutgoing(api, connection, target, payload, id, evidence, message.nativeSendIntent)\n",
                 "        if(message.nativeSendIntent!=null) {\n",
@@ -374,7 +440,7 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
             self.assert_refuses_duplicated_hunk("ZerusViewModel.kt", NATIVE_SEND_OUTCOME_UPDATES, addition)
             for replacement in (addition.rstrip("\n") + " // changed reviewed addition\n", "", addition + addition):
                 with self.subTest(addition=addition, replacement=replacement):
-                    self.assertFalse(original_source("ZerusViewModel.kt", source.replace(addition, replacement, 1)))
+                    self.assertFalse(original_source("ZerusViewModel.kt", source.replace(addition, replacement, 1), native_chain))
 
     def assert_refuses_duplicated_hunk(self, name, fixture, addition):
         """A whole reviewed hunk of `fixture` present twice, at the source state
@@ -394,7 +460,7 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
     def test_workspace_projection_matches_reviewed_current_main_exactly(self):
         for name, digest in WORKSPACE_BASE_SHA.items():
             with self.subTest(source=name):
-                current = reverse_reviewed_patch(name, reverse_host_state_presentation(name, reverse_fork_presentation(name, (MAIN / name).read_text())),
+                current = reverse_reviewed_patch(name, source_before_reviewed(name, NATIVE_SEND_OUTCOME_UPDATES),
                                                 NATIVE_SEND_OUTCOME_UPDATES, NATIVE_SEND_OUTCOME_UPDATES_SHA, NATIVE_SEND_OUTCOME_FILES)
                 current = reverse_reviewed_patch(name, current,
                                                 OWN_MESSAGE_NAVIGATION_UPDATES, OWN_MESSAGE_NAVIGATION_UPDATES_SHA)
@@ -478,7 +544,7 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
     def test_reverse_updates_keep_every_question_policy_and_verification_assignment_protected(self):
         source = (MAIN / "ZerusViewModel.kt").read_text()
         for expression in (
-                "sessionActions.any { it.target == target && it.blocksSending }",
+                "messageState.hasPendingSessionAction(target)",
                 "clearExpectation?.let { ContextPolicies.sameSessionRun(it.target, target) } == true",
                 "contextOperations.any { ContextPolicies.sameSessionRun(it.target, target) && it.blocksSending }"):
             with self.subTest(policy=expression):
@@ -559,9 +625,9 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
         for addition in (
                 "    private fun captureSendIntent(target:Target,id:String,text:String,compactionId:String?=null):SendIntent? {\n",
                 "        val frozen=if(original.attachments.isEmpty()) captureSendIntent(target,id,original.text,expectedCompactionId.takeIf { it.isNotBlank() }) else null\n"):
-            source = reverse_reviewed_patch("ZerusViewModel.kt", (MAIN / "ZerusViewModel.kt").read_text(),
+            source = reverse_reviewed_patch("ZerusViewModel.kt", source_before_reviewed("ZerusViewModel.kt", NATIVE_SEND_OUTCOME_UPDATES),
                                             NATIVE_SEND_OUTCOME_UPDATES, NATIVE_SEND_OUTCOME_UPDATES_SHA, NATIVE_SEND_OUTCOME_FILES)
-            self.assertTrue(original_source("ZerusViewModel.kt", source, REVIEWED_CHAIN[1:]))
+            self.assertTrue(original_source("ZerusViewModel.kt", source, chain_after_reviewed(NATIVE_SEND_OUTCOME_UPDATES)))
             self.assertEqual(source.count(addition), 1)
             for replacement in (addition.rstrip("\n") + " // changed reviewed addition\n", "", addition + addition):
                 with self.subTest(addition=addition[:40], replacement=replacement[:40]):
@@ -571,7 +637,7 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         reverse_reviewed_patch("ZerusViewModel.kt", newer,
                                                SEND_RECEIPT_UPDATES, SEND_RECEIPT_UPDATES_SHA, SEND_RECEIPT_FILES)
-                    self.assertFalse(original_source("ZerusViewModel.kt", changed, REVIEWED_CHAIN[1:]))
+                    self.assertFalse(original_source("ZerusViewModel.kt", changed, chain_after_reviewed(NATIVE_SEND_OUTCOME_UPDATES)))
             self.assert_refuses_duplicated_hunk("ZerusViewModel.kt", SEND_RECEIPT_UPDATES, addition)
 
     def test_outbox_release_reason_projection_refuses_changed_missing_or_duplicate_reviewed_hunks(self):
@@ -593,14 +659,14 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
         # The send-entry wiring delta stays an exact hunk: changing, removing
         # or duplicating it must break the reconstruction, never be hidden.
         addition = "                submitOutgoing(api, connection, target, payload, id, evidence)\n"
-        source = reverse_reviewed_patch("ZerusViewModel.kt", (MAIN / "ZerusViewModel.kt").read_text(),
+        source = reverse_reviewed_patch("ZerusViewModel.kt", source_before_reviewed("ZerusViewModel.kt", NATIVE_SEND_OUTCOME_UPDATES),
                                         NATIVE_SEND_OUTCOME_UPDATES, NATIVE_SEND_OUTCOME_UPDATES_SHA, NATIVE_SEND_OUTCOME_FILES)
-        self.assertTrue(original_source("ZerusViewModel.kt", source, REVIEWED_CHAIN[1:]))
+        self.assertTrue(original_source("ZerusViewModel.kt", source, chain_after_reviewed(NATIVE_SEND_OUTCOME_UPDATES)))
         self.assertEqual(source.count(addition), 1)
         self.assert_refuses_duplicated_hunk("ZerusViewModel.kt", OUTGOING_SEND_UPDATES, addition)
         for replacement in (addition.rstrip("\n") + " // changed reviewed addition\n", "", addition + addition):
             with self.subTest(replacement=replacement):
-                self.assertFalse(original_source("ZerusViewModel.kt", source.replace(addition, replacement, 1), REVIEWED_CHAIN[1:]))
+                self.assertFalse(original_source("ZerusViewModel.kt", source.replace(addition, replacement, 1), chain_after_reviewed(NATIVE_SEND_OUTCOME_UPDATES)))
 
     def test_send_attempt_projection_refuses_changed_missing_or_duplicate_reviewed_hunks(self):
         # The reviewed evidence delta stays an exact hunk: changing, removing
@@ -608,7 +674,7 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
         # newer #2044 send-entry delta is reversed first, as in the chain, after
         # the still newer #2118 and #2087 deltas.
         addition = "        val attempt = SendAttempt(); var rejected: RelayException? = null\n"
-        source = reverse_reviewed_patch("ZerusViewModel.kt", (MAIN / "ZerusViewModel.kt").read_text(),
+        source = reverse_reviewed_patch("ZerusViewModel.kt", source_before_reviewed("ZerusViewModel.kt", NATIVE_SEND_OUTCOME_UPDATES),
                                         NATIVE_SEND_OUTCOME_UPDATES, NATIVE_SEND_OUTCOME_UPDATES_SHA, NATIVE_SEND_OUTCOME_FILES)
         source = reverse_reviewed_patch("ZerusViewModel.kt", source,
                                         OUTBOX_RETENTION_UPDATES, OUTBOX_RETENTION_UPDATES_SHA, OUTBOX_RETENTION_FILES)
@@ -866,7 +932,7 @@ class QuestionAvailabilityProbeSourceTests(unittest.TestCase):
         model = (MAIN / "ZerusViewModel.kt").read_text().split("internal fun questionAvailabilityProbe(", 1)[1].split("// END QUESTION_AVAILABILITY_PROBE definitions", 1)[0]
         self.assertLess(model.index("if (!QuestionUiProbe.enabled) return null"), model.index("val verified = activityVerified"))
         self.assertIn("val blocked = contextBlocked(target)", model)
-        for term in ("sessionActions.any { it.target == target && it.blocksSending }", "clearExpectation?.let { ContextPolicies.sameSessionRun(it.target, target) } == true", "contextOperations.any { ContextPolicies.sameSessionRun(it.target, target) && it.blocksSending }"):
+        for term in ("messageState.hasPendingSessionAction(target)", "clearExpectation?.let { ContextPolicies.sameSessionRun(it.target, target) } == true", "contextOperations.any { ContextPolicies.sameSessionRun(it.target, target) && it.blocksSending }"):
             self.assertIn(term, model)
         self.assertIn("online && verified && !blocked", model)
         main = (MAIN / "MainActivity.kt").read_text().split("// BEGIN QUESTION_AVAILABILITY_PROBE committed", 1)[1].split("// END QUESTION_AVAILABILITY_PROBE committed", 1)[0]

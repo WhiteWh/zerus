@@ -3,7 +3,7 @@ name = "zerus-client"
 version = "0.1.0"
 description = "Zerus Next: the Tauri desktop client"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
@@ -77,7 +77,7 @@ socket2 = "0.6"
 # Replay builds also use the shared Unix spawn/endpoint gate for single-instance activation.
 zerus-client-core = { path = "../core" }
 gtk = "0.18"
-webkit2gtk = "2.0.2"
+webkit2gtk = { version = "2.0.2", features = ["v2_20"] }
 # Tauri's AppIndicator backend has no primary-click events on Linux. The
 # approved Linux adapter exports the same native SNI/DBusMenu protocol as Qt.
 zbus = { version = "5.19", features = ["blocking-api"] }

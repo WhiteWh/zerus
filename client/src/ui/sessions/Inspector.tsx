@@ -3,7 +3,7 @@ import { Portal, isServer } from "solid-js/web";
 import { Icon } from "../lib/icons";
 import { selected, setSubagentOpen, setDetailTab, setSelectedKey, subagentOpen, setMenu } from "../../store/ui";
 import { inspectorOpen, inspectorTab, inspectorWidth, inspectorClosed, setInspectorOpen, setInspectorTab, setInspectorWidth, toggleInspectorCard, panelGeometry, inspectorHint, INSPECTOR_TABS, type InspectorTab } from "../../store/inspector";
-import { followedFor, detailsFor, copyIdentity, copy, notify } from "../../store/actions";
+import { followedFor, detailsFor, copyIdentity, copy, notify, updating } from "../../store/actions";
 import { ironRuleCounts } from "../../store/ironRuleCounts";
 import { newSessionFromWorktree } from "./newsession-view";
 import { KeepWarmRow } from "./KeepWarmRow";
@@ -11,7 +11,7 @@ import { catalogStatus, catalogRoots } from "./worktree-dialogs";
 import { openWorktreeReview, worktreeReviewDialog } from "../../store/worktreeCleanup";
 import { computerOffline, orderedRows } from "../../store/catalog";
 import { groupOf, grouping, INBOX } from "../../store/organization";
-import { sessionIdentity, snapshotOf } from "./actions-ui";
+import { detailsFromInspection, sessionIdentity, snapshotOf, terminal as hasTerminal } from "./actions-ui";
 import { tasks } from "../../store/tasks";
 import { taskProject } from "../../store/taskContext";
 import "../styles/tasks.css";
@@ -42,7 +42,14 @@ import { sessionUsageView } from "./session-usage-ui";
 import { composer } from "../../store/composer";
 import * as bridge from "../../bridge";
 import { eventTimeOf } from "../lib/dates";
+import { OpenCodeContextActions } from "./OpenCodeContextActions";
 import "../styles/inspector.css";
+import { InspectorQueue } from "./InspectorQueue";
+import { claudeLoopRows, type ClaudeLoop } from "./claude-loops";
+import { useNow } from "../../store/latest";
+import { activity } from "../../store/session";
+import { terminal } from "../../store/terminal";
+import { zonedTimeOf } from "../lib/dates";
 
 // Keep the always-visible badge eager; load the board only when its tab opens.
 const TasksPanel = lazy(() => import("../screens/Tasks").then((module) => ({ default: module.TasksPanel })));
@@ -132,10 +139,51 @@ function SubagentRows(props: { session: Session; online: boolean; summaries?: bo
   </>;
 }
 
+function ClaudeLoops() {
+  const clock = useNow(1000);
+  const row = () => selected();
+  const inspection = () => activity.target()?.id === row()?.key ? activity.currentSummary() : undefined;
+  const readLoops = (at: number) => {
+    const s = row();
+    return claudeLoopRows(s, inspection(), !!s && !computerOffline(s.computer) && !subagentOpen(), at);
+  };
+  const loops = createMemo(() => readLoops(clock()), undefined, {
+    equals: (a, b) => a.length === b.length && a.every((job, i) =>
+      job.id === b[i].id && job.scope === b[i].scope && job.nextAt === b[i].nextAt && job.mode === b[i].mode),
+  });
+  const available = () => {
+    const s = row();
+    return !!s && hasTerminal(s, detailsFromInspection(inspection()));
+  };
+  const handoff = (shown: ClaudeLoop) => {
+    if (!available() || !readLoops(Date.now() / 1000).some((current) =>
+      current.scope === shown.scope && current.id === shown.id && current.mode === shown.mode && current.nextAt === shown.nextAt)) return;
+    notify("info", tr("Ask Claude in Terminal to run CronDelete for job %1.", shown.id), true);
+    terminal.opened();
+    setDetailTab("terminal");
+  };
+  return <Show when={loops().length}>
+    <Card id="plan-claude-loops" title={tr("Claude loops")}>
+      <For each={loops()}>{(job) => <>
+        <Row icon="clock" label={job.mode === "fixed" ? tr("Fixed interval") : tr("Dynamic wakeup")}>
+          <code>{job.id}</code>
+        </Row>
+        <div class="irow">
+          <span class="irow-val">{job.nextAt === null ? tr("Next run unavailable") : tr("Next run %1", zonedTimeOf(new Date(job.nextAt * 1000)))}</span>
+          <button type="button" class="btn small" disabled={!available()}
+            title={!available() ? tr("Terminal is unavailable for this session.") : undefined}
+            aria-label={tr("Stop loop %1 in Terminal", job.id)} onClick={() => handoff(job)}>{tr("Stop in Terminal")}</button>
+        </div>
+      </>}</For>
+    </Card>
+  </Show>;
+}
 function PlanAgents() {
   const s = selected, plan = createMemo(() => sessionPlan(raw())), goal = createMemo(() => sessionGoal(raw()));
   const online = () => !!s() && !computerOffline(s()!.computer);
   return <div class="insp-body">
+    <InspectorQueue />
+    <ClaudeLoops />
     <Card id="plan-main" title={tr("Main agent")} aside={<span class="accent">{s() ? captionText(s()!.caption) : tr("Not reported")}</span>}><Row icon="activity" label={tr("status")}>{s() ? captionText(s()!.caption) : tr("Not reported")}</Row><Row icon="terminal" label={tr("action")} mono title={s()?.summary}>{s()?.summary || tr("Not reported")}</Row></Card>
     <Show when={goal().objective}><Card id="plan-goal" title={tr("Goal")} aside={<span class="muted">{goal().status === "active" ? tr("Pursuing goal") : goal().status}</span>}><p class="icard-text">{goal().objective}</p><Show when={goal().completion}><div class="hint">{tr("Reported by the agent. Completion: %1", goal().completion!)}</div></Show></Card></Show>
     <Show when={plan().length}><Card id="plan-tasks" title={tr("Tasks")} aside={<span class="dim">{tr("%1 of %2 completed (last recorded)", plan().filter((p) => p.status === "completed").length, plan().length)}</span>}><For each={plan()}>{(p) => <Row icon={p.status === "completed" ? "check" : "circle-dot"} label={p.status === "completed" ? tr("Done") : p.status === "in_progress" ? tr("In progress") : tr("To do")}>{p.title}</Row>}</For></Card></Show>
@@ -262,6 +310,7 @@ function useDetails() {
   const usage = () => sessionUsageView(object(raw()).session_usage);
   const context = () => composer.view()?.context;
   const clear = () => composer.view()?.clear;
+  const isOpenCode = () => s().cmd === "opencode" && s().tracked && s().state !== "archived";
   // The listing's recorded binding, else the inspect's (account_id/account_home).
   const bound = createMemo((): BoundRow & { accountId: string; accountHome: string } => {
     const row = s(), v = object(raw());
@@ -283,10 +332,10 @@ function useDetails() {
   };
   const home = () => bound().accountHome || account().profile?.home || "";
   const profileId = () => bound().accountId || account().profile?.id || "";
-  return { s, details, identity, value, rows, usage, context, clear, account, accountText, accountCopy, home, profileId };
+  return { s, details, identity, value, rows, usage, context, clear, isOpenCode, account, accountText, accountCopy, home, profileId };
 }
 function Details() {
-  const { s, details, identity, value, rows, usage, context, clear, account, accountText, accountCopy, home, profileId } = useDetails();
+  const { s, details, identity, value, rows, usage, context, clear, isOpenCode, account, accountText, accountCopy, home, profileId } = useDetails();
   return <div class="insp-body"><Card id="details-id" title={tr(identity().title)}><Row icon="key-round" mono title={tr(identity().title)} copy={identity().value || undefined} copyName={tr("Copy %1: %2", tr(identity().title), identity().value)} onCopy={() => void copyIdentity(snapshotOf(s()), details())}>{value(identity().value)}</Row></Card>
     <Card id="details-session" title={tr("Session")}><Row icon="message-square" label={tr("name")} mono title={s().name} copy={s().name}>{s().name}</Row><Row icon="monitor" label={tr("machine")} copy={s().machine}>{s().machine}</Row><Row icon="folder" label={tr("directory")} mono title={s().cwdPath} copy={s().cwdPath}>{value(s().cwdPath)}</Row><Row icon="git-branch" label={tr("branch")} copy={s().branch}>{value(s().branch)}</Row><Row icon="layers" label={tr("project")} copy={grouping().headers.find((p) => p.id === groupOf(s().key))?.name}>{grouping().headers.find((p) => p.id === groupOf(s().key))?.name ?? tr("Not reported")}</Row><Row icon="clock" label={tr("last event")}>{s().updatedAt ? eventTimeOf(new Date(s().updatedAt! * 1000)) : tr("Not reported")}</Row><Show when={s().state !== "archived"}><KeepWarmRow session={s()} inspected={raw()} online={!computerOffline(s().computer)} /></Show></Card>
     <IronRulesCard session={s()} />
@@ -296,9 +345,13 @@ function Details() {
     <Card id="details-usage" title={tr("Session usage")}><Show when={rows().length} fallback={<div class="hint">{tr("No native usage reported for this conversation yet.")}</div>}><table class="usage"><tbody><For each={rows()}>{([label, val]) => <Show when={val !== tr("Not reported")} fallback={<tr><td>{label}</td><td class="tabular">{val}</td></tr>}>
       <tr class="copyable" tabindex="0" role="button" title={tr("Click to copy")} aria-label={tr("Copy %1: %2", label, val)} onClick={() => void copyValue(val)}
         onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void copyValue(val); } }}><td>{label}</td><td class="tabular"><span class="u-val">{val}<CopyMark /></span></td></tr></Show>}</For></tbody></table><Show when={usage().costNote}><div class="hint">{usage().costNote}</div></Show><div class="hint">{usage().footer}</div></Show></Card>
-    <Show when={!subagentOpen()}><div class="insp-foot"><span class="muted" title={context()?.tooltip}>{tr("Context: %1", context()?.text || tr("Not reported"))}</span><span class="grow" /><button class="btn small" title={clear()?.reason || undefined} disabled={!clear()?.enabled} onClick={() => composer.openClear()}>{clear()?.running ? tr("Clearing…") : tr("Clear session…")}</button></div></Show>
+    <Show when={!subagentOpen()}><div class="insp-foot"><span class="muted" title={context()?.tooltip}>{tr("Context: %1", context()?.text || tr("Not reported"))}</span><span class="grow" />
+      <Show when={isOpenCode()} fallback={<button class="btn small" title={clear()?.reason || undefined} disabled={!clear()?.enabled} onClick={() => composer.openClear()}>{clear()?.running ? tr("Clearing…") : tr("Clear session…")}</button>}>
+        <OpenCodeContextActions row={s()} details={details()} offline={computerOffline(s().computer)} busy={updating(s().computer, s().name)} />
+      </Show></div></Show>
   </div>;
 }
+
 function Worktrees() {
   const [catalog, setCatalog] = createSignal<Record<string, unknown>>({}), [reading, setReading] = createSignal(false);
   const [picked, setPicked] = createSignal<string>();

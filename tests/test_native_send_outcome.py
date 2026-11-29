@@ -114,6 +114,149 @@ class NativeSendOutcome(unittest.TestCase):
         self.assertEqual(self.fixture.received(), sent_keys)
         self.assertEqual((self.receipt.read_bytes(), self.receipt.stat().st_mtime_ns), original)
 
+    def test_guarded_outbox_waits_for_the_empty_prompt_and_reuses_the_original(self):
+        f = self.fixture
+        f.record.update(phase='idle', activity='idle')
+        f.write_record()
+        f.screen('\x1b[2J\x1b[H› draft', '7:0')
+        raw = json.dumps({**self.request, 'only_when_idle': True})
+        query = {key: self.request[key] for key in ('request_id', 'expected_run_id', 'expected_conversation_id')}
+        query['input_sha256'] = hashlib.sha256(raw.encode()).hexdigest()
+
+        def invoke(args, body):
+            result = subprocess.run([str(test_input.HGS), *args], input=body, text=True,
+                                    capture_output=True, env=f.env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        send = ['send', f.name, '--when-idle', '--json']
+        check = ['delivery', 'outbox-status', f.name, '--json']
+        before = f.received()
+        self.assertEqual(invoke(send, raw)['status'], 'waiting_for_idle')
+        self.assertEqual(invoke(check, json.dumps(query))['status'], 'waiting_for_idle')
+        self.assertEqual(f.received(), before)
+        f.screen('\x1b[2J\x1b[H› ', '2:0')
+        accepted = invoke(send, raw)
+        self.assertEqual(accepted['status'], 'submitted')
+        self.assertEqual(accepted['request_id'], self.request['request_id'])
+        f.wait_for(lambda: f.received().endswith(b'\r'))
+        entered = f.received()
+        self.assertEqual(invoke(send, raw), accepted)
+        self.assertEqual(f.received(), entered)
+
+    def test_bound_first_message_acknowledgement_replays_after_session_start(self):
+        f = self.fixture
+        f.fresh_unconfirmed()
+        raw = json.dumps(dict(self.request, expected_conversation_id=''))
+        sent = self.send(raw, versioned=False)
+        self.assertEqual(sent.returncode, 0, sent.stdout + sent.stderr)
+        acknowledgement = json.loads(sent.stdout)
+        self.assertTrue(acknowledgement['first_message'])
+        self.assertEqual(acknowledgement['conversation_id'], '')
+        self.assertEqual(acknowledgement['delivery_binding']['session_id'], SESSION)
+        f.wait_for(lambda: f.received().endswith(b'\r'))
+        input_bytes = f.received()
+        stored = self.receipt.read_bytes()
+
+        hook = subprocess.run(
+            [str(test_input.HGS), '__state', 'hook'],
+            env=dict(f.env, HGS_SESSION=f.name, HGS_RUN_ID=f.run_id),
+            input=json.dumps(dict(hook_event_name='SessionStart', session_id=f.conversation_id)),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(hook.returncode, 0, hook.stderr)
+        self.assertEqual(f.inspect()['conversation_id'], f.conversation_id)
+        repeated = self.send(raw, versioned=False)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout), acknowledgement)
+        self.assertEqual(self.receipt.read_bytes(), stored)
+        self.assertEqual(f.received(), input_bytes)
+        f.record = json.loads(f.record_path.read_text())
+        f.record['run_id'] = str(uuid.uuid4())
+        f.write_record()
+        changed_run = self.send(raw, versioned=False)
+        self.assertNotEqual(changed_run.returncode, 0)
+        self.assertEqual(changed_run.stdout, '')
+        self.assertEqual(self.receipt.read_bytes(), stored)
+        self.assertEqual(f.received(), input_bytes)
+
+    def test_guarded_wait_and_original_acknowledgement_follow_rename(self):
+        import base64
+        f = self.fixture
+        old = f.name
+        f.name = 'codex/sample-project/original'
+        terminal = f.tmux('display-message', '-p', '-t', '=' + old + ':', '#{session_id}').strip()
+        f.tmux('rename-session', '-t', terminal, f.name)
+        f.record_path.unlink()
+        f.record_path = f.state / (hashlib.sha256(f.name.encode()).hexdigest() + '.json')
+        f.record.update(name=f.name, phase='idle', activity='idle')
+        f.write_record()
+        f.screen('\x1b[2J\x1b[H› draft', '7:0')
+        request = {**self.request, 'text': 'Exact original [File #1]', 'only_when_idle': True,
+                   'attachments': [{'name': 'one.txt', 'mime': 'text/plain',
+                                    'data_base64': base64.b64encode(b'original file').decode()}]}
+        raw = json.dumps(request)
+
+        def cli(*args, body=None):
+            return subprocess.run([str(test_input.HGS), *args], input=body, text=True,
+                                  capture_output=True, env=f.env, timeout=10)
+
+        def checked(*args, body=None):
+            result = cli(*args, body=body)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        def offer(name, body=raw, session=SESSION):
+            return cli('send', name, '--session-id', session, '--when-idle', '--json', body=body)
+
+        before = f.received()
+        waiting = offer(f.name)
+        self.assertEqual(waiting.returncode, 0, waiting.stdout + waiting.stderr)
+        self.assertEqual(json.loads(waiting.stdout)['status'], 'waiting_for_idle')
+        self.assertEqual(f.received(), before)
+        renamed = 'codex/sample-project/renamed'
+        checked('rename', f.name, renamed)
+        waiting_original = self.receipt.read_bytes()
+        replacement = str(uuid.uuid4())
+        self.assertFalse(f.record_path.exists(), 'the private old label is available for reuse')
+        f.record_path.write_text(json.dumps(dict(f.record, session_id=replacement)))
+        refused = offer(f.name, session=replacement)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('request ID belongs to another session', refused.stderr)
+        self.assertEqual(self.receipt.read_bytes(), waiting_original)
+        self.assertEqual(f.received(), before)
+        f.screen('\x1b[2J\x1b[H› ', '2:0')
+        accepted = offer(renamed)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        acknowledgement = json.loads(accepted.stdout)
+        self.assertEqual(acknowledgement['request_id'], request['request_id'])
+        self.assertEqual(acknowledgement['status'], 'submitted')
+        self.assertEqual(acknowledgement['delivery_binding']['session_id'], SESSION)
+        self.assertEqual(Path(acknowledgement['attachments'][0]['path']).read_bytes(), b'original file')
+        f.wait_for(lambda: f.received().endswith(b'\r'))
+        typed = f.received()
+        self.assertEqual(typed.count(b'\r'), 1)
+        stored = self.receipt.read_bytes()
+        self.assertEqual(json.loads(checked('send', renamed, '--json', body=raw)), acknowledgement)
+        final = 'codex/sample-project/final'
+        checked('rename', renamed, final)
+        repeated = offer(final)
+        self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout), acknowledgement)
+        self.assertEqual(json.loads(checked('send', final, '--json', body=raw)), acknowledgement)
+        reused = f.state / (hashlib.sha256(renamed.encode()).hexdigest() + '.json')
+        self.assertFalse(reused.exists())
+        reused.write_text(json.dumps(dict(f.record, name=renamed, session_id=str(uuid.uuid4()))))
+        for flags in (('--when-idle',), ()):
+            refused = cli('send', renamed, *flags, '--json', body=raw)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('request ID belongs to another session', refused.stderr)
+            self.assertEqual(refused.stdout, '')
+        self.assertEqual(self.receipt.read_bytes(), stored)
+        changed = offer(final, raw.replace('b3JpZ2luYWwgZmlsZQ==', 'ZGlmZmVyZW50IGZpbGU='))
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertEqual(f.received(), typed)
+
     def test_legacy_negative_stays_retryable_and_is_never_v2_lookup_proof(self):
         p = self.send(versioned=False)
         self.assertNotEqual(p.returncode, 0)

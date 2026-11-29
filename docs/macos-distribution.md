@@ -655,7 +655,7 @@ bash packaging/desktop/install.sh
 ```
 
 - **The installer.** Fresh installs and upgrades build Next, including upgrades from Qt. `HGS_MAC_GUI=client` is the only GUI selection; Qt builds are retired. `mac-install.sh` forwards the same choice and source set. A numbered Dev build needs its clean Git checkout.
-- **The build.** It needs npm and Rust 1.99.1 on the Mac. With the `media` feature present, the build enables it. It always builds into `client/src-tauri/target`, whatever `CARGO_TARGET_DIR` says, since the installer takes the bundle from there, and the installer's job count bounds Cargo for the native Next build (`CARGO_BUILD_JOBS` overrides it).
+- **The build.** It needs npm and Rust 1.100.1 on the Mac. With the `media` feature present, the build enables it. It always builds into `client/src-tauri/target`, whatever `CARGO_TARGET_DIR` says, since the installer takes the bundle from there, and the installer's job count bounds Cargo for the native Next build (`CARGO_BUILD_JOBS` overrides it).
 - **The updater at the switch.** `packaging/desktop/update-installed.py`:
   1. quits Qt as its Quit action does, so Qt saves its drafts: SIGTERM, which current builds handle, or the quit Apple Event for an older one;
   2. snapshots Qt's drafts and the client's drafts root;
@@ -703,7 +703,7 @@ The coordinator runs this on the owner's Mac after Tasks 1 to 9 are merged to ma
    ```sh
    cd "${CLONE:?}/client" && npm ci --no-audit --no-fund
    python3 scripts/switch-config.py src-tauri/target/switch.conf.json
-   CARGO_TARGET_DIR="$PWD/src-tauri/target" RUSTUP_TOOLCHAIN=1.99.1 npx tauri build --config src-tauri/target/switch.conf.json --bundles app \
+   CARGO_TARGET_DIR="$PWD/src-tauri/target" RUSTUP_TOOLCHAIN=1.100.1 npx tauri build --config src-tauri/target/switch.conf.json --bundles app \
      $(grep -q '^media = ' src-tauri/Cargo.toml && echo --features media)
    S="$(mktemp -d)"; ditto src-tauri/target/release/bundle/macos/Zerus.app "$S/hgs-tray.app"
    python3 ../scripts/check-macos-bundle.py --gui tauri --version "$(cat ../VERSION)" \

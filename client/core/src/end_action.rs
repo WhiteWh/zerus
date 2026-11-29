@@ -26,7 +26,7 @@ pub const UNDELAYED: &str =
 pub fn needs_capture(action: &Action) -> bool {
     matches!(
         action,
-        Action::Archive | Action::Terminate | Action::Kill | Action::Forget
+        Action::Archive | Action::Terminate | Action::StopSaved | Action::Kill | Action::Forget
     )
 }
 
@@ -52,7 +52,8 @@ impl Captured {
     pub fn valid(&self) -> bool {
         let t = &self.target;
         let archived = matches!(self.action, Action::ForgetArchive { .. });
-        bounded(&t.computer, 512, false)
+        !t.name.starts_with("agy/")
+            && bounded(&t.computer, 512, false)
             && bounded(&t.name, 512, true)
             && bounded(
                 &t.run_id,
@@ -66,8 +67,10 @@ impl Captured {
             )
             && (self.state == "archived") == archived
             && match &self.action {
-                Action::Archive | Action::Forget => self.state != "running",
+                Action::Archive => self.state != "running" || self.open_code_archive(),
+                Action::Forget => self.state != "running",
                 Action::Terminate | Action::Kill => self.state == "running",
+                Action::StopSaved => self.state == "running" && !t.conversation_id.is_empty(),
                 Action::TerminateShell { ref identity } => {
                     self.state == "running"
                         && t.run_id.is_empty()
@@ -81,6 +84,13 @@ impl Captured {
                 Action::ForgetArchive { archive_id } => creation::canonical_uuid(archive_id),
                 _ => false,
             }
+    }
+
+    fn open_code_archive(&self) -> bool {
+        matches!(self.action, Action::Archive)
+            && self.target.name.starts_with("opencode/")
+            && !self.target.conversation_id.is_empty()
+            && self.state == "running"
     }
 
     fn archive_id(&self) -> Option<&str> {
@@ -147,6 +157,15 @@ impl Captured {
             && text("run_id") == self.target.run_id
             && text("conversation_id") == self.target.conversation_id
             && lifecycle
+            && (!matches!(self.action, Action::StopSaved)
+                || value["allowed_actions"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|op| op == "stop_saved")))
+            && (!self.open_code_archive()
+                || (text("backend") == "opencode"
+                    && value["allowed_actions"]
+                        .as_array()
+                        .is_some_and(|actions| actions.iter().any(|op| op == "archive"))))
             && text("archive_id") == self.archive_id().unwrap_or("")
     }
 
@@ -186,6 +205,7 @@ impl Captured {
         let (op, local, remote) = match self.action {
             Action::Archive => ("archive", 30, 45),
             Action::Terminate => ("terminate", 45, 60),
+            Action::StopSaved => ("stop_saved", 25, 40),
             _ => ("forget", 15, 45),
         };
         let mut inv =
@@ -205,10 +225,13 @@ impl Captured {
         if !self.valid() {
             return actions::failed(STATE_CHANGED);
         }
+        if self.open_code_archive() {
+            return actions::classify_archive_lifecycle(&self.target, inv, exit, None);
+        }
         if matches!(&exit, Exit::Code { stdout, .. } if stdout.len() > RECEIPT_LIMIT) {
             let detail = "Invalid acknowledgement. Check the session before retrying.";
             // A clear that answered may have typed /clear (zerus-1wchz).
-            return if matches!(self.action, Action::ClearContext { .. }) {
+            return if matches!(self.action, Action::ClearContext { .. } | Action::StopSaved) {
                 actions::uncertain(detail)
             } else {
                 actions::failed(detail)
@@ -225,14 +248,27 @@ impl Captured {
             }
             _ => None,
         };
-        let outcome = actions::classify_scoped_lifecycle(
-            &self.target,
-            inv,
-            exit,
-            "The session was not changed.",
-        );
+        let outcome = if matches!(self.action, Action::StopSaved) {
+            actions::classify_stop_saved(&self.target, inv, exit)
+        } else {
+            actions::classify_scoped_lifecycle(
+                &self.target,
+                inv,
+                exit,
+                "The session was not changed.",
+            )
+        };
         match outcome {
             Outcome::Done { receipt, .. } => {
+                if matches!(self.action, Action::StopSaved)
+                    && (receipt["result_target"]["name"] != self.target.name
+                        || receipt["result_target"]["run_id"] != self.target.run_id
+                        || receipt["result_target"]["conversation_id"]
+                            != self.target.conversation_id
+                        || !receipt["result_target"]["archive_id"].is_null())
+                {
+                    return actions::uncertain("Stop outcome could not be confirmed.");
+                }
                 if let Action::TerminateShell { identity } = &self.action {
                     if receipt["terminal_closed"] != true
                         || serde_json::to_value(identity).ok().as_ref()

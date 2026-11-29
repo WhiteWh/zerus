@@ -391,10 +391,7 @@ public enum ComposerIdentity {
 public enum AttachmentSelection {
     public static func cancel(_ state: MessageState, _ selectionId: String) -> MessageState {
         if state.pickerId != selectionId || (state.pickerDraft == nil && state.pickerId.isEmpty) { return state }
-        var copy = state
-        copy.pickerDraft = nil
-        copy.pickerId = ""
-        return copy
+        return state.withAttachmentPicker(nil, id: "")
     }
 
     public static func recover(_ state: MessageState, _ selectionId: String, launchedId: String, filesBusy: Bool) -> MessageState {
@@ -479,11 +476,16 @@ public enum MessageChanges {
 
     public static func selectionAcknowledged(_ state: MessageState, origin: Draft, written: MessageState, addedIds: Set<String>, selectionId: String) -> MessageState {
         guard let committed = written.drafts.first(where: { $0.attachments.contains { addedIds.contains($0.id) } }) else { return state }
-        let current = state.drafts.first { draft in
-            draft.generation == origin.generation && draft.detachedId.isEmpty && draft.status == "editing" &&
-                (draft.target == origin.target || origin.target.resolves(to: draft.target) ||
-                 ContextPolicies.clearMoved(state, origin.target, draft.target) || ActionDraftPolicies.moved(state, origin.target, draft.target))
+        var adopted: Target?
+        if committed.detachedId.isEmpty && committed.generation == origin.generation {
+            if committed.target == origin.target, state.pickerId == selectionId,
+               state.pickerDraft?.generation == origin.generation, state.pickerDraft?.target == origin.target {
+                adopted = state.legacyPickerAdoption?.target(for: origin, selectionId: selectionId)
+            } else {
+                adopted = LegacyTargetAdoption(original: origin.target, destination: committed.target).target(for: origin.target)
+            }
         }
+        let current = state.selectionEditor(origin, adopted: adopted)
         var recovered: Draft
         if let current {
             recovered = current
@@ -495,12 +497,8 @@ public enum MessageChanges {
             recovered = committed
             if recovered.detachedId.isEmpty { recovered.detachedId = "selection-" + committed.revision }
         }
-        var copy = state
+        var copy = state.pickerId == selectionId ? state.withAttachmentPicker(nil, id: "") : state
         copy.drafts = state.drafts.filter { $0.key != recovered.key } + [recovered]
-        if state.pickerId == selectionId {
-            copy.pickerDraft = nil
-            copy.pickerId = ""
-        }
         return copy
     }
 

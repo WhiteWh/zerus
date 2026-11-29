@@ -30,6 +30,7 @@ final class ConversationCacheTests: XCTestCase {
     private func raw(_ destination: Target? = nil) -> JSONObject {
         let destination = destination ?? target
         var raw: JSONObject = ["name": .string(destination.session), "run_id": .string(destination.run), "conversation_id": .string(destination.conversation)]
+        raw["session_id"] = destination.sessionId.map(JSON.string)
         if !destination.archiveId.isEmpty {
             raw["archive_id"] = .string(destination.archiveId)
             raw["state"] = "archived"
@@ -57,6 +58,97 @@ final class ConversationCacheTests: XCTestCase {
         XCTAssertNil(reopened.memoryPayload(target))
         XCTAssertEqual("Synthetic private history", text(reopened.read(target)))
         XCTAssertEqual("Synthetic private history", text(reopened.memoryPayload(target)))
+    }
+
+    func testProvenLegacyDisplayCacheMovesOnlyAfterVerifiedCopy() async throws {
+        var renamed = target.with(session: "renamed")
+        renamed.sessionId = "11111111-1111-4111-8111-111111111111"
+        var replacement = target
+        replacement.sessionId = "22222222-2222-4222-8222-222222222222"
+        let row = Session(target: renamed, title: "Renamed", agent: "claude", status: "ready", project: "", preview: "",
+                          pendingCount: 0, raw: raw(renamed))
+        let proof = SessionIdentityRebind(catalog: [row])
+        let event = Event(id: "event", role: "Agent", text: "Offline history", time: "")
+        let cache = ConversationCache(files: engine())
+        await cache.write(target, raw: raw(), events: [event], truncated: false, observedAt: now())
+        let source = root.appendingPathComponent(ConversationFiles.name(target))
+        let original = try Data(contentsOf: source)
+        let refused = ConversationCache(files: engine(bytes: 128))
+        await refused.migrate(proof)
+        XCTAssertEqual(try Data(contentsOf: source), original)
+
+        let copied = ConversationCache(files: engine())
+        await copied.migrate(proof)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        let reopened = ConversationCache(files: engine())
+        let received = await reopened.read(renamed.with(session: "renamed-again"))
+        XCTAssertEqual(received?.events.map(\.text), [event.text])
+        let foreign = await reopened.read(replacement)
+        XCTAssertNil(foreign)
+    }
+
+    func testConflictingCachedUUIDDoesNotMoveUnderUniqueReplacement() async throws {
+        var replacement = target
+        replacement.sessionId = "22222222-2222-4222-8222-222222222222"
+        let row = Session(target: replacement, title: "Replacement", agent: "claude", status: "ready", project: "", preview: "",
+                          pendingCount: 0, raw: raw(replacement))
+        var originalRaw = raw()
+        originalRaw["session_id"] = "11111111-1111-4111-8111-111111111111"
+        let cache = ConversationCache(files: engine())
+        await cache.write(target, raw: originalRaw, events: [], truncated: false, observedAt: now())
+        await cache.migrate(SessionIdentityRebind(catalog: [row]))
+        let original = await cache.read(target)
+        let foreign = await cache.read(replacement)
+        XCTAssertEqual(original?.raw, originalRaw)
+        XCTAssertNil(foreign)
+    }
+
+    func testSourceChangedBeforeCopyVerificationRemainsInLegacyCache() async throws {
+        var renamed = target.with(session: "renamed")
+        renamed.sessionId = "11111111-1111-4111-8111-111111111111"
+        let row = Session(target: renamed, title: "Renamed", agent: "claude", status: "ready", project: "", preview: "",
+                          pendingCount: 0, raw: raw(renamed))
+        let cache = ConversationCache(files: engine())
+        let snapshot = Event(id: "first", role: "Agent", text: "Original", time: "")
+        await cache.write(target, raw: raw(), events: [snapshot], truncated: false, observedAt: now())
+        advance(1)
+        let legacy = target, native = raw(), writer = engine(), observedAt = now()
+        let replacement = Event(id: "new", role: "Agent", text: "Newer original", time: "")
+        let payload = try ConversationDisplayCache.encode(legacy, raw: native, events: [replacement], truncated: false)
+        cache.files.afterRename.withLock { callback in
+            callback = { writer.write(legacy, identity: native, payload: payload, observedAt: observedAt) }
+        }
+        await cache.migrate(SessionIdentityRebind(catalog: [row]))
+        let reopened = ConversationCache(files: engine())
+        let original = await reopened.read(legacy)
+        XCTAssertEqual(original?.events.map(\.text), ["Newer original"])
+    }
+
+    func testMigratedCanonicalPageKeepsItsCursorAndDoesNotAliasOtherPages() async throws {
+        var renamed = target.with(session: "renamed")
+        renamed.sessionId = "11111111-1111-4111-8111-111111111111"
+        let row = Session(target: renamed, title: "Renamed", agent: "claude", status: "ready", project: "", preview: "",
+                          pendingCount: 0, raw: raw(renamed))
+        let cache = ConversationPageCache(files: engine())
+        var event = Event(id: "event", role: "Agent", text: "Private canonical row", time: "")
+        event.historyId = "history-id"; event.historyCursor = "first"; event.historyEpoch = "epoch"
+        let first = CachedHistoryPage(target: target, epoch: "epoch", events: [event], before: nil, after: nil, hasBefore: false,
+                                      hasAfter: false, latestIncoming: nil, totalIncoming: nil, complete: false, indexing: false, truncated: false)
+        await cache.write(target, mode: "around", cursor: "first", page: first)
+        event.historyCursor = "second"
+        var second = first
+        second.events = [event]
+        await cache.write(target, mode: "around", cursor: "second", page: second)
+        await cache.migrate(SessionIdentityRebind(catalog: [row]))
+        let reopened = ConversationPageCache(files: engine())
+        let next = renamed.with(session: "renamed-again")
+        let one = try await reopened.read(next, mode: "around", cursor: "first")
+        let two = try await reopened.read(next, mode: "around", cursor: "second")
+        XCTAssertEqual(one?.events.first?.historyCursor, "first")
+        XCTAssertEqual(two?.events.first?.historyCursor, "second")
+        XCTAssertEqual(one?.target, next)
+        let legacy = try await reopened.read(target, mode: "around", cursor: "first")
+        XCTAssertNil(legacy)
     }
 
     func testWorkspaceComputerNameRunConversationAndArchiveNeverAlias() {

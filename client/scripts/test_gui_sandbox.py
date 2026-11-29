@@ -26,11 +26,14 @@ APP_SMOKES = {
     "termination-cleanup-smoke.py": True,
     "video-poster-smoke.py": True,
     "worktree-review-smoke.py": True,
+    "webkit-recovery-smoke.py": True,
 }
 # Scripts that start a display without the Zerus entry point.
 NOT_APP_STARTS = {
+    "attachment-image-smoke.py": "a private WebKitGTK page with synthetic attachment callbacks",
     "menu-smoke.py": "a browser against the local Vite server",
     "teams-workspace-layout-smoke.py": "a private WebKitGTK page with synthetic Teams callbacks",
+    "newteam-footer-smoke.py": "a private WebKitGTK page with the New team form and synthetic refusals",
     "window-resize-smoke.py": "a synthetic window fixture, never the instance claim",
     "window-theme-smoke.py": "a synthetic window fixture, never the instance claim",
     "phase4-wheel-driver.py": "the app child phase4-smoke.py starts inside its sandbox",

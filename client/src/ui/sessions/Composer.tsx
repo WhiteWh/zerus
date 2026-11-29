@@ -1,4 +1,5 @@
-import { replaceText } from "../lib/text-edit";
+import { continueList } from "../lib/list-edit";
+import { replaceText, textComposing } from "../lib/text-edit";
 import { TextArea } from "../lib/TextField";
 import { Show, Suspense, createEffect, createMemo, createSignal, lazy, on, onCleanup, onMount } from "solid-js";
 import { createVoice, voicePort } from "../../store/voice";
@@ -13,8 +14,8 @@ import { contentScale, selected } from "../../store/ui";
 import { computerFresh, computerOffline } from "../../store/catalog";
 import { copyReference, detailsFor, followedFor } from "../../store/actions";
 import { onCommand, platform } from "../../store/shortcuts";
-import { clipboardFiles } from "../../bridge";
-import { pasteNative, pasteRoute, samePaste, type PasteBinding } from "./paste-files";
+import { clipboardFiles, clipboardImage } from "../../bridge";
+import { pasteClipboardImage, pasteNative, pasteRoute, samePaste, type PasteBinding } from "./paste-files";
 import { openInspectorCard } from "../../store/inspector";
 import { ironRuleCounts, ironRulesChip } from "../../store/ironRuleCounts";
 import { groupOf, INBOX } from "../../store/organization";
@@ -209,7 +210,7 @@ export function Composer() {
     return true;
   };
   const onKey = (e: KeyboardEvent) => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || textComposing(editor)) return;
     if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
       const next = suggestedInput(composer.text(), suggestion() ?? "", composer.locked());
       if (next && replaceText(editor, next)) {
@@ -228,11 +229,12 @@ export function Composer() {
    * are attached, otherwise an image is pasted, otherwise the text. A paste
    * without files stays the webview's own. Files without their paths ask the
    * native clipboard (bounded, off the UI thread); its answer applies only to
-   * the draft the paste was made in.
+   * the draft the paste was made in. On Linux an empty event asks the native
+   * clipboard for its image the same way: WebKitGTK passes no image.
    */
   const onPaste = (e: ClipboardEvent) => {
     if (!e.clipboardData) return;
-    const route = pasteRoute(e.clipboardData, platform === "windows");
+    const route = pasteRoute(e.clipboardData, platform === "windows", platform === "linux");
     if (route.kind === "text") return;
     e.preventDefault();
     if (route.kind === "paths") { void composer.attachPasted(route.paths); return; }
@@ -240,9 +242,14 @@ export function Composer() {
     if (!view) return;
     const at = composer.selection();
     const bound: PasteBinding = { handle: view.handle, key: view.key, epoch: view.text_epoch, text: composer.text(), start: at.start, end: at.end };
+    const current = () => samePaste(composer.view(), bound, composer.locked(), composer.text(), composer.selection());
+    if (route.kind === "image") {
+      void pasteClipboardImage({ read: clipboardImage, current, image: (file) => { void composer.pasteImage(file); } });
+      return;
+    }
     void pasteNative(route, {
       native: clipboardFiles,
-      current: () => samePaste(composer.view(), bound, composer.locked(), composer.text(), composer.selection()),
+      current,
       attach: (paths) => { void composer.attachPasted(paths); },
       image: (file) => { void composer.pasteImage(file); },
       text: (text) => { if (document.activeElement === editor) document.execCommand("insertText", false, text); },
@@ -272,7 +279,11 @@ export function Composer() {
     onCleanup(stop);
   });
 
-  const status = () => composer.status();
+  const status = () => {
+    const current = composer.status();
+    return s()?.cmd === "agy" && !current.text
+      ? { ...current, text: tr("Antigravity integration has been retired from Zerus.") } : current;
+  };
   const statusDetail = () => {
     const text = status().text, session = v()?.session_status ?? "";
     return session && session !== text ? `${text}\n${session}` : text;
@@ -331,9 +342,20 @@ export function Composer() {
         placeholder={suggestion() || tr("Message this agent…")} readOnly={composer.locked()} disabled={!v()} value={composer.text()} title={editorTip()}
         onInput={(e) => { const c = caret(); composer.input(e.currentTarget.value, c.anchor, c.position); }}
         onSelect={remember} onKeyUp={remember} onMouseUp={remember}
-        onBlur={() => { void composer.flush(); }} onKeyDown={onKey} onPaste={onPaste} />
+        onBlur={() => { void composer.flush(); }} onKeyDown={onKey} onBeforeInput={continueList} onPaste={onPaste} />
       <Show when={input() && composer.hint()}><div class="cmp-hint" role="status">{composer.hint()}</div></Show>
       <DeliveryHistoryHint view={v()} text={composer.text()} shown={input()} />
+      <Show when={input() && status().multiline}>
+        <div class="cmp-draft-status" classList={{ error: status().error, dismissible: !!status().compactionNoticeId }}>
+          <span role="status">{status().text}</span>
+          <Show when={status().compactionNoticeId} keyed>{(requestId) =>
+            <button type="button" class="btn ghost" aria-label={tr("Dismiss compaction notice")} onClick={(event) => {
+              if (document.activeElement === event.currentTarget) editor.focus();
+              void composer.dismissCompactionNotice(requestId);
+            }}>{tr("Dismiss")}</button>
+          }</Show>
+        </div>
+      </Show>
       <div class="cmp-actions" hidden={!input()}>
         <span class="cmp-files">
           <button type="button" class="icon-btn cmp-attach" disabled={!v() || composer.locked() || !v()!.attachments_available} aria-label={tr("Attach files to message")}
@@ -351,7 +373,7 @@ export function Composer() {
         <Show when={reference()} keyed>{(bound) => (
           <Suspense><FileReferenceDialog target={bound.target} insert={(sentence) => insertReference(bound, sentence)} close={() => setReference(undefined)} /></Suspense>
         )}</Show>
-        <Show when={status().text}>
+        <Show when={status().text && !status().multiline}>
           <span class="cmp-status ell" classList={{ error: status().error, waiting: !status().error && !!v()?.waiting }} title={statusDetail()} aria-label={status().text}>{status().text}</span>
         </Show>
         <span class="grow" />
@@ -359,17 +381,18 @@ export function Composer() {
           <button type="button" class="icon-btn cmp-attach" aria-label={tr("Refresh this session")} title={`${tr("Refresh this session")}\n${v()!.session_status}`}
             disabled={composer.operationLocked()} onClick={() => { void composer.refresh(); }}><Icon name="refresh-cw" size={17} /></button>
         </Show>
-        <Show when={allowRetryShown(v(), composer.operationLocked())}>
+        <Show when={s()?.cmd !== "agy" && allowRetryShown(v(), composer.operationLocked())}>
           <button type="button" class="btn ghost" title={tr("Check the terminal before sending again to avoid a duplicate message")}
             onClick={() => { void composer.allowRetry(); editor.focus(); }}><Icon name="refresh-cw" size={13} />{tr("Allow retry")}</button>
         </Show>
-        <Show when={!child()}><ProviderSelectionButton session={s()} compact={compact()} /></Show>
+        <Show when={!child() && s()?.cmd !== "agy"}><ProviderSelectionButton session={s()} compact={compact()} /></Show>
         <Show when={!child() && act().stop.shown}>
           <button type="button" class="btn" aria-label={tr("Stop current turn")} title={act().stop.hint ?? USUAL_STOP()} disabled={act().stop.disabled}
             onClick={() => { stopTurn(); }}><Icon name="square" size={12} />{tr("Stop")}</button>
         </Show>
-        <button type="button" class="btn primary" aria-label={tr("Send")} disabled={!composer.sendEnabled()} title={v()?.waiting ?? undefined}
-          onClick={() => { void composer.send(); }}>{v() ? trText(v()!.send_label) : tr("Send")}<Icon name="arrow-up" size={13} /></button>
+        <button type="button" class="btn primary" aria-label={tr("Send")} disabled={!composer.sendEnabled()}
+          title={v()?.waiting ?? (v()?.ordinary_send_block || status().multiline ? status().text : undefined)}
+          onClick={() => { void composer.send(); }}>{v()?.sending || v()?.waiting ? trText(v()!.send_label) : tr("Send")}<Icon name="arrow-up" size={13} /></button>
       </div>
     </div>
   );

@@ -1,0 +1,90 @@
+{
+  "template": {
+    "id": "reviewed-landing",
+    "name": "Reviewed work with landing preparation",
+    "description": "Explicit member requalification and a coordinator-owned PR handoff; guidance, not kernel-attested landing.",
+    "lead": {
+      "agent": "claude",
+      "rules": "Queue member requalification as appropriate and read its evidence. Never build, test, merge or push members' work yourself. Only the separately authorized coordinator decides PR publication and merge. No readiness report or Land verdict is a kernel-attested merge receipt."
+    },
+    "roster": [
+      {
+        "role": "developer",
+        "count": 1
+      },
+      {
+        "role": "reviewer",
+        "count": 1
+      },
+      {
+        "role": "tester",
+        "count": 1
+      },
+      {
+        "role": "requalifier",
+        "count": 1
+      }
+    ],
+    "default_pipeline": "code-landing",
+    "settings": {
+      "delegations": {
+        "accept_results": false,
+        "answer_members": false,
+        "confirm_trust": false,
+        "resume_exited": false,
+        "merge_accepted": false
+      },
+      "routing": "lead",
+      "phase_acceptance": "person",
+      "land_allowed": true
+    }
+  },
+  "roles": [
+    {
+      "id": "developer",
+      "name": "Developer",
+      "agent": "codex",
+      "prompt": "Implement only the assigned task in your own worktree from its pinned base. Run the maintainer's relevant checks, commit on your own branch and use the exact report command supplied by the task. Do not push, publish or modify the integration branch through this template."
+    },
+    {
+      "id": "reviewer",
+      "name": "Reviewer",
+      "agent": "codex",
+      "prompt": "Review the exact reported commit against the task criteria. Never change what you review. Keep findings and evidence bound to that commit and the original stage attempt; use its supplied verdict command. A landing preparation report is member-supplied data, not a trusted engine audit."
+    },
+    {
+      "id": "tester",
+      "name": "Tester",
+      "agent": "codex",
+      "prompt": "Run the relevant maintained per-package checks on the exact reported commit in private fixtures. Do not implement or exercise live owner sessions. Report the actual outcome, source identity and concrete limitations with the original stage verdict command. Reuse confirmed exact-source qualification instead of starting a duplicate full matrix."
+    },
+    {
+      "id": "requalifier",
+      "name": "Landing preparer",
+      "agent": "codex",
+      "prompt": "Follow docs/team-landing.md in the reviewed repository. This is opt-in guidance, not engine enforcement. Work only in your own branch/worktree: pin the integration/report commits and admitted current main, merge without rewriting history, and run or reuse the required touched-package qualification on the resulting exact source. Record the source/main/task tuple and bounded member evidence. The read-only landing-ready.py checks that record for coordinator review; it neither attests execution nor grants authority. Use only the coordinator session reference and publication scope explicitly named by the task; do not guess a recipient or publish/push yourself. Hand off the tuple to a coordinator separate from the Team lead and wait through the normal scoped-wait/guarded-send protocol. An acknowledgment is not publication. Give a Land pass only after the coordinator confirms the exact-source review PR was opened; never claim that this proves a main merge. If main changes, evidence is incomplete or an effect is uncertain, stop for fresh qualification or inspection; never replay an unknown merge or publication. Use the exact supplied stage verdict command and distinguish preparation, an opened review PR and an actual merge. The lead gains no Git authority."
+    }
+  ],
+  "pipelines": [
+    {
+      "id": "code-landing",
+      "name": "Review, test, prepare coordinator handoff",
+      "implementer": "developer",
+      "stages": [
+        {
+          "kind": "review",
+          "role": "reviewer"
+        },
+        {
+          "kind": "test",
+          "role": "tester"
+        },
+        {
+          "kind": "land",
+          "role": "requalifier"
+        }
+      ],
+      "accept": "lead"
+    }
+  ]
+}

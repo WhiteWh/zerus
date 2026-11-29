@@ -36,10 +36,18 @@ class TaskActionsTest {
         val receipts = mutableMapOf<String, (JSONObject) -> Triple<String, Any, Any>>()
         /** Whole responses for an operation instead of its receipt: a lost answer, a relay refusal. */
         val raw = mutableMapOf<String, () -> MockResponse>()
+        private val reads = mutableListOf<String>()
+        @Volatile var readReceipt: ((String) -> MockResponse)? = null
         @Volatile var exchangeFails = false
         @Volatile var exchangeError = "the project's tasks are busy; try again"
         @Volatile var modifyExchange: ((JSONObject) -> Unit)? = null
         override fun dispatch(request: RecordedRequest): MockResponse {
+            if (request.method == "GET") {
+                val id = checkNotNull(request.requestUrl).pathSegments.last()
+                check(request.path == "/v1/requests/$id")
+                synchronized(this) { reads += id }
+                return checkNotNull(readReceipt)(id)
+            }
             val envelope = JSONObject(request.body.readUtf8())
             synchronized(this) { envelopes += envelope }
             val id = envelope.getString("request_id")
@@ -55,6 +63,7 @@ class TaskActionsTest {
                 .put("error", error).toString())
         }
         fun operations() = synchronized(this) { envelopes.map { it.getString("operation") } }
+        fun receiptReads() = synchronized(this) { reads.toList() }
     }
 
     private fun world(block: suspend (Computer, Connection, TaskReplicas, TaskSync) -> Unit) = runBlocking {
@@ -110,20 +119,83 @@ class TaskActionsTest {
         assertEquals(TaskOutcome.Uncertain(unrecorded), sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api"))
     }
 
-    @Test fun aLostAnswerToTheSendIsUncertainAndHoldsTheTask() = world { computer, connection, _, sync ->
-        val task = added(computer.store, "Add rate limiting")
-        // The relay may hold the request although its answer never arrived.
-        computer.raw["task_send"] = { MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) }
-        val outcome = sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api")
-        assertTrue(outcome.toString(), outcome is TaskOutcome.Uncertain)
-        assertTrue(sync.held(task.uuid))
+    @Test fun aLostInvalidOrForeignPostAcknowledgementHoldsTheOriginalSend() {
+        val acknowledgements: List<() -> MockResponse> = listOf(
+            { MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) },
+            { MockResponse().setBody("invalid JSON") },
+            { MockResponse().setBody("""{"request_id":"foreign","state":"queued"}""") },
+        )
+        for (acknowledgement in acknowledgements) world { computer, connection, _, sync ->
+            val task = added(computer.store, "Original task")
+            computer.raw["task_send"] = acknowledgement
+            computer.readReceipt = { id -> MockResponse().setBody("""{"request_id":"$id","state":"queued"}""") }
+            suspend fun send() = sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api")
+
+            val outcome = send()
+            assertTrue(outcome.toString(), outcome is TaskOutcome.Uncertain)
+            assertTrue(sync.held(task.uuid))
+            val original = computer.envelopes.single { it.getString("operation") == "task_send" }.getString("request_id")
+            sync.exchangeNow(connection, key, "orchard", "computer-1", listOf(task.uuid))
+            val beforeCheck = computer.operations()
+            sync.settleSends(connection) { "orchard" }
+            assertTrue("A clean task exchange cannot settle a possibly accepted original", sync.held(task.uuid))
+            assertTrue(send() is TaskOutcome.Uncertain)
+            assertEquals(listOf(original), computer.receiptReads())
+            assertEquals(beforeCheck, computer.operations())
+        }
     }
 
-    @Test fun aRelayRefusalBeforeTheSendIsRefused() = world { computer, connection, _, sync ->
-        val task = added(computer.store, "Add rate limiting")
-        computer.raw["task_send"] = { MockResponse().setResponseCode(400).setBody(JSONObject().put("error", "invalid task_send payload").toString()) }
-        assertEquals(TaskOutcome.Refused("invalid task_send payload"), sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api"))
-        assertFalse(sync.held(task.uuid))
+    @Test fun aDefinitePostRefusalDoesNotHoldTheTask() {
+        for (status in listOf(400, 403, 404)) world { computer, connection, _, sync ->
+            val task = added(computer.store, "Add rate limiting")
+            computer.raw["task_send"] = { MockResponse().setResponseCode(status).setBody("""{"error":"request not admitted"}""") }
+            assertEquals(TaskOutcome.Refused("request not admitted"), sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api"))
+            assertFalse(sync.held(task.uuid))
+            assertTrue(computer.receiptReads().isEmpty())
+            assertEquals(1, computer.operations().count { it == "task_send" })
+        }
+    }
+
+    @Test fun aReceiptReadFailureHoldsTheOriginalQueuedSend() {
+        for ((status, initialState) in listOf(403 to "queued", 404 to "queued", 404 to "claimed")) world { computer, connection, _, sync ->
+            val task = added(computer.store, "Original task")
+            computer.receipts["task_send"] = { Triple(initialState, JSONObject.NULL, JSONObject.NULL) }
+            computer.readReceipt = { MockResponse().setResponseCode(status).setBody("""{"error":"receipt cannot be read"}""") }
+            suspend fun send() = sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api")
+
+            val unknown = send()
+            assertTrue(unknown.toString(), unknown is TaskOutcome.Uncertain)
+            val original = computer.envelopes.single { it.getString("operation") == "task_send" }.getString("request_id")
+            assertEquals(listOf(original), computer.receiptReads())
+
+            val beforeCheck = computer.operations()
+            sync.settleSends(connection) { "orchard" }
+            assertTrue("A clean task exchange cannot settle a queued original", sync.held(task.uuid))
+            assertTrue(send() is TaskOutcome.Uncertain)
+            assertEquals(listOf(original, original), computer.receiptReads())
+            assertEquals(beforeCheck, computer.operations())
+
+            computer.readReceipt = { MockResponse().setBody("""{"request_id":"foreign","state":"completed"}""") }
+            sync.settleSends(connection) { "orchard" }
+            assertTrue("A terminal receipt for another request cannot settle this one", sync.held(task.uuid))
+
+            computer.readReceipt = { id -> MockResponse().setBody("""{"request_id":"$id","state":"queued"}""") }
+            sync.settleSends(connection) { "orchard" }
+            assertTrue("A queued receipt cannot settle this send", sync.held(task.uuid))
+            assertEquals(beforeCheck, computer.operations())
+
+            val terminalState = if (status == 403) "completed" else "failed"
+            computer.readReceipt = { id -> MockResponse().setBody("""{"request_id":"$id","state":"$terminalState"}""") }
+            computer.exchangeFails = true
+            sync.settleSends(connection) { "orchard" }
+            assertTrue("The task still needs a clean exchange", sync.held(task.uuid))
+            computer.exchangeFails = false
+            computer.readReceipt = { MockResponse().setResponseCode(404) }
+            sync.settleSends(connection) { "orchard" }
+            assertFalse(sync.held(task.uuid))
+            assertEquals(List(5) { original }, computer.receiptReads())
+            assertEquals(1, computer.operations().count { it == "task_send" })
+        }
     }
 
     @Test fun anUncertainSendHoldsUntilAnExchangeWithThatComputerEnds() = world { computer, connection, replicas, sync ->
@@ -310,7 +382,7 @@ class TaskActionsTest {
             assertTrue(withContext(Dispatchers.IO) { entered.await(10, java.util.concurrent.TimeUnit.SECONDS) })
             original.cancel(); release.countDown(); original.cancelAndJoin()
             assertTrue("A posted original stays held after caller cancellation", sync.held(task.uuid))
-            assertTrue(sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api") is TaskOutcome.Refused)
+            assertTrue(sync.send(connection, key, "orchard", "computer-1", task.uuid, "codex/api") is TaskOutcome.Uncertain)
             assertEquals(1, computer.operations().count { it == "task_send" })
         } finally { release.countDown(); original.cancelAndJoin() }
     } }

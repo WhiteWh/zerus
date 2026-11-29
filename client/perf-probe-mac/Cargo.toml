@@ -1,11 +1,11 @@
 # Window-less macOS probe for client/src-tauri/src/platform/macos.rs: finds the WebKit
 # feature, prints its value before and after setting it, and the macOS version.
-#   cargo +1.99.1 run --manifest-path client/perf-probe-mac/Cargo.toml
+#   cargo +1.100.1 run --manifest-path client/perf-probe-mac/Cargo.toml
 [package]
 name = "zerus-client-perf-probe-mac"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 
 [dependencies]

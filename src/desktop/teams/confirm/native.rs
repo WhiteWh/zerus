@@ -9,7 +9,7 @@ mod ownership;
 mod receipt;
 use super::{
     ledger::Ledger,
-    ports::{Ports, Result},
+    ports::{Ports, Result, ValidationError},
     types::*,
 };
 use crate::{config::Config, teams::store::Store};
@@ -30,6 +30,7 @@ pub(super) struct Native<'a> {
     pub store: &'a mut Store,
     capture: Option<(Snapshot, Value)>,
     pub observation: Option<Result<()>>,
+    pub retired: Option<ObservationDisposition>,
     pins: Vec<ownership::Pin>,
 }
 impl<'a> Native<'a> {
@@ -47,12 +48,14 @@ impl<'a> Native<'a> {
             store,
             capture: None,
             observation: None,
+            retired: None,
             pins: Vec::new(),
         })
     }
     pub fn reset(&mut self) {
         self.capture = None;
         self.observation = None;
+        self.retired = None;
         self.pins.clear();
     }
     fn read(&self, args: Vec<String>, input: Option<&[u8]>) -> Result<Value> {
@@ -104,9 +107,37 @@ impl Ports for Native<'_> {
     fn observe(&mut self, b: &Binding) -> Result<Snapshot> {
         self.snapshot(b)
     }
-    fn observe_member(&mut self, b: &Binding) -> Result<Snapshot> {
-        let result = self.snapshot(b);
+    fn observe_for_validation(
+        &mut self,
+        b: &Binding,
+    ) -> std::result::Result<Snapshot, ValidationError> {
+        self.validation_snapshot(b)
+    }
+    fn archive_coverage_deferred(&mut self, detail: &str) {
+        self.observation = Some(Err(detail.into()));
+    }
+    fn retire_observation(&mut self, b: &Binding, disposition: ObservationDisposition) -> Result<()> {
+        self.observation = Some(Ok(()));
+        self.retire_exit_notice(b, disposition)
+    }
+    fn observe_member(&mut self, b: &Binding) -> Result<Option<Snapshot>> {
+        let result = self.observation(b);
         self.observation = Some(result.as_ref().map(|_| ()).map_err(String::clone));
+        if let Some(disposition) = self.retired {
+            self.retire_observation(b, disposition)?;
+        } else if let Ok(Some(snapshot)) = &result {
+            let proved_exit = snapshot.ended
+                && !snapshot.paused
+                && snapshot.questions.is_empty()
+                && self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|(_, record)| observation::proved_exit(snapshot, record));
+            if self.exit_notice_after_live_close(b, snapshot, proved_exit)? {
+                self.retired = Some(ObservationDisposition::ConfirmedExit);
+                return Ok(None);
+            }
+        }
         result
     }
     fn ownership(&mut self, b: &Binding) -> Result<Ownership> {
@@ -127,7 +158,9 @@ impl Ports for Native<'_> {
         if !self.ledger.lead_brief_needed(b)? {
             return Ok(None);
         }
-        let snapshot = self.observe_member(b)?;
+        let Some(snapshot) = self.observe_member(b)? else {
+            return Ok(None);
+        };
         let planning = self.store.planning(&team.id).map_err(|e| e.to_string())?;
         self.ledger
             .pending_lead_brief(b, &snapshot, &team, planning.as_ref())
@@ -139,13 +172,8 @@ impl Ports for Native<'_> {
         self.ledger.save(row)
     }
     fn audit_begin(&mut self, plan: &Plan) -> Result<Audit> {
-        let kind = if plan.kind == Kind::Trust {
-            crate::approval_log::TeamKind::FolderTrust
-        } else if plan.kind == Kind::Brief {
-            crate::approval_log::TeamKind::Brief
-        } else {
-            crate::approval_log::TeamKind::Resume
-        };
+        // Before-start hook trust has its own synthetic audit writer.
+        let kind = plan.audit_kind();
         // The scope is recorded only for a FolderTrust plan: it is the
         // extent of the trust grant, never of a resume or any other plan
         // (zerus-63rru.66 round 4).
@@ -180,6 +208,37 @@ impl Ports for Native<'_> {
     fn card(&mut self, row: &Record) -> Result<()> {
         self.owner_card(row)
     }
+    fn before_start(&mut self, plan: &Plan) {
+        let outcome = self.pretrust(plan);
+        if let Some(outcome) = outcome.filter(|outcome| {
+            !matches!(
+                outcome,
+                super::hook_trust::Pretrust::Nothing
+                    | super::hook_trust::Pretrust::Trusted(_)
+                    | super::hook_trust::Pretrust::Repeated
+            )
+        }) {
+            eprintln!(
+                "hgs: Teams hook trust for member {}: {outcome:?}",
+                plan.binding.member
+            );
+        }
+    }
+    fn hook_listing(&mut self, plan: &Plan) -> Result<String> {
+        let b = &plan.binding;
+        let base = self.fresh_facts(b)?.team.base_commit;
+        Ok(super::hook_trust::listing(
+            self.agent_home().as_deref(),
+            &b.folder,
+            &base,
+        ))
+    }
+    fn notes_owed(&mut self, b: &Binding) -> Result<Vec<Note>> {
+        self.ledger.notes_owed(b)
+    }
+    fn note(&mut self, note: &Note) -> Result<()> {
+        self.owner_note(note)
+    }
     fn original(
         &mut self,
         row: &Record,
@@ -192,14 +251,200 @@ impl Ports for Native<'_> {
     }
 }
 impl Native<'_> {
-    fn owner_card(&mut self, row: &Record) -> Result<()> {
+    fn retire_exit_notice(
+        &mut self,
+        b: &Binding,
+        disposition: ObservationDisposition,
+    ) -> Result<()> {
+        use super::{engine, policy};
         use crate::teams::ops::{self, Actor, Operation, Request};
+        let key = engine::resume_key(b);
+        let Some(row) = self.ledger.get(&key)? else {
+            return Ok(());
+        };
+        // Revalidation can lose archive coverage after observing the exit.
+        // Only the exact deliberate archive resolves that earlier notice.
+        let archived_after_gap = matches!(disposition, ObservationDisposition::ManualArchive)
+            && row.detail
+                == observation::unknown(
+                    &row.plan.snapshot.name,
+                    crate::state::archive_catalog::INCOMPLETE,
+                );
+        if row.plan.binding != *b
+            || row.plan.kind != Kind::Notice
+            || row.state != "cancelled"
+            || row.audit.is_some()
+            || row.result.is_some()
+            || !row.card_done
+            || (row.detail != policy::NO_SUPERVISOR_EVIDENCE && !archived_after_gap)
+        {
+            return Ok(());
+        }
+        let Some(opener) = self.ledger.card_request(&key)? else {
+            return Ok(());
+        };
+        if opener.team != b.team
+            || !matches!(
+                &opener.operation,
+                Operation::OpenCard { kind, node: None, decisions: None, .. } if kind == "standing_confirmation"
+            )
+        {
+            return Ok(());
+        }
+        let facts = self.fresh_facts(b)?;
+        if policy::stored(b, &facts).is_err() {
+            return Ok(());
+        }
+        let actor = Actor::Service {
+            person: b.person.clone(),
+            team: b.team.clone(),
+        };
+        let Some(card) = self
+            .store
+            .saved_service_reply(&actor, &opener)
+            .map_err(|error| error.to_string())?
+            .and_then(|reply| reply.item)
+        else {
+            return Ok(());
+        };
+        if !self
+            .store
+            .card(&b.team, card)
+            .map_err(|error| error.to_string())?
+            .is_some_and(|card| {
+                card.kind == "standing_confirmation"
+                    && card.node.is_none()
+                    && card.state == "open"
+                    && card.actor == json!(actor)
+            })
+        {
+            return Ok(());
+        }
+        let make_request = || Request {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            team: b.team.clone(),
+            expected_revision: facts.team.revision,
+            operation: Operation::CloseCard {
+                card,
+                reason: disposition.reason().into(),
+            },
+        };
+        let live_close = live_close_key(&key);
+        let remember_close = matches!(
+            disposition,
+            ObservationDisposition::OriginalProcessesPresent
+        );
+        let request = if remember_close {
+            if let Some(saved) = self.ledger.card_request(&live_close)? {
+                if saved.team != b.team
+                    || !matches!(
+                        &saved.operation, Operation::CloseCard { card: target, reason }
+                            if *target == card && reason == disposition.reason()
+                    )
+                {
+                    return Err("The saved false-exit close changed identity".into());
+                }
+                saved
+            } else {
+                let request = make_request();
+                self.ledger.save_card(&live_close, Some(&request))?;
+                request
+            }
+        } else {
+            make_request()
+        };
+        match ops::apply(
+            self.store,
+            &actor,
+            &request,
+            chrono::Utc::now().timestamp_millis(),
+        ) {
+            Ok(_) => Ok(()),
+            Err(error)
+                if remember_close
+                    && error.code == zerus_team_plan::problem::code::STALE_REVISION =>
+            {
+                self.ledger.save_card(&live_close, None)?;
+                Err(error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// A closed false-exit notice is independent of the original resume slot.
+    /// Announce a later ended observation once without replaying that slot.
+    fn exit_notice_after_live_close(
+        &mut self,
+        b: &Binding,
+        snapshot: &Snapshot,
+        proved_exit: bool,
+    ) -> Result<bool> {
+        use super::{engine, policy};
+        use crate::teams::ops::{Actor, Operation};
+        if !proved_exit
+            || !snapshot.ended
+            || snapshot.live
+            || snapshot.paused
+            || !snapshot.questions.is_empty()
+        {
+            return Ok(false);
+        }
+        let key = engine::resume_key(b);
+        let Some(close) = self.ledger.card_request(&live_close_key(&key))? else {
+            return Ok(false);
+        };
+        if close.team != b.team
+            || !matches!(
+                &close.operation, Operation::CloseCard { reason, .. }
+                    if reason == ObservationDisposition::OriginalProcessesPresent.reason()
+            )
+        {
+            return Ok(false);
+        }
+        let actor = Actor::Service {
+            person: b.person.clone(),
+            team: b.team.clone(),
+        };
+        if self
+            .store
+            .saved_service_reply(&actor, &close)
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let facts = self.fresh_facts(b)?;
+        if policy::stored(b, &facts).is_err() {
+            return Ok(false);
+        }
+        let Some(mut notice) = self.ledger.get(&key)? else {
+            return Ok(false);
+        };
+        if notice.plan.binding != *b {
+            return Ok(false);
+        }
+        notice.plan.key = engine::key(&json!(["exit_after_live_close", key]));
+        notice.detail = "The session now reports an exit after its original processes were verified present. Check the member's session.".into();
+        self.owner_card_at_revision(&notice, &facts.team)?;
+        Ok(true)
+    }
+
+    fn owner_card(&mut self, row: &Record) -> Result<()> {
         self.store.refresh().map_err(|e| e.to_string())?;
         let team = self
             .store
             .team(&row.plan.binding.team)
             .map_err(|e| e.to_string())?
             .ok_or("Team disappeared")?;
+        self.owner_card_at_revision(row, &team)
+    }
+
+    fn owner_card_at_revision(
+        &mut self,
+        row: &Record,
+        team: &zerus_team_plan::model::Team,
+    ) -> Result<()> {
+        use crate::teams::ops::{self, Actor, Operation, Request};
         let request = if let Some(mut request) = self.ledger.card_request(&row.plan.key)? {
             // The saved request keeps its pre-change shape and stores no
             // parameters (zerus-63rru.34, F1); the member is derived here from
@@ -240,7 +485,7 @@ impl Native<'_> {
         };
         let actor = Actor::Service {
             person: row.plan.binding.person.clone(),
-            team: team.id,
+            team: team.id.clone(),
         };
         match ops::apply(
             self.store,
@@ -259,11 +504,248 @@ impl Native<'_> {
             Err(p) => Err(p.to_string()),
         }
     }
+    /// A resumed Codex member's pre-trust, only under the team's trust
+    /// setting and for the account the held observation's record names;
+    /// `None` when nothing was tried.
+    fn pretrust(&self, plan: &Plan) -> Option<super::hook_trust::Pretrust> {
+        let b = &plan.binding;
+        let facts = self.fresh_facts(b).ok()?;
+        if !facts.team.settings.delegations.confirm_trust {
+            return None;
+        }
+        let home = self.agent_home()?;
+        Some(super::hook_trust::before_start(
+            self.config,
+            &super::hook_trust::Start {
+                team: &b.team,
+                member: &b.member,
+                person: &b.person,
+                machine: &b.machine,
+                launch: &b.launch,
+                session: &plan.snapshot.name,
+                run: &plan.snapshot.run,
+                conversation: &plan.snapshot.conversation,
+                folder: &b.folder,
+                base: &facts.team.base_commit,
+                home: &home,
+            },
+        ))
+    }
+    /// The member's Codex account, from the held observation's record.
+    fn agent_home(&self) -> Option<std::path::PathBuf> {
+        self.capture
+            .as_ref()
+            .and_then(|(_, raw)| raw["agent_home"].as_str().filter(|home| !home.is_empty()))
+            .map(std::path::PathBuf::from)
+    }
+    /// One owed feed line (zerus-f67qp): the service's journal row naming the
+    /// member, under the line's saved request, so a retry after a crash
+    /// replays that request and never writes a second. A definite refusal
+    /// other than a stale revision cannot be written later either: the line
+    /// is then no longer owed.
+    fn owner_note(&mut self, note: &Note) -> Result<()> {
+        use crate::teams::ops::{self, Actor, Operation, Request};
+        self.store.refresh().map_err(|e| e.to_string())?;
+        let team = self
+            .store
+            .team(&note.team)
+            .map_err(|e| e.to_string())?
+            .ok_or("Team disappeared")?;
+        let request = if let Some(request) = self.ledger.note_request(&note.key)? {
+            request
+        } else {
+            let request = Request {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                team: team.id.clone(),
+                expected_revision: team.revision,
+                operation: Operation::NoteConfirmation {
+                    member: note.member.clone(),
+                    text: note.text.clone(),
+                },
+            };
+            self.ledger.save_note_request(&note.key, Some(&request))?;
+            request
+        };
+        let actor = Actor::Service {
+            person: note.person.clone(),
+            team: request.team.clone(),
+        };
+        match ops::apply(
+            self.store,
+            &actor,
+            &request,
+            chrono::Utc::now().timestamp_millis(),
+        ) {
+            Ok(_) => self.ledger.note_done(&note.key),
+            Err(p) if p.code == zerus_team_plan::problem::code::STALE_REVISION => {
+                self.ledger.save_note_request(&note.key, None)?;
+                Err("Feed line revision changed; it is written next pass".into())
+            }
+            Err(p)
+                if p.code == zerus_team_plan::problem::code::STORE_BUSY
+                    || p.code == zerus_team_plan::problem::code::STORAGE_FAILED =>
+            {
+                Err(p.to_string())
+            }
+            Err(_) => self.ledger.note_done(&note.key),
+        }
+    }
+}
+
+fn live_close_key(resume_key: &str) -> String {
+    super::engine::key(&json!(["close_false_exit", resume_key]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn false_exit_close_keeps_later_same_run_attention_and_never_replays_an_original() {
+        use super::super::{engine, policy};
+        use crate::teams::ops::{self, tests::TEAM, Actor, Operation, Request};
+
+        for state in ["cancelled", "unknown"] {
+            let mut harness = crate::desktop::teams::tests::bound151_fixture();
+            let config = Config {
+                state: harness.temp.path().to_owned(),
+                dir: harness.temp.path().join("config"),
+                home: String::new(),
+                selves: vec![],
+                peers: vec![],
+                base_peers: vec![],
+                peers_from_environment: false,
+                machines: Default::default(),
+                tab: false,
+                tab_colors: String::new(),
+            };
+            let (binding, _) = binding::launch_binding(&config, TEAM, "m1").unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut native =
+                Native::new(&config, &binding.machine, &stop, &mut harness.store).unwrap();
+            let (_, _, mut snapshot) = policy::tests::sample();
+            snapshot.run = binding.run.clone();
+            snapshot.live = false;
+            snapshot.ended = true;
+            snapshot.questions.clear();
+            let mut plan = engine::candidate(&binding, &snapshot, Kind::Resume, Value::Null);
+            plan.kind = Kind::Notice;
+            let mut row = native.ledger.claim(&plan, "epoch", 1).unwrap().record;
+            row.detail = policy::resume(&snapshot).unwrap_err();
+            row.state = state.into();
+            native.ledger.save(&row).unwrap();
+            native.owner_card(&row).unwrap();
+            row.card_done = true;
+            native.ledger.save(&row).unwrap();
+
+            let actor = Actor::Service {
+                person: binding.person.clone(),
+                team: TEAM.into(),
+            };
+            let opener = native.ledger.card_request(&plan.key).unwrap().unwrap();
+            let card = native
+                .store
+                .saved_service_reply(&actor, &opener)
+                .unwrap()
+                .unwrap()
+                .item
+                .unwrap();
+            let revision = native.store.team(TEAM).unwrap().unwrap().revision;
+            let other = ops::apply(
+                native.store,
+                &actor,
+                &Request {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    team: TEAM.into(),
+                    expected_revision: revision,
+                    operation: Operation::OpenCard {
+                        node: None,
+                        parameters: None,
+                        decisions: None,
+                        kind: "standing_confirmation".into(),
+                        text: "Another service card.".into(),
+                    },
+                },
+                2,
+            )
+            .unwrap()
+            .item
+            .unwrap();
+
+            let mut unsubmitted = opener.clone();
+            unsubmitted.request_id = uuid::Uuid::new_v4().to_string();
+            native
+                .ledger
+                .save_card(&plan.key, Some(&unsubmitted))
+                .unwrap();
+            native
+                .retire_exit_notice(&binding, ObservationDisposition::OriginalProcessesPresent)
+                .unwrap();
+            assert_eq!(
+                native.store.card(TEAM, card).unwrap().unwrap().state,
+                "open"
+            );
+            assert!(native
+                .store
+                .saved_service_reply(&actor, &unsubmitted)
+                .unwrap()
+                .is_none());
+            native.ledger.save_card(&plan.key, Some(&opener)).unwrap();
+
+            native
+                .retire_exit_notice(&binding, ObservationDisposition::OriginalProcessesPresent)
+                .unwrap();
+            native
+                .retire_exit_notice(&binding, ObservationDisposition::OriginalProcessesPresent)
+                .unwrap();
+            assert_eq!(
+                native.store.card(TEAM, card).unwrap().unwrap().state,
+                if state == "cancelled" {
+                    "closed"
+                } else {
+                    "open"
+                }
+            );
+            assert_eq!(
+                native.store.card(TEAM, other).unwrap().unwrap().state,
+                "open"
+            );
+            assert_eq!(native.ledger.get(&plan.key).unwrap().unwrap(), row);
+            drop(native);
+            let mut restarted =
+                Native::new(&config, &binding.machine, &stop, &mut harness.store).unwrap();
+            assert!(!restarted
+                .exit_notice_after_live_close(&binding, &snapshot, false)
+                .unwrap());
+            assert!(!restarted
+                .store
+                .waiting(200, None)
+                .unwrap()
+                .rows
+                .into_iter()
+                .any(|waiting| waiting.card.text.contains("now reports an exit")));
+            for _ in 0..2 {
+                assert_eq!(
+                    restarted
+                        .exit_notice_after_live_close(&binding, &snapshot, true)
+                        .unwrap(),
+                    state == "cancelled",
+                );
+            }
+            let fresh = restarted
+                .store
+                .waiting(200, None)
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter(|waiting| waiting.card.text.contains("now reports an exit"))
+                .count();
+            assert_eq!(fresh, usize::from(state == "cancelled"));
+            assert_eq!(restarted.ledger.get(&plan.key).unwrap().unwrap(), row);
+            assert!(!config.state.join("approval-audit").exists());
+        }
+    }
+
     #[test]
     fn a_resume_plans_audit_row_carries_no_scope() {
         // zerus-63rru.66 round 4: the scope is recorded only for a
@@ -304,6 +786,173 @@ mod tests {
             .unwrap();
         let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
         assert!(saved.get("scope").is_none(), "{saved}");
+    }
+
+    /// A resumed Codex member's pre-trust runs only under the team's trust
+    /// setting, for the account its observation names (zerus-f67qp): with it
+    /// on, the pre-trust is tried (here an account whose folder cannot exist,
+    /// so nothing is written anywhere); with it off, or no account, nothing.
+    #[test]
+    fn a_resumed_codex_members_pretrust_follows_the_teams_trust_setting() {
+        use crate::teams::ops::tests::TEAM;
+        let mut h = crate::desktop::teams::tests::bound151_fixture();
+        let state = h.temp.path().to_owned();
+        let config = Config {
+            home: String::new(),
+            dir: state.join("config"),
+            state: state.clone(),
+            selves: vec![],
+            peers: vec![],
+            base_peers: vec![],
+            peers_from_environment: false,
+            machines: Default::default(),
+            tab: false,
+            tab_colors: String::new(),
+        };
+        let (b, name) = launch_binding(&config, TEAM, "m1").unwrap();
+        let (_, _, mut s) = super::super::policy::tests::sample();
+        s.name = name;
+        s.questions.clear();
+        let plan = super::super::engine::candidate(&b, &s, Kind::Resume, serde_json::Value::Null);
+        let blocker = state.join("not-a-folder");
+        std::fs::write(&blocker, "file").unwrap();
+        let held = |home: &std::path::Path| {
+            Some((s.clone(), json!({"agent_home": home.to_str().unwrap()})))
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut native = Native::new(&config, &b.machine, &stop, &mut h.store).unwrap();
+        assert_eq!(native.pretrust(&plan), None, "no observation, no account");
+        native.capture = held(&blocker.join("codex-home"));
+        assert!(matches!(
+            native.pretrust(&plan),
+            Some(super::super::hook_trust::Pretrust::Refused(_))
+        ));
+        drop(native);
+        h.settings(|s| s.delegations.confirm_trust = false);
+        let mut native = Native::new(&config, &b.machine, &stop, &mut h.store).unwrap();
+        native.capture = held(&blocker.join("codex-home"));
+        assert_eq!(native.pretrust(&plan), None);
+    }
+
+    /// A confirmed pre-trust's feed line through the store the product wrote
+    /// (zerus-f67qp): owed by `hook_trust::owe_line`, written as one service
+    /// journal row naming the member; a retry after a crash replays its
+    /// saved request and writes no second.
+    #[test]
+    fn a_pretrusts_feed_line_is_one_service_journal_row() {
+        use crate::teams::ops::tests::TEAM;
+        let mut h = crate::desktop::teams::tests::bound151_fixture();
+        let state = h.temp.path().to_owned();
+        let config = Config {
+            home: String::new(),
+            dir: state.join("config"),
+            state: state.clone(),
+            selves: vec![],
+            peers: vec![],
+            base_peers: vec![],
+            peers_from_environment: false,
+            machines: Default::default(),
+            tab: false,
+            tab_colors: String::new(),
+        };
+        let (b, name) = launch_binding(&config, TEAM, "m1").unwrap();
+        let home = state.join("codex-home");
+        let start = super::super::hook_trust::Start {
+            team: &b.team,
+            member: &b.member,
+            person: &b.person,
+            machine: &b.machine,
+            launch: &b.launch,
+            session: &name,
+            run: &b.run,
+            conversation: &b.conversation,
+            folder: &b.folder,
+            base: "0123456789abcdef0123456789abcdef01234567",
+            home: &home,
+        };
+        super::super::hook_trust::owe_line(&config, &start, "request-1", 16).unwrap();
+        super::super::hook_trust::owe_line(&config, &start, "request-1", 16).unwrap();
+        let before = h.store.journal(TEAM, 200, None).unwrap().rows.len();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut native = Native::new(&config, &b.machine, &stop, &mut h.store).unwrap();
+        let owed = native.notes_owed(&b).unwrap();
+        assert_eq!(owed.len(), 1);
+        let note = owed[0].clone();
+        // A crash after the journal row committed, before the line was marked
+        // written: the retry replays the saved request.
+        let request = {
+            native.note(&note).unwrap();
+            native.ledger.note_request(&note.key).unwrap().unwrap()
+        };
+        rusqlite::Connection::open(config.state.join("teams/standing-v1/journal.sqlite3"))
+            .unwrap()
+            .execute("UPDATE standing_lines SET done=0 WHERE key=?1", [&note.key])
+            .unwrap();
+        native.note(&note).unwrap();
+        assert_eq!(
+            native.ledger.note_request(&note.key).unwrap().unwrap(),
+            request
+        );
+        assert!(native.notes_owed(&b).unwrap().is_empty());
+        drop(native);
+        let rows = h.store.journal(TEAM, 200, None).unwrap().rows;
+        assert_eq!(rows.len(), before + 1, "one row for the replayed request");
+        let line = rows.last().unwrap();
+        assert_eq!(line.kind, "note_confirmation");
+        assert_eq!(
+            line.text,
+            "Zerus trusted 16 of its own and the team's committed Codex hooks for member m1 before its agent started."
+        );
+        assert_eq!(
+            serde_json::to_value(&line.actor).unwrap()["kind"],
+            "service",
+            "{:?}",
+            line.actor
+        );
+    }
+
+    /// Zerus never presses Trust all and continue (zerus-f67qp delta): a plan
+    /// for Codex's hooks panel, as its producer writes the card, reserves no
+    /// team audit, so no answer could be delivered for it.
+    #[test]
+    fn a_hooks_panels_plan_reserves_no_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config {
+            home: String::new(),
+            dir: temp.path().join("config"),
+            state: temp.path().join("state"),
+            selves: vec![],
+            peers: vec![],
+            base_peers: vec![],
+            peers_from_environment: false,
+            machines: Default::default(),
+            tab: false,
+            tab_colors: String::new(),
+        };
+        crate::platform::private_dir(&config.state.join("teams")).unwrap();
+        std::fs::write(config.state.join("teams/preview"), "on").unwrap();
+        let mut store = Store::open(&config.state).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut b, _, mut s) = super::super::policy::tests::sample();
+        let card = crate::state::trust_fixture::resumed_hooks_trust_prompt("conversation-1");
+        b.agent = "codex".into();
+        b.run = card["run_id"].as_str().unwrap().into();
+        b.conversation = "conversation-1".into();
+        s.agent = "codex".into();
+        s.run = b.run.clone();
+        s.conversation = b.conversation.clone();
+        s.questions = vec![card.clone()];
+        let plan = super::super::engine::candidate(&b, &s, Kind::Trust, card);
+        let mut native = Native::new(&config, &b.machine, &stop, &mut store).unwrap();
+        assert_eq!(
+            native.audit_begin(&plan).unwrap_err(),
+            "The team audit refused this kind"
+        );
+        let db = crate::approval_log::open(&config.state.join("approval-audit")).unwrap();
+        let reserved: i64 = db
+            .query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reserved, 0);
     }
 
     #[test]

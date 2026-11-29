@@ -44,6 +44,12 @@ pub struct ViewRow {
     /// The raw phase (`idle`, `working`, `tool`, `approval`, `input`, `error`,
     /// `interrupted`, `compacting`, `starting`, ...), None when unknown.
     pub phase: Option<String>,
+    /// A provider refusal belongs to a request, independently of process health.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_refusal: Option<String>,
+    /// Time of this exact refusal. A later failure remains current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_refusal_at: Option<f64>,
     /// Why the session needs attention: `approval` or `question`; None when it
     /// does not, or for other reasons (an error that needs action, a subagent).
     pub attention: Option<String>,
@@ -182,8 +188,12 @@ pub struct ViewRow {
     pub subagent: bool,
     pub tracked: bool,
     pub resumable: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub startup_retry_available: bool,
     pub activity: String,
     pub process_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_readiness: Option<crate::desktop::verified_send::Readiness>,
     /// `process_work.count`, -1 when unknown.
     pub background: i64,
     /// Listed optional-question count for the card, None while unknown. Catalog
@@ -498,6 +508,13 @@ fn path_parts(path: &str) -> Vec<&str> {
 }
 
 /// The fields of one row the presentation reads.
+pub const PROCESS_UNVERIFIED: &str = "unverified";
+
+/// Legacy rows without a process observation retain their existing meaning.
+pub fn process_may_be_live(state: &str) -> bool {
+    !matches!(state, "exited" | PROCESS_UNVERIFIED)
+}
+
 struct Session<'a> {
     row: &'a Value,
     name: &'a str,
@@ -528,7 +545,16 @@ impl<'a> Session<'a> {
                 .get("state")
                 .and_then(Value::as_str)
                 .unwrap_or("running"),
-            phase: text(row, "phase"),
+            phase: if row["superseded_provider_attention"] == true
+                && number(row, "provider_refusal_at").is_some_and(|at| at > 0.0)
+                && row["phase"] == "error"
+                && row["activity"] == "unknown"
+                && !row["provider_error"].is_object()
+            {
+                "unknown"
+            } else {
+                text(row, "phase")
+            },
             activity: text(row, "activity"),
             process_state: text(row, "process_state"),
             conversation_state: text(row, "conversation_state"),
@@ -547,7 +573,7 @@ impl<'a> Session<'a> {
     }
 
     fn running(&self) -> bool {
-        self.state == "running" && self.process_state != "exited"
+        self.state == "running" && process_may_be_live(self.process_state)
     }
 
     fn error_kind(&self) -> &str {
@@ -758,6 +784,9 @@ impl<'a> Session<'a> {
         }
         if self.process_state == "exited" {
             return caption("ended", "Agent exited");
+        }
+        if self.process_state == PROCESS_UNVERIFIED {
+            return caption("error", "Session availability unverified");
         }
         if !self.tracked && self.activity.is_empty() {
             return caption("ready", "Not tracked");
@@ -1412,6 +1441,7 @@ pub fn row(value: &Value) -> ViewRow {
         cmd => cmd,
     };
     let flag = |field: &str| value.get(field).and_then(Value::as_bool);
+    let retired = agent == "agy" || session.name.starts_with("agy/");
     ViewRow {
         catalog_source: None,
         name: session.name.to_owned(),
@@ -1426,6 +1456,21 @@ pub fn row(value: &Value) -> ViewRow {
         status: status.to_owned(),
         caption,
         phase: some(session.phase),
+        provider_refusal: if session.phase == "error" && session.error_kind() == "provider_policy" {
+            Some("current".into())
+        } else if number(value, "provider_refusal_at").is_some_and(|at| at > 0.0) {
+            Some("earlier".into())
+        } else {
+            None
+        },
+        provider_refusal_at: if session.phase == "error"
+            && session.error_kind() == "provider_policy"
+        {
+            number(&value["provider_error"], "at")
+        } else {
+            number(value, "provider_refusal_at")
+        }
+        .filter(|at| *at > 0.0),
         attention,
         unread: session.unread_reply() && !session.reply_in_progress(),
         muted: notifications.is_some_and(|preferences| {
@@ -1523,12 +1568,25 @@ pub fn row(value: &Value) -> ViewRow {
         reply_team_notice: value["reply_team_notice"].as_bool().unwrap_or(false),
         subagent: !text(value, "fork_parent_id").is_empty(),
         tracked: session.tracked,
-        resumable: value
-            .get("resumable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        resumable: !retired
+            && value
+                .get("resumable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        startup_retry_available: !retired && flag("startup_retry_available").unwrap_or(false),
         activity: session.activity.to_owned(),
         process_state: session.process_state.to_owned(),
+        native_readiness: value.get("native_readiness").and_then(|proof| {
+            serde_json::from_value::<crate::desktop::verified_send::Readiness>(proof.clone())
+                .ok()
+                .filter(|proof| {
+                    proof.matches(
+                        text(value, "session_id"),
+                        text(value, "run_id"),
+                        text(value, "conversation_id"),
+                    )
+                })
+        }),
         background: session.background,
         optional_question_count: (notify.optional_count >= 0).then_some(notify.optional_count),
         archive_id: some(text(value, "archive_id")),
@@ -1541,15 +1599,19 @@ pub fn row(value: &Value) -> ViewRow {
         read_attention_signature: some(session.read_mark("attention_signature")),
         local_read_reply: false,
         local_read_attention: false,
-        allowed_actions: value
-            .get("allowed_actions")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            }),
+        allowed_actions: if retired {
+            Some(Vec::new())
+        } else {
+            value
+                .get("allowed_actions")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+        },
         action_reasons: object(value, "action_reasons")
             .map(|map| {
                 map.iter()
@@ -1575,12 +1637,14 @@ pub fn row(value: &Value) -> ViewRow {
                     .map(|s| (*s).to_owned())
             })
             .flatten(),
-        terminal_supported: flag("terminal_supported").unwrap_or(cmd != "dsh" && cmd != "opencode"),
+        terminal_supported: !retired
+            && flag("terminal_supported").unwrap_or(!matches!(cmd, "dsh" | "opencode")),
         terminal_reported: flag("terminal_supported").is_some(),
-        terminal_attach_supported: flag("terminal_attach_supported").unwrap_or(false),
+        terminal_attach_supported: !retired && flag("terminal_attach_supported").unwrap_or(false),
         terminal_attach_reported: flag("terminal_attach_supported").is_some(),
         notify,
-        bulk_lifecycle_supported: flag("bulk_lifecycle_supported").unwrap_or(cmd != "opencode"),
+        bulk_lifecycle_supported: !retired
+            && flag("bulk_lifecycle_supported").unwrap_or(cmd != "opencode"),
     }
 }
 
@@ -2143,6 +2207,12 @@ mod tests {
         assert_eq!(
             status(json!({"tracked": true, "process_state": "exited"})),
             s("ended", "Agent exited")
+        );
+        assert_eq!(
+            status(
+                json!({"tracked": true, "process_state": PROCESS_UNVERIFIED, "phase":"idle", "activity":"idle"})
+            ),
+            s("error", "Session availability unverified")
         );
         assert_eq!(
             status(json!({"tracked": true, "phase": "error", "activity": "idle"})),

@@ -84,6 +84,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        Desktop Teams Person ABI: desktop-team-person-v1
        Desktop Teams Person actions ABI: desktop-team-person-actions-v2
        Desktop Teams Person placement fields: desktop-team-person-placement-v1
+       Desktop Teams Person new task route fields: desktop-team-person-new-task-route-v1
+       Desktop Teams lead contact: desktop-team-lead-contact-v1
        Desktop deferred answer update phase: desktop-deferred-answer-update-phase-v1
        Desktop deferred compact to send ABI: desktop-deferred-compact-to-send-v1
        Desktop deferred session resume ABI: desktop-deferred-session-resume-v1
@@ -150,7 +152,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] host-access share publish|memory|list|read|continue --json   shared project history and memory (JSON stdin)
        hgs [@host] host-access compute --json   one mediated remote file or command call (JSON stdin)
        hgs host-access remote-compute claude-args --host H --root R --json   local agent with remote tools only
-       hgs [@host] wait begin|ack|finish|cancel|list --json   explicit independent-agent waits (JSON stdin)
+       hgs [@host] wait begin|ack|finish|cancel|list|check-provider --json   explicit independent-agent waits (JSON stdin)
        hgs [@host] team OPERATION --json   agent teams: plan, run, report and decide tasks (JSON stdin or --json-file PATH)
        hgs team outbox take|ack --json   a lead computer's worker collects its remote members' kept reports
        hgs [@host] rules get|set|migrate --json   owner-managed iron rules, iron-rules-v1 (JSON stdin)
@@ -187,6 +189,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] keep-warm <session> --json   keep the prompt cache warm for 1-7 hours or always (session-keep-warm-v1)
        hgs [@host] question-routing <session> --json   send this child's questions to its parent, the person's switch (session-question-routing-v1)
        hgs [@host] fork <session> [-n name] [-d] [--archive ID]  branch into a new conversation
+       hgs [@host] switch <session> --agent A [--account ID] [-n tag] [--keep]
+                                 continue in a new session with another agent or account
        hgs [@host] effort <session> --json   change this agent's effort from JSON stdin
        hgs [@host] settings <session> --json model and effort for this session (JSON stdin)
        hgs [@host] switch-account <session> --account ID --request-id UUID   move a running session to another account of its agent
@@ -196,7 +200,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] search --query <text> [--limit N]   search saved session contents
        hgs [@host] search --indexed --query <text> [--limit 1..100] [--cursor C]   content-search-query-v1
        hgs [@host] search --index-status | --index-step | --index-discover | --index-catchup   bounded index diagnostics (JSON stdin for step)
-       hgs [@host] schedules <session> [--json]   native DeepSeek Schedule tasks (JSON stdin changes)
+       hgs [@host] schedules {<session>|--session-id ID} [--json]   native DeepSeek Schedule tasks (JSON stdin changes)
        hgs machine ls | set <alias> --json <profile> | remove <alias> | reset <alias>
        hgs machine resolve <alias>          effective SSH settings (no connection)
        hgs swarm get | preview PEER | join PEER | sync | worker   shared project catalog
@@ -237,6 +241,8 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] worktrees create --path REPO --branch NAME --destination PATH [--base HEAD] [--clone] [--sandbox] [--json]
        hgs [@host] worktrees create ... --request-id UUID --receipt --json   durable creation, no replay
        hgs [@host] worktrees status|cancel --request-id UUID --json   original creation receipt
+       hgs worktrees recover-receipts --start-fresh --json   start a separate Mac receipt store for future requests
+       hgs [@host] worktrees issue-request --json   issue an ID in the separate receipt store
        Worktree creation ABI: worktree-requests-v1
        hgs [@host] worktrees review --path PATH [--worktree WORKTREE] [--json]   cleanup verdicts and fingerprints
        hgs [@host] worktrees programs --json   bounded read-only native program manifest (stdin)
@@ -253,6 +259,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] worktrees policy get|set --json   worktree-maintenance-v1 (host-local cleanup rules)
        hgs [@host] worktrees sweep --json   one bounded automatic cleanup step
        hgs [@host] worktrees inspect --path WORKTREE --common-dir DIR [--file RELATIVE_PATH] [--json]   bounded read-only changes
+       hgs worktrees inspect --path WORKTREE --common-dir DIR --blockers-only --recorded-machine ID --owner-id ID --json   current blockers without cleanup settlement
        hgs [@host] worktrees remove --path WORKTREE --common-dir DIR --fingerprint HASH [--ignored-fingerprint HASH] [--discard-fingerprint HASH] [--preserve-archive-restore] [--delete-branch] [--json]
        hgs [@host] worktrees keep-folder --path FOLDER --common-dir DIR --fingerprint HASH [--request-id ID] [--json]   forget a partial-removal record; the folder stays
        hgs [@host] worktrees delete-leftover --path FOLDER --common-dir DIR --fingerprint HASH --confirm-delete [--process-fingerprint HASH] [--request-id ID] [--json]   delete a reviewed leftover's files; the branch stays
@@ -271,12 +278,16 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        session-notifications-v1
        session-keep-warm-v1
        delivery-receipt-v1
+       desktop-claude-outbox-status-v1
+       receipt-index-codex-queue-page-v1
        native-send-outcome-v2
        session-question-routing-v1
        session-question-routing-v2
        question-route-person-v1
        question-route-person-v2
+       retired-provider-selector-v1
        session-parent-v1
+       session-parent-project-v1
        launch-parent-v1
        claimed-parent-v1
        hgs [@host] dirs [--hidden] [path]   directories as JSON (default: home)
@@ -502,6 +513,64 @@ fn sandbox_folder(args: &[String]) -> Result<i32> {
         Ok(0)
     }
 }
+fn parent_peer_marker(args: &[String]) -> &'static str {
+    if has(args, "--project") {
+        "session-parent-project-v1"
+    } else {
+        "session-parent-v1"
+    }
+}
+
+fn parent_peer_script(remote_args: &[String]) -> String {
+    let marker = parent_peer_marker(remote_args);
+    platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*{marker}[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to change parent sessions' >&2; exit 1; fi", platform::join(remote_args)))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn parent_project_peer_requires_the_new_marker_before_delivering() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let hgs = bin.join("hgs");
+    std::fs::write(
+        &hgs,
+        "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s\\n' session-parent-v1 \"$NEW_PARENT_MARKER\"; exit; fi\ncat",
+    ).unwrap();
+    std::fs::set_permissions(&hgs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str], advertised: &str| {
+        let command = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &parent_peer_script(&command)])
+            .env("HOME", home.path())
+            .env("NEW_PARENT_MARKER", advertised)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Err(error) = child.stdin.take().unwrap().write_all(b"exact request") {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        child.wait_with_output().unwrap()
+    };
+    let guarded = ["parent", "codex/example/child", "--json", "--project"];
+    let refused = run(&guarded, "");
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("update the selected computer"));
+    let accepted = run(&guarded, "session-parent-project-v1");
+    assert!(accepted.status.success());
+    assert_eq!(accepted.stdout, b"exact request");
+    let legacy = run(&guarded[..3], "");
+    assert!(legacy.status.success());
+    assert_eq!(legacy.stdout, b"exact request");
+}
+
 fn has(args: &[String], arg: &str) -> bool {
     args.iter().any(|a| a == arg)
 }
@@ -513,6 +582,12 @@ fn require<'a>(args: &'a [String], index: usize, message: &str) -> Result<&'a st
 }
 fn sanitize(name: &str) -> String {
     name.replace([':', '.'], "_")
+}
+/// The project part of the name a launch gives a session started in
+/// `directory` (a path), or under the configured project `alias`.
+pub(crate) fn launch_project(directory: &str, alias: Option<&str>) -> String {
+    let project = alias.map(str::to_owned).unwrap_or_else(|| folder_name(directory));
+    if project == "/" { "root".into() } else { sanitize(&project) }
 }
 /// A Windows folder's name after either separator (spec D15).
 #[cfg(windows)]
@@ -669,6 +744,8 @@ fn unix_only_usage(line: &str) -> bool {
         zerus_client_core::desktop::team_person::HELP_MARKER,
         zerus_client_core::desktop::team_person_actions::HELP_MARKER,
         zerus_client_core::desktop::team_person_actions::PLACEMENT_MARKER,
+        zerus_client_core::desktop::team_person_actions::NEW_TASK_ROUTE_MARKER,
+        zerus_client_core::desktop::team_person_actions::LEAD_CONTACT_MARKER,
         zerus_client_core::desktop::deferred_answer::UPDATE_PHASE_MARKER,
         zerus_client_core::desktop::compact_to_send::HELP_MARKER,
         zerus_client_core::desktop::session_resume::HELP_MARKER,
@@ -710,9 +787,14 @@ fn unix_only(command: &str, unix: bool) -> Result<()> {
 /// code a macOS task message, deferred send or deferred answer child runs, so
 /// only Linux advertises those ABIs.
 fn help_text() -> Cow<'static, str> {
-    let usage = advertised(usage_text(cfg!(unix)), cfg!(target_os = "linux"));
+    let usage = advertised(usage_text(cfg!(unix)), std::env::consts::OS);
     let usage = if cfg!(target_os = "linux") {
         Cow::Owned(format!("{usage}\n{}\n", state::LISTING_METADATA_MARKER))
+    } else {
+        usage
+    };
+    let usage = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        Cow::Owned(format!("{usage}\n       hgs [@host] terminate <session> --keep-saved [--expected-run-id ID]\n       {STOP_SAVED}\n"))
     } else {
         usage
     };
@@ -721,8 +803,8 @@ fn help_text() -> Cow<'static, str> {
         None => usage,
     }
 }
-fn advertised(usage: Cow<'static, str>, linux: bool) -> Cow<'static, str> {
-    if linux {
+fn advertised(usage: Cow<'static, str>, platform: &str) -> Cow<'static, str> {
+    if platform == "linux" {
         return usage;
     }
     let markers = [
@@ -741,7 +823,11 @@ fn advertised(usage: Cow<'static, str>, linux: bool) -> Cow<'static, str> {
     ];
     usage
         .lines()
-        .filter(|line| !markers.contains(&line.trim()))
+        .filter(|line| {
+            let marker = line.trim();
+            !markers.contains(&marker)
+                && (platform == "macos" || marker != "desktop-claude-outbox-status-v1")
+        })
         .map(|line| format!("{line}\n"))
         .collect::<String>()
         .into()
@@ -762,6 +848,64 @@ fn usage_text(tmux: bool) -> Cow<'static, str> {
 #[cfg(any(windows, test))]
 mod swarm_restart;
 
+pub(crate) const VERIFIED_SEND_USAGE: &str =
+    "use local Linux hgs send-verified <codex session> [--observe] --json as a direct command";
+
+/// The executable's distinct local route. This is not Person authority.
+/// The direct route excludes tracked and hosted callers. Internal and forwarded
+/// dispatch cannot mint this token.
+#[cfg(target_os = "linux")]
+pub(crate) struct VerifiedCodexInput(());
+
+#[cfg(not(windows))]
+pub(crate) fn dispatch_process(args: Vec<String>) -> Result<i32> {
+    #[cfg(target_os = "linux")]
+    if args == ["desktop", "verified-send", "--json"] {
+        platform::prepare_environment();
+        local_sessions()?;
+        return crate::desktop::verified_send::dispatch().map_err(|err| Error::new(1, err.to_string()));
+    }
+    if args.first().is_some_and(|arg| arg == "send-verified") {
+        #[cfg(target_os = "linux")]
+        {
+            let (name, observe) = match args.as_slice() {
+                [_, name, json] if json == "--json" => (name, false),
+                [_, name, observe, json] if observe == "--observe" && json == "--json" => (name, true),
+                _ => return Err(Error::new(2, VERIFIED_SEND_USAGE)),
+            };
+            if !name.starts_with("codex/")
+                || name.contains('@')
+                || !zerus_client_core::desktop::creation_launch::session_name(name)
+            {
+                return Err(Error::new(2, VERIFIED_SEND_USAGE));
+            }
+            platform::prepare_environment();
+            local_sessions()?;
+            if state::session_graph::hosted_agent_call()
+                || state::dsh::host_check() != state::dsh::HostCheck::Outside
+            {
+                return Err(Error::new(
+                    1,
+                    "Verified input is unavailable from a hosted agent or when host ancestry is unverified; use the ordinary send route",
+                ));
+            }
+            if state::session_graph::has_proven_send_origin()
+                .map_err(|e| Error::new(1, e))?
+            {
+                return Err(Error::new(
+                    1,
+                    "Verified input is unavailable from a tracked agent; use the ordinary send route",
+                ));
+            }
+            return state::send_verified(&VerifiedCodexInput(()), name, observe)
+                .map_err(|e| Error::new(1, e));
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(Error::new(2, VERIFIED_SEND_USAGE));
+    }
+    dispatch(args)
+}
+
 pub fn dispatch(args: Vec<String>) -> Result<i32> {
     dispatch_at(args, Instant::now())
 }
@@ -776,6 +920,9 @@ pub(crate) fn error_line(message: &str) -> String {
 }
 
 pub(crate) fn dispatch_at(args: Vec<String>, entered: Instant) -> Result<i32> {
+    if args.first().is_some_and(|arg| arg == "send-verified") {
+        return Err(Error::new(2, VERIFIED_SEND_USAGE));
+    }
     if let Some(result) = observe_gate(&args) {
         return result;
     }
@@ -834,6 +981,12 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     if args.first().map(String::as_str) == Some("__state")
         && args.get(1).map(String::as_str) == Some("delivery")
     {
+        if args.get(2).is_some_and(|operation| operation == "claude-outbox-status") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            return state::scoped_claude_outbox_status(&args[3..]).map_err(|e| Error::new(1, e));
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            return Err(Error::new(1, "Claude outbox status is supported only on Linux and macOS"));
+        }
         return state::dispatch(&args[1..]).map_err(|e| Error::new(1, e));
     }
     if crate::desktop::launchd_command(&args) {
@@ -862,11 +1015,13 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     // Existing hooks call this private stable ABI, including hooks installed before migration.
     if args.first().is_some_and(|a| a == "__state") {
         session_process()?;
-        if args
-            .get(1)
-            .is_some_and(|verb| matches!(verb.as_str(), "send" | "send-now"))
-        {
-            check_send_caller()?;
+        let namespace = match args.get(1).map(String::as_str) {
+            Some("send") => check_send_caller(true)?,
+            Some("send-now") => check_send_caller(false)?,
+            _ => None,
+        };
+        if let Some(namespace) = namespace {
+            return state::namespace_send(&args[2..], namespace).map_err(|e| Error::new(1, e));
         }
         return state::dispatch(&args[1..]).map_err(|e| Error::new(1, e));
     }
@@ -929,7 +1084,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         }
         if args.get(command_at).is_some_and(|a| a == "__state") {
             session_process()?;
-            return state::dispatch(&args[command_at+1..]).map_err(|e| Error::new(1,e));
+            return state::dispatch_scoped(&args[command_at + 1..], command_at == 0)
+                .map_err(|e| Error::new(1, e));
         }
     }
     // The existing swarm namespace fails closed on unknown operations in older
@@ -965,7 +1121,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     }
     let mut target = String::new();
     let mut dry = false;
-    let mut client = "local".to_owned();
+    let mut client = None;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if let Some(host) = arg.strip_prefix('@') {
@@ -975,7 +1131,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             dry = true;
             index += 1;
         } else if arg == "--client" {
-            client = require(&args, index + 1, "--client needs a peer name")?.into();
+            client = Some(require(&args, index + 1, "--client needs a peer name")?.to_owned());
             index += 2;
         } else {
             break;
@@ -986,6 +1142,12 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         return Ok(1);
     };
     let args = &args[index + 1..];
+    let forwarding = !target.is_empty() && !config.is_self(&target);
+    let explicit_client = client.is_some();
+    let client = client.unwrap_or_else(|| "local".to_owned());
+    if retired_agy_route(command, args, forwarding) {
+        return Err(Error::new(1, state::retired_agy::RETIRED));
+    }
     // The per-child question route switch (zerus-sa9qn.32): refuse a change
     // from an agent's own process tree here, before any `@host` forwarding,
     // because the peer's hgs cannot see this caller (zerus-sa9qn.47). This is
@@ -1010,6 +1172,11 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         first
     }
     .map(String::as_str);
+    // Do not let a prefix normalize this verb into a new public invocation
+    // on this computer or on a peer.
+    if routed == Some("send-verified") {
+        return Err(Error::new(2, VERIFIED_SEND_USAGE));
+    }
     // The same agent refusal as a local change, before forwarding
     // (zerus-ppd26.1, zerus-ppd26.15).
     if routed == Some("question-routing") {
@@ -1024,11 +1191,14 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     // proof (for example an older host's inherited markers), partial markers,
     // or no markers would reach a live target without a sender. Refuse it
     // here, before any reference hop or `@host` forwarding (zerus-ppd26.22).
-    // Only a host actually found refuses: an unverifiable check, such as a
-    // sandboxed agent's sender-less send, keeps working as before.
-    if matches!(routed, Some("send" | "send-now")) {
-        check_send_caller()?;
-    }
+    // Incomplete native ancestry also refuses before the destination is routed.
+    let namespace_send = if matches!(routed, Some("send" | "send-now"))
+        || first.is_some_and(|value| value == "delivery") && then.is_some_and(|value| value == "outbox-offer")
+    {
+        check_send_caller(!forwarding && !explicit_client && command == "send")?
+    } else {
+        None
+    };
     if let Some(result) = wsl_forward(&config, &target, command, args, dry) {
         return result;
     }
@@ -1052,6 +1222,9 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         }
         let local_id = crate::swarm::local_node_id(&config).map_err(|e| Error::new(1, e.to_string()))?;
         if reference.machine != local_id {
+            if namespace_send.is_some() {
+                return Err(Error::new(1, state::dsh::NAMESPACE_REFUSAL));
+            }
             // A guarded call, including the one hop below, acts only on the
             // machine it verified; it never forwards a reference again.
             if guarded {
@@ -1117,6 +1290,9 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     } else {
         args
     };
+    if retired_agy_route(command, args, forwarding) {
+        return Err(Error::new(1, state::retired_agy::RETIRED));
+    }
     // zerus-ucck P3a: a label named without a selection is resolved among
     // its candidates here, on the computer that holds the sessions.
     // Commands exempt from local sessions (hooks, session-action-status)
@@ -1148,6 +1324,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
                 return remote(&config, &target, "--help", args, dry);
             }
             print!("{}", help_text());
+            #[cfg(target_os = "linux")]
+            println!("       hgs send-verified <codex session> [--observe] --json   use an exact local Linux launch proof");
+            #[cfg(target_os = "linux")]
+            println!("{}", zerus_client_core::desktop::verified_send::HELP_MARKER);
             println!("Encrypted workspace ABI: guarded-local-v1");
             println!("WSL local receiver ABI: wsl-local-v1 (OpenCode existing-only)");
             #[cfg(target_os = "linux")]
@@ -1330,6 +1510,12 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         }
         return crate::host::admin::dispatch(&config, args, dry);
     }
+    if let Some(namespace) = namespace_send {
+        if dry {
+            return Err(Error::new(1, "message input does not support --dry-run"));
+        }
+        return state::namespace_send(args, namespace).map_err(|e| Error::new(1, e));
+    }
     if command == "send" && args.len() == 2 && args[1] == "--json" && !dry {
         if let Some(origin) = state::session_graph::send_origin() {
             return state::session_graph::forward_send(&target, args, origin);
@@ -1412,6 +1598,31 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             }
             state_command(command, &args)
         }
+        "delivery" if args.first().is_some_and(|arg| arg == "outbox-offer") => {
+            if dry {
+                return Err(Error::new(1, "Native outbox offers do not support --dry-run"));
+            }
+            // This closed public route also exists on older helpers, where
+            // the unknown operation refuses before ordinary Send or a launch.
+            let options = match args {
+                [_, name, queue, format] => (name, &[][..], queue, format),
+                [_, name, selector, _, queue, format] if selector == "--session-id" =>
+                    (name, &args[2..4], queue, format),
+                _ => return Err(Error::new(1, "Choose the exact guarded native outbox target")),
+            };
+            let (name, selector, queue, format) = options;
+            if format != "--json"
+                || !matches!(queue.as_str(), "--opencode-queue" | "--deepseek-queue")
+                || name.starts_with('-') || name.starts_with('@') || name.starts_with("zerus://")
+            {
+                return Err(Error::new(1, "Choose the exact guarded native outbox target"));
+            }
+            let mut send = vec!["send".to_owned(), name.clone()];
+            send.extend_from_slice(selector);
+            send.extend(["--when-idle".into(), queue.clone(), "--json".into()]);
+            // Keep the ordinary native writer, caller guard and session-ID selector.
+            dispatch_normal(send)
+        }
         "inspect" | "processes" | "worktrees" | "git-status" | "git-diff" | "repository" | "dirs" | "send" | "send-now" | "send-cancel" | "session-action" | "session-action-status" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "read" | "notifications" | "keep-warm" | "question-routing"
         | "attachment" | "file-read" | "recovery" | "voice" | "schedules" | "graph" | "wait" | "team" | "rules" | "switch-account" | "parent" | "delivery" => {
             if command == "rules" && dry { return Err(Error::new(1,"Rules operations do not support --dry-run")); }
@@ -1435,6 +1646,14 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         }
         "pause" | "resume" => pause_resume(&config, command, args, &client, dry),
         "fork" => fork_session(&config, args, &client, dry),
+        "switch" => {
+            env::set_var("HGS_CLIENT", &client);
+            let mut args = args.to_vec();
+            if dry {
+                args.push("--dry-run".into());
+            }
+            state_command("switch", &args)
+        }
         #[cfg(unix)]
         "notify" => notify(&config, args, dry),
         #[cfg(unix)]
@@ -1487,6 +1706,9 @@ fn run(args: &[String]) -> Result<i32> {
             1,
             "--run needs a base command after the resume arguments",
         ));
+    }
+    if retired_agy_program(&args[n + 1]) || n != 0 && retired_agy_program(&args[1]) {
+        return Err(Error::new(1, state::retired_agy::RETIRED));
     }
     if env::var("HGS_SESSION").is_ok_and(|s| !s.is_empty())
         && env::var("HGS_TRACKING").as_deref() != Ok("0")
@@ -1729,6 +1951,9 @@ thread_local! {
 
 /// The help line a peer lists once it resolves `--session-id` (zerus-ucck P1).
 pub(crate) const SELECTOR: &str = "session-id-selector-v1";
+// A peer with this marker refuses a retired session after resolving its ID.
+const RETIRED_PROVIDER_SELECTOR: &str = "retired-provider-selector-v1";
+const STOP_SAVED: &str = "stop-saved-v1";
 
 /// A help marker a peer lists: a whole line, or text within a line.
 #[derive(Debug)]
@@ -1737,24 +1962,28 @@ pub(crate) enum Marker {
     Text(&'static str),
 }
 
-/// Every marker a peer must list before it receives `--session-id`, for the
-/// command or for the one a guarded `--expect-machine` call wraps: what that
-/// call needs already, then the selector. None without a selector.
+/// Every marker a peer must list for the exact command, including one wrapped
+/// by `--expect-machine`. Selectors and Stop into Saved require negotiation.
 fn selector_markers(command: &str, args: &[String]) -> Result<Option<Vec<Marker>>> {
     let (inner, rest, mut markers) = if command == "--expect-machine" {
-        let inner = args.get(1).map(String::as_str).unwrap_or_default();
+        let offset = if args.get(1).is_some_and(|arg| arg == "--client") { 3 } else { 1 };
+        let inner = args.get(offset).map(String::as_str).unwrap_or_default();
         let mut markers = vec![Marker::Text("guarded-create-v1")];
         if inner == "session-action-status" {
             markers.push(Marker::Line("lifecycle-receipt-status-v1"));
         }
-        (inner, args.get(2..).unwrap_or_default(), markers)
+        (inner, args.get(offset + 1..).unwrap_or_default(), markers)
     } else {
         (command, args, Vec::new())
     };
-    let selector = session_id_flag(inner, rest)?.is_some();
+    let selector = session_id_flag(inner, rest)?;
     let reference = is_reference_call(inner, rest);
-    if !selector && !reference {
+    let keep_saved = inner == "terminate" && rest.iter().any(|arg| arg == "--keep-saved");
+    if selector.is_none() && !reference && !keep_saved {
         return Ok(None);
+    }
+    if keep_saved {
+        markers.push(Marker::Line(STOP_SAVED));
     }
     match inner {
         "notifications" => markers.push(Marker::Line("session-notifications-v1")),
@@ -1763,8 +1992,12 @@ fn selector_markers(command: &str, args: &[String]) -> Result<Option<Vec<Marker>
         "hooks" => markers.push(Marker::Text("hooks-health-v1")),
         _ => {}
     }
-    if selector {
+    if let Some((at, _)) = selector {
         markers.push(Marker::Line(SELECTOR));
+        let has_name = rest[..at].iter().any(|word| !word.starts_with('-'));
+        if !has_name && (retired_agy_session_command(inner) || inner == "session-action") {
+            markers.push(Marker::Line(RETIRED_PROVIDER_SELECTOR));
+        }
     }
     if reference {
         markers.push(Marker::Line(REFERENCE_SELECTOR));
@@ -1792,6 +2025,10 @@ pub(crate) fn bounded_archive_script(args: &[String], guarded: bool) -> String {
 /// A POSIX script that runs `hgs ARGS` on the peer only when the installed
 /// CLI's help lists every marker; otherwise it asks for an update.
 pub(crate) fn gated(markers: &[Marker], args: &[String]) -> String {
+    gated_with_message(markers, args, "update the selected computer to select sessions by ID")
+}
+
+fn gated_with_message(markers: &[Marker], args: &[String], message: &str) -> String {
     let probes: Vec<String> = markers
         .iter()
         .map(|marker| match marker {
@@ -1802,7 +2039,7 @@ pub(crate) fn gated(markers: &[Marker], args: &[String]) -> String {
         })
         .collect();
     platform::remote_sh(&format!(
-        "if {}; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to select sessions by ID' >&2; exit 1; fi",
+        "if {}; then exec ~/.local/bin/hgs {}; else echo 'hgs: {message}' >&2; exit 1; fi",
         probes.join(" && "),
         platform::join(args)
     ))
@@ -1832,8 +2069,62 @@ const SESSION_COMMANDS: &[&str] = &[
     "terminal", "session-action", "session-action-status", "compact-context", "clear-context",
     "interrupt", "attachment", "file-read", "answer", "read", "notifications", "keep-warm", "question-routing", "fork", "effort",
     "settings", "schedules", "voice", "hooks", "a", "kill", "rename", "archive", "terminate",
-    "pause", "resume", "native-ui", "__dsh-ui-url", "parent",
+    "pause", "resume", "native-ui", "__dsh-ui-url", "parent", "switch",
 ];
+
+// These effectful routes must also refuse on a newer client talking to an
+// older peer. Inspection and references remain available for saved history.
+pub(crate) fn retired_agy_session_command(command: &str) -> bool {
+    matches!(command, "a" | "answer" | "archive" | "clear-context" | "compact-context"
+        | "effort" | "forget" | "fork" | "interrupt" | "kill" | "native-ui" | "pause"
+        | "rename" | "resume" | "send" | "send-now" | "settings" | "terminal" | "terminate")
+}
+
+fn retired_agy_program(command: &str) -> bool {
+    let leaf = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    leaf.eq_ignore_ascii_case("agy") || leaf.eq_ignore_ascii_case("agy.exe")
+}
+
+fn retired_agy_route(command: &str, args: &[String], forwarding: bool) -> bool {
+    use state::retired_agy::{named, ACCOUNT};
+    let (command, args) = if command == "--expect-machine" {
+        let offset = if args.get(1).is_some_and(|arg| arg == "--client") { 3 } else { 1 };
+        let Some((inner, rest)) = args.get(offset..).and_then(<[String]>::split_first) else {
+            return false;
+        };
+        (inner.as_str(), rest)
+    } else {
+        (command, args)
+    };
+    let (command, args) = if command == "__state" {
+        let Some((inner, rest)) = args.split_first() else { return false };
+        (inner.as_str(), rest)
+    } else {
+        (command, args)
+    };
+    if retired_agy_program(command) || command == "agy-worker" {
+        return true;
+    }
+    if command == "account" {
+        return args.get(1).is_some_and(|id| id == ACCOUNT)
+            || args.windows(2).any(|pair| pair == ["--provider", "agy"]);
+    }
+    if LAUNCH_COMMANDS.contains(&command)
+        && args.split(|arg| arg == "--").next().unwrap_or_default()
+            .windows(2).any(|pair| pair == ["--account", ACCOUNT])
+    {
+        return true;
+    }
+    let target = if command == "delivery" && args.first().is_some_and(|op| op == "outbox-offer") {
+        args.get(1)
+    } else if retired_agy_session_command(command) || forwarding && command == "session-action" {
+        args.first()
+    } else {
+        None
+    };
+    target.is_some_and(|name| named(name) || name.starts_with("zerus://")
+        && crate::session_reference::Reference::parse(name).is_ok_and(|reference| named(&reference.name)))
+}
 
 /// The position and value of `--session-id` for a session command, refused
 /// when repeated, empty or not a session ID. Other commands keep their own
@@ -1889,7 +2180,7 @@ const REQUEST_GUARDED: &[&str] = &[
 /// Its guard is on its command line (`--expected-run-id`, `--run`, `--run-id`,
 /// `--expected-conversation-id`, `--conversation`).
 #[cfg_attr(not(test), allow(dead_code))]
-const FLAG_GUARDED: &[&str] = &["fork", "terminate", "resume", "processes", "reference", "a"];
+const FLAG_GUARDED: &[&str] = &["fork", "terminate", "resume", "processes", "reference", "a", "switch"];
 /// It carries none: a label several sessions share is refused (exit 5).
 #[cfg_attr(not(test), allow(dead_code))]
 const UNGUARDED: &[&str] = &["inspect", "kill", "rename", "archive", "pause", "native-ui", "__dsh-ui-url", "send-cancel", "switch-account"];
@@ -1944,8 +2235,8 @@ fn resolve_label(command: &str, args: &[String]) -> Result<()> {
 }
 
 /// The arguments with `--session-id ID` replaced by the selected session's
-/// current name. A name given before the flag must be that name; arguments
-/// after it are the command's own (a message, a new name, a path).
+/// current name. Schedules and parent-link commands follow the durable ID
+/// across Rename. Other commands require the current name before the selector.
 fn select_session(command: &str, args: &[String]) -> Result<Vec<String>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if command=="effort"||command=="settings" {return select_picker_session(command,args);}
@@ -1968,10 +2259,14 @@ fn select_session(command: &str, args: &[String]) -> Result<Vec<String>> {
     state::session_id::select(&name, &id);
     let mut rest = args.to_vec();
     rest.drain(at..at + 2);
-    match args[..at].iter().find(|arg| !arg.starts_with('-')) {
-        Some(given) if *given != name => Err(Error::new(
+    match args[..at].iter().position(|arg| !arg.starts_with('-')) {
+        Some(index) if matches!(command, "schedules" | "parent") => {
+            rest[index] = name;
+            Ok(rest)
+        }
+        Some(index) if args[index] != name => Err(Error::new(
             1,
-            format!("Session ID {id} is {name}, not {given}"),
+            format!("Session ID {id} is {name}, not {}", args[index]),
         )),
         Some(_) => Ok(rest),
         None => {
@@ -2067,7 +2362,8 @@ fn hosted_forwarding_refusal(
     };
     let launch = LAUNCH_COMMANDS.contains(&verb);
     let parent = launch && names_parent(rest);
-    let send = matches!(verb, "send" | "send-now");
+    let send = matches!(verb, "send" | "send-now")
+        || verb == "delivery" && rest.first().is_some_and(|arg| arg == "outbox-offer");
     if !(send || launch && !parent || named && !parent) {
         return None;
     }
@@ -2135,14 +2431,19 @@ fn names_parent(args: &[String]) -> bool {
 /// Public and private native send entries use the same caller admission.
 /// A proven hosted source may retain its call context in an already-attributed
 /// child; the private state entry skips attribution, never this proof.
-fn check_send_caller() -> Result<()> {
+fn check_send_caller(local_send: bool) -> Result<Option<state::dsh::PidNamespace>> {
     let proven_hosted = crate::state::session_graph::hosted_agent_call()
         && ["HGS_SESSION", "HGS_RUN_ID"]
             .iter()
             .all(|name| env::var(name).is_ok_and(|value| !value.is_empty()));
     let check = crate::state::dsh::host_check();
-    if check == crate::state::dsh::HostCheck::Unregistered {
-        return Err(Error::new(1, crate::state::dsh::UNREGISTERED_HOST));
+    if let (true, state::dsh::HostCheck::NamespaceBoundary(namespace)) =
+        (local_send && !state::dsh::claims_deepseek(), &check)
+    {
+        return Ok(Some(*namespace));
+    }
+    if let Some(reason) = check.ancestry_refusal() {
+        return Err(Error::new(1, reason));
     }
     if check == crate::state::dsh::HostCheck::Under
         && state::session_graph::send_origin().is_none()
@@ -2153,7 +2454,7 @@ fn check_send_caller() -> Result<()> {
     if let Some(reason) = state::session_graph::hosted_proof_refusal() {
         return Err(Error::new(1, hosted_send_refusal(&reason)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The refusal of a send by a DeepSeek tool call without its hosted proof.
@@ -2254,13 +2555,16 @@ pub(crate) fn agent_caller() -> bool {
 /// The refusal of a person-only command an agent would run on another
 /// computer, before anything is forwarded (zerus-ppd26.9).
 fn person_only_forwarding(command: &str, args: &[String]) -> Result<()> {
+    if command == "worktrees" && args.first().is_some_and(|action| action == "recover-receipts") {
+        return Err(Error::new(1, "Open a terminal on this Mac to start a separate worktree receipt store"));
+    }
     let Some(verb) =
         routed_command(command, args).filter(|verb| PERSON_ONLY_FORWARDED.contains(verb))
     else {
         return Ok(());
     };
-    if state::dsh::host_check() == state::dsh::HostCheck::Unregistered {
-        return Err(Error::new(1, state::dsh::UNREGISTERED_HOST));
+    if let Some(reason) = state::dsh::host_check().ancestry_refusal() {
+        return Err(Error::new(1, reason));
     }
     // WhiteWh fork: a team member on another computer reports, asks and reads
     // its attempt on the lead's computer, which authorizes these by the
@@ -2369,19 +2673,20 @@ const CALLBACK_PORT: u16 = 1455;
 /// local port is busy.
 const CALLBACK_FORWARD: [&str; 6] = ["-o", "ExitOnForwardFailure=no", "-o", "ControlPath=none", "-L", "1455:localhost:1455"];
 
-/// Whether a peer call signs an account in (`account login`, guarded or not).
-fn account_sign_in(command: &str, args: &[String]) -> bool {
+/// The account selected for a peer login, with or without a machine guard.
+fn account_sign_in<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
     let rest = if command == "--expect-machine" {
         if args.get(1).map(String::as_str) != Some("account") {
-            return false;
+            return None;
         }
         args.get(2..).unwrap_or_default()
     } else if command == "account" {
         args
     } else {
-        return false;
+        return None;
     };
-    rest.first().is_some_and(|operation| operation == "login")
+    rest.first().filter(|operation| *operation == "login")?;
+    Some(rest.get(1).map(String::as_str).unwrap_or_default())
 }
 
 /// The SSH line a peer command's dry run prints, for a person to read or
@@ -2408,8 +2713,12 @@ fn remote_via(
     global_dry: bool,
     machine: Option<&str>,
 ) -> Result<i32> {
+    if retired_agy_route(command, args, true) {
+        return Err(Error::new(1, state::retired_agy::RETIRED));
+    }
     // Every route to another computer passes here, before any ssh is built.
     person_only_forwarding(command, args)?;
+    let login = account_sign_in(command, args);
     let answer_input = forwarded_answer_input(command, args)?;
     if target.starts_with('-') || target.chars().any(char::is_whitespace) {
         return Err(Error::new(1, "invalid SSH host alias"));
@@ -2530,7 +2839,7 @@ fn remote_via(
             all
         }
     };
-    if account_sign_in(command, &args) {
+    if login.is_some() {
         // Codex finishes a browser sign-in on the signing computer's
         // localhost:1455, which a browser on this computer cannot reach.
         // Forward this computer's port there, as OpenAI documents for
@@ -2548,9 +2857,12 @@ fn remote_via(
     };
     let wrapped_path_info = command == "--expect-machine" && args.get(1).is_some_and(|actual| actual == "path-info");
     let remote = if let Some(markers) = selector_markers(command, &args)? {
-        // An older peer would read the flag as a session name; it must
-        // advertise the selector, and what the command needs already, first.
-        gated(&markers, &remote_args)
+        // An older peer must refuse before it sees a new selector or stop flag.
+        if markers.iter().any(|marker| matches!(marker, Marker::Line(STOP_SAVED))) {
+            gated_with_message(&markers, &remote_args, "update the selected computer to stop a session into Saved")
+        } else {
+            gated(&markers, &remote_args)
+        }
     } else if command == "path-info" || wrapped_path_info {
         // An older peer would read an unknown command as an agent launch, so
         // the actual command's marker gates it, wrapped by --expect-machine
@@ -2626,7 +2938,7 @@ fn remote_via(
         platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*delivery-receipt-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to read original send receipts' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "parent" {
         // An older peer would read an unknown command as an agent launch.
-        platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*session-parent-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to change parent sessions' >&2; exit 1; fi",platform::join(&remote_args)))
+        parent_peer_script(&remote_args)
     } else if command == "notifications" {
         platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*session-notifications-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to change notification preferences' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "archives" && has(&args, "--bounded") {
@@ -2701,6 +3013,7 @@ fn remote_via(
             "notifications" => vec![("session-notifications-v1", true)],
             "keep-warm" => vec![("session-keep-warm-v1", true)],
             "question-routing" => vec![("session-question-routing-v1", true)],
+            "parent" => vec![(parent_peer_marker(&args), true)],
             "hooks" => vec![("hooks-health-v1", false)],
             "analytics" => vec![("hgs [@host] analytics --json", false)],
             "path-info" => vec![("hgs [@host] path-info --path", false)],
@@ -2978,6 +3291,7 @@ fn run_with_input(ssh: &mut std::process::Command, mut flags: Vec<String>, targe
     Ok(rc)
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn local_json(config: &Config) -> Result<Value> { local_json_archives(config, true) }
 /// #569: the private stores refused now (path, reason, fix), read from the
 /// small current set only; absent when none is refused.
@@ -3002,7 +3316,7 @@ pub(crate) fn worker_peer_listing(config: &Config, peer: &str) -> Value {
 /// reads it every tick.
 pub(crate) fn worker_listing(config: &Config, peers: bool) -> Result<Value> {
     let local = if cfg!(target_os = "linux") {
-        let query = state::ListingQuery { paged: false, cursor: None, page_size: 64 };
+        let query = state::ListingQuery { paged: false, cursor: None, page_size: 64, ..state::ListingQuery::default() };
         local_json_archives_with(config, false, Some(&query))?
     } else {
         local_json_archives(config, false)?
@@ -3013,6 +3327,21 @@ pub(crate) fn worker_listing(config: &Config, peers: bool) -> Result<Value> {
     }
     Ok(json!(fleet))
 }
+/// Only the status reducer's counts, through the same fresh listing observation.
+#[cfg(target_os = "linux")]
+pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
+    if !platform::local_sessions() {
+        return Ok(crate::status::Counts::default().render());
+    }
+    let query = state::ListingQuery { counts: true, ..state::ListingQuery::default() };
+    state::retry_ordinary_listing(Some(&query), |until| {
+        let listing = terminal().listing().map_err(|error| anyhow::anyhow!(error))?;
+        let raw = json!({"sessions":state::listed_rows(&listing)});
+        state::merge_ordinary_listing(raw, &state::listed_ids(&listing), true, &query, until)
+            .map(|value| value["sessions"].clone())
+    })
+    .map_err(|error| Error::new(1, state::listing_public_error(&error)))
+}
 fn local_json_archives(config: &Config, archives: bool) -> Result<Value> {
     local_json_archives_with(config, archives, None)
 }
@@ -3021,6 +3350,21 @@ fn local_json_archives_with(
     archives: bool,
     ordinary: Option<&state::ListingQuery>,
 ) -> Result<Value> {
+    state::retry_ordinary_listing(ordinary, |until| {
+        local_json_archives_attempt(config, archives, ordinary, until)
+    })
+    .map_err(|error| match error.downcast::<Error>() {
+        Ok(error) => error,
+        Err(error) if ordinary.is_some() => Error::new(1, state::listing_public_error(&error)),
+        Err(error) => Error::new(1, error.to_string()),
+    })
+}
+fn local_json_archives_attempt(
+    config: &Config,
+    archives: bool,
+    ordinary: Option<&state::ListingQuery>,
+    until: Instant,
+) -> anyhow::Result<Value> {
     if !platform::local_sessions() {
         // A control console: no tmux, session state or local projects. Absent
         // `local_sessions` means true, so Unix listings stay as they were.
@@ -3073,10 +3417,9 @@ fn local_json_archives_with(
     // A session renamed before merge_listing reads the panes keeps its ID.
     let ids = state::listed_ids(&listing);
     let mut merged = match ordinary {
-        Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query),
-        None => state::merge_listing_archives(raw, &ids, archives),
-    }
-    .map_err(|e| Error::new(1, e))?;
+        Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query, until),
+        None => state::merge_canonical_listing(raw, &ids, archives, until).map_err(anyhow::Error::msg),
+    }?;
     phases.mark("merge");
     merged["archive_paging"] = json!(true);
     merged["archive_revision"] = json!(state::archive_catalog::revision().map_err(|e|Error::new(1,e))?);
@@ -3178,6 +3521,7 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
             paged,
             cursor,
             page_size,
+            counts: false,
         };
         let local = if cfg!(target_os = "linux") {
             local_json_archives_with(config, archives, Some(&query))?
@@ -3998,7 +4342,7 @@ fn claude_history_exists(history_root: &Path, directory: &str) -> bool {
 
 /// Claude Code 2.1.322's VL/Pe/sre rule: escape UTF-16 units, and above 200
 /// units append the base-36 absolute signed wrapping hash of the original path.
-fn claude_history_folder(directory: &str) -> String {
+pub(crate) fn claude_history_folder(directory: &str) -> String {
     let mut escaped = String::with_capacity(208);
     let mut length = 0;
     let mut hash = 0_i32;
@@ -4101,6 +4445,9 @@ fn launch(
     global_dry: bool,
 ) -> Result<i32> {
     let mut options = LaunchOptions::parse(args, global_dry)?;
+    if retired_agy_program(command) || options.account.as_deref() == Some(state::retired_agy::ACCOUNT) {
+        return Err(Error::new(1, state::retired_agy::RETIRED));
+    }
     let (directory, project) = resolve_project(config, command, &options)?;
     let command_name = basename(command);
     // This launch's own mode becomes the agent's native flag, which the
@@ -4716,6 +5063,65 @@ mod parent_scan_tests;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn retired_antigravity_opaque_peer_writes_need_a_peer_with_retirement() {
+        use super::{selector_markers, Marker, RETIRED_PROVIDER_SELECTOR};
+        let id = "c1d76d6d-7846-44e2-ac8b-afaac26cf0bd";
+        for (command, words, gated) in [
+            ("send", vec!["--session-id", id, "--json"], true),
+            ("send", vec!["kimi/example/saved", "--session-id", id, "--json"], false),
+            ("inspect", vec!["--session-id", id], false),
+            ("--expect-machine", vec!["machine", "--client", "peer", "session-action",
+                "--session-id", id, "--json"], true),
+        ] {
+            let args: Vec<String> = words.into_iter().map(str::to_owned).collect();
+            let markers = selector_markers(command, &args).unwrap().unwrap();
+            assert_eq!(markers.iter().any(|m| matches!(m, Marker::Line(RETIRED_PROVIDER_SELECTOR))),
+                gated, "{command} {args:?}");
+        }
+    }
+
+    #[test]
+    fn retired_antigravity_old_client_routes_refuse_before_forwarding() {
+        for words in [
+            &["agy", "/srv/example"][..],
+            &["/opt/example/agy", "/srv/example"],
+            &["account", "login", "native-agy"],
+            &["account", "ls", "--provider", "agy"],
+            &["--expect-machine", "machine", "--client", "peer", "account", "install", "native-agy"],
+            &["codex", "/srv/example", "--account", "native-agy"],
+            &["resume", "agy/project/tag", "--archive", "id"],
+            &["session-action", "agy/project/tag", "--json"],
+            &["__state", "agy-worker", "agy/project/tag"],
+        ] {
+            let args: Vec<String> = words[1..].iter().map(ToString::to_string).collect();
+            assert!(super::retired_agy_route(words[0], &args, true), "{words:?}");
+        }
+        for words in [
+            &["codex", "/srv/example", "--", "--account", "native-agy"][..],
+            &["opencode", "/srv/example", "--model", "google/gemini"],
+            &["account", "ls"],
+            &["inspect", "agy/project/tag", "--archive", "id"],
+            &["reference", "agy/project/tag"],
+        ] {
+            let args: Vec<String> = words[1..].iter().map(ToString::to_string).collect();
+            assert!(!super::retired_agy_route(words[0], &args, true), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn verified_codex_input_cannot_enter_via_programmatic_dispatch() {
+        for args in [
+            vec!["send-verified", "codex/project", "--json"],
+            vec!["send-verified", "codex/project", "--observe", "--json"],
+        ] {
+            let error = super::dispatch(args.into_iter().map(str::to_owned).collect())
+                .expect_err("programmatic dispatch cannot select the direct public command");
+            assert_eq!(error.code, 2);
+            assert_eq!(error.message, super::VERIFIED_SEND_USAGE);
+        }
+    }
+
+    #[test]
     fn new_session_tags_reject_shell_syntax() {
         for tag in ["bad$tag", "bad;tag", "bad\u{200b}tag"] {
             let args = ["project", "--new", "-n", tag, "-d"].map(str::to_owned);
@@ -4997,6 +5403,11 @@ mod tests {
         assert_eq!(names(selector_markers("--expect-machine", &args(&[machine, "send", reference, "--json"])).unwrap().unwrap()),
             ["guarded-create-v1", REFERENCE_SELECTOR]);
         assert!(selector_markers("inspect", &args(&[reference])).unwrap().is_none());
+        assert!(selector_markers("terminate", &args(&["codex/p/a"])).unwrap().is_none());
+        assert_eq!(names(selector_markers("terminate", &args(&["codex/p/a", "--keep-saved"])).unwrap().unwrap()),
+            [STOP_SAVED]);
+        assert_eq!(names(selector_markers("--expect-machine", &args(&[machine, "terminate", "codex/p/a", "--keep-saved"])).unwrap().unwrap()),
+            ["guarded-create-v1", STOP_SAVED]);
         // Everything the CLI forwards to a peer with a selector carries it.
         for command in SESSION_COMMANDS {
             assert!(selector_markers(command, &args(&["--session-id", id])).unwrap().is_some(), "{command}");
@@ -5331,6 +5742,15 @@ mod tests {
         assert!(USAGE.lines().any(|line| line.trim() == marker));
     }
 
+    /// zerus-63rru.199 (B4): the service says it reads a new task's role and
+    /// pipeline, so the window can tell an older one apart before staging.
+    #[test]
+    fn usage_advertises_the_new_task_route_marker() {
+        let marker = zerus_client_core::desktop::team_person_actions::NEW_TASK_ROUTE_MARKER;
+        assert!(USAGE.lines().any(|line| line.trim() == marker));
+        assert!(!usage_text(false).lines().any(|line| line.trim() == marker));
+    }
+
     #[test]
     fn usage_names_tmux_only_where_it_hosts_the_sessions() {
         // Unix keeps tmux's text byte for byte, capability markers included.
@@ -5451,6 +5871,14 @@ mod tests {
                     ""
                 )
                 .replace(
+                    "       Desktop Teams Person new task route fields: desktop-team-person-new-task-route-v1\n",
+                    ""
+                )
+                .replace(
+                    "       Desktop Teams lead contact: desktop-team-lead-contact-v1\n",
+                    ""
+                )
+                .replace(
                     "       Desktop deferred answer update phase: desktop-deferred-answer-update-phase-v1\n",
                     ""
                 )
@@ -5527,8 +5955,17 @@ mod tests {
         let resume = zerus_client_core::desktop::session_resume::HELP_MARKER;
         let observe = zerus_client_core::desktop::session_resume::OBSERVE_MARKER;
         let clone = zerus_client_core::desktop::creation_clone::HELP_MARKER;
-        assert_eq!(advertised(usage_text(true), true), USAGE);
-        let mac = advertised(usage_text(true), false);
+        let check_delivery = "desktop-claude-outbox-status-v1";
+        let linux = advertised(usage_text(true), "linux");
+        assert_eq!(linux, USAGE);
+        assert!(linux.lines().any(|line| line.trim() == check_delivery));
+        let mac = advertised(usage_text(true), "macos");
+        let windows = advertised(usage_text(false), "windows");
+        assert!(mac.lines().any(|line| line.trim() == check_delivery));
+        assert!(!windows.lines().any(|line| line.trim() == check_delivery));
+        for usage in [&mac, &windows] {
+            assert!(usage.lines().any(|line| line.trim() == "delivery-receipt-v1"));
+        }
         assert!(!mac.lines().any(|line| line.trim() == marker));
         assert!(!mac.lines().any(|line| line.trim() == message));
         assert!(!mac.lines().any(|line| line.trim() == references));
@@ -5596,6 +6033,23 @@ mod tests {
                 help_text().lines().any(|line| line.trim() == marker),
                 cfg!(target_os = "linux")
             );
+        }
+        assert_eq!(
+            help_text().lines().any(|line| line.trim() == check_delivery),
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn closed_claude_outbox_status_refuses_before_reading_on_unsupported_hosts() {
+        for args in [
+            vec!["__state", "delivery", "claude-outbox-status"],
+            vec!["__state", "delivery", "claude-outbox-status", "claude/example/original", "--json"],
+        ] {
+            let error = dispatch_normal(args.into_iter().map(str::to_owned).collect()).unwrap_err();
+            assert_eq!(error.code, 1);
+            assert_eq!(error.message, "Claude outbox status is supported only on Linux and macOS");
         }
     }
 

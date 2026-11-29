@@ -83,9 +83,9 @@ jobs:
         run: bash mobile/ios/scripts/select-xcode.sh
       # Before any secret is in the environment: no dependency's build script runs beside them.
       - name: Rust for the project task replica
-        run: rustup toolchain install 1.99.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+        run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
       - name: Project task replica library
-        run: RUSTUP_TOOLCHAIN=1.99.1 bash mobile/ios/scripts/build-replica.sh
+        run: RUSTUP_TOOLCHAIN=1.100.1 bash mobile/ios/scripts/build-replica.sh
       - name: Resolve the build number
         id: build
         env:

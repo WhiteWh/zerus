@@ -245,10 +245,11 @@ function createDialog(deps: NewSessionDeps, context: NewSessionContext, init: { 
   const next = () => ++ticket;
 
   // Agents and the intended choice (221-224, 263).
+  const requestedAgent = init.agent === "agy" ? "" : init.agent;
   const agents = [...AGENTS];
-  if (init.agent && init.agent !== "sh" && !agents.includes(init.agent)) agents.push(init.agent);
+  if (requestedAgent && requestedAgent !== "sh" && !agents.includes(requestedAgent)) agents.push(requestedAgent);
   const lastAgent = context.remembered.agent;
-  let preferredAgent = init.agent || (agents.includes(lastAgent) || lastAgent === "sh" ? lastAgent : "codex");
+  let preferredAgent = requestedAgent || (agents.includes(lastAgent) || lastAgent === "sh" ? lastAgent : "codex");
   let preferredAccount = "";
   let accountPreset = false;
   let projectExplicit = false;
@@ -745,12 +746,13 @@ function createDialog(deps: NewSessionDeps, context: NewSessionContext, init: { 
       accountLoaded = false;
     }
     accountHost = host();
+    usageRequest = 0;
     accountStatus = tr("Loading accounts…");
     const request = next();
     accountRequest = request;
     accountAwaiting = 0;
     const computer = host();
-    b.launchAccounts(computer, refresh, init.agent || null).then((answer: LaunchAccounts) => {
+    b.launchAccounts(computer, refresh, requestedAgent || null).then((answer: LaunchAccounts) => {
       if (closed || request !== accountRequest || computer !== host()) return;
       // The core waited without a filed reply: Qt's request stays pending until hgs
       // answers, so the list keeps loading and the reply's event brings the catalog.

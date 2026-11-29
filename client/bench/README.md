@@ -94,7 +94,7 @@ engine's cost, not a display.
 
    ```sh
    rsync client/perf-probe-mac, client/src-tauri/src/{metrics.rs,platform/macos.rs} to a scratch directory
-   cargo +1.99.1 run --release --manifest-path client/perf-probe-mac/Cargo.toml
+   cargo +1.100.1 run --release --manifest-path client/perf-probe-mac/Cargo.toml
    ```
 
    It prints the macOS version, the number of WebKit features, related keys, the
@@ -392,7 +392,7 @@ scenario says how far it scrolled, for example `nothing to scroll (12 px)`.
 
 Build the binary with the frontend embedded (a plain `cargo build --release`
 loads the dev server URL and never starts the run): `npm run build`, then in
-`client/src-tauri` `cargo +1.99.1 build --release --locked --features tauri/custom-protocol`.
+`client/src-tauri` `cargo +1.100.1 build --release --locked --features tauri/custom-protocol`.
 
 Linux, headless (never a window on a desktop), from the repository root:
 

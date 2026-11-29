@@ -24,6 +24,7 @@ pub(super) fn team_counts(value: &Value) -> TeamCounts {
         },
         inbox: count(&value["inbox"], "open"),
         cards: count(&value["cards"], "open"),
+        lead_notices: count(&value["cards"], "lead_notices"),
     }
 }
 
@@ -104,6 +105,9 @@ fn card(node: &Value) -> QueueCard {
         assignee: name(node, "assignee"),
         implementer: name(node, "implementer"),
         earlier_implementers: earlier_implementers(node),
+        writes: writes(node).unwrap_or_default(),
+        fields_incomplete: writes(node).is_none()
+            || graph::dependencies(node).len() != super::array(node, "deps").len(),
         rank: name(node, "rank"),
         round: count(node, "round"),
         kind: row_kind(node),
@@ -116,6 +120,7 @@ fn card(node: &Value) -> QueueCard {
         holder: holder(node),
         pending_decision: optional_name(node, "pending_decision"),
         pending_replaceable: flag(node, "pending_replaceable"),
+        provider_policy_stopped: flag(node, "provider_policy_stopped"),
         stop_outcome: node.get("stop_outcome").filter(|v| v.is_object()).map(|v| {
             crate::upstream_teams::view::StopOutcomeCard {
                 code: name(v, "code"),
@@ -127,6 +132,26 @@ fn card(node: &Value) -> QueueCard {
 
 /// A stage row's earlier implementers of its target: valid member names
 /// only, at most 200 (zerus-3u5yu).
+/// The row's write paths when every one is a plain path within the store's
+/// own bounds (200 paths of at most 4096 bytes); None when any is not, so the
+/// card says its fields are incomplete instead of dropping one (B3).
+fn writes(node: &Value) -> Option<Vec<String>> {
+    let list = super::array(node, "writes");
+    if list.len() > 200 {
+        return None;
+    }
+    list.iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| {
+                    !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 fn earlier_implementers(node: &Value) -> Vec<String> {
     node.get("earlier_implementers")
         .and_then(Value::as_array)
@@ -241,6 +266,7 @@ pub fn team(status: &Value, queue: &Value) -> TeamView {
             base_commit: name(team, "base_commit"),
             revision,
             counts: team_counts(&status["counts"]),
+            home: name(team, "home"),
         },
         settings: crate::upstream_teams::settings::complete(&team["settings"]),
         members: member_cards(status),
@@ -248,6 +274,9 @@ pub fn team(status: &Value, queue: &Value) -> TeamView {
         routing_pipelines: routing_pipelines(team),
         edit_goal: super::editing::goal(status),
         groups,
+        queue_pending: queue.is_null().then_some(true),
+        queue_recovery: None,
+        queue_request: None,
         truncated,
         next: next_cursor(queue),
         revision,

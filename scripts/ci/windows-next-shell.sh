@@ -2,7 +2,7 @@
 # Disposable Windows runner only. The tests use private pipes and registry keys.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-export RUSTUP_TOOLCHAIN=1.99.1
+export RUSTUP_TOOLCHAIN=1.100.1
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/client-native}"
 on_exit() {
     status=$?
@@ -60,11 +60,31 @@ mkdir -p artifacts/zerus-next-windows-shell
 cp "$CARGO_TARGET_DIR/debug/zerus-client.exe" "$CARGO_TARGET_DIR/debug/hgs.exe" artifacts/zerus-next-windows-shell/
 # Keep exact native fixture bytes/drivers for the same private real-PC checks.
 cp "$HGS_WINDOWS_FRONTEND_FIXTURE" artifacts/zerus-next-windows-shell/windows-frontend-tests.exe
-python - "$CARGO_TARGET_DIR" <<'PYTHON'
+# Reuse the already-built core test, but obtain its exact path from this Cargo
+# invocation. Cargo's build layout is not necessarily debug/deps.
+cargo test --locked --manifest-path client/core/Cargo.toml --lib --no-run --message-format=json > "$CARGO_TARGET_DIR/windows-core-tests.jsonl"
+python - "$CARGO_TARGET_DIR" "$CARGO_TARGET_DIR/windows-core-tests.jsonl" <<'PYTHON'
 from pathlib import Path
-import shutil, sys
-images = list((Path(sys.argv[1]) / 'debug/deps').glob('zerus_client_core-*.exe'))
-if len(images) != 1 or images[0].stat().st_size > 256 << 20:
+import json, shutil, sys
+target = Path(sys.argv[1]).resolve()
+with Path(sys.argv[2]).open('rb') as stream:
+    raw = stream.read((4 << 20) + 1)
+if len(raw) > 4 << 20:
+    raise SystemExit('core test compiler metadata exceeds its bound')
+images = []
+for line in raw.splitlines():
+    value = json.loads(line)
+    if (value.get('reason') == 'compiler-artifact'
+            and value.get('target', {}).get('name') == 'zerus_client_core'
+            and value['target'].get('kind') == ['lib']
+            and value.get('profile', {}).get('test') is True
+            and Path(value['manifest_path']).resolve() == Path('client/core/Cargo.toml').resolve()
+            and Path(value['target']['src_path']).resolve() == Path('client/core/src/lib.rs').resolve()
+            and value.get('executable')):
+        images.append(Path(value['executable']))
+if (len(images) != 1 or images[0].is_symlink() or not images[0].is_file()
+        or not images[0].resolve().is_relative_to(target) or images[0].suffix != '.exe'
+        or not 0 < images[0].stat().st_size <= 256 << 20):
     raise SystemExit('one bounded exact core test executable required')
 shutil.copyfile(images[0], 'artifacts/zerus-next-windows-shell/windows-core-tests.exe')
 PYTHON

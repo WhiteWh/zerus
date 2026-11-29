@@ -186,7 +186,8 @@ public enum ConversationReadHead {
 
 public enum ConversationReadPolicies {
     public static func key(_ target: Target) -> String {
-        JSON([target.connectionId, target.computerId, target.session, target.conversation, target.archiveId, target.agentId, target.parentConversation]).compact
+        if target.durableSessionID != nil { return target.key }
+        return JSON([target.connectionId, target.computerId, target.session, target.conversation, target.archiveId, target.agentId, target.parentConversation]).compact
     }
 
     /// A fork's inherited reply is its source's: never incoming, so never unread here.

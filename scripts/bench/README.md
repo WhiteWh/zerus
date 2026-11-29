@@ -3,7 +3,7 @@
 Build an optimized CLI, then run the opt-in Linux regression benchmark:
 
 ```sh
-cargo +1.99.1 build --release --locked --bin hgs -j 4
+cargo +1.100.1 build --release --locked --bin hgs -j 4
 python3 scripts/bench/search-scale.py --check
 ```
 

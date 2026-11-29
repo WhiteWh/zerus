@@ -56,6 +56,7 @@ pub struct ActivityState {
     /// The `rev` of the latest `state` frame.
     pub rev: u64,
     staged: Option<Vec<Value>>,
+    awaiting_fresh_state: bool,
     revisions: HashMap<String, u64>,
 }
 
@@ -64,6 +65,22 @@ impl ActivityState {
     pub fn replace_state(&mut self, value: Value, rev: u64) {
         self.state = Some(value);
         self.rev = rev;
+    }
+
+    /// Reconnect is not evidence that the retained summary is current.
+    /// Announce readiness immediately before the first new state or inspect.
+    fn admit_fresh_state(&mut self, computer: &ComputerId, key: &str, changes: &mut Vec<Change>) {
+        if std::mem::take(&mut self.awaiting_fresh_state) {
+            changes.push(activity_change(
+                computer,
+                key,
+                ActivityUpdate::Connection {
+                    ready: true,
+                    pending: false,
+                    code: "watch_ready".into(),
+                },
+            ));
+        }
     }
 
     /// Merges an activity `event` frame (a provider message, `AgentMessage` or
@@ -114,22 +131,41 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
     };
     let id = field(&message, "message_id");
     let kind = field(&message, "type");
-    if !id.is_empty() {
-        let same = list
-            .iter()
-            .position(|old| field(old, "message_id") == id && field(old, "type") == kind);
-        if let Some(index) = same {
-            list[index] = message;
-            return true;
+    let codex_client = |body: &Value| {
+        field(body, "type") == "UserMessageBody"
+            && field(body, "source") == "codex_transcript"
+            && !field(body, "conversation_id").is_empty()
+            && crate::creation::canonical_uuid(field(body, "codex_client_id"))
+    };
+    let identified = codex_client(&message);
+    let same = list.iter().position(|old| {
+        if identified && codex_client(old) {
+            return old["conversation_id"] == message["conversation_id"]
+                && old["codex_client_id"] == message["codex_client_id"];
         }
+        !id.is_empty()
+            && field(old, "type") == kind
+            && field(old, "message_id") == id
+            && (!identified
+                || (old["conversation_id"] == message["conversation_id"]
+                    && old["source"] == message["source"]))
+    });
+    if let Some(index) = same {
+        // A less informative copy is not allowed to discard the client's native identity.
+        if !identified && codex_client(&list[index]) {
+            return false;
+        }
+        list[index] = message;
+        return true;
     }
     let detail = message.get("detail");
     let when = at(&message);
-    let repeat = list.iter().any(|old| {
-        field(old, "type") == kind
-            && old.get("detail") == detail
-            && (at(old) - when).abs() <= REPEAT_SECONDS
-    });
+    let repeat = !identified
+        && list.iter().any(|old| {
+            field(old, "type") == kind
+                && old.get("detail") == detail
+                && (at(old) - when).abs() <= REPEAT_SECONDS
+        });
     if repeat {
         return false;
     }
@@ -359,7 +395,9 @@ impl CatalogState {
             }
             Body::Event(event) if event.topic == topic::ACTIVITY => {
                 if let Some(activity) = self.activity.get_mut(&event.key) {
-                    if activity.merge_event(&event.id, event.rev, event.event.clone()) {
+                    if !activity.awaiting_fresh_state
+                        && activity.merge_event(&event.id, event.rev, event.event.clone())
+                    {
                         let value = activity.state.clone().unwrap_or(Value::Null);
                         let rev = activity.rev;
                         changes.push(activity_change(
@@ -372,6 +410,7 @@ impl CatalogState {
             }
             Body::State(state) if state.topic == topic::ACTIVITY => {
                 if let Some(activity) = self.activity.get_mut(&state.key) {
+                    activity.admit_fresh_state(computer, &state.key, &mut changes);
                     activity.replace_state(state.value.clone(), state.rev);
                     changes.push(activity_change(
                         computer,
@@ -684,7 +723,10 @@ impl CatalogState {
             }
             value
         };
-        if activity.state.as_ref().map(steady) != Some(steady(&value)) {
+        if activity.awaiting_fresh_state
+            || activity.state.as_ref().map(steady) != Some(steady(&value))
+        {
+            activity.admit_fresh_state(computer, key, &mut changes);
             let rev = activity.rev + 1;
             activity.replace_state(value.clone(), rev);
             changes.push(activity_change(
@@ -814,6 +856,7 @@ impl CatalogState {
         // Task 8: the Teams poller polls while the stream is down.
         self.lose_team_heads(computer, &mut changes);
         self.lose_team_views(computer, &mut changes);
+        changes.extend(self.activity_transport_lost(computer));
         let keys: Vec<String> = self.tasks.keys().cloned().collect();
         for key in keys {
             changes.extend(self.tasks.unavailable(
@@ -824,6 +867,26 @@ impl CatalogState {
             ));
         }
         changes
+    }
+
+    /// Retire the followed state even on a watch replacement that skips the
+    /// restart delay and failure accounting. The first fresh summary reopens it.
+    pub(crate) fn activity_transport_lost(&mut self, computer: &ComputerId) -> Vec<Change> {
+        self.activity
+            .iter_mut()
+            .map(|(key, activity)| {
+                activity.awaiting_fresh_state = true;
+                activity_change(
+                    computer,
+                    key,
+                    ActivityUpdate::Connection {
+                        ready: false,
+                        pending: true,
+                        code: "watch_reconnecting".into(),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Whether this attempt has ended.
@@ -2423,9 +2486,34 @@ mod tests {
         state.follow("run:run-review-1");
         apply_all(&mut state, &local, &frames[..9]);
         assert_eq!(state.cursor("run:run-review-1"), Some(41));
-        state.end(&local, Instant::now());
+        let changes = state.end(&local, Instant::now());
+        assert!(matches!(
+            &changes[1],
+            Change::Activity { key, update: ActivityUpdate::Connection { ready: false, pending: true, .. }, .. }
+                if key == "run:run-review-1"
+        ));
         state.apply(&local, &frames[0]);
         assert_eq!(state.cursor("run:run-review-1"), Some(41));
+        let event = frame(
+            json!({"v":1,"seq":95,"t":"event","topic":"activity","key":"run:run-review-1",
+            "id":"late","rev":1,"event":message("AgentMessage","late","Unsettled snapshot",0.0)}),
+        );
+        assert!(state.apply(&local, &event).is_empty());
+        let snapshot = frame(
+            json!({"v":1,"seq":96,"t":"state","topic":"activity","key":"run:run-review-1",
+            "value":{"previous_message_pending":false},"rev":1}),
+        );
+        assert!(matches!(
+            &followed(&mut state, &[snapshot])[..],
+            [
+                ActivityUpdate::Connection {
+                    ready: true,
+                    pending: false,
+                    ..
+                },
+                ActivityUpdate::State { rev: 1, .. }
+            ]
+        ));
         state.unfollow("run:run-review-1");
         assert_eq!(state.cursor("run:run-review-1"), None);
     }
@@ -2482,6 +2570,25 @@ mod tests {
         assert_eq!(
             activity.state.as_ref().unwrap()["user_message_bodies"][99]["detail"],
             "Updated"
+        );
+    }
+
+    #[test]
+    fn live_codex_queue_bodies_with_distinct_client_ids_survive_equal_text_and_timestamp() {
+        let mut activity = ActivityState::default();
+        activity.replace_state(json!({}), 1);
+        let body = |client| {
+            json!({"type":"UserMessageBody","source":"codex_transcript",
+            "conversation_id":"thread","detail":"identical","at":10.0,"codex_client_id":client})
+        };
+        let first = body("00000001-2222-4444-8888-000000000001");
+        let second = body("00000002-2222-4444-8888-000000000002");
+        assert!(activity.merge_event("1", 1, first.clone()));
+        assert!(activity.merge_event("2", 1, second.clone()));
+        assert!(activity.merge_event("1", 2, first.clone()));
+        assert_eq!(
+            activity.state.as_ref().unwrap()["user_message_bodies"],
+            json!([first, second])
         );
     }
 

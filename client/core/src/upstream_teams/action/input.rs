@@ -2,6 +2,10 @@
 //! anything runs: the store's own bounds for text, nodes and write paths, and
 //! the confirmation a destructive action needs.
 use super::types::*;
+use crate::{
+    source, text,
+    text::{Arg, Text},
+};
 use serde_json::{json, Map, Value};
 use zerus_team_plan::model::{Integration, NodeId};
 
@@ -103,6 +107,9 @@ impl TeamAction {
             Self::Cancel { .. } => "cancel",
             Self::Reply { .. } => "reply",
             Self::Ask { .. } => "ask",
+            Self::AskLead { .. } => "ask-lead",
+            Self::LeaveLeadNote { .. } => "leave-lead-note",
+            Self::ReadLeadNotice { .. } => "read-lead-notice",
         }
     }
 
@@ -255,6 +262,8 @@ impl TeamAction {
             Self::Hold { node } | Self::Release { node } => json!({"node": node}),
             Self::Cancel { node, reason } => json!({"node": node, "reason": reason}),
             Self::Reply { item, text } => json!({"item": item, "text": text}),
+            Self::AskLead { text } | Self::LeaveLeadNote { text } => json!({"text": text}),
+            Self::ReadLeadNotice { card } => json!({"card": card}),
             Self::Ask {
                 node,
                 generation,
@@ -375,6 +384,10 @@ impl TeamAction {
                 reason: why,
             } => check_cancel(*id, why),
             Self::Reply { item, text } => check_reply(*item, text),
+            Self::AskLead { text } | Self::LeaveLeadNote { text } => {
+                zerus_team_plan::lead_message(text).map_err(|problem| problem.message)
+            }
+            Self::ReadLeadNotice { card: id } => card(*id),
             Self::Ask {
                 node: id,
                 generation: _,
@@ -383,65 +396,95 @@ impl TeamAction {
         }
     }
 
-    /// What the person is asked before a destructive action.
+    /// What the person is asked before a destructive action. The sentence is
+    /// the native prompt's own (`confirmation_text`), carried as `message` so
+    /// the window renders the same catalog sentence in its language; `text` is
+    /// its English. The title and button are catalog sources too.
     pub fn confirmation(&self, team_name: &str) -> Option<Confirmation> {
         let name = if team_name.trim().is_empty() {
-            "this team"
+            Arg::from(text!("this team"))
         } else {
-            team_name.trim()
+            Arg::from(team_name.trim())
         };
-        let ask = |dialog: &str, title: &str, text: String, action: &str| Confirmation {
-            name: dialog.to_owned(),
-            title: title.to_owned(),
-            text,
-            action: action.to_owned(),
-        };
-        match self {
-            Self::AdvanceBase { commit } => Some(ask(
-                "teamAdvanceBaseConfirm", "Advance base?",
-                format!("Advance the base of {name} to {commit}? Future hand-outs use it. Earlier hand-outs keep their assigned base. Branches are unchanged."),
-                "Advance base",
-            )),
-            Self::SwapMember { member, .. } => Some(ask(
-                "teamSwapMemberConfirm", "Swap member?",
-                format!("Replace the agent for {member} of {name}? The old session stays outside the team. The member keeps its ID, task history, folder and branch. Only a person-stopped member with no open or unsettled work can be swapped."), "Swap member",
-            )),
-            Self::Stop {} => Some(ask(
+        let (dialog, title, action) = match self {
+            Self::AdvanceBase { .. } => (
+                "teamAdvanceBaseConfirm",
+                source!("Advance base?"),
+                source!("Advance base"),
+            ),
+            Self::SwapMember { .. } => (
+                "teamSwapMemberConfirm",
+                source!("Swap member?"),
+                source!("Swap member"),
+            ),
+            Self::Stop {} => (
                 "teamStopConfirm",
-                "Stop team?",
-                format!(
-                    "Stop {name}? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish."
-                ),
-                "Stop team",
-            )),
-            Self::Archive {} => Some(ask(
-                "teamArchiveConfirm",
-                "Archive team?",
-                format!(
-                    "Archive {name}? Its history, tasks and reports stay; the team leaves the list of teams."
-                ),
-                "Archive",
-            )),
-            Self::StopMember { member } => Some(ask(
+                source!("Stop team?"),
+                source!("Stop team"),
+            ),
+            Self::Archive {} => ("teamArchiveConfirm", source!("Archive team?"), "Archive"),
+            Self::StopMember { .. } => (
                 "teamStopMemberConfirm",
-                "Stop member?",
-                format!("Stop {member} of {name}? Its current turn finishes and it takes no new task."),
-                "Stop member",
-            )),
-            Self::ArchiveMember { member } => Some(ask(
+                source!("Stop member?"),
+                source!("Stop member"),
+            ),
+            Self::ArchiveMember { .. } => (
                 "teamArchiveMemberConfirm",
-                "Remove member?",
-                format!("Remove {member} from {name}? Its history and reports stay."),
-                "Remove member",
-            )),
-            Self::Cancel { node, .. } => Some(ask(
+                source!("Remove member?"),
+                source!("Remove member"),
+            ),
+            Self::Cancel { .. } => (
                 "teamCancelConfirm",
-                "Cancel task?",
-                format!("Cancel task #{node} of {name}? Its work stops and its result is not accepted."),
-                "Cancel task",
-            )),
-            _ => None,
-        }
+                source!("Cancel task?"),
+                source!("Cancel task"),
+            ),
+            _ => return None,
+        };
+        let message = self.confirmation_text(name, None)?;
+        Some(Confirmation {
+            name: dialog.into(),
+            title: title.into(),
+            action: action.into(),
+            text: message.english(),
+            message: Box::new(message),
+        })
+    }
+
+    /// Common summary for the window and the native dialog. The native
+    /// caller can supply the target's label from its verified review.
+    pub(crate) fn confirmation_text(&self, team: Arg, target: Option<Text>) -> Option<Text> {
+        let target = |fallback| target.unwrap_or_else(|| Text::verbatim(fallback));
+        Some(match self {
+            Self::AdvanceBase { commit } => text!(
+                "Advance the base of %1 to %2? Future hand-outs use it. Earlier hand-outs keep their assigned base. Branches are unchanged.",
+                team, target(commit.clone())
+            ),
+            Self::SwapMember { member, .. } => text!(
+                "Replace the agent for %1 of %2? The old session stays outside the team. The member keeps its ID, task history, folder and branch. Only a person-stopped member with no open or unsettled work can be swapped.",
+                target(member.clone()), team
+            ),
+            Self::Stop {} => text!(
+                "Stop %1? Every open task is cancelled and no task is handed out again. Member sessions keep running; their current turns finish. A stopped team cannot be started again; use Pause to stop it for a while.",
+                team
+            ),
+            Self::Archive {} => text!(
+                "Archive %1? Its history, tasks and reports stay. The list of teams shows it under Show archived. Archiving cannot be undone.",
+                team
+            ),
+            Self::StopMember { member } => text!(
+                "Stop %1 of %2? Its current turn finishes and it takes no new task.",
+                target(member.clone()), team
+            ),
+            Self::ArchiveMember { member } => text!(
+                "Remove %1 from %2? Its history and reports stay. Removing a member cannot be undone; add a new member to take its place.",
+                target(member.clone()), team
+            ),
+            Self::Cancel { node, .. } => text!(
+                "Cancel task #%1 of %2? Its work stops and its result is not accepted.",
+                target(node.to_string()), team
+            ),
+            _ => return None,
+        })
     }
 }
 

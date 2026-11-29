@@ -42,7 +42,7 @@ def main():
         if args.hgs_bin or args.clock:
             if not args.hgs_bin or not args.clock:parser.error('--hgs-bin and --clock are needed together')
             environment.update(ZERUS_LISTING_BENCH_BIN=str(args.hgs_bin.resolve()),ZERUS_LISTING_BENCH_CLOCK=str(args.clock.resolve()))
-        command=([str(args.test_bin.resolve())] if args.test_bin else ['cargo','+1.99.1','test','--locked','-j','4','--bin','hgs','--'])
+        command=([str(args.test_bin.resolve())] if args.test_bin else ['cargo','+1.100.1','test','--locked','-j','4','--bin','hgs','--'])
         command+=['state::listing_metadata::tests::bench::canonical_write_scale','--exact','--ignored','--nocapture','--test-threads=1']
         subprocess.run(command,cwd=repo,env=environment,check=True)
         result = json.loads((root / 'result.json').read_text())

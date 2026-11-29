@@ -397,6 +397,7 @@ final class AppModel {
             editMessages { state in
                 var copy = state
                 copy.conversationIndex = state.conversationIndex.filter { $0.target.connectionId != connection.id }
+                copy.legacyIdentityConflicts?.removeWorkspace(connection.id)
                 return copy
             }
             flushPrivateState()
@@ -557,12 +558,18 @@ final class AppModel {
         taskDigests = digests
         taskDigestsAt = Date()
         if let scope = sessionProjectScope { sessionProjectScope = projects.first { $0.key == scope.key } ?? scope }
+        let freshMachines = Set(nextMachines.filter { $0.online && !$0.lastKnown }.map(\.key))
+        let identity = SessionIdentityRebind(catalog: nextSessions.filter { freshMachines.contains($0.target.machineKey) },
+                                             retained: messageState.conversationIndex,
+                                             conflicts: messageState.legacyIdentityConflicts)
+        editMessages { identity.messages($0) }
         publishSessions()
+        conversation.rebindCatalogIdentity(identity, rows: nextSessions)
         conversation.refreshReadAttention()
         conversation.adoptSharedReads()
         let rows = nextSessions, hosts = nextMachines
         let index = await Task.detached { ConversationIndex.capture(rows, hosts) }.value
-        if connections == original {
+        if connections == original, generation == catalogGeneration {
             editMessages { state in
                 var copy = state
                 copy.conversationIndex = index

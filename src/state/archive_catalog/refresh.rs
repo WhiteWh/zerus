@@ -1,10 +1,12 @@
 //! Disposable archive catalog maintenance. Native JSON is read only for new,
 //! changed or damaged cache rows; requests never perform a bootstrap walk.
+use super::super::repositories::directory::Directory;
 use super::*;
 use fs2::FileExt;
 use rusqlite::{OpenFlags, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::ReadDir;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) const INCOMPLETE: &str =
@@ -16,20 +18,71 @@ const CACHE_BYTES: usize = 32 << 20;
 const TEXT: usize = storage::ID_RECORD_BYTES as usize;
 const BATCH: usize = 64;
 const SLICE: Duration = Duration::from_millis(25);
+const ROOT_CHANGED: &str = "State root changed; archive metadata was not admitted";
+
+struct RootPin {
+    selected: PathBuf,
+    directory: Directory,
+    identity: (u64, u64),
+}
+impl RootPin {
+    fn capture() -> Result<Self> {
+        // Admit only the configured root alias. Descendants still use their
+        // original no-follow checks; verification never adopts another root.
+        let selected = root();
+        let canonical = crate::platform::canonical(&selected).map_err(fail)?;
+        let directory = Directory::open(&canonical).map_err(fail)?;
+        let identity = directory.object().map_err(fail)?;
+        let pin = Self {
+            selected,
+            directory,
+            identity,
+        };
+        pin.verify()?;
+        Ok(pin)
+    }
+
+    fn verify(&self) -> Result<()> {
+        if self.directory.verify().is_err()
+            || self.directory.object().ok() != Some(self.identity)
+            || crate::platform::canonical(&self.selected).ok().as_ref()
+                != Some(&self.directory.path)
+        {
+            return Err(ROOT_CHANGED.into());
+        }
+        Ok(())
+    }
+}
 
 mod writer;
 pub(super) use writer::{catalog as writer_catalog, published, removed};
+
+#[cfg(all(test, unix))]
+std::thread_local! {
+    pub(super) static BEFORE_SQLITE_OPEN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_BUILDER_OPEN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_PROJECTION_COMMIT: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_BUILDER_OPEN: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
 
 fn fail(error: impl std::fmt::Display) -> String {
     format!("{INCOMPLETE}: {error}")
 }
 pub(super) fn directory() -> Result<String> {
-    let path = root().join("archives");
-    match fs::symlink_metadata(&path) {
+    directory_at(&root().join("archives"))
+}
+fn directory_at(path: &Path) -> Result<String> {
+    match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("absent".into()),
         Err(error) => Err(fail(error)),
-        Ok(_) => archive_references::directory_stamp(&path),
+        Ok(_) => archive_references::directory_stamp(path),
     }
+}
+fn directory_for(state: &RootPin) -> Result<String> {
+    state.verify()?;
+    let result = directory_at(&state.directory.path.join("archives"));
+    state.verify()?;
+    result
 }
 fn meta(db: &Connection, key: &str) -> Result<String> {
     sql(db.query_row(
@@ -62,7 +115,12 @@ fn schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn open(writable: bool, until: Instant) -> Result<Connection> {
-    let path = root().join(DATABASE);
+    open_in(Arc::new(RootPin::capture()?), writable, until)
+}
+
+fn open_in(state: Arc<RootPin>, writable: bool, until: Instant) -> Result<Connection> {
+    state.verify()?;
+    let path = state.directory.path.join(DATABASE);
     match fs::symlink_metadata(&path) {
         Err(error) if writable && error.kind() == io::ErrorKind::NotFound => {
             let mut options = fs::OpenOptions::new();
@@ -88,12 +146,29 @@ fn open(writable: bool, until: Instant) -> Result<Connection> {
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
-    let db = sql(Connection::open_with_flags(
+    state.verify()?;
+    #[cfg(all(test, unix))]
+    BEFORE_SQLITE_OPEN.with(|slot| {
+        if let Some(hook) = slot.take() {
+            hook();
+        }
+    });
+    let opened = Connection::open_with_flags(
         path,
         access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ))?;
+    );
+    state.verify()?;
+    let db = sql(opened)?;
     sql(db.busy_timeout(Duration::ZERO))?;
-    db.progress_handler(1000, Some(move || Instant::now() >= until));
+    db.progress_handler(
+        1000,
+        Some(move || {
+            // The existing deadline callback retains the original root handle for
+            // the connection's lifetime without adding per-query filesystem work.
+            let _retained_root = &state;
+            Instant::now() >= until
+        }),
+    );
     if writable {
         schema(&db)?;
     }
@@ -105,6 +180,10 @@ pub(super) fn existing() -> Result<Connection> {
 pub(super) fn ready(db: &Connection) -> Result<bool> {
     Ok(meta(db, "archive_scan_complete_v2")? == "1"
         && meta(db, "archive_directory_v2")? == directory()?)
+}
+fn ready_for(db: &Connection, state: &RootPin) -> Result<bool> {
+    Ok(meta(db, "archive_scan_complete_v2")? == "1"
+        && meta(db, "archive_directory_v2")? == directory_for(state)?)
 }
 pub(super) fn search_complete(db: &Connection) -> Result<bool> {
     Ok(ready(db)? && meta(db, "archive_search_errors_v2")? == "0")
@@ -153,18 +232,21 @@ fn read_catalog(schedule: bool) -> Result<Connection> {
 }
 
 fn guard(name: &str) -> Result<Option<storage::Guard>> {
+    guard_for(&RootPin::capture()?, name)
+}
+fn guard_for(state: &RootPin, name: &str) -> Result<Option<storage::Guard>> {
     // A late detached helper must not recreate a removed state root. Acquire
     // its auxiliary directory through the original held native parent.
-    let state = crate::state::repositories::directory::Directory::open(
-        &crate::platform::canonical(root()).map_err(fail)?,
-    )?;
-    let directory = state.ensure_child(AUX)?;
+    state.verify()?;
+    let directory = state.directory.ensure_child(AUX)?;
     let file = directory.open_private_lock(name)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(Some(storage::Guard::held(file))),
-        Err(error) if crate::platform::lock_contended(&error) => Ok(None),
-        Err(error) => Err(fail(error)),
-    }
+    let guard = match file.try_lock_exclusive() {
+        Ok(()) => Some(storage::Guard::held(file)),
+        Err(error) if crate::platform::lock_contended(&error) => None,
+        Err(error) => return Err(fail(error)),
+    };
+    state.verify()?;
+    Ok(guard)
 }
 
 #[cfg(test)]
@@ -198,11 +280,17 @@ fn request_worker(team: bool) {
         let raw = match labels::read_file(&path, 4096) {
             Ok(raw) => raw,
             // Recover an oversized regular reservation without reading it.
-            Err(_) if team && fs::symlink_metadata(&path)
-                .is_ok_and(|meta| meta.is_file() && meta.len() > 4096) => None,
+            Err(_)
+                if team
+                    && fs::symlink_metadata(&path)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() > 4096) =>
+            {
+                None
+            }
             Err(error) => return Err(fail(error)),
         };
-        let at = raw.as_deref()
+        let at = raw
+            .as_deref()
             .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
             .and_then(|row| row["at"].as_f64());
         // A malformed or future-dated reservation admits one replacement
@@ -255,8 +343,7 @@ fn launch_worker(team: bool) -> Result<()> {
 fn spawn_worker(args: &[&str], #[cfg(test)] test: &str) -> Result<()> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(std::env::current_exe().map_err(fail)?);
-    for (key, _) in
-        std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("HGS_"))
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.to_string_lossy().starts_with("HGS_"))
     {
         command.env_remove(key);
     }
@@ -435,8 +522,7 @@ fn native_identity(db: &Connection, id: &str) -> Result<(String, bool, bool)> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn has_identity(db: &Connection, id: &str, stamp: &str) -> bool {
-    native_identity(db, id)
-        .is_ok_and(|(indexed, sound, valid)| indexed == stamp && sound && valid)
+    native_identity(db, id).is_ok_and(|(indexed, sound, valid)| indexed == stamp && sound && valid)
 }
 
 #[derive(Clone)]
@@ -616,6 +702,8 @@ pub(super) enum Step {
 /// committed per-file entries; it never publishes a partially visited roster.
 pub(super) struct Builder {
     db: Connection,
+    state: Arc<RootPin>,
+    retire: VecDeque<(String, String, String)>,
     phase: Phase,
     after: String,
     cache: BTreeMap<String, Cached>,
@@ -635,15 +723,17 @@ pub(super) struct Builder {
     data_version: i64,
 }
 impl Builder {
+    #[cfg(all(test, unix))]
     pub(super) fn new(until: Instant) -> Result<Self> {
-        let metadata = fs::symlink_metadata(root()).map_err(fail)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(INCOMPLETE.into());
-        }
-        let db = open(true, until)?;
+        Self::with_root(Arc::new(RootPin::capture()?), until)
+    }
+    fn with_root(state: Arc<RootPin>, until: Instant) -> Result<Self> {
+        let db = open_in(Arc::clone(&state), true, until)?;
         let data_version = sql(db.query_row("PRAGMA data_version", [], |row| row.get(0)))?;
         Ok(Self {
             db,
+            state,
+            retire: VecDeque::new(),
             phase: Phase::Load,
             after: String::new(),
             cache: BTreeMap::new(),
@@ -667,6 +757,12 @@ impl Builder {
         self.read_bytes
     }
     pub(super) fn step(&mut self) -> Result<Step> {
+        self.state.verify()?;
+        let result = self.step_current();
+        self.state.verify()?;
+        result
+    }
+    fn step_current(&mut self) -> Result<Step> {
         let external: i64 = sql(self
             .db
             .query_row("PRAGMA data_version", [], |row| row.get(0)))?;
@@ -674,6 +770,27 @@ impl Builder {
             return Ok(Step::Restart);
         }
         let until = Instant::now() + SLICE;
+        if !self.retire.is_empty() {
+            // Only successfully committed projections enter this bounded queue.
+            // Use the same worker slice; never extend a walk's 25 ms budget.
+            let mut processed = 0;
+            while processed < BATCH && (processed == 0 || Instant::now() < until) {
+                let Some((id, stamp, projection)) = self.retire.pop_front() else {
+                    break;
+                };
+                self.state.verify()?;
+                // Contention, unreadable evidence or a newer update retains the
+                // hint. Auxiliary cleanup cannot change the projection commit.
+                let _ = archive_references::retire_update_in(
+                    &self.state.directory,
+                    &id,
+                    &stamp,
+                    &projection,
+                );
+                processed += 1;
+            }
+            return Ok(Step::Progress);
+        }
         if self.phase == Phase::Load {
             let batch = keys(&self.db, &self.after)?;
             let mut processed = 0;
@@ -691,17 +808,18 @@ impl Builder {
                 }
             }
             if batch.len() < BATCH && processed == batch.len() {
-                self.started = directory()?;
+                self.started = directory_for(&self.state)?;
                 self.entries = if self.started == "absent" {
                     None
                 } else {
-                    Some(fs::read_dir(root().join("archives")).map_err(fail)?)
+                    Some(fs::read_dir(self.state.directory.path.join("archives")).map_err(fail)?)
                 };
                 self.phase = Phase::Walk;
             }
             return Ok(Step::Progress);
         }
         if self.phase == Phase::Walk {
+            let mut retire = Vec::new();
             let tx = sql(self.db.unchecked_transaction())?;
             let mut processed = 0;
             let mut bytes = 0;
@@ -723,7 +841,7 @@ impl Builder {
                         .map(|entry| entry.path())
                 };
                 let Some(path) = path else {
-                    if directory()? != self.started {
+                    if directory_for(&self.state)? != self.started {
                         return Ok(Step::Restart);
                     }
                     self.remove = self
@@ -795,7 +913,7 @@ impl Builder {
                     .and_then(|stamp| archive_references::stamped_bytes(stamp).ok())
                     .is_some_and(|bytes| bytes <= storage::ID_RECORD_BYTES);
                 let capture = if can_read {
-                    archive_references::reconcile_with_record(&tx, &path)
+                    archive_references::reconcile_with_record_in(&tx, &path, &self.state.directory)
                 } else {
                     Err(INCOMPLETE.into())
                 };
@@ -848,6 +966,9 @@ impl Builder {
                         (String::new(), false)
                     }
                 };
+                if reference_ok {
+                    retire.push((id.clone(), stamp.clone(), reference_hash.clone()));
+                }
                 sql(tx.execute(
                     "INSERT OR REPLACE INTO archive_files VALUES(?,?,?,?,?,?)",
                     params![id, stamp, row_hash, reference_hash, search_ok, reference_ok],
@@ -857,11 +978,19 @@ impl Builder {
                 }
                 self.seen.insert(id);
             }
+            self.state.verify()?;
             sql(tx.commit())?;
+            self.retire.extend(retire);
+            #[cfg(all(test, unix))]
+            AFTER_PROJECTION_COMMIT.with(|slot| {
+                if let Some(hook) = slot.take() {
+                    hook();
+                }
+            });
             return Ok(Step::Progress);
         }
         if self.phase == Phase::Prune {
-            if directory()? != self.started {
+            if directory_for(&self.state)? != self.started {
                 return Ok(Step::Restart);
             }
             let tx = sql(self.db.unchecked_transaction())?;
@@ -883,11 +1012,12 @@ impl Builder {
                 }
                 processed += 1;
             }
+            self.state.verify()?;
             sql(tx.commit())?;
             return Ok(Step::Progress);
         }
         if self.phase == Phase::Seal {
-            if directory()? != self.started {
+            if directory_for(&self.state)? != self.started {
                 return Ok(Step::Restart);
             }
             let files: u64 =
@@ -904,10 +1034,10 @@ impl Builder {
             let legacy = if self.started == "absent" {
                 "absent".into()
             } else {
-                super::stamp(&root().join("archives"))?
+                super::stamp(&self.state.directory.path.join("archives"))?
             };
             if !self.invalidated
-                && ready(&self.db)?
+                && ready_for(&self.db, &self.state)?
                 && meta(&self.db, "archive_search_errors_v2")? == self.search_errors.to_string()
                 && meta(&self.db, "archive_reference_errors_v2")?
                     == self.reference_errors.to_string()
@@ -944,9 +1074,10 @@ impl Builder {
             put_meta(&tx, "archive_references_v1", "1")?;
             put_meta(&tx, "stamp", &legacy)?;
             put_meta(&tx, "archive_references_stamp", &legacy)?;
-            if directory()? != self.started {
+            if directory_for(&self.state)? != self.started {
                 return Ok(Step::Restart);
             }
+            self.state.verify()?;
             sql(tx.commit())?;
             self.phase = Phase::Complete;
             return Ok(Step::Complete);
@@ -970,27 +1101,39 @@ pub(crate) fn team_worker_with_budget(budget: Duration) -> Result<i32> {
 }
 
 fn worker_inner(team: bool, budget: Duration) -> Result<i32> {
-    let state = crate::state::repositories::directory::Directory::open(
-        &crate::platform::canonical(root()).map_err(fail)?,
-    )?;
-    let Some(_guard) = guard("worker.lock")? else {
+    let state = Arc::new(RootPin::capture()?);
+    let Some(_guard) = guard_for(&state, "worker.lock")? else {
         return Ok(0);
     };
     let until = Instant::now() + budget;
     // Teams repair shares the native writer's exclusion, taking it for one
     // builder step at a time. No session I/O or inline rebuild on the reader.
     let writer = || -> Result<Option<storage::Guard>> {
+        state.verify()?;
         if team {
-            let file = state.open_private_lock(".lock")?;
+            let file = state.directory.open_private_lock(".lock")?;
             let lock = storage::lock_open_until(file, until)?.ok_or(INCOMPLETE)?;
+            state.verify()?;
             return Ok(Some(lock));
         }
         Ok(None)
     };
     let mut builder = {
         let _writer = writer()?;
-        Builder::new(until)?
+        #[cfg(all(test, unix))]
+        BEFORE_BUILDER_OPEN.with(|slot| {
+            if let Some(hook) = slot.take() {
+                hook();
+            }
+        });
+        Builder::with_root(Arc::clone(&state), until)?
     };
+    #[cfg(all(test, unix))]
+    AFTER_BUILDER_OPEN.with(|slot| {
+        if let Some(hook) = slot.take() {
+            hook();
+        }
+    });
     let mut consumed = 0;
     let mut restarts = 0;
     for _ in 0..8192 {
@@ -1008,7 +1151,7 @@ fn worker_inner(team: bool, budget: Duration) -> Result<i32> {
                 if restarts >= 8 {
                     return Ok(1);
                 }
-                builder = Builder::new(until)?;
+                builder = Builder::with_root(Arc::clone(&state), until)?;
             }
         }
     }

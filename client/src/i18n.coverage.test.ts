@@ -10,6 +10,8 @@ import supplement from "./i18n.next-ru.json";
 // trNoop() tables or from literal component props, never from session text,
 // agent output, identities or file names.
 const DYNAMIC_FILES: Record<string, string> = {
+  "./ui/sessions/OpenCodeContextActions.tsx": "the backend compaction reason, like the other action dialogs; unknown prose stays verbatim",
+  "./ui/teams/TeamLeadAvailability.tsx": "the closed lead recovery status and reason table built with tr()",
   "./store/phase-controls.ts": "the closed product/Core phase-control reasons registered in its trNoop table; unknown prose stays verbatim",
   "./ui/components/Rail.tsx": "its own screen table",
   "./ui/components/TitleBar.tsx": "the rail's screen table (Rail.tsx ITEMS)",
@@ -56,7 +58,9 @@ const DYNAMIC_FILES: Record<string, string> = {
   "./store/archive.ts": "its own notice constant",
   "./store/backgroundTasks.ts": "its own activity table",
   "./store/composer.ts": "its own error constants, the draft store refused-save constant and send-error native refusal",
-  "./ui/sessions/send-error.ts": "its own NO_COLOR_SEND refusal constant",
+  "./ui/sessions/send-error.ts": "its own native refusal and earlier input status constants",
+  "./ui/sessions/QueuePanel.tsx": "its own native queue hint tables",
+  "./ui/sessions/ComposerDialogs.tsx": "the earlier input hold status constants",
   "./store/contentSearch.ts": "its own notice constant",
   "./store/creations.ts": "the creations-ui notice constant",
   "./store/drops.ts": "its own drop hint constants",

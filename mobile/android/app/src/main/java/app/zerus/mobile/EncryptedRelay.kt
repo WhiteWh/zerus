@@ -230,7 +230,9 @@ internal suspend fun RelayApi.encryptedPost(connection:Connection,body:JSONObjec
     val hash=WorkspaceProtocol.encode(MessageDigest.getInstance("SHA-256").digest(plaintext))
     val retained=RelayReadTiming.measure(RelayReadTiming.Stage.Reserve) { journal.reserve(connection,id,hash,envelope) }
     val result=call(connection.url,connection.token,"/v2/requests",JSONObject().put("envelope",retained.json()),attempt=attempt)
-    decodeEncryptedReceipt(connection,state,result,id,retained.header)
+    val receipt = decodeEncryptedReceipt(connection,state,result,id,retained.header)
+    if (receipt.verifiedNativeResult) attempt.verifiedPostReceipt()
+    receipt.payload
 }
 
 /** A phone's signed latch statement for the gateway that routes [computer] (zerus-sa9qn.50): built and signed once, when the
@@ -264,7 +266,7 @@ internal suspend fun RelayApi.prepareReceiptWatch(connection:Connection,id:Strin
     Unit
 }
 
-internal suspend fun RelayApi.encryptedReceipt(connection:Connection,id:String):JSONObject=withContext(Dispatchers.IO) {
+internal suspend fun RelayApi.encryptedReceipt(connection:Connection,id:String):EncryptedReceipt=withContext(Dispatchers.IO) {
     WorkspaceProtocol.identifier(id)
     val journal=journal();val previous=journal.load(connection)
     previous.requireActive();previous.requireEnrollmentHistory(journal,connection)
@@ -278,12 +280,16 @@ internal suspend fun RelayApi.encryptedReceipt(connection:Connection,id:String):
     }
 }
 
-private fun RelayApi.decodeEncryptedReceipt(connection:Connection,state:WorkspaceState,outer:JSONObject,id:String,request:WorkspaceHeader):JSONObject = RelayReadTiming.measure(RelayReadTiming.Stage.OpenResult) {
+/** A relay hint may have the same display state as a verified computer result. */
+internal data class EncryptedReceipt(val payload: JSONObject, val verifiedNativeResult: Boolean)
+
+private fun RelayApi.decodeEncryptedReceipt(connection:Connection,state:WorkspaceState,outer:JSONObject,id:String,request:WorkspaceHeader):EncryptedReceipt = RelayReadTiming.measure(RelayReadTiming.Stage.OpenResult) {
     require(outer.string("request_id")==id)
     if(outer.isNull("envelope")) {
         val status=outer.string("state")
         // Only a verified endpoint receipt can confirm completion or native failure.
-        return@measure JSONObject().put("request_id",id).put("state",if(status in setOf("queued","claimed")) status else "uncertain")
+        val hint = JSONObject().put("request_id",id).put("state",if(status in setOf("queued","claimed")) status else "uncertain")
+        return@measure EncryptedReceipt(hint, verifiedNativeResult = false)
     }
     val envelope=WorkspaceEnvelope.parse(outer.getJSONObject("envelope"));val h=envelope.header
     require(h.workspaceId==request.workspaceId && h.requestId==id && h.senderDeviceId==request.recipientDeviceId &&
@@ -293,5 +299,5 @@ private fun RelayApi.decodeEncryptedReceipt(connection:Connection,state:Workspac
     val bytes=journal().open(connection,envelope,h);require(bytes.size<=1024*1024)
     val result=JSONObject(String(bytes,Charsets.UTF_8));require(result.string("request_id")==id && result.string("state") in setOf("completed","failed","uncertain"))
     journal().settle(connection,id)
-    result
+    EncryptedReceipt(result, verifiedNativeResult = true)
 }

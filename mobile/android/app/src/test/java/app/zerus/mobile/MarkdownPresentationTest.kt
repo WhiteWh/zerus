@@ -60,6 +60,39 @@ class MarkdownPresentationTest {
         assertEquals("Nested", markdownInlineText((nested.items.single().blocks.single() as MarkdownBlock.Paragraph).content))
     }
 
+    @Test fun orderedListsKeepEachAuthoredNumberAndTheContinuationUnderItsItem() {
+        val source = "1. First\n2. Second\n3. Third\n   4-5-6-7-8-9 -- continuation\n10. Tenth\n11. Eleventh\n12. Twelfth\n13. Thirteenth\n"
+        val document = parser.parse(source)
+        assertFalse(document.literalFallback)
+        val ordered = document.blocks.single() as MarkdownBlock.Items
+        assertEquals(1, ordered.start)
+        assertEquals(7, ordered.items.size)
+        assertEquals(listOf(1, 2, 3, 10, 11, 12, 13), ordered.items.map { it.number })
+        // The indented continuation stays under item 3 as a soft break, never a new item.
+        val third = ordered.items[2].blocks.single() as MarkdownBlock.Paragraph
+        assertEquals("Third 4-5-6-7-8-9 -- continuation", markdownInlineText(third.content))
+    }
+
+    @Test fun orderedListsKeepConsecutiveNumbersAndAnAuthoredStart() {
+        for (start in listOf(1, 5)) {
+            val numbers = (start..start + 2).toList()
+            val document = parser.parse(numbers.joinToString("\n") { "$it. Item" } + "\n")
+            assertFalse(document.literalFallback)
+            val ordered = document.blocks.single() as MarkdownBlock.Items
+            assertEquals(start, ordered.start)
+            assertEquals(numbers, ordered.items.map { it.number })
+        }
+    }
+
+    @Test fun orderedListsInsideATabbedBlockQuoteKeepTheAuthoredNumbers() {
+        val document = parser.parse(">\t5. five\n>\t12. twelve\n")
+        assertFalse(document.literalFallback)
+        val quote = document.blocks.single() as MarkdownBlock.Quote
+        val ordered = quote.blocks.single() as MarkdownBlock.Items
+        assertEquals(5, ordered.start)
+        assertEquals(listOf(5, 12), ordered.items.map { it.number })
+    }
+
     @Test fun nestedQuotesRulesAndSetextHeadingsAreBlocks() {
         val document = parser.parse("> Outer\n>\n> > Inner\n\n---\n\nSetext\n======\n")
         assertFalse(document.literalFallback)

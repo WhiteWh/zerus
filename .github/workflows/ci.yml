@@ -202,7 +202,8 @@ jobs:
           retention-days: 7
   gate:
     name: CI gate
-    if: always() && (github.event.repository.private == false || github.event_name == 'workflow_dispatch')
+    if: >-
+      !cancelled() && (github.event.repository.private == false || github.event_name == 'workflow_dispatch')
     needs: [automatic, review, qualification, windows-start-refusal]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

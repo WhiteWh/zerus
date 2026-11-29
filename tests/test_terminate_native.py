@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -16,6 +17,13 @@ import test_task_context_native as models
 
 class Termination:
     def test_tracked_native_termination_preserves_conversation(self):
+        self.check_tracked_native_stop(keep_saved=False)
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "Saved Stop uses pinned Unix processes")
+    def test_tracked_native_stop_leaves_a_resumable_saved_conversation(self):
+        self.check_tracked_native_stop(keep_saved=True)
+
+    def check_tracked_native_stop(self, *, keep_saved):
         # Unlike manually recorded native UI fixtures, this uses the production
         # hgs supervisor and launch recipe. No inherited account is reachable.
         native=Path(os.environ[self.variable]).resolve()
@@ -67,11 +75,29 @@ class Termination:
             # Compare the kernel-reported image to that sealed selection.
             with open(image,'rb') as running, native.open('rb') as selected:
                 self.assertEqual(hashlib.file_digest(running,'sha256').digest(),hashlib.file_digest(selected,'sha256').digest())
-        self.hgs('terminate',name,'--expected-run-id',record['run_id'])
+        if keep_saved:
+            # Allow the original response to become a persisted conversation.
+            self.wait(lambda: 'Fixture complete.' in
+                      self.t('capture-pane', '-p', '-t', '=' + name + ':'))
+            self.hgs('terminate', name, '--expected-run-id', record['run_id'], '--keep-saved')
+        else:
+            self.hgs('terminate', name, '--expected-run-id', record['run_id'])
         states=subprocess.run(['ps','-p',str(record['pid']),'-o','stat='],text=True,capture_output=True).stdout.strip()
         self.assertTrue(not states or states.startswith(('Z','X')),states)
         archives=[json.loads(path.read_text()) for path in (self.root/'state/archives').glob('*.json')]
-        self.assertTrue(any(row['conversation_id']==record['conversation_id'] and row['run_id']==record['run_id'] for row in archives))
+        archived = any(row['conversation_id'] == record['conversation_id']
+                       and row['run_id'] == record['run_id'] for row in archives)
+        self.assertEqual(archived, not keep_saved)
+        if keep_saved:
+            self.assertEqual(self.binding(name)['completion_reason'], 'user_stopped')
+            self.hgs('resume', name, '-d')
+            self.wait(lambda: self.binding(name)['run_id'] != record['run_id']
+                      and self.binding(name).get('pid', 0) > 0)
+            self.assertEqual(self.binding(name)['conversation_id'], record['conversation_id'])
+            # A restored transcript is native proof even when Codex has not
+            # emitted a readiness hook for the resumed run yet.
+            self.wait(lambda: 'Fixture complete.' in
+                      self.t('capture-pane', '-p', '-t', '=' + name + ':'))
 
 
 @unittest.skipUnless(os.environ.get('HGS_CLAUDE_TEST_BIN'),'Set HGS_CLAUDE_TEST_BIN for real Claude termination')

@@ -562,6 +562,8 @@ mod tests {
             archive_id: None,
             subagent: None,
             session_id: None,
+            run_id: String::new(),
+            conversation_id: String::new(),
         }));
         assert_eq!(
             c.take_events(),
@@ -1231,6 +1233,8 @@ mod tests {
             archive_id: None,
             subagent: None,
             session_id: None,
+            run_id: String::new(),
+            conversation_id: String::new(),
         }));
         let mut second = state(queued("❯ other", true));
         second.activity[0].key = "run:run-2".into();
@@ -1281,6 +1285,8 @@ mod tests {
                 archive_id: None,
                 subagent: None,
                 session_id: None,
+            run_id: String::new(),
+            conversation_id: String::new(),
             }));
             let mut other = state(queued("❯ other", true));
             other.activity[0].key = "run:run-2".into();

@@ -1,0 +1,72 @@
+name: Quick cache warm
+
+# Standalone trusted-main writer, deliberately outside ci.yml so a cold or
+# failing warmer can never hold an otherwise qualified Dev distributable.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    name: Warm the Quick Rust cache (root tests)
+    if: >-
+      github.repository == 'ufna/zerus' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reclaim unused hosted Ubuntu tools
+        run: python3 scripts/ci/ubuntu-disk.py prepare
+      - name: Linux tmux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
+      - name: Pinned tmux with verified input-mode support
+        shell: bash
+        run: |
+          bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/tmux"
+          echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      # The compiler identity and a monthly epoch precede the lock hash, the
+      # same key family the Quick job restores. A Cargo.lock change restores
+      # the previous target; a new month or compiler starts afresh.
+      - name: Rust cache identity
+        id: rust
+        run: |
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust 1.100.1 cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: msrv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: msrv-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
+      # Warm only on an exact-key miss; an exact hit means the cache already
+      # holds this compiler/month/lock build, so re-running the suite wastes a
+      # runner for nothing to save.
+      - name: Run root tests to warm the cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo +1.100.1 test --locked
+      - name: Save Rust 1.100.1 cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - name: Disk usage after cache save
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/ubuntu-disk.py report after-cache-save

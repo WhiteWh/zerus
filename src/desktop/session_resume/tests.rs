@@ -233,7 +233,7 @@ fn exact_previous_store_upgrade_adds_only_the_independent_session_resume_leaf() 
         crate::desktop::store::SCHEMA
     );
     // ... and the question route leaves' tables (zerus-sa9qn.8, .32, .50, .36 and .52).
-    assert_eq!(tables(&store.db), before + 2 + 1 + 2 + 2 + 1 + 1);
+    assert_eq!(tables(&store.db), before + 2 + 1 + 2 + 2 + 1 + 1 + 1);
     assert_eq!(ledger::undrained(&store.db).unwrap(), 0);
     assert_eq!(
         store.operation_status()["kinds"]["session_resume"]["undrained"],
@@ -2929,7 +2929,14 @@ else:
             output
         }
         fn tmux(args: &[&str]) -> std::process::Output {
-            Command::new("tmux").args(args).output().unwrap()
+            // Direct fixture observations use the parent's private server;
+            // the CLI still uses the separate fault-injecting tmux shim.
+            Command::new(std::env::var_os(TMUX_PROGRAM).expect("set by the parent"))
+                .arg("-S")
+                .arg(std::env::var_os(SOCKET).expect("set by the parent"))
+                .args(args)
+                .output()
+                .unwrap()
         }
         /// The session's current record, wherever its layout keeps it.
         fn record_of(state: &Path, name: &str) -> Value {

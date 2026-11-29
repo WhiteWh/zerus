@@ -4,7 +4,9 @@
 //! the original helper: an upgrade must never orphan a saved conversation.
 mod answer_channel;
 mod agent_hint;
+pub(crate) mod retired_agy;
 mod archive;
+mod native_archive_store;
 mod record_source;
 pub(crate) mod archive_catalog;
 mod archive_references;
@@ -18,6 +20,8 @@ mod claude_statusline;
 mod claude_subagents;
 mod attachments;
 mod delivery;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use delivery::scoped_claude_outbox_status;
 mod receipt_index;
 mod computer_files;
 pub(crate) mod voice;
@@ -30,6 +34,7 @@ mod compact_context;
 mod continuations;
 mod cache_hint;
 mod claude_approval;
+mod claude_loops;
 mod attempts;
 pub(crate) mod backend;
 pub(crate) mod changes;
@@ -52,10 +57,14 @@ pub(crate) fn hermes_native_id(conversation: &str) -> Option<String> {
 mod hooks;
 mod heartbeat;
 mod command_guard;
+#[cfg(unix)]
+pub(crate) use hooks::{codex_hook_definition, codex_hook_group, install_codex_hooks};
 mod hook_caller;
 pub(crate) mod hook_health;
 mod input;
 mod input_hold;
+#[cfg(target_os = "linux")]
+mod native_launch;
 pub(crate) use input::dialog_clause;
 // Its only callers are the Teams actor's tests, which run on Linux and macOS.
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -101,6 +110,8 @@ mod process_index;
 // Advisory display data only; no production reader uses it in this slice.
 mod listing_metadata;
 pub(crate) use listing_metadata::control::MARKER as LISTING_METADATA_MARKER;
+pub(crate) use listing_metadata::listing::retry as retry_ordinary_listing;
+pub(crate) use listing_metadata::public_index_error as listing_public_error;
 pub(crate) use listing_metadata::listing::Query as ListingQuery;
 pub(crate) fn display_name(row: &Value) -> &str {
     string(row, "name")
@@ -110,14 +121,22 @@ pub(crate) fn merge_ordinary_listing(
     ids: &BTreeMap<String, String>,
     archives: bool,
     query: &ListingQuery,
-) -> Result<Value> {
-    listing_metadata::listing::merge(value, ids, archives, query)
+    until: std::time::Instant,
+) -> anyhow::Result<Value> {
+    listing_metadata::listing::merge(value, ids, archives, query, until)
 }
 pub(crate) fn listing_index(args: &[String]) -> Result<Value> {
     listing_metadata::control::dispatch(args)
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_index_writer;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use process_index_writer::original_process_states;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn capture_test_spawn_pin(record: &mut Value, pid: u32) {
+    let identity = crate::platform::process_identity(pid).unwrap();
+    process_index_writer::capture_spawn(record, &identity);
+}
 mod labels;
 /// How every reader decides what the label index proves (zerus-ucck P3a);
 /// the native readers that need it outside this module run on Unix.
@@ -149,8 +168,10 @@ mod notifications;
 pub(crate) mod question_routing;
 pub(crate) mod question_route_outcomes;
 pub(crate) mod parent_link;
+pub(crate) mod person_turn;
 mod recipes;
 mod rename;
+mod switch;
 mod resume_input;
 mod scan_cache;
 mod schedules;
@@ -192,6 +213,7 @@ pub(crate) use session_action::fixture_receipt as lifecycle_fixture_receipt;
 pub(crate) use session_action::observe_held as observe_held_lifecycle_receipt;
 pub(crate) use session_action::{
     observe_original as observe_lifecycle_receipt, status_machine as lifecycle_receipt_machine,
+    ReceiptEvidence as LifecycleReceiptEvidence, ReceiptRoot as LifecycleReceiptRoot,
 };
 mod shown_path;
 mod startup_choice;
@@ -409,16 +431,22 @@ fn account_binding(record: &Value) -> Value {
     } else {
         string(record, "account_id").to_owned()
     };
-    let agent_home = if string(record, "agent_home").is_empty() {
+    let agent_home = recorded_agent_home(record);
+    json!({"provider":provider,"id":id,"home":agent_home,"run_id":record["run_id"]})
+}
+
+fn recorded_agent_home(record: &Value) -> PathBuf {
+    let provider = string(record, "agent");
+    let configured = string(record, "agent_home");
+    if configured.is_empty() {
         home().join(if provider == "kimi" {
             ".kimi-code".into()
         } else {
             format!(".{provider}")
         })
     } else {
-        PathBuf::from(string(record, "agent_home"))
-    };
-    json!({"provider":provider,"id":id,"home":agent_home,"run_id":record["run_id"]})
+        PathBuf::from(configured)
+    }
 }
 
 /// Tests that change HGS_STATE_DIR share this lock (they run in one process).
@@ -669,7 +697,18 @@ pub fn merge_listing(box_value: Value, ids: &BTreeMap<String, String>) -> Result
     merge_listing_archives(box_value, ids, true)
 }
 
-pub fn merge_listing_archives(mut box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool) -> Result<Value> {
+pub fn merge_listing_archives(box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool) -> Result<Value> {
+    merge_listing_archives_inner(box_value, ids, include_archives, None)
+}
+
+pub(crate) fn merge_canonical_listing(box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool, until: std::time::Instant) -> Result<Value> {
+    let issues = if root().exists() {
+        Some(listing_metadata::DisplayIssueCapture::new(&root(), until).map_err(|e| e.to_string())?)
+    } else { None };
+    merge_listing_archives_inner(box_value, ids, include_archives, issues)
+}
+
+fn merge_listing_archives_inner(mut box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool, mut issues: Option<listing_metadata::DisplayIssueCapture>) -> Result<Value> {
     local_sessions()?;
     // Task 193 (owner decision, 2026-11-07): a listing reads committed state and
     // never takes or waits for the writer's state lock. The pane snapshot and
@@ -680,8 +719,12 @@ pub fn merge_listing_archives(mut box_value: Value, ids: &BTreeMap<String, Strin
     let mut phases = slow_calls::Phases::start();
     let ((snapshot, mut names), bindings) = if root().exists() {
         let (snapshot, names) = live_sessions()?;
-        // Archived rows come from the bounded archive preview below.
-        let saved = archive::read_active(&snapshot)?;
+        let saved = if let Some(issues) = issues.as_mut() {
+            archive::reconcile_active_records_locked(&snapshot, storage::records_display(issues)?)?
+        } else {
+            // Archived rows come from the bounded archive preview below.
+            archive::read_active(&snapshot)?
+        };
         ((snapshot, names), saved)
     } else {
         (live_sessions()?, Default::default())
@@ -738,12 +781,16 @@ pub fn merge_listing_archives(mut box_value: Value, ids: &BTreeMap<String, Strin
     let mut archive_page = if include_archives { Some(archive_catalog::preview(&marks, None)?) } else { None };
     let archived: &[Value] = archive_page.as_ref().and_then(|page| page["sessions"].as_array()).map_or(&[], Vec::as_slice);
     // Archive preparation does not consume the live question-indexing budget.
-    let shared = Shared { marks: &marks, preferences: notification_preferences.as_ref(), keep_warm: keep_warm_settings.as_ref(), question_routing: question_routing.as_ref(), route_outcomes: route_outcomes.as_ref(), budget: read_marks::question_budget() };
+    let shared = Shared { marks: &marks, preferences: notification_preferences.as_ref(), keep_warm: keep_warm_settings.as_ref(), question_routing: question_routing.as_ref(), route_outcomes: route_outcomes.as_ref(), budget: read_marks::question_budget(), #[cfg(target_os = "linux")] readiness_until: native_launch::catalog_deadline() };
     let mut process_work = processes::WorkSample::default();
     // Task 234: the rows loop's parts, summed over its rows.
     let (mut live_ms, mut probe_ms, mut saved_ms, mut saved_rows) = (0u64, 0u64, 0u64, 0u64);
     let ms = |at: std::time::Instant| at.elapsed().as_millis() as u64;
     for record in bindings {
+        if record["backend"] == "agy" {
+            sessions.push(retired_agy::row(&record, None));
+            continue;
+        }
         // An archive written before its binding was removed wins, as before.
         // Consult only this preview so older archives never add listing I/O.
         if archive::equivalent(&record, archived) { continue; }
@@ -797,6 +844,7 @@ pub fn merge_listing_archives(mut box_value: Value, ids: &BTreeMap<String, Strin
     // Task 193: a listing over SLOW_MS is one slow-calls line with its phases.
     phases.finish("ls", string(&box_value, "host"));
     if let Some(page) = archive_page { box_value["archive_page"] = page; }
+    if let Some(issues) = issues { issues.attach(&mut box_value).map_err(|e|e.to_string())?; }
     Ok(box_value)
 }
 
@@ -809,6 +857,8 @@ struct Shared<'a> {
     route_outcomes: Option<&'a question_route_outcomes::Reader>,
     /// Bounds question indexing for the whole listing.
     budget: std::time::Instant,
+    #[cfg(target_os = "linux")]
+    readiness_until: std::time::Instant,
 }
 
 /// The row of a saved session that is not live: stopped, or paused. Task
@@ -851,6 +901,15 @@ fn label_row(session: &mut Value, record: &Value) {
     session["name"] = json!(name);
 }
 
+pub(crate) fn count_live_row(session: &mut Value, record: Value) -> Result<()> {
+    let record = kimi_completion::reconcile(claude_approval::reconcile(record));
+    session
+        .as_object_mut()
+        .ok_or("invalid session")?
+        .extend(journal::normalized_activity(&record, true).as_object().unwrap().clone());
+    Ok(())
+}
+
 fn live_row(session: &mut Value, record: Value, shared: &Shared, process_work: &mut processes::WorkSample) -> Result<()> {
     // An approval answered in Terminal sends no hook.
     let record = kimi_completion::reconcile(claude_approval::reconcile(record));
@@ -871,7 +930,20 @@ fn live_display_row(
     // Task 193: a listing's per-session cost, named in slow-calls when a row
     // takes 100 ms or more (the rows a listing cannot afford).
     let mut phases = slow_calls::Phases::start();
-    let summary = journal::summary(&record, true);
+    let mut summary = journal::summary(&record, true);
+    if summary["process_state"] == "exited" && catalog_process_unverified(&record) {
+        summary["process_state"] = json!(zerus_client_core::view::PROCESS_UNVERIFIED);
+        #[cfg(target_os = "linux")]
+        if let Some(readiness) = native_launch::catalog_readiness(&record, shared.readiness_until) {
+            summary["native_readiness"] = json!(readiness);
+        }
+        if let Some(actions) = summary["allowed_actions"].as_array_mut() {
+            actions.retain(|action| action != "pause" && action != "terminate" && action != terminate::saved::ACTION);
+        }
+        summary["action_reasons"]["pause"] = json!("Session availability unverified");
+        summary["action_reasons"]["terminate"] = json!("Session availability unverified");
+        summary["action_reasons"][terminate::saved::ACTION] = json!("Session availability unverified");
+    }
     phases.mark("summary");
     session["process_work"] = process_work.summary(&record, summary["activity"] == "idle" && summary["phase"] == "idle");
     // Task 278: the background jobs its hooks registered, whatever its activity.
@@ -900,6 +972,36 @@ fn live_display_row(
         phases.finish_at("ls-row", string(session, "name"), 100);
     }
     Ok(())
+}
+
+/// Display-only correction for a matching live pane. Current kernel births
+/// can disprove the wall-clock exit inference without qualifying native input.
+fn catalog_process_unverified(record: &Value) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::platform::ProcessState::{Running, Stopped};
+        if let Some((child, supervisor)) = original_process_states(record) {
+            return matches!((child, supervisor), (Running | Stopped, Some(Running | Stopped)));
+        }
+        // Older compact seeds omitted the launch pin. An occupied PID with a
+        // conflicting start cannot establish either original presence or exit.
+        // Keep this display-only and do not spend a canonical overlay on it.
+        if !storage::listing_scope::public(record) || record["_listing"]["process_pin_checked"] == true {
+            return false;
+        }
+        let saved_start = string(record, "process_start");
+        !saved_start.is_empty()
+            && record["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .and_then(crate::platform::process_start_time)
+                .is_some_and(|current| !current.is_empty() && current != saved_start)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = record;
+        false
+    }
 }
 
 /// The last steps of every listed row. `names` holds the session names of the
@@ -1111,7 +1213,12 @@ pub fn fork_session(
 
 pub(crate) fn reference_details(name: &str, archive: &str, agent: &str) -> Result<Value> {
     local_sessions()?;
-    if opencode::exists(name) { if !archive.is_empty() {return Err("OpenCode archives are unavailable".into());} return opencode::inspect(name, if agent.is_empty() {None} else {Some(agent)}); }
+    if archive.is_empty() && retired_agy::named(name) && agent.is_empty() {
+        return retired_agy::inspect(name);
+    }
+    if archive.is_empty() && opencode::exists(name) {
+        return opencode::inspect(name, if agent.is_empty() { None } else { Some(agent) });
+    }
     if archive.is_empty() && dsh::exists(name) {
         return dsh::inspect(name, if agent.is_empty() { None } else { Some(agent) });
     }
@@ -1138,7 +1245,7 @@ pub(crate) fn resolve_reference(reference: &crate::session_reference::Reference)
     local_sessions()?;
     let _guard = lock(None)?;
     let mut candidates = if reference.archive.is_empty() { records()? }
-        else if reference.name.starts_with("dsh/") { dsh::native_archives::by_id(&reference.archive)?.into_iter().collect() }
+        else if let Some(store) = native_archive_store::named(&reference.name) { store.by_id(&reference.archive)?.into_iter().collect() }
         else { archive::records()? };
     if reference.archive.is_empty() { candidates.extend(dsh::snapshots()?); candidates.extend(opencode::snapshots()?); }
     let mut matching = candidates.iter().filter(|record| matches_reference(reference, record));
@@ -1303,6 +1410,47 @@ pub(crate) fn inspect_reference(reference: &crate::session_reference::Reference)
     Ok(output)
 }
 
+/// The one person-authority serialization point (zerus-46l1q, review D3):
+/// the state Root lock. Every revocation of a person turn writes its session
+/// record under it (an answer, any input receipt, a prompt hook, a run or
+/// conversation change), so a writer that holds this from its final recheck
+/// of the person's request through its commit sees a revocation in that
+/// recheck or not before its commit. Never held across an input delivery:
+/// the input writer takes Root itself and checks a held request there
+/// ([`submit_task_message_admitted`]).
+pub(crate) struct PersonAuthority(#[allow(dead_code)] storage::Guard);
+
+/// Takes the person-authority serialization point, waiting no later than
+/// `deadline` (review R3-2): it is always the last lock taken, and a writer
+/// that cannot have it in time fails closed with a refusal it may retry,
+/// never blocking on it. See [`PersonAuthority`].
+pub(crate) fn person_authority_until(deadline: std::time::Instant) -> Result<PersonAuthority> {
+    storage::writer_until(deadline)?
+        .map(PersonAuthority)
+        .ok_or_else(|| {
+            "the session state stayed busy; nothing was written; run the command again".into()
+        })
+}
+
+/// [`submit_task_message`] for a writer acting at the person's request
+/// (review D2): `admit` runs under the input writer's own Root, after its
+/// duplicate check and before anything is typed or counted, so the request
+/// is checked again at the send's first effect, ordered with every
+/// revocation. Its refusal sends nothing. A DeepSeek session, whose
+/// delivery holds no Root, is refused at the person's request.
+pub(crate) fn submit_task_message_admitted(
+    session: &zerus_replica::SessionKey,
+    text: &str,
+    attachments: &[Value],
+    admit: &dyn Fn() -> std::result::Result<(), String>,
+) -> Result<Value> {
+    local_sessions()?;
+    if session.session.starts_with("dsh/") {
+        return Err("a DeepSeek session does not take a task at the person's request; ask the person to send it".into());
+    }
+    input::submit_task_admitted(session, text, attachments, admit)
+}
+
 /// Pastes a task prompt or cancel message into `name` for its current run and
 /// conversation, the way `hgs send` does, and returns the durable receipt.
 pub(crate) fn submit_task_message(session: &zerus_replica::SessionKey, text: &str, attachments: &[Value]) -> Result<Value> {
@@ -1342,6 +1490,11 @@ pub(crate) fn submit_task_reply(name: &str, request: &Value) -> Result<Value> {
 pub(crate) fn submit_task_reply_witnessed(name: &str, request: &Value) -> input::Submission {
     input::submit_witnessed(name, request.to_string().as_bytes())
 }
+pub(crate) fn technical_review_notice(
+    name: &str, request: &Value, admit: &dyn Fn() -> std::result::Result<(), String>,
+) -> input::Submission {
+    input::technical_review_notice(name, request.to_string().as_bytes(), admit)
+}
 pub(crate) fn task_reply_receipt_bound(
     name: &str,
     request_id: &str,
@@ -1359,8 +1512,8 @@ pub(crate) fn task_reply_receipt(name: &str, request: &Value) -> Result<Option<V
 
 /// Task routing uses saved identity metadata only: no provider inspection,
 /// history, process reconciliation or native API calls for each task row.
-pub(crate) fn task_bindings() -> Result<Vec<Value>> {
-    task_bindings_in(&root())
+pub(crate) fn task_bindings() -> Result<TaskBindingInventory> {
+    task_binding_inventory_in(&root())
 }
 
 /// How a session command carries the identities it expects (zerus-ucck P3c).
@@ -1436,6 +1589,20 @@ pub(crate) fn archive_inspection_for_test(name: &str, id: &str) -> Result<Value>
 /// disposition (`cli::observe_gate`, zerus-5wmh.66.4.10.1).
 pub(crate) fn observe_send(name: &str) -> Result<i32> {
     input::observe_dispatch(name)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn send_verified(
+    entry: &crate::cli::VerifiedCodexInput, name: &str, observe: bool,
+) -> Result<i32> {
+    input::dispatch_verified(entry, name, observe)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn send_desktop_verified(permit: &crate::desktop::verified_send::Permit)
+    -> Result<zerus_client_core::desktop::verified_send::Reply>
+{
+    input::send_desktop_verified(permit)
 }
 
 /// [`resolve_label`] for the send's effect-free observation: the same
@@ -1719,15 +1886,27 @@ impl<'de> serde::Deserialize<'de> for TaskBinding {
     }
 }
 
+pub(crate) struct TaskBindingInventory {
+    pub rows: Vec<Value>,
+    pub complete: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn task_bindings_in(root: &Path) -> Result<Vec<Value>> {
+    Ok(task_binding_inventory_in(root)?.rows)
+}
+
 /// [`task_bindings`] below the state directory `root`. A record that cannot be
-/// read is reported and skipped; one removed meanwhile is skipped silently.
+/// read is reported. Any unreadable or disappearing record leaves an incomplete
+/// inventory, so it cannot establish that a name has only one claimant.
 /// One buffer, bounded by the session graph's record limit, serves every
 /// record: a record it indexes also routes tasks.
-pub(crate) fn task_bindings_in(root: &Path) -> Result<Vec<Value>> {
+fn task_binding_inventory_in(root: &Path) -> Result<TaskBindingInventory> {
     use std::fs;
     let limit = session_graph::MAX_RECORD;
     let mut bytes = Vec::new();
     let mut rows = Vec::new();
+    let mut complete = true;
     for name in storage::BINDING_DIRS {
         let directory = root.join(name);
         let entries = match fs::read_dir(directory) {
@@ -1735,7 +1914,11 @@ pub(crate) fn task_bindings_in(root: &Path) -> Result<Vec<Value>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.to_string()),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let path = entry.path();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let hashed = stem.len() == 64 && stem.bytes().all(|c| c.is_ascii_hexdigit());
@@ -1744,7 +1927,10 @@ pub(crate) fn task_bindings_in(root: &Path) -> Result<Vec<Value>> {
             let row = (|| -> Result<Option<Value>> {
                 let file = match crate::platform::no_follow(fs::OpenOptions::new().read(true)).open(&path) {
                     Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        complete = false;
+                        return Ok(None);
+                    }
                     Err(error) => return Err(error.to_string()),
                 };
                 let metadata = file.metadata().map_err(|e| e.to_string())?;
@@ -1763,11 +1949,42 @@ pub(crate) fn task_bindings_in(root: &Path) -> Result<Vec<Value>> {
             match row {
                 Ok(Some(row)) => rows.push(row),
                 Ok(None) => {}
-                Err(error) => eprintln!("hgs: cannot read {} for task routing: {error}", path.display()),
+                Err(error) => {
+                    complete = false;
+                    eprintln!("hgs: cannot read {} for task routing: {error}", path.display());
+                }
             }
         }
     }
-    Ok(rows)
+    Ok(TaskBindingInventory { rows, complete })
+}
+
+/// The public CLI already excluded peer routing before allowing a local
+/// namespace boundary. Require the same observation again before dispatch.
+pub(crate) fn namespace_send(args: &[String], namespace: dsh::PidNamespace) -> Result<i32> {
+    let check = dsh::host_check();
+    if check != dsh::HostCheck::NamespaceBoundary(namespace) {
+        return Err(check
+            .sentence()
+            .unwrap_or_else(|| dsh::NAMESPACE_REFUSAL.into()));
+    }
+    dispatch_namespace_send(args, namespace)
+}
+
+fn dispatch_namespace_send(args: &[String], namespace: dsh::PidNamespace) -> Result<i32> {
+    session_operations()?;
+    if dsh::claims_deepseek()
+        || args.first().is_none_or(|name| {
+            name.starts_with(['@', '-'])
+                || name.starts_with("zerus://")
+                || provider_binding::Provider::named(name).is_some()
+                || dsh::exists(name)
+                || opencode::exists(name)
+        })
+    {
+        return Err(dsh::NAMESPACE_REFUSAL.into());
+    }
+    input::dispatch_in_namespace(args, namespace)
 }
 
 /// Task #34: what other modules' tests need of `builds`' test seams.
@@ -1804,14 +2021,28 @@ pub(crate) fn sandbox_read(args: &[String]) -> Option<Result<i32>> {
 }
 
 pub fn dispatch(args: &[String]) -> Result<i32> {
+    dispatch_scoped(args, true)
+}
+
+pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> Result<i32> {
+    if args.first().is_some_and(|verb| verb == "send-verified") {
+        return Err(crate::cli::VERIFIED_SEND_USAGE.into());
+    }
     // Every private send, including guarded mobile entries, passes here
     // before provider routing or a native writer. A host never sends for its launcher.
     if args
         .first()
         .is_some_and(|verb| matches!(verb.as_str(), "send" | "send-now"))
-        && dsh::host_check() == dsh::HostCheck::Unregistered
     {
-        return Err(dsh::UNREGISTERED_HOST.into());
+        let check = dsh::host_check();
+        if let (true, dsh::HostCheck::NamespaceBoundary(namespace)) =
+            (allow_local_namespace && args[0] == "send", &check)
+        {
+            return dispatch_namespace_send(&args[1..], *namespace);
+        }
+        if let Some(reason) = check.ancestry_refusal() {
+            return Err(reason.into());
+        }
     }
     // Fixed self-image owner, before any provider lookup or local writer. Its
     // inherited endpoint/frame are synchronization and cancellation only; the
@@ -1891,6 +2122,17 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
     if command == "switch-account" { return switch_account::dispatch(args); }
     // WhiteWh fork: `hgs run`, a build Zerus tracks as the session's work (U30).
     if command == "build" { return builds::dispatch(args); }
+    if command == "agy-worker" {
+        return Err(retired_agy::RETIRED.into());
+    }
+    if let Some((name, rest)) = args.split_first().filter(|(name, _)| retired_agy::named(name)) {
+        if crate::cli::retired_agy_session_command(command) || matches!(command.as_str(), "inspect" | "exists") {
+            return retired_agy::dispatch(command, name, rest);
+        }
+    }
+    if command == "terminate" && args.iter().any(|arg| arg == terminate::saved::FLAG) {
+        return terminate::saved::dispatch(args, None);
+    }
     // Only this explicit flag ends a parent's live child sessions after it
     // (zerus-sa9qn.17). Before provider routing, so a DeepSeek or OpenCode
     // parent refuses with its own message and no child is touched.
@@ -2015,11 +2257,33 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
                 .into(),
         );
     }
-    if args.first().is_some_and(|name| opencode::exists(name)) {
-        return opencode::dispatch(command, args);
+    // Queue-only input must never fall through to a provider that would send normally.
+    if command == "send" {
+        let queue = args.iter().find(|arg| matches!(arg.as_str(), "--codex-queue" | "--codex-ordered-turn" | "--when-native-accepts" | "--opencode-queue" | "--deepseek-queue"));
+        if let Some(queue) = queue {
+            return match (args.first(), queue.as_str()) {
+                (_, "--codex-queue" | "--codex-ordered-turn" | "--when-native-accepts") => input::dispatch(args),
+                (Some(name), "--opencode-queue") if name.starts_with("opencode/") => opencode::send_when_idle(args),
+                (Some(name), "--deepseek-queue") if name.starts_with("dsh/") => dsh::send_when_idle(args),
+                _ => Err("Native queue admission requires the exact provider session name".into()),
+            };
+        }
+    }
+    // The Composer needs its own exact pre-offer witness for either route.
+    if command == "send" && args.iter().any(|arg| arg == "--when-idle") {
+        if args.first().is_some_and(|name| name.starts_with("opencode/") || opencode::exists(name)) {
+            return opencode::send_when_idle(args);
+        }
+        if args.first().is_some_and(|name| name.starts_with("dsh/") || dsh::exists(name)) {
+            return dsh::send_when_idle(args);
+        }
+        return input::dispatch(args);
     }
     let explicit_archive = matches!(command.as_str(), "inspect" | "resume" | "rename" | "forget")
         && args.iter().any(|arg| arg == "--archive");
+    if !explicit_archive && args.first().is_some_and(|name| opencode::exists(name)) {
+        return opencode::dispatch(command, args);
+    }
     if !explicit_archive && args.first().is_some_and(|name| dsh::exists(name)) {
         return dsh::dispatch(command, args);
     }
@@ -2119,6 +2383,7 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
         "pause" => return lifecycle::pause(&args, dry),
         "resume" => return lifecycle::resume(&args, dry),
         "fresh" => return lifecycle::fresh(&args, dry),
+        "switch" => return switch::run(&args, dry),
         "rename" => return rename::dispatch(&args, dry),
         "merge" => println!("{}", merge_snapshot(stdin_json()?)?),
         "list" => {

@@ -214,7 +214,45 @@ pub(super) fn start_scoped(
     dry: bool,
     scope: Option<&session_action::Scope>,
 ) -> Result<String> {
+    start_in(name, tag, archive_id, expected_run, expected_conversation, dry, scope, None)
+}
+
+/// Another account of the session's agent a switch continues the
+/// conversation in: its ID, and the home its launch records ("" for the
+/// native default). The conversation is already copied into its profile.
+pub(super) struct Account {
+    pub id: String,
+    pub recorded_home: String,
+}
+
+/// A switch's native fork of `name`'s conversation `conversation`, started
+/// with `account` instead of the source's own; it prints nothing.
+pub(super) fn start_in_account(
+    name: &str,
+    tag: &str,
+    archive_id: Option<&str>,
+    run: &str,
+    conversation: &str,
+    account: &Account,
+) -> Result<String> {
+    start_in(name, Some(tag), archive_id, Some(run), Some(conversation), false, None, Some(account))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_in(
+    name: &str,
+    tag: Option<&str>,
+    archive_id: Option<&str>,
+    expected_run: Option<&str>,
+    expected_conversation: Option<&str>,
+    dry: bool,
+    scope: Option<&session_action::Scope>,
+    account: Option<&Account>,
+) -> Result<String> {
     if archive_id.is_none() && dsh::exists(name) {
+        if account.is_some() {
+            return Err("this agent cannot continue its conversation with another account".into());
+        }
         return dsh::fork(name, tag, expected_run, expected_conversation, dry, scope);
     }
     // Read-only capability I/O stays outside the shared state writer. The
@@ -262,6 +300,22 @@ pub(super) fn start_scoped(
     if !Path::new(string(record, "launch_dir")).is_dir() {
         return Err("the source working directory is missing".into());
     }
+    // A switch's fork runs in the target account's profile, with the source's
+    // own recipe, so its model, permissions and folder stay as they were.
+    let moved;
+    let record = match account {
+        Some(_) if !matches!(string(record, "agent"), "claude" | "codex") => {
+            return Err("this agent cannot continue its conversation with another account".into());
+        }
+        Some(account) => {
+            let mut copy = record.clone();
+            copy["account_id"] = json!(account.id);
+            copy["agent_home"] = if account.recorded_home.is_empty() { Value::Null } else { json!(account.recorded_home) };
+            moved = copy;
+            &moved
+        }
+        None => record,
+    };
     // Live and saved sessions keep unique names; an archived session's name
     // is free for a new one (names are labels, archives are found by ID).
     let mut occupied: std::collections::BTreeSet<String> = snapshot.keys().cloned().collect();
@@ -385,7 +439,7 @@ pub(super) fn start_scoped(
         if let Some(scope)=scope {scope.changing();}
         if let Err(error) = backend::current().start(&spec) {
         return Err(kept(error));
-        } else if scope.is_none() {println!("hgs: forked {name} as {target}");}
+        } else if scope.is_none() && account.is_none() {println!("hgs: forked {name} as {target}");}
         if let (Some(scope),Some(id))=(scope,new_id.as_deref()) {scope.result(&target,&new_run,id,None);}
     }
     Ok(target)

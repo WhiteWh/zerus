@@ -251,11 +251,30 @@ class ProgramExecution(test_pause.Harness):
         return total
 
     def warm_archive_references(self):
-        # Ordinary archive browsing performs migration/reconciliation. The
-        # mutation guard itself must never rebuild unknown reference coverage.
-        result = subprocess.run([str(test_pause.HGS), 'archives', '--json'], env=self.env,
-                                input='{"limit":1}', text=True, capture_output=True, timeout=20)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Catalog repair is asynchronous. Drain only the private catalog worker
+        # before the ready-data oracle; cleanup still cannot rebuild coverage.
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            worker = subprocess.run([str(test_pause.HGS), '__state', 'archive-catalog-worker'], env=self.env,
+                                    text=True, capture_output=True, timeout=max(.001, until - time.monotonic()))
+            self.assertEqual(worker.returncode, 0, worker.stdout + worker.stderr)
+            self.assertLess(time.monotonic(), until, 'private catalog worker exceeded the original readiness bound')
+            result = subprocess.run([str(test_pause.HGS), 'archives', '--json', '--bounded'], env=self.env,
+                                    input='{"limit":1}', text=True, capture_output=True,
+                                    timeout=max(.001, until - time.monotonic()))
+            if result.returncode == 0:
+                page = json.loads(result.stdout)
+                self.assertIs(page.get('catalog_complete', True), True, page)
+                self.assertFalse(page.get('partial', False), page)
+                self.assertEqual(page['version'], 1)
+                self.assertLessEqual(len(page['sessions']), 1)
+                self.assertLess(time.monotonic(), until, 'private catalog read exceeded the original readiness bound')
+                return
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr.strip(),
+                             'hgs: Archive catalog coverage is incomplete; metadata is updating; retry the archive')
+            time.sleep(min(.02, max(0, until - time.monotonic())))
+        self.fail('private archive catalog did not become ready within the original 20-second bound')
 
     def historical_archives(self, stop):
         folder = self.root / 'state/archives'

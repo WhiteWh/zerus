@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """hgs status and hgs version against isolated state, services and peers."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import uuid
 
 REPO = Path(__file__).resolve().parents[1]
 HGS = Path(os.environ.get("HGS_TEST_BIN", REPO / "target/debug/hgs")).resolve()
@@ -160,6 +166,150 @@ class Status(unittest.TestCase):
         self.assertEqual(set(calls), {'--help', 'ls --local --json'})
         tmux = (self.root / 'tmux-calls').read_text()
         self.assertNotIn('new-session', tmux)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('tmux'), 'qualified Linux listing activation')
+    def test_counts_match_full_listing_as_sessions_and_coverage_change(self):
+        def wait_ready():
+            enabled=self.hgs('listing-index','enable','--json')
+            self.assertEqual(json.loads(enabled)['state'],'building')
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                status=json.loads(self.hgs('listing-index','status','--json'))
+                if status.get('state')=='ready':return
+                time.sleep(.05)
+            self.fail('synthetic listing index did not become ready')
+        def saved(index,phase='interrupted',activity='idle'):
+            name=f'codex/example/session-{index:04}'
+            identifier=str(uuid.uuid4())
+            record=dict(version=1,name=name,agent='codex',session_id=identifier,run_id=f'run-{index}',
+                        conversation_id=str(uuid.uuid4()),journal_name='session:'+identifier,
+                        created=index,updated=index,phase=phase,activity=activity,
+                        cwd='/srv/example',base=['codex'],prompt='Synthetic public request')
+            path=self.state/(hashlib.sha256(name.encode()).hexdigest()+'.json')
+            path.write_text(json.dumps(record))
+            return record,path
+        def expected(rows):
+            result={key:0 for key in ('working','attention','ready','other','stopped','archived')}
+            for row in rows:
+                if row.get('state')=='archived':result['archived']+=1
+                elif row.get('state') in ('stopped','paused'):result['stopped']+=1
+                elif row.get('phase') in ('approval','input','error'):result['attention']+=1
+                elif row.get('activity')=='busy':result['working']+=1
+                elif row.get('activity')=='idle':result['ready']+=1
+                else:result['other']+=1
+            result['live']=sum(result[key] for key in ('working','attention','ready','other'))
+            return result
+        def listed():
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline:
+                result=subprocess.run([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=12)
+                if result.returncode==0:return json.loads(result.stdout)
+                time.sleep(.05)
+            self.fail(result.stderr)
+        def parity():
+            listing=listed()
+            expected_counts=expected(listing['sessions'])
+            archived=listing.get('archive_page',{}).get('total')
+            if archived is not None:
+                expected_counts['archived']=archived
+                expected_counts['archived_total_capped']=listing['archive_page'].get('total_capped') is True
+            actual=json.loads(self.hgs('status','--local','--json'))['sessions']
+            self.assertEqual(actual,expected_counts)
+        native=self.root/'native-sessions.json'
+        native.write_text('[]')
+        self.script('tmux',r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+rows=json.loads(pathlib.Path(os.environ['STATUS_FIXTURE'],'native-sessions.json').read_text())
+if 'list-clients' in sys.argv:sys.exit(0)
+if 'list-sessions' in sys.argv:
+ for row in rows:print('\t'.join([row['name'],'0','1','$'+str(row['index']),row['run']+'\t']))
+elif 'list-panes' in sys.argv:
+ for row in rows:print('\t'.join([row['name'],'$'+str(row['index']),'%'+str(row['index']),'0',row['run']]))
+else:sys.exit(1)
+''')
+        live=[]
+        started=subprocess.check_output(['ps','-p',str(os.getpid()),'-o','lstart='],env=dict(self.env,LC_ALL='C',TZ='UTC'),text=True).strip()
+        for index,phase,activity in [(1,'idle','idle'),(2,'working','busy'),(3,'input','busy')]:
+            record,path=saved(100+index,phase,activity)
+            record.update(pane='%'+str(index),pid=os.getpid(),process_start=started)
+            path.write_text(json.dumps(record))
+            live.append(dict(index=index,name=record['name'],run=record['run_id']))
+        native.write_text(json.dumps(live))
+        parity()
+        for index in (1,2,3):
+            name=f'codex/example/session-{100+index:04}'
+            (self.state/(hashlib.sha256(name.encode()).hexdigest()+'.json')).unlink()
+        native.write_text('[]')
+        wait_ready()
+        parity()
+        saved(0)
+        saved(1,phase='working',activity='busy')
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            listing=listed()
+            if len(listing['sessions'])==2:break
+            time.sleep(.05)
+        parity()
+        record,path=saved(2,phase='input',activity='busy')
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            listing=listed()
+            if len(listing['sessions'])==3:break
+            time.sleep(.05)
+        parity()
+        record['phase']='interrupted';record['activity']='idle';path.write_text(json.dumps(record))
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            listing=listed()
+            if listing['sessions'][2].get('phase')=='interrupted':break
+            time.sleep(.05)
+        parity()
+        (self.state/'read-marks.json').write_text(json.dumps({'version':1,'sessions':{'session:'+record['session_id']:{'conversation':{'reply_id':'one','at':1.0}}}}))
+        parity()
+        path.unlink()
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            listing=listed()
+            if len(listing['sessions'])==2:break
+            time.sleep(.05)
+        parity()
+        disabled=self.hgs('listing-index','disable','--json')
+        self.assertEqual(json.loads(disabled)['state'],'disabled')
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            try:
+                with (self.state/'listing-coverage-v1/certified-worker.lock').open('rb') as worker:
+                    fcntl.flock(worker,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except FileNotFoundError:break
+            except BlockingIOError:time.sleep(.02)
+        else:self.fail('private metadata worker did not stop')
+        (self.state/'listing-metadata/disabled').unlink()
+        with sqlite3.connect(self.state/'listing-metadata/certified/index.sqlite3') as db:
+            db.execute('UPDATE meta SET ready=0')
+        blocked=self.hold(self.state/'listing-coverage-v1/launch.lock')
+        refused=self.hgs('status','--local','--json',code=1)
+        self.assertIn('stale or unavailable',refused)
+        blocked.close()
+        shutil.move(self.state/'listing-metadata/certified',self.state/'listing-metadata/certified-retained')
+        (self.state/'listing-metadata/certified').write_text('unavailable synthetic index')
+        refused=self.hgs('status','--local','--json',code=1)
+        self.assertIn('not a directory',refused.lower())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the original non-Linux listing fallback')
+    def test_status_above_the_legacy_inventory_cap_uses_the_original_listing_path(self):
+        for index in range(257):
+            name=f'codex/example/saved-{index:04}'
+            record=dict(version=1,name=name,agent='codex',session_id=str(uuid.uuid4()),run_id=f'run-{index}',
+                        conversation_id=str(uuid.uuid4()),created=index,updated=index,phase='interrupted',activity='idle',
+                        cwd='/srv/example',base=['codex'],prompt='Synthetic public request')
+            (self.state/(hashlib.sha256(name.encode()).hexdigest()+'.json')).write_text(json.dumps(record))
+        status=json.loads(self.hgs('status','--local','--json'))
+        listing=json.loads(self.hgs('ls','--json','--local'))
+        self.assertEqual(status['sessions']['stopped'],257)
+        self.assertEqual(status['sessions']['live'],0)
+        self.assertEqual(status['sessions']['stopped'],len(listing['sessions']))
+        self.assertFalse((self.state/'listing-metadata').exists(),'the fallback must not invent indexed coverage')
 
     def test_one_machine_and_invalid_requests(self):
         status = json.loads(self.hgs('@new', 'status', '--json'))

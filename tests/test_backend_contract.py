@@ -661,7 +661,7 @@ class Sessions(Contract):
                          {key: row[key] for key in ("run_id", "launch_id", "conversation_id")})
 
     def test_rename_keeps_the_running_agent(self):
-        self.configure(ECHO="1")  # Claude shows the paste it settles on (zerus-iitw8).
+        self.configure(ECHO="1", CLAUDE_FRAME="1")  # Claude shows the paste it settles on (zerus-iitw8).
         name, row, agent = self.launch()
         pid = agent["pid"]
         renamed = "claude/project/renamed"
@@ -902,7 +902,7 @@ class Input(Contract):
     def test_send_pastes_exact_bytes_then_one_enter_and_never_repeats(self):
         # The agent shows the paste in its composer as Claude does: hgs presses
         # Enter only once it is settled there (zerus-iitw8).
-        self.configure(ECHO="1")
+        self.configure(ECHO="1", CLAUDE_FRAME="1")
         name, row, agent = self.launch()
         pid = agent["pid"]
         marker = self.root / "never-created"
@@ -1036,28 +1036,29 @@ class Input(Contract):
         self.assertNotIn(b"\x03", self.received(pid))
 
     def test_send_needs_an_empty_composer_read_from_the_screen(self):
-        self.configure(ECHO="1")
+        self.configure(ECHO="1", CLAUDE_FRAME="1")
         name, row, agent = self.launch()
         pid = agent["pid"]
         payload = self.message(row, "hello")
-        # A draft that the agent echoes on its prompt line.
+        # A draft that the agent shows inside its Claude frame (zerus-7cq23).
         frame = self.snapshot(row)
         self.assertEqual(self.terminal(frame, text="draft", enter=False)[1]["status"], "submitted")
-        self.screen(row, lambda frame, rows: rows[0] == PROMPT + "draft" and frame["cursor"] == dict(x=7, y=0),
+        self.screen(row, lambda frame, rows: rows[1] == PROMPT + "draft" and frame["cursor"] == dict(x=7, y=1),
                     "the draft")
         self.assertIn("draft", self.send(name, payload, rc=1))
         for _ in "draft":
             self.assertEqual(self.key(frame, pid, "BSpace")["hex"], "7f")
-        self.screen(row, lambda frame, rows: rows[0] == PROMPT.strip() and frame["cursor"] == dict(x=2, y=0),
+        self.screen(row, lambda frame, rows: rows[1] == PROMPT.strip() and frame["cursor"] == dict(x=2, y=1),
                     "an empty prompt")
         # Text after the prompt is a draft unless it is drawn dim, like a placeholder.
-        self.control(pid, "write \\e[2J\\e[H" + PROMPT + 'Try "fix lint"\\e[1;3H')
-        self.screen(row, lambda frame, rows: rows[0] == PROMPT + 'Try "fix lint"' and frame["cursor"] == dict(x=2, y=0),
+        rule = "─" * 40
+        self.control(pid, "write \\e[2J\\e[H" + rule + "\\r\\n" + PROMPT + 'Try "fix lint"' + "\\r\\n" + rule + "\\e[2;3H")
+        self.screen(row, lambda frame, rows: rows[1] == PROMPT + 'Try "fix lint"' and frame["cursor"] == dict(x=2, y=1),
                     "plain text after the prompt")
         self.assertIn("draft", self.send(name, payload, rc=1))
-        self.control(pid, "write \\e[2J\\e[H" + PROMPT + '\\e[2mTry "fix lint"\\e[0m\\e[1;3H')
+        self.control(pid, "write \\e[2J\\e[H" + rule + "\\r\\n" + PROMPT + '\\e[2mTry "fix lint"\\e[0m' + "\\r\\n" + rule + "\\e[2;3H")
         frame = self.screen(row, lambda frame, rows: style(styled(frame["screen"]), 'Try "fix lint"') ==
-                            {frozenset({("dim", True)})} and frame["cursor"] == dict(x=2, y=0), "a dim placeholder")
+                            {frozenset({("dim", True)})} and frame["cursor"] == dict(x=2, y=1), "a dim placeholder")
         self.assertEqual(style(styled(frame["screen"]), PROMPT.strip()), {frozenset()})
         self.assertEqual(self.send(name, payload)["status"], "submitted")
         receipt = json.loads((self.root / "state" / "input_receipts" /

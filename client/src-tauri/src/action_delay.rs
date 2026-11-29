@@ -399,6 +399,7 @@ fn quit_line(group: &Group) -> Option<String> {
     let action = match first.captured.action {
         Action::Archive => "Archive",
         Action::Terminate | Action::Kill => "Terminate",
+        Action::StopSaved => "Stop session",
         Action::ClearContext { .. } => "Clear",
         _ => "Forget",
     };

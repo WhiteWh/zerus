@@ -18,7 +18,7 @@ use crate::journal::{is_mutation, Journal, JournalError};
 use crate::native::{native_argv, Call, Native, NativeError, NativeResult, Output};
 use crate::projects::{self, is_archived};
 use crate::request::{self, receipt};
-use crate::validate::Context;
+use crate::validate::{self, Context};
 use futures_util::future::{self, Either};
 use http::Method;
 use serde_json::{json, Map, Value};
@@ -132,6 +132,16 @@ pub struct State {
     /// The listed session ID of each live run in the latest listing
     /// (`session_selector::index`).
     pub session_ids: HashMap<String, String>,
+    ambiguous_session_runs: HashSet<String>,
+    inspection_labels: HashMap<String, InspectionLabel>,
+}
+
+/// A nonarchived label from the current native listing, indexed by a unique
+/// durable session ID. Inspection still checks these fields at the host.
+struct InspectionLabel {
+    name: String,
+    run: String,
+    conversation: String,
 }
 
 impl State {
@@ -389,19 +399,7 @@ impl<N: Native + 'static> Connector<N> {
         payload: Option<&Value>,
     ) -> Option<crate::session_selector::Selection> {
         let payload = payload?;
-        if payload.get("archive_id").is_some() || session.is_empty() {
-            return None;
-        }
-        let flags = self.flags.get();
-        let through_peer = self.peer || LOCAL_MACHINE.try_with(|_| ()).is_ok();
-        if !flags.session_labels
-            || !flags.session_selector
-            || (through_peer && !flags.peer_session_id)
-            || self.gateway_flags.as_ref().is_some_and(|f| {
-                let f = f.get();
-                !f.session_labels || !f.peer_session_id
-            })
-        {
+        if payload.get("archive_id").is_some() || session.is_empty() || !self.labels_supported() {
             return None;
         }
         let run = payload
@@ -421,6 +419,79 @@ impl<N: Native + 'static> Connector<N> {
             name: session.into(),
             id,
         })
+    }
+
+    fn labels_supported(&self) -> bool {
+        let flags = self.flags.get();
+        let through_peer = self.peer || LOCAL_MACHINE.try_with(|_| ()).is_ok();
+        flags.session_labels
+            && flags.session_selector
+            && (!through_peer || flags.peer_session_id)
+            && self.gateway_flags.as_ref().is_none_or(|f| {
+                let f = f.get();
+                f.session_labels && f.peer_session_id
+            })
+    }
+
+    fn live_inspection_scope(payload: &Value) -> Option<(&str, &str)> {
+        if payload.get("archive_id").is_some() || payload.get("agent_id").is_some() {
+            return None;
+        }
+        let run = payload["expected_run_id"].as_str()?;
+        let conversation = payload["expected_conversation_id"].as_str()?;
+        (!run.is_empty() && !conversation.is_empty()).then_some((run, conversation))
+    }
+
+    pub(crate) fn ambiguous_inspection(&self, payload: &Value) -> bool {
+        self.labels_supported()
+            && Self::live_inspection_scope(payload)
+                .is_some_and(|(run, _)| self.state.borrow().ambiguous_session_runs.contains(run))
+    }
+
+    /// A top-level scoped inspection may follow the listed label of the
+    /// already selected session. Child, archive and unscoped reads keep their
+    /// existing routing and admission.
+    pub(crate) fn listed_inspection(
+        &self,
+        selected: &crate::session_selector::Selection,
+        payload: &Value,
+    ) -> Option<(crate::session_selector::Selection, String)> {
+        let (run, conversation) = Self::live_inspection_scope(payload)?;
+        let machine = self
+            .native_machine()
+            .filter(|id| crate::session_selector::canonical(id))?;
+        let state = self.state.borrow();
+        let label = state.inspection_labels.get(&selected.id)?;
+        if label.run != run
+            || label.conversation != conversation
+            || label.name.split('/').next() != selected.name.split('/').next()
+        {
+            return None;
+        }
+        Some((
+            crate::session_selector::Selection {
+                name: label.name.clone(),
+                id: selected.id.clone(),
+            },
+            machine,
+        ))
+    }
+
+    // Routed and encrypted calls already verify their physical machine before
+    // native dispatch. A direct v1 claim needs the same guard for this read.
+    pub(crate) async fn guard_inspection<T>(
+        &self,
+        machine: String,
+        future: impl Future<Output = T>,
+    ) -> T {
+        if self.peer
+            || LOCAL_MACHINE.try_with(|_| ()).is_ok()
+            || ENCRYPTED_LOCAL_MACHINE.try_with(|_| ()).is_ok()
+        {
+            future.await
+        } else {
+            Self::encrypted_guarded(machine, future).await
+        }
     }
 
     /// The session a phone mutation also selects by ID (zerus-ucck P1c-2b):
@@ -443,6 +514,17 @@ impl<N: Native + 'static> Connector<N> {
         } else {
             "python_default"
         }
+    }
+
+    pub(crate) fn native_machine(&self) -> Option<String> {
+        if self.peer {
+            return Some(self.settings.binding.clone());
+        }
+        LOCAL_MACHINE
+            .try_with(Clone::clone)
+            .ok()
+            .or_else(|| ENCRYPTED_LOCAL_MACHINE.try_with(Clone::clone).ok())
+            .or_else(|| self.fleet.as_ref()?.local_id.borrow().clone())
     }
 
     pub fn selection(
@@ -594,6 +676,9 @@ impl<N: Native + 'static> Connector<N> {
         // Ended launches carry the last screen lines of failed starts for the
         // desktop's placeholders; terminal text never leaves this computer.
         snapshot.remove("ended_launches");
+        // Damaged binding filenames and completeness are desktop diagnostics.
+        snapshot.remove("session_issues");
+        snapshot.remove("session_issues_truncated");
         // Presence ages on every listing: outside the snapshot it keeps the
         // relay's unchanged-snapshot shortcut.
         let presence = snapshot.remove("desktop_presence");
@@ -620,8 +705,32 @@ impl<N: Native + 'static> Connector<N> {
                 .filter_map(|row| row.get("name").and_then(Value::as_str))
                 .map(str::to_owned)
                 .collect();
-            state.session_ids =
+            let index =
                 crate::session_selector::index(sessions.iter().filter_map(Value::as_object));
+            state.session_ids = index.ids;
+            state.ambiguous_session_runs = index.ambiguous;
+            state.inspection_labels = sessions
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|row| !is_archived(row))
+                .filter_map(|row| {
+                    let run = row.get("run_id")?.as_str()?;
+                    let id = state.session_ids.get(run)?;
+                    if row.get("session_id")?.as_str()? != id {
+                        return None;
+                    }
+                    let name = validate::valid_session(row.get("name"))?;
+                    let conversation = row.get("conversation_id")?.as_str()?;
+                    Some((
+                        id.clone(),
+                        InspectionLabel {
+                            name: name.into(),
+                            run: run.into(),
+                            conversation: conversation.into(),
+                        },
+                    ))
+                })
+                .collect();
             state.archives = sessions
                 .iter()
                 .filter_map(Value::as_object)

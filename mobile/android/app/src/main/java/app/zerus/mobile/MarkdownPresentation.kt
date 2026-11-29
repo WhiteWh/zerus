@@ -19,6 +19,7 @@ import org.commonmark.ext.gfm.tables.*
 import org.commonmark.ext.task.list.items.TaskListItemMarker
 import org.commonmark.ext.task.list.items.TaskListItemsExtension
 import org.commonmark.node.*
+import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
 
 /** Presentation snapshots never retain mutable CommonMark nodes or load external resources. */
@@ -42,7 +43,7 @@ internal sealed interface MarkdownBlock {
     data object Rule : MarkdownBlock
     data class Table(val rows: List<List<MarkdownTableCell>>) : MarkdownBlock
 }
-internal data class MarkdownListItem(val blocks: List<MarkdownBlock>, val checked: Boolean?)
+internal data class MarkdownListItem(val blocks: List<MarkdownBlock>, val checked: Boolean?, val number: Int? = null)
 internal data class MarkdownTableCell(
     val content: List<MarkdownInline>, val header: Boolean, val alignment: MarkdownAlignment?,
 )
@@ -101,6 +102,7 @@ internal class MarkdownParser(
     private val parser = Parser.builder()
         .extensions(listOf(TablesExtension.builder().maxCells(maxTableCells).build(), StrikethroughExtension.create(),
             TaskListItemsExtension.create(), AutolinkExtension.create()))
+        .includeSourceSpans(IncludeSourceSpans.BLOCKS)
         .maxOpenBlockParsers(maxDepth + 1)
         .maxInlineNesting(maxDepth + 1)
         .build()
@@ -111,7 +113,7 @@ internal class MarkdownParser(
         return try {
             val root = parser.parse(source)
             val modelBytes = validate(root)
-            MarkdownDocument(source, blocks(root), estimatedBytes = source.length.toLong() * 4 + modelBytes)
+            MarkdownDocument(source, blocks(root, source), estimatedBytes = source.length.toLong() * 4 + modelBytes)
         } catch (_: Exception) {
             MarkdownDocument.literal(source)
         } catch (_: StackOverflowError) {
@@ -164,16 +166,16 @@ internal class MarkdownParser(
         return true
     }
 
-    private fun blocks(parent: Node): List<MarkdownBlock> = frozen(children(parent).mapNotNull { node ->
+    private fun blocks(parent: Node, source: String): List<MarkdownBlock> = frozen(children(parent).mapNotNull { node ->
         when (node) {
             is Paragraph -> MarkdownBlock.Paragraph(inlines(node))
             is Heading -> MarkdownBlock.Heading(node.level, inlines(node))
             is FencedCodeBlock -> MarkdownBlock.Literal(node.literal, true, node.info)
             is IndentedCodeBlock -> MarkdownBlock.Literal(node.literal, true)
             is HtmlBlock -> MarkdownBlock.Literal(node.literal, false)
-            is BlockQuote -> MarkdownBlock.Quote(blocks(node))
-            is BulletList -> items(node, null)
-            is OrderedList -> items(node, node.markerStartNumber ?: 1)
+            is BlockQuote -> MarkdownBlock.Quote(blocks(node, source))
+            is BulletList -> items(node, null, source)
+            is OrderedList -> items(node, node.markerStartNumber ?: 1, source)
             is ThematicBreak -> MarkdownBlock.Rule
             is TableBlock -> table(node)
             is TaskListItemMarker, is LinkReferenceDefinition -> null
@@ -181,12 +183,19 @@ internal class MarkdownParser(
         }
     }.toList())
 
-    private fun items(node: org.commonmark.node.ListBlock, start: Int?) = MarkdownBlock.Items(start, node.isTight,
+    private fun items(node: org.commonmark.node.ListBlock, start: Int?, source: String) = MarkdownBlock.Items(start, node.isTight,
         frozen(children(node).map { child ->
             check(child is ListItem)
             val checked = children(child).filterIsInstance<TaskListItemMarker>().firstOrNull()?.isChecked
-            MarkdownListItem(blocks(child), checked)
+            MarkdownListItem(blocks(child, source), checked, if (start != null) itemNumber(child, source) else null)
         }.toList()))
+
+    /** The number the author wrote on this ordered-list item, from its marker's source span. */
+    private fun itemNumber(item: ListItem, source: String): Int? {
+        val span = item.sourceSpans.firstOrNull() ?: return null
+        val text = source.substring(span.inputIndex, (span.inputIndex + span.length).coerceAtMost(source.length))
+        return Regex("""^[ \t]{0,4}(\d{1,9})[.)]""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+    }
 
     private fun table(node: TableBlock): MarkdownBlock.Table = MarkdownBlock.Table(frozen(children(node).flatMap { section ->
         check(section is TableHead || section is TableBody)

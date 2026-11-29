@@ -1,0 +1,16 @@
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 4.6 · API Usage Billing
+  ▝▝   ▝▝   C:\fixture\project
+
+❯ Ask the tall fixture question now.
+
+────────────────────────────────────────────────────────────────────────────────
+←  ☒ Провайдер  ✔ Submit  →
+
+Review your answers
+
+ ● Which release should we prepare?
+   → API-ключи, Свои адреса
+
+❯ 1. Submit answers
+  2. Cancel

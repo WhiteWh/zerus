@@ -23,7 +23,7 @@ extension ConversationModel {
 
     /// One shared history read per exact request; at most four at a time. Full pages are retained for offline reading.
     func historyOnce(_ target: Target, _ direction: String, _ cursor: String, limit: Int = 100) async throws -> HistoryPage {
-        let key = target.key + JSON.array([.string(direction), .string(cursor), .int(Int64(limit))]).compact
+        let key = JSON.array([.string(target.key), .string(target.session), .string(direction), .string(cursor), .int(Int64(limit))]).compact
         if let flight = historyFlights[key] { return try await flight.task.value }
         while historyFlights.count >= 4 {
             if let first = historyFlights.values.first { _ = try? await first.task.value }
@@ -38,6 +38,10 @@ extension ConversationModel {
         let flight = Task<HistoryPage, Error> {
             if !reason.isEmpty { throw ZerusError(.unavailable, reason) }
             let page = try await client.history(connection, target: target, direction: direction, cursor: cursor, limit: limit)
+            try Task.checkCancellation()
+            if let selection = self.selected?.target, selection.sameDurableIdentity(as: target), selection != target {
+                throw CancellationError()
+            }
             self.projectionHeads[target.key] = (page.epoch, page.projectionApplied)
             while self.projectionHeads.count > 20, let oldest = self.projectionHeads.keys.filter({ $0 != target.key }).sorted().first { self.projectionHeads[oldest] = nil }
             self.scheduleProjection(target)
@@ -104,7 +108,10 @@ extension ConversationModel {
                 let pages = self.pages
                 let reopened = try await HistoryReadPaths.reopening(epoch: cursorEpoch, read: {
                     try await HistoryReadPaths.read(network: { try await self.historyOnce(target, direction, cursor) },
-                                                    cached: { try await pages?.read(target, mode: direction, cursor: cursor) })
+                                                    cached: {
+                                                        await self.cacheMigration?.value
+                                                        return try await pages?.read(target, mode: direction, cursor: cursor)
+                                                    })
                 }, head: { try await self.historyOnce(target, "", "") })
                 try Task.checkCancellation()
                 guard self.selected?.target == target, self.navigationId == navigation, self.historyIntent == intent else { return }
@@ -286,7 +293,10 @@ extension ConversationModel {
             guard let page = try? await HistoryReadPaths.saved(current: {
                 self?.selected?.target == target && self?.navigationId == navigation && self?.historyIntent == intent &&
                     self?.readState.record(target)?.viewport == saved
-            }, { try await pages.read(target, mode: "around", cursor: saved.cursor) }),
+            }, {
+                await self?.cacheMigration?.value
+                return try await pages.read(target, mode: "around", cursor: saved.cursor)
+            }),
                   let self, self.selected?.target == target, self.navigationId == navigation, self.historyIntent == intent,
                   self.readState.record(target)?.viewport == saved, self.historyWindows[target.key] == originalWindow,
                   !self.events.contains(where: { $0.id == saved.eventId }) else { return }

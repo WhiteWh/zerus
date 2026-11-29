@@ -16,7 +16,9 @@ class TaskHistory(Fixture):
         after = listed()
         self.assertNotEqual(before.pop("history_revision"), after.pop("history_revision"))
         self.assertEqual(before, after, "a comment changes no canonical list field")
-        self.assertNotIn("history_revision", self.hgs("get", task["uuid"], "--project", "orchard")["task"])
+        detail = self.hgs("get", task["uuid"], "--project", "orchard")["task"]
+        self.assertEqual(detail["history_revision"], listed()["history_revision"])
+        self.assertEqual(detail["log"][-1]["text"], "External note")
 
     def test_bounded_pages_match_the_unchanged_legacy_journal(self):
         task = self.add("Canonical description")

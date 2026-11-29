@@ -1,0 +1,684 @@
+//! A bounded private conversation copy into the selected account. Publication
+//! never replaces an existing destination, including one that arrived late.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+mod destination;
+
+const CONVERSATION_BYTES: u64 = 256 << 20;
+const IO_TIME: Duration = Duration::from_secs(10);
+
+pub(in crate::state) fn supported(agent: &str) -> bool {
+    matches!(agent, "claude" | "codex")
+}
+
+/// Where the target account's agent looks for this conversation: Claude's
+/// project folder of the session's launch directory, or Codex's dated
+/// sessions folder (the source rollout's own date when it has one).
+pub(in crate::state) fn target_path(
+    record: &Value,
+    target_home: &Path,
+    source: &Path,
+) -> Result<PathBuf> {
+    let id = string(record, "conversation_id");
+    match string(record, "agent") {
+        "claude" => Ok(target_home
+            .join("projects")
+            .join(crate::cli::claude_history_folder(string(
+                record,
+                "launch_dir",
+            )))
+            .join(format!("{id}.jsonl"))),
+        "codex" => {
+            let file = source
+                .file_name()
+                .ok_or("the conversation file has no name")?;
+            let dated: Vec<String> = source
+                .ancestors()
+                .skip(1)
+                .take(3)
+                .filter_map(|dir| {
+                    dir.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            let digits = |part: &String, len: usize| {
+                part.len() == len && part.chars().all(|c| c.is_ascii_digit())
+            };
+            let (year, month, day) = match dated.as_slice() {
+                [day, month, year] if digits(year, 4) && digits(month, 2) && digits(day, 2) => {
+                    (year.clone(), month.clone(), day.clone())
+                }
+                _ => {
+                    let today = chrono::Local::now();
+                    (
+                        today.format("%Y").to_string(),
+                        today.format("%m").to_string(),
+                        today.format("%d").to_string(),
+                    )
+                }
+            };
+            Ok(target_home
+                .join("sessions")
+                .join(year)
+                .join(month)
+                .join(day)
+                .join(file))
+        }
+        _ => Err("this agent cannot move its conversation to another account".into()),
+    }
+}
+
+fn time_left(until: Instant) -> Result<()> {
+    if Instant::now() >= until {
+        return Err("conversation validation exceeded its time limit".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    identity: crate::platform::FileIdentity,
+    bytes: u64,
+}
+
+fn regular(path: &Path, until: Instant) -> Result<(std::fs::File, Stamp)> {
+    time_left(until)?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("a conversation must be a regular file, never a link or special file".into());
+    }
+    if metadata.len() > CONVERSATION_BYTES {
+        return Err("conversation exceeds the 256 MiB copy limit".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let file = crate::platform::no_follow(&mut options)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let (identity, metadata) =
+        crate::platform::FileIdentity::with_metadata(&file).map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > CONVERSATION_BYTES
+    {
+        return Err("the conversation file changed before it could be read".into());
+    }
+    time_left(until)?;
+    Ok((
+        file,
+        Stamp {
+            identity,
+            bytes: metadata.len(),
+        },
+    ))
+}
+
+/// No-follow, size-bounded streaming with deadline checks around every chunk,
+/// plus an open-object and final path witness. No full history is held in RAM.
+fn read_regular(
+    path: &Path,
+    until: Instant,
+    mut consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<String> {
+    read_opened(
+        regular(path, until)?,
+        until,
+        || regular(path, until),
+        &mut consume,
+    )
+    .map(|(digest, _)| digest)
+}
+
+fn read_opened(
+    (mut file, before): (std::fs::File, Stamp),
+    until: Instant,
+    reopen: impl FnOnce() -> Result<(std::fs::File, Stamp)>,
+    consume: &mut impl FnMut(&[u8]) -> Result<()>,
+) -> Result<(String, Stamp)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    while total < before.bytes {
+        time_left(until)?;
+        let remaining = (before.bytes - total).min(buffer.len() as u64) as usize;
+        let count = file
+            .read(&mut buffer[..remaining])
+            .map_err(|e| e.to_string())?;
+        time_left(until)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > before.bytes || total > CONVERSATION_BYTES {
+            return Err("the conversation grew while it was read".into());
+        }
+        consume(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+    }
+    let (identity, metadata) =
+        crate::platform::FileIdentity::with_metadata(&file).map_err(|e| e.to_string())?;
+    let (_, current) = reopen()?;
+    if total != before.bytes
+        || metadata.len() != before.bytes
+        || identity != before.identity
+        || current != before
+    {
+        return Err("the conversation changed while it was read".into());
+    }
+    time_left(until)?;
+    Ok((format!("{:x}", hasher.finalize()), before))
+}
+
+fn digest(path: &Path, until: Instant) -> Result<String> {
+    read_regular(path, until, |_| Ok(()))
+}
+
+fn regular_at(
+    directory: &crate::state::repositories::directory::Directory,
+    name: &str,
+    until: Instant,
+) -> Result<(std::fs::File, Stamp)> {
+    time_left(until)?;
+    let file = destination::open(directory, name, false)?;
+    let (identity, metadata) =
+        crate::platform::FileIdentity::with_metadata(&file).map_err(|e| e.to_string())?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > CONVERSATION_BYTES
+    {
+        return Err(
+            "a conversation must be a bounded regular file, never a link or special file".into(),
+        );
+    }
+    time_left(until)?;
+    Ok((
+        file,
+        Stamp {
+            identity,
+            bytes: metadata.len(),
+        },
+    ))
+}
+fn digest_at(
+    directory: &crate::state::repositories::directory::Directory,
+    name: &str,
+    until: Instant,
+) -> Result<(String, Stamp)> {
+    read_opened(
+        regular_at(directory, name, until)?,
+        until,
+        || regular_at(directory, name, until),
+        &mut |_| Ok(()),
+    )
+}
+
+#[derive(Debug)]
+pub(in crate::state) enum Admission {
+    Ready(Prepared),
+    Unavailable(&'static str),
+}
+
+/// The destination's original absence or exact object survives the pause.
+/// An entry that appears or changes after admission is never adopted.
+#[derive(Debug)]
+pub(in crate::state) struct Prepared {
+    source: PathBuf,
+    target: PathBuf,
+    destination: Option<Stamp>,
+    _destination_file: Option<std::fs::File>,
+    directory: destination::Destination,
+}
+
+/// Only a missing/unlocatable source permits the documented study-prompt
+/// fallback. Unsafe objects, conflicting destinations and failed validation
+/// refuse before pause/archive, instead of silently choosing another action.
+pub(in crate::state) fn check(record: &Value, target_home: &Path) -> Result<Admission> {
+    check_until(record, target_home, Instant::now() + IO_TIME)
+}
+
+fn check_until(record: &Value, target_home: &Path, until: Instant) -> Result<Admission> {
+    time_left(until)?;
+    let id = string(record, "conversation_id");
+    if id.is_empty() {
+        return Err("the session has no confirmed conversation to move".into());
+    }
+    let source = PathBuf::from(string(record, "transcript"));
+    let named = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.contains(id));
+    if !named {
+        return Ok(Admission::Unavailable(
+            "the conversation file is unavailable",
+        ));
+    }
+    match std::fs::symlink_metadata(&source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Admission::Unavailable(
+                "the conversation file is unavailable",
+            ))
+        }
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {
+            regular(&source, until)?;
+        }
+    }
+    let target = target_path(record, target_home, &source)?;
+    if target == source {
+        return Ok(Admission::Unavailable(
+            "the conversation already belongs to this account",
+        ));
+    }
+    let directory =
+        destination::Destination::pin(target.parent().ok_or("invalid conversation path")?)?;
+    let mut destination_file = None;
+    let destination = match std::fs::symlink_metadata(&target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+        Ok(_) => {
+            let (file, original) = regular(&target, until)?;
+            destination_file = Some(file);
+            if digest(&target, until)? != digest(&source, until)? {
+                return Err(
+                    "the target account already has a different copy of this conversation".into(),
+                );
+            }
+            if regular(&target, until)?.1 != original {
+                return Err("the destination changed during preflight".into());
+            }
+            Some(original)
+        }
+    };
+    directory.verify()?;
+    time_left(until)?;
+    Ok(Admission::Ready(Prepared {
+        source,
+        target,
+        destination,
+        _destination_file: destination_file,
+        directory,
+    }))
+}
+
+pub(in crate::state) fn copy(prepared: &Prepared) -> Result<PathBuf> {
+    copy_prepared(prepared, |_| Ok(()), |_| Ok(()))
+}
+
+#[cfg(test)]
+fn copy_checked(record: &Value, target_home: &Path) -> Result<PathBuf> {
+    copy_before_publish(record, target_home, |_| Ok(()))
+}
+
+#[cfg(test)]
+fn copy_before_publish(
+    record: &Value,
+    target_home: &Path,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    match check(record, target_home)? {
+        Admission::Ready(prepared) => copy_prepared(&prepared, before_publish, |_| Ok(())),
+        Admission::Unavailable(reason) => Err(reason.into()),
+    }
+}
+
+fn copy_prepared(
+    prepared: &Prepared,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
+    before_verify: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let until = Instant::now() + IO_TIME;
+    let source = &prepared.source;
+    let target = &prepared.target;
+    let before = digest(source, until)?;
+    let held = prepared.directory.open()?;
+    let directory = held.last().unwrap_or_else(|| prepared.directory.anchor());
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid conversation filename")?;
+    let mut retained = None;
+    let expected = if let Some(original) = prepared.destination {
+        if regular_at(directory, name, until)?.1 != original
+            || digest_at(directory, name, until)? != (before.clone(), original)
+        {
+            return Err("the preflight destination changed before copying".into());
+        }
+        original
+    } else {
+        // Do not adopt even an identical late arrival. Publication below is
+        // still atomically no-replace if an arrival races this observation.
+        if destination::exists(directory, name)? {
+            return Err("a conversation destination appeared after preflight".into());
+        }
+        let mut staging = destination::Staging::create(directory)?;
+        let copied = read_regular(source, until, |bytes| {
+            staging.file.write_all(bytes).map_err(|e| e.to_string())
+        })?;
+        if copied != before {
+            return Err("the conversation changed while it was copied".into());
+        }
+        staging.file.flush().map_err(|e| e.to_string())?;
+        staging.file.sync_all().map_err(|e| e.to_string())?;
+        let (identity, metadata) = crate::platform::FileIdentity::with_metadata(&staging.file)
+            .map_err(|e| e.to_string())?;
+        let original = Stamp {
+            identity,
+            bytes: metadata.len(),
+        };
+        if digest(source, until)? != before {
+            return Err("the conversation changed while it was copied".into());
+        }
+        prepared.directory.verify()?;
+        for directory in &held {
+            directory.verify()?;
+        }
+        before_publish(target)?;
+        staging.publish(name)?;
+        retained = Some(staging);
+        original
+    };
+    before_verify(target)?;
+    if digest(source, until)? != before || digest_at(directory, name, until)? != (before, expected)
+    {
+        // Retain both the original and any replacement on uncertainty.
+        return Err(
+            "the conversation changed while it was copied; inspect both accounts before retrying"
+                .into(),
+        );
+    }
+    // The admitted handle or the actual staged writer stays alive through
+    // final name/object verification; same-byte replacements never stand in.
+    prepared.directory.verify()?;
+    for directory in &held {
+        directory.verify()?;
+    }
+    if regular_at(directory, name, until)?.1 != expected {
+        return Err("The original conversation destination changed at completion".into());
+    }
+    if let Some(staging) = &retained {
+        staging.cleanup()?;
+    }
+    drop(retained);
+
+    time_left(until)?;
+    Ok(target.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_target_path_uses_the_launch_dir_slug() {
+        let record = json!({"agent":"claude","conversation_id":"c1","launch_dir":"/srv/w/zerus"});
+        assert_eq!(
+            target_path(
+                &record,
+                Path::new("/acc/next"),
+                Path::new("/acc/work/projects/x/c1.jsonl")
+            )
+            .unwrap(),
+            PathBuf::from("/acc/next/projects/-srv-w-zerus/c1.jsonl")
+        );
+        let codex = json!({"agent":"codex","conversation_id":"c2"});
+        assert_eq!(
+            target_path(
+                &codex,
+                Path::new("/acc/next"),
+                Path::new("/acc/work/sessions/2026/11/28/rollout-x-c2.jsonl")
+            )
+            .unwrap(),
+            PathBuf::from("/acc/next/sessions/2026/11/28/rollout-x-c2.jsonl")
+        );
+        assert!(target_path(&json!({"agent":"kimi"}), Path::new("/a"), Path::new("/b")).is_err());
+    }
+
+    #[test]
+    fn conversation_validation_has_a_byte_and_time_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        let file = std::fs::File::create(&source).unwrap();
+        file.set_len(CONVERSATION_BYTES + 1).unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        assert!(check(&record, &next).unwrap_err().contains("256 MiB"));
+        assert!(!next.exists());
+        drop(file);
+        std::fs::write(&source, "original").unwrap();
+        let mut chunks = 0;
+        let until = Instant::now();
+        assert!(read_regular(&source, until, |_| {
+            chunks += 1;
+            Ok(())
+        })
+        .unwrap_err()
+        .contains("time limit"));
+        assert_eq!(chunks, 0);
+        assert!(check_until(&record, &next, until)
+            .unwrap_err()
+            .contains("time limit"));
+        assert!(!next.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_destination_is_never_hashed_or_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        let target = target_path(&record, &next, &source).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&source, &target).unwrap();
+        assert!(check(&record, &next).unwrap_err().contains("regular file"));
+        assert!(copy_checked(&record, &next)
+            .unwrap_err()
+            .contains("regular file"));
+        assert!(std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn an_identical_destination_that_arrives_after_admission_is_not_adopted() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        let target = target_path(&record, &next, &source).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let Admission::Ready(prepared) = check(&record, &next).unwrap() else {
+            panic!("available source")
+        };
+        std::fs::create_dir_all(prepared.target.parent().unwrap()).unwrap();
+        std::fs::write(&prepared.target, "original").unwrap();
+        assert!(copy(&prepared)
+            .unwrap_err()
+            .contains("appeared after preflight"));
+        assert_eq!(std::fs::read(&prepared.target).unwrap(), b"original");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_destination_that_arrives_after_preflight_is_never_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("work/c1.jsonl");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let original = b"{\"turn\":1}\n";
+        std::fs::write(&source, original).unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        let target = target_path(&record, &next, &source).unwrap();
+        assert!(!target.exists());
+        let concurrent = b"{\"turn\":\"another native writer\"}\n";
+        let result = copy_before_publish(&record, &next, |path| {
+            assert_eq!(path, target);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            file.write_all(concurrent).unwrap();
+            file.sync_all().unwrap();
+            Ok(())
+        });
+        assert!(
+            result.is_err(),
+            "a late destination must refuse publication"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), concurrent);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirected_destination_directory_never_receives_the_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        let target = target_path(&record, &next, &source).unwrap();
+        let parent = target.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let Admission::Ready(prepared) = check(&record, &next).unwrap() else {
+            panic!("available")
+        };
+        let moved = root.path().join("original-directory");
+        std::fs::rename(parent, &moved).unwrap();
+        std::fs::create_dir(parent).unwrap();
+        assert!(copy(&prepared).is_err(), "redirected directory must refuse");
+        assert!(!target.exists(), "replacement directory received a copy");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_redirect_at_publication_never_mutates_the_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, "original").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        let target = target_path(&record, &next, &source).unwrap();
+        let parent = target.parent().unwrap();
+        let moved = root.path().join("retained-directory");
+        let mut foreign = None;
+        let result = copy_before_publish(&record, &next, |_| {
+            // This hook runs after the last directory pre-check. Recreate a
+            // same-name staging entry to catch path-based publication, too.
+            let staged = std::fs::read_dir(parent)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .file_name();
+            std::fs::rename(parent, &moved).unwrap();
+            std::fs::create_dir(parent).unwrap();
+            let replacement = parent.join(staged);
+            std::fs::write(&replacement, "foreign staged bytes").unwrap();
+            foreign = Some(replacement);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!target.exists(), "replacement directory received a copy");
+        assert_eq!(
+            std::fs::read(foreign.unwrap()).unwrap(),
+            b"foreign staged bytes"
+        );
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_same_byte_replacement_never_substitutes_for_the_admitted_or_published_file() {
+        for existing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("c1.jsonl");
+            std::fs::write(&source, "original").unwrap();
+            let record = json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+            let next = root.path().join("next");
+            let target = target_path(&record, &next, &source).unwrap();
+            if existing {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, "original").unwrap();
+            }
+            let Admission::Ready(prepared) = check(&record, &next).unwrap() else {
+                panic!("available")
+            };
+            let retained = root.path().join("original-target");
+            let result = copy_prepared(
+                &prepared,
+                |_| Ok(()),
+                |path| {
+                    std::fs::rename(path, &retained).unwrap();
+                    std::fs::write(path, "original").unwrap();
+                    Ok(())
+                },
+            );
+            assert!(
+                result.is_err(),
+                "same-byte replacement must refuse, existing={existing}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            assert_eq!(std::fs::read(&retained).unwrap(), b"original");
+            assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn different_existing_copy_refuses_and_identical_one_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("work/projects/p/c1.jsonl");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "{\"turn\":1}\n").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        let copied = copy_checked(&record, &next).unwrap();
+        assert_eq!(copied, next.join("projects/-w/c1.jsonl"));
+        assert_eq!(std::fs::read(&copied).unwrap(), b"{\"turn\":1}\n");
+        assert_eq!(copy_checked(&record, &next).unwrap(), copied);
+        std::fs::write(&copied, "{\"turn\":2}\n").unwrap();
+        assert_eq!(
+            check(&record, &next).unwrap_err(),
+            "the target account already has a different copy of this conversation"
+        );
+        assert_eq!(
+            copy_checked(&record, &next).unwrap_err(),
+            "the target account already has a different copy of this conversation"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"{\"turn\":1}\n");
+        // A copy into the account that already holds it is not a transfer.
+        let home = root.path().join("same");
+        let own = home.join("projects/-w/c1.jsonl");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "x\n").unwrap();
+        let mut same = record.clone();
+        same["transcript"] = json!(own);
+        assert_eq!(
+            copy_checked(&same, &home).unwrap_err(),
+            "the conversation already belongs to this account"
+        );
+    }
+}

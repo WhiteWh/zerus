@@ -204,8 +204,16 @@ class TaskRouting(unittest.TestCase):
     def get(self, node, task):
         return self.task(node, "get", task["id"], "--project", "project-1")["task"]
 
+    def pull_original_to_b(self, task):
+        # Requests never authorize native custody: b must pull a's source seal
+        # through its own fresh-hello response before a positive routed action.
+        self.swarm("b", "sync")
+        there = self.task("b", "get", task["uuid"], "--project", "project-1")["task"]
+        self.assertEqual(there["uuid"], task["uuid"])
+
     def test_send_now_runs_on_the_sessions_computer(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         sent = self.task("a", "send", task["id"], "--project", "project-1")
         self.assertEqual(sent["receipt"]["status"], "submitted")
         self.assertTrue(sent["synced"])
@@ -217,24 +225,43 @@ class TaskRouting(unittest.TestCase):
         self.assertEqual((there["stage"], there["session"]["host"]), ("active", ""))
         entry = next(e for e in there["log"] if e["kind"] == "sent")
         self.assertEqual(entry["actor"]["kind"], "person")
-        # C3 activation: b has not seen a's replica yet, so its bootstrap
-        # gate is positively open: the legacy route, no floor, no attempt.
+        # The source-bound pull activates managed delivery: one original
+        # attempt is submitted and its pinned report command reaches b.
         execution = there["execution"]
-        self.assertEqual((execution["attempts"], execution["current"]["legacy"]), (0, True), execution)
+        current = execution["current"]
+        self.assertEqual((execution["attempts"], current["phase"]), (1, "submitted"), execution)
+        self.assertFalse(current.get("legacy", False), execution)
+        self.assertEqual(current["id"], here["execution"]["current"]["id"])
+        self.assertEqual(str(uuid.UUID(current["id"])), current["id"])
+        self.wait_received("hgs task report-attempt orchard/" + task["id"] + " --attempt " + current["id"])
         calls = (self.root / "calls").read_text()
         self.assertIn("b task send " + task["uuid"] + " --project project-1", calls)
 
-    def test_a_send_to_a_computer_that_has_the_task_takes_four_calls(self):
+    def test_a_send_after_source_bound_pull_keeps_the_exact_bounded_calls(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
         self.swarm("a", "sync")
+        # Incoming requests carry data, never proof to adopt native custody.
+        before = self.task("b", "list", "--project", "project-1")
+        self.assertEqual(before["tasks"], [])
+        self.assertEqual(before["damaged"], [])
+        # Only b's own fresh-hello response lane adopts the exact source seal.
+        self.swarm("b", "sync")
+        after = self.task("b", "list", "--project", "project-1")
+        self.assertEqual([item["uuid"] for item in after["tasks"]], [task["uuid"]])
+        self.assertEqual(after["damaged"], [])
         (self.root / "calls").write_text("")
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Add rate limiting")
         calls = [line.split()[1:3] for line in (self.root / "calls").read_text().splitlines()]
-        self.assertEqual(calls, [["swarm", "hello"], ["task", "send"], ["swarm", "replica-inventory"], ["swarm", "replica-exchange"]])
+        self.assertEqual(calls, [["swarm", "hello"], ["task", "send"],
+                                 ["swarm", "hello"], ["swarm", "replica-task"],
+                                 ["swarm", "replica-task"], ["swarm", "replica-task"],
+                                 ["swarm", "hello"], ["swarm", "replica-inventory"],
+                                 ["swarm", "replica-exchange"]])
 
     def test_this_computers_copy_refuses_first(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Add rate limiting")
         self.confirm()
@@ -247,6 +274,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_a_send_whose_copy_cannot_come_back_says_so(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.swarm("a", "sync")
         # The connection drops after b pasted and recorded the send.
         (self.root / "failexchange-b").touch()
@@ -263,6 +291,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_an_any_session_task_goes_to_the_session_named_there(self):
         task = self.add("Document the setup")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1", "--session", "codex/remote", "--host", "b")
         self.wait_received("Document the setup")
         view = self.get("a", task)
@@ -270,6 +299,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_cancel_runs_on_the_sessions_computer(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Add rate limiting")
         self.confirm()
@@ -283,6 +313,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_start_plan_and_readonly_recovery_route_the_original_identity(self):
         task = self.add("A routed guarded start", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         current = self.get("a", task)
         record = json.loads(self.record.read_text())
         request = dict(schema=1, id=str(uuid.uuid4()), stage_at=current["stage_at"], target=current["target"],
@@ -302,6 +333,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_guarded_cancellation_routes_exact_payload_and_refuses_unknown_replay(self):
         task = self.add("Check pinned cancellation", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Check pinned cancellation")
         self.confirm()
@@ -326,6 +358,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_guarded_cancellation_offline_fallback_checks_same_execution(self):
         task = self.add("Offline cancellation", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Offline cancellation")
         sent = self.get("a", task)
@@ -347,6 +380,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_a_cancel_goes_through_while_its_computer_is_out_of_reach(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Add rate limiting")
         # b is offline: the task moves to In review here and its session is not told.
@@ -367,6 +401,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_a_cancel_goes_through_for_a_computer_that_left_the_swarm(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Add rate limiting")
         self.swarm("a", "disconnect", "b")
@@ -397,6 +432,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_a_send_whose_connection_drops_after_the_paste_never_says_nothing_was_sent(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         (self.root / "dropafter-b").touch()
         failed = self.task("a", "send", task["id"], "--project", "project-1", ok=False, session="codex/local")
         self.wait_received("Add rate limiting")
@@ -405,6 +441,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_an_agent_sends_as_itself(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1", "--json", session="codex/local")
         self.wait_received("Add rate limiting")
         entry = next(e for e in self.get("b", task)["log"] if e["kind"] == "sent")
@@ -412,6 +449,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_an_agents_send_answers_in_one_line(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         result = subprocess.run([str(HGS), "task", "send", task["id"], "--project", "project-1"],
                                 env=self.env("a", "codex/local"), text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -419,6 +457,7 @@ class TaskRouting(unittest.TestCase):
 
     def test_an_agents_cancel_whose_copy_cannot_come_back_says_so(self):
         task = self.add("Add rate limiting", "--target", "codex/remote", "--host", "b")
+        self.pull_original_to_b(task)
         self.task("a", "send", task["id"], "--project", "project-1")
         self.wait_received("Add rate limiting")
         self.confirm()

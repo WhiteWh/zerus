@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { Lexer } from "marked";
-import { MAX_DEPTH, MAX_SOURCE, decodeEntities, linkKind, loadMarkdown, markdownReady, markdownTree, parseMarkdown, plainBlocks, type Inline, type MarkdownBlock } from "./markdown";
+import { MAX_DEPTH, MAX_SOURCE, decodeEntities, linkKind, loadMarkdown, markdownReady, markdownTree, parseMarkdown, plainBlocks, type Inline, type ListItem, type MarkdownBlock } from "./markdown";
 import { SCREENSHOT_TABLE } from "../../perf/fixtures/markdownTables";
 
 const parse = (text: string) => parseMarkdown(text, Lexer);
 const t = (text: string): Inline => ({ kind: "text", text });
 const p = (...inline: Inline[]): MarkdownBlock => ({ kind: "p", inline });
-const item = (text: string, extra: Partial<{ task: boolean; checked: boolean }> = {}) =>
+const item = (text: string, extra: Partial<Omit<ListItem, "blocks">> = {}) =>
   ({ task: false, checked: false, ...extra, blocks: [{ kind: "text", inline: [t(text)] }] });
 
 describe("Activity Markdown blocks (CommonMark)", () => {
@@ -18,7 +18,9 @@ describe("Activity Markdown blocks (CommonMark)", () => {
   });
 
   it("parses ordered lists with their start, nested lists and task lists", () => {
-    expect(parse("3. third\n4. fourth")).toEqual([{ kind: "list", ordered: true, start: 3, items: [item("third"), item("fourth")] }]);
+    expect(parse("   3) third\n   7) seventh")).toEqual([
+      { kind: "list", ordered: true, start: 3, items: [item("third", { number: 3 }), item("seventh", { number: 7 })] },
+    ]);
     const [nested] = parse("- outer\n  - inner");
     if (nested.kind !== "list") throw Error("no list");
     expect(nested.items[0].blocks).toEqual([

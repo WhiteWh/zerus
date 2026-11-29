@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_FULL: usize = 10_000;
 const MAX_VALUE: usize = 256;
 const MAX_CACHE: u64 = 1_048_576;
+const LAUNCH_MODEL_WAIT: Duration = Duration::from_secs(3);
+const LAUNCH_MODEL_POLL: Duration = Duration::from_millis(200);
+const MODEL_NOT_OFFERED: &str =
+    "This OpenCode model is not offered by the running service; refresh its model catalog";
 
 pub(super) fn safe_id(value: &str) -> bool {
     !value.is_empty()
@@ -192,33 +196,40 @@ pub(super) fn read_snapshot(
     location: &Path,
     with_providers: bool,
 ) -> Result<Snapshot> {
+    read_snapshot_with_limits(service, location, with_providers, None, None)
+        .map(|(snapshot, _)| snapshot)
+}
+
+fn read_snapshot_with_limits(
+    service: &Service,
+    location: &Path,
+    with_providers: bool,
+    selected: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<(Snapshot, Value)> {
     let limit = Duration::from_secs(10);
+    let get = |path, limit| {
+        let read_deadline = Instant::now() + limit;
+        let deadline = deadline.map_or(read_deadline, |deadline| deadline.min(read_deadline));
+        service.call_until("GET", &query(path, location), None, deadline)
+    };
     // OpenCode lists a folder's own providers only after that folder's models
     // were read, so the models and the default come first.
-    let models = service.call_within("GET", &query("/api/model", location), None, limit)?;
-    let default =
-        service.call_within("GET", &query("/api/model/default", location), None, limit)?;
-    let providers = service.call_within("GET", &query("/api/provider", location), None, limit)?;
+    let models = get("/api/model", limit)?;
+    let default = get("/api/model/default", limit)?;
+    let providers = get("/api/provider", limit)?;
     // Integrations only name connection kinds; a failure or a slow answer leaves
     // kinds approximate. One second keeps `account ls` within the connector's 3 s.
     let integrations = with_providers
-        .then(|| {
-            service
-                .call_within(
-                    "GET",
-                    &query("/api/integration", location),
-                    None,
-                    Duration::from_secs(1),
-                )
-                .ok()
-        })
+        .then(|| get("/api/integration", Duration::from_secs(1)).ok())
         .flatten();
     let mut snapshot = snapshot_from(&providers, &models, &default, integrations.as_ref());
     if !with_providers {
         snapshot.providers.clear();
         snapshot.providers_truncated = false;
     }
-    Ok(snapshot)
+    let limits = selected.map_or(Value::Null, |model| super::context::model_limits(&models, model));
+    Ok((snapshot, limits))
 }
 
 /// Percent-encodes every byte outside the RFC 3986 unreserved set.
@@ -247,9 +258,7 @@ pub(super) fn model_ref(rows: &[Value], value: &str, effort: &str) -> Result<Val
         .split_once('/')
         .filter(|(p, m)| safe_id(p) && model_id(m))
         .ok_or("Choose provider/model for OpenCode")?;
-    let row = rows.iter().find(|row| row["value"] == value).ok_or(
-        "This OpenCode model is not offered by the running service; refresh its model catalog",
-    )?;
+    let row = rows.iter().find(|row| row["value"] == value).ok_or(MODEL_NOT_OFFERED)?;
     if !effort.is_empty()
         && !row["effort_options"]
             .as_array()
@@ -274,6 +283,40 @@ pub(super) fn offered_model(
 ) -> Result<Value> {
     let snapshot = read_snapshot(service, location, false)?;
     model_ref(&snapshot.models, value, effort)
+}
+
+/// Opening a location warms its catalog asynchronously, even after the
+/// service answers its readiness probe. All reads share the launch deadline.
+pub(super) fn offered_launch_model(
+    service: &Service,
+    location: &Path,
+    value: &str,
+    effort: &str,
+) -> Result<Value> {
+    if !valid_model(value) {
+        return Err("Choose provider/model for OpenCode".into());
+    }
+    let deadline = Instant::now() + LAUNCH_MODEL_WAIT;
+    while Instant::now() < deadline {
+        let (snapshot, _) =
+            read_snapshot_with_limits(service, location, false, None, Some(deadline)).map_err(
+                |reason| {
+                    if Instant::now() >= deadline {
+                        "OpenCode model catalog did not finish loading; refresh it and try again"
+                            .into()
+                    } else {
+                        reason
+                    }
+                },
+            )?;
+        if snapshot.models.iter().any(|row| row["value"] == value) {
+            return model_ref(&snapshot.models, value, effort);
+        }
+        std::thread::sleep(
+            LAUNCH_MODEL_POLL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Err(MODEL_NOT_OFFERED.into())
 }
 
 fn cache_path() -> PathBuf {
@@ -542,16 +585,16 @@ fn unavailable_from(
 
 /// Never starts the service. Falls back to the last known home catalog.
 pub(crate) fn catalog(location: Option<&Path>) -> Value {
-    catalog_with(location, true, &[])
+    catalog_with(location, true, &[], None)
 }
 
 /// The short list of a session's folder for session details, with the
 /// session's current and pending model right after the default: no
 /// providers, so no `/api/integration` read, and no cache write.
-pub(crate) fn session_options(location: &Path, pinned: &[&str]) -> Value {
-    let answer = catalog_with(Some(location), false, pinned);
+pub(super) fn session_options(location: &Path, pinned: &[&str], selected: &str) -> Value {
+    let answer = catalog_with(Some(location), false, pinned, Some(selected));
     json!({"model_options": answer["model_options"],
-        "model_options_truncated": answer["model_options_truncated"]})
+        "model_options_truncated": answer["model_options_truncated"], "context_limits": answer["context_limits"]})
 }
 
 /// The short list while the service is stopped, for session details: the
@@ -572,7 +615,7 @@ fn stopped_options_from(
         "model_options_truncated": answer["model_options_truncated"]})
 }
 
-fn catalog_with(location: Option<&Path>, providers: bool, pinned: &[&str]) -> Value {
+fn catalog_with(location: Option<&Path>, providers: bool, pinned: &[&str], selected: Option<&str>) -> Value {
     let home_dir = home();
     let location = location.unwrap_or(&home_dir);
     let is_home = location == home_dir;
@@ -581,10 +624,13 @@ fn catalog_with(location: Option<&Path>, providers: bool, pinned: &[&str]) -> Va
         Ok(service) => service,
         Err(why) => return unavailable(&why, is_home, &favorites, pinned),
     };
-    match read_snapshot(&service, location, providers && is_home) {
-        Ok(snapshot) => {
+    match read_snapshot_with_limits(&service, location, providers && is_home, selected, None) {
+        Ok((snapshot, limits)) => {
             let at = json!(now());
-            let row = row_from(&snapshot, &favorites, pinned);
+            let mut row = row_from(&snapshot, &favorites, pinned);
+            if selected.is_some() {
+                row["context_limits"] = limits;
+            }
             if !snapshot.loaded {
                 return answer(
                     &row,
@@ -1554,7 +1600,7 @@ mod tests {
             pid: 0,
             password: None,
         };
-        (Service { reg }, seen, Stop(stop))
+        (Service { reg, manual_compact: false, desktop_outbox: false }, seen, Stop(stop))
     }
 
     fn http(status: u16, body: &str) -> Vec<u8> {

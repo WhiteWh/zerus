@@ -123,11 +123,48 @@ impl Directory {
         Ok(child)
     }
 
+    /// Listing metadata may open an existing internal child without another
+    /// durable parent write. Creation retains the ordinary sync contract.
+    pub(in crate::state) fn ensure_listing_metadata_child(&self, name: &str) -> Result<Self> {
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
+            return Err("Invalid directory entry name".into());
+        }
+        self.verify()?;
+        let (child, created) = match std::fs::symlink_metadata(self.path.join(name)) {
+            Ok(metadata) => {
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err("Listing metadata child is not a directory".into());
+                }
+                (self.child(name)?, false)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                self.create(name, &format!(".hgs-dir-{}", uuid::Uuid::new_v4()))?,
+                true,
+            ),
+            Err(error) => return Err(error.to_string()),
+        };
+        self.verify()?;
+        child.verify()?;
+        if created {
+            #[cfg(all(test, unix))]
+            if SYNC_FAILURE.with(|slot| slot.borrow().as_ref() == Some(&self.path)) {
+                return Err("fixture directory sync failure".into());
+            }
+            crate::platform::sync_dir(&self.path).map_err(|e| e.to_string())?;
+        }
+        Ok(child)
+    }
+
     /// Native object identity, for metadata bindings. It is not a resource
     /// retirement, ownership, consent or effect permit.
     pub(crate) fn object(&self) -> Result<(u64, u64)> {
         crate::platform::FileIdentity::of(&self.file)
             .map(|id| (id.device, id.inode)).map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::state) fn identity_file(&self) -> &File {
+        &self.file
     }
 
     /// One auxiliary exclusion file in this original directory. Opening it

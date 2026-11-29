@@ -30,7 +30,9 @@ class TaskListBindingReads(Fixture):
         for n in range(200):
             name = f"codex/unrelated/{n}"
             path = self.state / (hashlib.sha256(name.encode()).hexdigest() + ".json")
-            path.write_text(json.dumps(dict(version=1, name=name, run_id=f"run-{n}",
+            # Real unrelated saved bindings still need their provider identity;
+            # an invalid binding must not certify a complete catalog snapshot.
+            path.write_text(json.dumps(dict(version=1, name=name, agent="codex", run_id=f"run-{n}",
                                            shell_jobs={"unknown": {"status": "unknown",
                                                                    "output": "x" * 65536}})))
 

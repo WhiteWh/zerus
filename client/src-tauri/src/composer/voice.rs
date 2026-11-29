@@ -33,6 +33,7 @@ impl Composers {
             session: ctx.session.name,
             run,
             conversation,
+            session_id: ctx.session.session_id.unwrap_or_default(),
             available: !local_windows
                 && ctx.online
                 && !archived

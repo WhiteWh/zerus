@@ -116,6 +116,7 @@ export class World {
     if (this.flags.has("removed")) rows = rows.filter(([id]) => id !== "work");
     if (this.flags.has("machine-accounts")) rows = (host === "mac" ? ["mac-claude"] : ["pc-claude", "pc-copy"]).map((id) => [id, "claude", "Review", { is_default: true }]);
     if (this.flags.has("opencode")) rows.push(["native-opencode", "opencode", "Native configuration", { is_default: true }]);
+    if (this.flags.has("retired-provider")) rows.push(["native-agy", "agy", "Google Antigravity", { native: true }]);
     if (this.flags.has("empty-catalog")) rows = [];
     const profiles: Json[] = rows.map(([id, provider, label, extra]) => ({
       id, provider, label, home: `/profiles/${id}`, installed: true, is_default: !!extra.is_default,
@@ -202,6 +203,7 @@ export function bridgeOf(world: World): NewSessionBridge {
     },
     newSessionPlan: async (input, choices) => {
       record("newSessionPlan", input, choices);
+      await world.wait("creation-plan");
       return { cmd: choices.agent, tag: input.form.name, auto: shownOf(derived(input)).automatic } as never;
     },
     launchWarning: async (local, computer) => { record("launchWarning", local, computer); return world.warning; },

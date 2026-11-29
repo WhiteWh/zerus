@@ -144,6 +144,7 @@ fn automatic_activation_preserves_explicit_or_unrecognized_policy() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_public_witness_never_borrows_a_later_in_place_canonical_version() {
     let root = fixture();
     let source = path(root.path());
@@ -163,6 +164,7 @@ fn a_public_witness_never_borrows_a_later_in_place_canonical_version() {
 }
 
 #[test]
+#[cfg(unix)]
 fn old_live_projectors_rebuild_in_bounded_steps_instead_of_becoming_public_proof() {
     let root = fixture();
     let source = path(root.path());
@@ -193,6 +195,7 @@ fn old_live_projectors_rebuild_in_bounded_steps_instead_of_becoming_public_proof
 }
 
 #[test]
+#[cfg(unix)]
 fn full_canonical_file_admission_and_original_byte_bound_are_independent() {
     let root = fixture();
     let source = path(root.path());

@@ -1,5 +1,6 @@
 import type { MenuEntry } from "../../store/ui";
 import { trNoop, tr } from "../../i18n";
+import { processMayBeLive } from "./types";
 
 // The per-machine Pause all and Resume all entries of the batch menu, after
 // Qt's populateBatchActions (SessionsWindow.cpp 2844-2893). The client's menu
@@ -22,18 +23,18 @@ export interface MachineRow {
 
 export interface MachineCounts { live: number; saved: number; allIdle: boolean; nativeControls: boolean }
 
-/** Live and saved rows of one computer; archived rows are skipped, OpenCode and rows without bulk lifecycle only set `nativeControls`. */
+/** Live and saved rows of one computer; archived and retired Antigravity rows are skipped, OpenCode and rows without bulk lifecycle only set `nativeControls`. */
 export function machineCounts(rows: readonly MachineRow[]): MachineCounts {
   let live = 0;
   let saved = 0;
   let allIdle = true;
   let nativeControls = false;
   for (const s of rows) {
-    if (s.state === "archived") continue;
+    if (s.state === "archived" || s.cmd === "agy") continue;
     if (s.cmd === "opencode" || !s.bulkLifecycle) { nativeControls = true; continue; }
     if (s.state === "running") {
       live++;
-      allIdle = allIdle && s.resumable && s.activity === "idle" && s.processState !== "exited";
+      allIdle = allIdle && s.resumable && s.activity === "idle" && processMayBeLive(s.processState);
     } else if (s.resumable) saved++;
   }
   return { live, saved, allIdle, nativeControls };
@@ -70,7 +71,10 @@ export function machineEntries(m: MachineInput): MenuEntry[] {
     disabled: !(m.online && !m.batchRunning && saved > 0),
     action: () => m.start("resume_all", saved),
   };
-  if (nativeControls) { pause.hint = NATIVE_HINT; resume.hint = NATIVE_HINT; }
+  if (nativeControls) {
+    pause.hint = NATIVE_HINT;
+    resume.hint = NATIVE_HINT;
+  }
   out.push(resume);
   if (!m.online) for (const e of out) if ("label" in e) e.disabled = true;
   return out;

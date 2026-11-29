@@ -2,7 +2,7 @@
 name = "zerus-desktop-catalog"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Bounded disk-backed watch catalog projection for the hgs desktop actor"
 publish = false

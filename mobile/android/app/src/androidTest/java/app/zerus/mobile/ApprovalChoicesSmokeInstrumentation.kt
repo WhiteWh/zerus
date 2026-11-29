@@ -326,21 +326,29 @@ class ApprovalChoicesSmokeInstrumentation : Instrumentation() {
     private fun prepareEarlySendAnchor(cached: EarlySend) {
         cached.prepareAnchor {
             val end = checkNotNull(cached.resumeEnd)
-            check(cached.current()) { "Early-review card identity changed before label acquisition" }
-            check(SystemClock.elapsedRealtime() < end) { "Early-review Send deadline expired before label acquisition" }
-            val fresh = checkNotNull(visible("Send answer")) { "Early-review live Send label is unavailable" }
+            // Compose re-emits the Send content-description child asynchronously after
+            // Home -> resume; retry the live label within the review deadline (mirrors node()'s await).
+            var fresh: AccessibilityNodeInfo? = null
+            while (fresh == null) {
+                requireHealthyFixture()
+                check(cached.current()) { "Early-review card identity changed before label acquisition" }
+                check(SystemClock.elapsedRealtime() < end) { "Early-review Send deadline expired before label acquisition" }
+                fresh = visible("Send answer")
+                if (fresh == null) SystemClock.sleep(30)
+            }
+            val live = checkNotNull(fresh) { "Early-review live Send label is unavailable" }
             check(cached.current()) { "Early-review card identity changed after label acquisition" }
             check(SystemClock.elapsedRealtime() < end) { "Early-review Send deadline expired after label acquisition" }
-            check(fresh.refresh()) { "Early-review live Send label is obsolete" }
-            check(cached.window >= 0 && fresh.windowId == cached.window) { "Early-review live Send window changed" }
-            check(fresh.packageName?.toString() == targetContext.packageName) { "Early-review live Send package changed" }
-            check(fresh.isVisibleToUser) { "Early-review live Send label is not visible" }
-            check(fresh.text?.toString() == "Send answer" || fresh.contentDescription?.toString() == "Send answer") {
+            check(live.refresh()) { "Early-review live Send label is obsolete" }
+            check(cached.window >= 0 && live.windowId == cached.window) { "Early-review live Send window changed" }
+            check(live.packageName?.toString() == targetContext.packageName) { "Early-review live Send package changed" }
+            check(live.isVisibleToUser) { "Early-review live Send label is not visible" }
+            check(live.text?.toString() == "Send answer" || live.contentDescription?.toString() == "Send answer") {
                 "Early-review live Send label changed"
             }
             check(cached.current()) { "Early-review card identity changed after label validation" }
             check(SystemClock.elapsedRealtime() < end) { "Early-review Send deadline expired after label validation" }
-            fresh
+            live
         }
     }
     // END EARLY_SEND_LIVE_ANCHOR preparation

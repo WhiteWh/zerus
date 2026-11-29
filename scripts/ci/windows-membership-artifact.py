@@ -107,7 +107,7 @@ def main():
     # The workflow additionally keeps the whole owned build tree in outside-job.
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         built = subprocess.run(
-            ["cargo", "+1.99.1", "test", "--release", "--locked", "--bin", "hgs", "--no-run", "--message-format=json"],
+            ["cargo", "+1.100.1", "test", "--release", "--locked", "--bin", "hgs", "--no-run", "--message-format=json"],
             cwd=ROOT, stdout=output, stderr=errors, timeout=1800, check=False,
         )
         if built.returncode:

@@ -128,6 +128,11 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
 
 pub(super) fn absolute_root() -> Result<PathBuf> {
     private_dir(&root())?;
+    existing_absolute_root()
+}
+
+/// Canonical state location for reads that must not create a withdrawn root.
+pub(super) fn existing_absolute_root() -> Result<PathBuf> {
     crate::platform::canonical(root()).map_err(|e| e.to_string())
 }
 
@@ -503,7 +508,7 @@ pub(super) fn read_selected_metadata(name: &str) -> Result<Value> {
     read_metadata_at(&record_path(name), name)
 }
 
-fn read_metadata_at(path: &Path, name: &str) -> Result<Value> {
+pub(super) fn read_metadata_at(path: &Path, name: &str) -> Result<Value> {
     let bytes = record_bytes(path, Some(ID_RECORD_BYTES)).map_err(|e| not_found(name, e))?;
     let record = verify_metadata_at(path, name, &bytes)?;
     session_id::verify(&record)?;
@@ -513,13 +518,19 @@ fn read_metadata_at(path: &Path, name: &str) -> Result<Value> {
 /// Structural proof for bytes retained by recovery's original read. Selection
 /// is checked by public metadata readers; it never leaks into a different
 /// historical transaction through ambient caller state.
+pub(super) fn binding_agent(record: &Value) -> bool {
+    let agent = string(record, "agent");
+    AGENTS.contains(&agent)
+        || retired_agy::identity(record)
+}
+
 pub(super) fn verify_metadata_at(path: &Path, name: &str, bytes: &[u8]) -> Result<Value> {
     let record: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("{name}: invalid saved binding: {e}"))?;
     if !record.is_object()
         || record["version"] != 1
         || string(&record, "name") != name
-        || !AGENTS.contains(&string(&record, "agent"))
+        || !binding_agent(&record)
     {
         return Err(format!("{name}: invalid saved binding"));
     }
@@ -632,7 +643,7 @@ pub(super) fn verify_at(path: &Path, name: &str, bytes: &[u8]) -> Result<Value> 
     if !record.is_object()
         || record["version"] != 1
         || string(&record, "name") != name
-        || !AGENTS.contains(&string(&record, "agent"))
+        || !binding_agent(&record)
     {
         return Err(format!("{name}: invalid saved binding"));
     }
@@ -949,35 +960,46 @@ fn is_record_path(path: &Path) -> bool {
 }
 
 pub(super) fn records() -> Result<Vec<Value>> {
+    records_inner(None)
+}
+
+pub(super) fn records_display(issues: &mut super::listing_metadata::DisplayIssueCapture) -> Result<Vec<Value>> {
+    issues.begin_records().map_err(|e|e.to_string())?;
+    let records = records_inner(Some(issues))?;
+    issues.end_records().map_err(|e|e.to_string())?;
+    Ok(records)
+}
+
+fn records_inner(mut issues: Option<&mut super::listing_metadata::DisplayIssueCapture>) -> Result<Vec<Value>> {
     if listing_scope::active() {
         return Err(listing_scope::refuse());
     }
     if !root().exists() {
         return Ok(Vec::new());
     }
-    let mut paths: Vec<PathBuf> = fs::read_dir(root())
-        .map_err(|e| e.to_string())?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| is_record_path(path))
-        .collect();
+    let strict = issues.is_some();
+    let paths_at = |directory: &Path, selected: fn(&Path) -> bool| -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(directory).map_err(|e|e.to_string())? {
+            match entry {
+                Ok(entry) if selected(&entry.path()) => paths.push(entry.path()),
+                Ok(_) => (),
+                Err(error) if strict => return Err(error.to_string()),
+                Err(_) => (),
+            }
+        }
+        Ok(paths)
+    };
+    let mut paths = paths_at(&root(), is_record_path)?;
     let bindings = root().join("bindings");
     if bindings.exists() {
-        paths.extend(
-            fs::read_dir(bindings)
-                .map_err(|e| e.to_string())?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| is_record_path(path)),
-        );
+        paths.extend(paths_at(&bindings, is_record_path)?);
     }
     paths.sort();
     // Sessions in the ID layout (P3a), read from their own path.
     let sessions = root().join("sessions");
     let mut by_id: Vec<PathBuf> = if sessions.is_dir() {
-        fs::read_dir(&sessions)
-            .map_err(|e| e.to_string())?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| is_id_record_path(path))
-            .collect()
+        paths_at(&sessions, is_id_record_path)?
     } else {
         Vec::new()
     };
@@ -996,14 +1018,24 @@ pub(super) fn records() -> Result<Vec<Value>> {
         match loaded {
             Ok(Some(record)) => result.push(record),
             Ok(None) => {}
-            Err(error) => eprintln!("hgs: cannot read {}: {error}", path.display()),
+            Err(error) => {
+                if let Some(issues) = issues.as_mut() {
+                    issues.observe(path.strip_prefix(root()).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+                }
+                eprintln!("hgs: cannot read {}: {error}", path.display());
+            }
         }
     }
     for path in by_id {
         let id = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
         match read_id(id) {
             Ok(record) => result.push(record),
-            Err(error) => eprintln!("hgs: cannot read {}: {error}", path.display()),
+            Err(error) => {
+                if let Some(issues) = issues.as_mut() {
+                    issues.observe(path.strip_prefix(root()).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+                }
+                eprintln!("hgs: cannot read {}: {error}", path.display());
+            }
         }
     }
     Ok(result)

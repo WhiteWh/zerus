@@ -2,7 +2,7 @@
 name = "zerus-client-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Watch streams, catalog state and per-frame batches of the Zerus desktop client"
 publish = false

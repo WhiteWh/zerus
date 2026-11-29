@@ -4,10 +4,14 @@ use crate::teams::ops::{
     tests::{fixture, person, Harness, TEAM},
 };
 use zerus_replica::{Actor as TaskActor, Position, ProjectStore, Stage, Target, TaskDoc};
-use zerus_team_plan::model::{NodeState, TaskRef};
+#[cfg(unix)]
+use zerus_team_plan::model::NodeState;
+use zerus_team_plan::model::TaskRef;
 
 /// A positive Person setup is an explicitly modeled window original. Bare
 /// Person refusal controls below continue to call `super::send` directly.
+/// Tests requiring this model are Unix-only; portable Agent and refusal
+/// controls never substitute a bare Person for a native gesture.
 fn send(
     caller: &Caller<'_>,
     task: &TaskRef,
@@ -82,6 +86,7 @@ fn agent(actor: ops::Actor) -> TaskActor {
 }
 
 #[test]
+#[cfg(unix)]
 fn sends_twice_share_one_node_and_service_reads_the_document() {
     let h = Harness::new();
     let reference = document(&h);
@@ -122,6 +127,24 @@ fn sends_twice_share_one_node_and_service_reads_the_document() {
         .any(|row| row.kind == "add_task" && row.actor["kind"] == "person"));
 }
 
+#[cfg(unix)]
+#[test]
+fn the_native_intake_model_selects_the_canonical_fixture_root() {
+    let h = Harness::new();
+    let reference = document(&h);
+    let aliases = tempfile::tempdir().unwrap();
+    let alias = aliases.path().join("state-alias");
+    std::os::unix::fs::symlink(h.temp.path(), &alias).unwrap();
+    let caller = Caller {
+        state: &alias,
+        ..caller(&h, &TaskActor::Person)
+    };
+    let reply = send(&caller, &reference, TEAM, None, None).unwrap();
+    let doc = task(&h, &reference);
+    assert_eq!(doc.team().unwrap().unwrap().team, TEAM);
+    assert_eq!(h.store.node(TEAM, reply.node.unwrap()).unwrap().unwrap().task, Some(reference));
+}
+
 #[test]
 fn admission_and_suggestions_use_the_verified_callers_binding() {
     let mut h = Harness::new();
@@ -153,6 +176,7 @@ fn admission_and_suggestions_use_the_verified_callers_binding() {
 }
 
 #[test]
+#[cfg(unix)]
 fn guarded_team_tasks_refuse_every_agent_and_allow_the_person() {
     let mut h = Harness::new();
     let lead = agent(h.bind("lead"));
@@ -215,14 +239,13 @@ fn preview_off_does_not_write_intake_and_ordinary_tasks_stay_unchanged() {
     let reference = document(&h);
     let before = task(&h, &reference).revision();
     std::fs::remove_file(h.temp.path().join("teams/preview")).unwrap();
-    let error = send(
-        &caller(&h, &TaskActor::Person),
-        &reference,
-        TEAM,
-        None,
-        None,
-    )
-    .unwrap_err();
+    #[cfg(unix)]
+    let actor = TaskActor::Person;
+    // Windows has no native Person fixture; its ordinary Agent path still
+    // proves the preview-off refusal. Bare Person refusals are tested below.
+    #[cfg(not(unix))]
+    let actor = TaskActor::Agent(person_session());
+    let error = send(&caller(&h, &actor), &reference, TEAM, None, None).unwrap_err();
     assert_eq!(error.code, "teams_inactive");
     assert_eq!(task(&h, &reference).revision(), before);
     assert!(guard(
@@ -234,6 +257,7 @@ fn preview_off_does_not_write_intake_and_ordinary_tasks_stay_unchanged() {
 }
 
 #[test]
+#[cfg(unix)]
 fn service_observation_records_a_persons_override_from_disk() {
     let mut h = Harness::new();
     h.settings(|s| s.integration = zerus_team_plan::model::Integration::None);
@@ -303,6 +327,7 @@ fn unmarked_tasks_never_open_the_team_store_and_bad_keys_are_guarded() {
 }
 
 #[test]
+#[cfg(unix)]
 fn home_keys_of_stopped_and_archived_teams_do_not_guard_even_a_retained_binding() {
     for state in ["stopped", "archived"] {
         let mut h = Harness::new();
@@ -328,6 +353,7 @@ fn home_keys_of_stopped_and_archived_teams_do_not_guard_even_a_retained_binding(
 }
 
 #[test]
+#[cfg(unix)]
 fn only_the_delivered_attempt_holder_can_acknowledge_or_register_a_worker() {
     use zerus_replica::execution::{NativeRequest, Origin, Receipt};
     let mut h = Harness::new();
@@ -391,6 +417,7 @@ fn only_the_delivered_attempt_holder_can_acknowledge_or_register_a_worker() {
 }
 
 #[test]
+#[cfg(unix)]
 fn terminal_team_cleanup_clears_only_the_expected_marker() {
     let mut h = Harness::new();
     let reference = document(&h);
@@ -427,6 +454,7 @@ fn terminal_team_cleanup_clears_only_the_expected_marker() {
 }
 
 #[test]
+#[cfg(unix)]
 fn local_preview_off_is_dormant_but_foreign_and_invalid_markers_still_guard_without_io() {
     let mut h = Harness::new();
     let member = agent(h.bind("m1"));
@@ -478,6 +506,7 @@ fn local_preview_off_is_dormant_but_foreign_and_invalid_markers_still_guard_with
 }
 
 #[test]
+#[cfg(unix)]
 fn the_holder_of_a_legacy_dispatch_can_acknowledge_and_report_but_cannot_drive_the_team() {
     let mut h = Harness::new();
     let member = agent(h.bind("m1"));
@@ -524,6 +553,7 @@ fn the_holder_of_a_legacy_dispatch_can_acknowledge_and_report_but_cannot_drive_t
 }
 
 #[test]
+#[cfg(unix)]
 fn service_releases_a_live_node_when_the_replicated_key_is_absent_or_other() {
     for mode in ["absent", "other_team", "other_home", "invalid", "ours"] {
         let h = Harness::new();
@@ -617,6 +647,7 @@ fn foreign_home_is_guarded_when_this_computers_store_has_no_team() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_legacy_direct_claim_does_not_gain_a_delivered_holders_exception() {
     let mut h = Harness::new();
     let member = agent(h.bind("m1"));
@@ -659,6 +690,7 @@ fn edit(h: &Harness, reference: &TaskRef, change: impl FnOnce(&mut TaskDoc)) {
 /// still-bound cancelled task is refused by its stage and writes nothing
 /// (zerus-63rru.36 round 3); the To do resend queues.
 #[test]
+#[cfg(unix)]
 fn a_cancelled_task_is_ended_by_its_observation() {
     let mut h = Harness::new();
     let lead = h.bind("lead");
@@ -775,22 +807,41 @@ fn person_gesture_intake_preflight_refuses_before_a_project_is_created() {
 
 #[test]
 fn person_gesture_intake_refuses_before_task_metadata_or_queue_writes() {
-    let h = Harness::new();
-    let reference = document(&h);
-    let before = task(&h, &reference);
-    let revision = before.revision();
-    let error = super::send(
-        &caller(&h, &TaskActor::Person),
-        &reference,
-        TEAM,
-        None,
-        None,
-    )
-    .unwrap_err();
-    assert_eq!(error.code, "person_gesture_required");
-    let after = task(&h, &reference);
-    assert_eq!(after.revision(), revision);
-    assert_eq!(after.team().unwrap(), before.team().unwrap());
-    assert!(h.store.queue(TEAM, 200, None).unwrap().rows.is_empty());
+    for preview in [true, false] {
+        let h = Harness::new();
+        let reference = document(&h);
+        if !preview {
+            std::fs::remove_file(h.temp.path().join("teams/preview")).unwrap();
+        }
+        let before = task(&h, &reference);
+        let revision = before.revision();
+        let error = super::send(
+            &caller(&h, &TaskActor::Person),
+            &reference,
+            TEAM,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "person_gesture_required");
+        let after = task(&h, &reference);
+        assert_eq!(after.revision(), revision);
+        assert_eq!(after.team().unwrap(), before.team().unwrap());
+        let queued: i64 = h
+            .store
+            .db
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT count(*) FROM nodes WHERE team=?1", [TEAM], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(queued, 0, "a bare Person refusal wrote no queue node");
+        if preview {
+            assert!(h.store.queue(TEAM, 200, None).unwrap().rows.is_empty());
+        }
+    }
 }
+// Timing controls begin with the same explicitly modeled native Person intake.
+#[cfg(unix)]
 mod timing;

@@ -72,6 +72,28 @@ class WorkflowSecurityTests(unittest.TestCase):
             'needs': {key: SimpleNamespace(result=value) for key,value in results.items()},
         }))
 
+    def test_workflows_do_not_submit_winget_packages_or_cla_replies(self):
+        references = re.compile(
+            r"winget-pkgs|winget_token|publish[-_]winget|winget[-_]manifest|"
+            r"winget-cla|microsoft-github-policy-service|\bufna\.zerus\b|"
+            r"\b(?:wingetcreate|komac)\b", re.IGNORECASE,
+        )
+        # Read tracked working-tree sources, including extensionless helpers;
+        # ignored build outputs and untracked local files are not CI inputs.
+        paths = subprocess.check_output([
+            "git", "ls-files", "-z", "--", ".github/workflows", ".github/actions",
+            "scripts", "packaging",
+        ], cwd=ROOT).split(b"\0")
+        for name in filter(None, paths):
+            path = Path(os.fsdecode(name))
+            source = ROOT / path
+            if not source.is_file():
+                continue  # An unstaged deletion does not ship.
+            with self.subTest(path=path):
+                self.assertNotIn("winget", path.name.lower())
+                match = references.search(source.read_text(encoding="utf-8", errors="replace"))
+                self.assertIsNone(match, f"Retired winget publication reference: {match}")
+
     def test_dev_requires_exact_main_gate_without_inheriting_skipped_review(self):
         admitted = {'gate': 'success', 'qualification': 'success'}
         self.assertTrue(self.dev_selected(self.ci, 'dev-tail', admitted))
@@ -293,6 +315,55 @@ class WorkflowSecurityTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         exec(code, {})
 
+    def test_aggregates_report_failed_current_runs_but_release_cancelled_runs(self):
+        checks = (ROOT / '.github/workflows/checks.yml').read_text()
+
+        def selected(body, cancelled=False, upstream_success=True,
+                     private=False, event='pull_request', macos='true'):
+            expression = field(body, 'if')
+            # Model GitHub's implicit success() only when no status function
+            # is supplied; simply deleting always() would hide failed suites.
+            if not re.search(r'\b(?:always|cancelled|success|failure)\s*\(', expression):
+                expression = f'success() && ({expression})'
+            expression = expression.replace('&&', ' and ').replace('||', ' or ')
+            expression = re.sub(r'!(?!=)', 'not ', expression)
+            expression = re.sub(r'\bfalse\b', 'False', expression)
+            return bool(eval(expression, {'__builtins__': {}}, {
+                'always': lambda: True, 'cancelled': lambda: cancelled,
+                'success': lambda: upstream_success, 'failure': lambda: not upstream_success,
+                'github': SimpleNamespace(event_name=event,
+                    event=SimpleNamespace(repository=SimpleNamespace(private=private))),
+                'needs': SimpleNamespace(source=SimpleNamespace(
+                    outputs=SimpleNamespace(run_macos=macos))),
+            }))
+
+        aggregates = ((job(self.ci, 'gate'), 'CI gate'),
+                      (job(checks, 'gate'), 'Suite results'),
+                      (job(checks, 'cli-macos'), 'CLI (macos-15)'))
+        for body, name in aggregates:
+            self.assertEqual(field(body, 'name'), name)
+            for cancelled, upstream_success in product((False, True), repeat=2):
+                with self.subTest(job=name, cancelled=cancelled, upstream_success=upstream_success):
+                    self.assertEqual(selected(body, cancelled, upstream_success), not cancelled)
+        self.assertFalse(selected(aggregates[2][0], macos='false'))
+        for body, name in aggregates[:2]:
+            with self.subTest(job=name, private=True):
+                self.assertFalse(selected(body, private=True))
+                self.assertTrue(selected(body, private=True, event='workflow_dispatch', upstream_success=False))
+
+    def test_macos_cli_aggregate_rejects_each_unsuccessful_selected_leg(self):
+        gate = job((ROOT / '.github/workflows/checks.yml').read_text(), 'cli-macos')
+        code = compile(inline_python(gate), 'workflow-macos-cli-gate', 'exec')
+        base = dict.fromkeys(('source', 'cli-macos-debug', 'cli-macos-core', 'cli-macos-native'), 'success')
+        with patch.dict(os.environ, {'RESULTS': json.dumps({key: {'result': value} for key, value in base.items()})}):
+            exec(code, {})
+        for name in base:
+            for result in ('failure', 'cancelled', 'skipped'):
+                results = {key: {'result': value} for key, value in {**base, name: result}.items()}
+                with self.subTest(job=name, result=result), patch.dict(os.environ, {'RESULTS': json.dumps(results)}):
+                    with self.assertRaises(SystemExit):
+                        exec(code, {})
+
     def test_start_refusal_proof_is_an_explicit_read_only_windows_only_mode(self):
         for event in ('push', 'pull_request', 'schedule', 'workflow_dispatch'):
             for enabled in (False, True):
@@ -367,11 +438,11 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertNotIn('secrets.', unit)
         self.assertNotIn('environment:', unit)
         self.assertNotIn('actions/cache/save', unit)
-        self.assertIn("cargo +1.99.1 clippy --locked --all-targets -- -D warnings", unit)
+        self.assertIn("cargo +1.100.1 clippy --locked --all-targets -- -D warnings", unit)
         self.assertNotRegex(unit, r"(?m)^\s*cargo clippy")
         self.assertNotIn('cargo test --locked', windows)
         self.assertIn("'windows-tests': json.loads(os.environ['RUN_WINDOWS'])", job((ROOT / '.github/workflows/checks.yml').read_text(), 'gate'))
-        self.assertIn("rustup toolchain install 1.99.1 --profile minimal --component clippy", windows)
+        self.assertIn("rustup toolchain install 1.100.1 --profile minimal --component clippy", windows)
         # The runner's stdin is a synchronous pipe that Windows OpenSSH never exits on.
         for line in ("cargo test --locked </dev/null", "test_windows_client.py -v </dev/null",
                      "test_windows_lifecycle test_windows_hooks test_backend_contract </dev/null",
@@ -421,8 +492,8 @@ class WorkflowSecurityTests(unittest.TestCase):
                       "        run: ./gradlew --no-daemon testDebugUnitTest lintRelease checkReplicaPackaging -PzerusFirebase=true\n", listed[gradle])
         # The task replica is built for every packaged ABI with the pinned toolchain and NDK, in
         # the check and in the signed build alike (the sdkmanager lines match above).
-        for line in ("rustup toolchain install 1.99.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android",
-                     "cargo +1.99.1 install cargo-ndk --version 4.1.2 --locked"):
+        for line in ("rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android",
+                     "cargo +1.100.1 install cargo-ndk --version 4.1.2 --locked"):
             with self.subTest(line=line):
                 self.assertIn(line, android)
                 self.assertIn(line, signed)
@@ -489,7 +560,7 @@ class WorkflowSecurityTests(unittest.TestCase):
     def test_checks_gate_requires_exactly_the_selected_suites(self):
         gate = job((ROOT / ".github/workflows/checks.yml").read_text(), "gate")
         self.assertIn("needs: [source, quick, client-core, client-frontend, relay, connector, connector-macos, ios, android, client-native-linux, client-native-macos-core, client-native-macos-tauri, client-native-windows, cli, "
-                      "cli-macos-debug, cli-macos-core, cli-macos-native, cli-macos, clippy-macos, arch-package, windows-tests, windows-desktop, windows-host]", gate)
+                      "cli-macos-debug, cli-macos-core, cli-macos-native, cli-macos, clippy-macos, arch-package, windows-tests, windows-encrypted-runtime, windows-desktop, windows-host]", gate)
         self.assertIn("RUN_WINDOWS: ${{ needs.source.outputs.run_windows == 'true' }}", gate)
         script = re.search(r"(?s)python3 - <<'PY'\n(.*?)\n          PY", gate)[1]
         code = compile(textwrap.dedent(script), "workflow-checks-gate", "exec")
@@ -499,7 +570,7 @@ class WorkflowSecurityTests(unittest.TestCase):
                 "cli-macos-native": "success", "cli-macos": "success", "clippy-macos": "success", "arch": "success", "arch-package": "success",
                 "mac-desktop": "success", "connector-macos": "success", "ios": "success"}
         # All Windows jobs are selected together, and each must pass on its own.
-        windows = ("client-native-windows", "windows-tests", "windows-desktop", "windows-host")
+        windows = ("client-native-windows", "windows-tests", "windows-encrypted-runtime", "windows-desktop", "windows-host")
         for name in windows:
             for selected, result, success in [("true", "success", True), ("true", "failure", False),
                                               ("true", "skipped", False), ("true", "cancelled", False),
@@ -567,9 +638,9 @@ class WorkflowSecurityTests(unittest.TestCase):
         for crate in crates:
             manifest = f"--manifest-path crates/{crate}/Cargo.toml"
             with self.subTest(crate=crate):
-                self.assertIn(f"cargo +1.99.1 fmt --check {manifest}\n", quick)
-                self.assertRegex(quick, rf"cargo \+1\.99\.1 clippy --locked {re.escape(manifest)} --target-dir target --all-targets -- -D warnings\n")
-                self.assertRegex(quick, rf"cargo \+1\.99\.1 test --locked {re.escape(manifest)} --target-dir target\n")
+                self.assertIn(f"cargo +1.100.1 fmt --check {manifest}\n", quick)
+                self.assertRegex(quick, rf"cargo \+1\.100\.1 clippy --locked {re.escape(manifest)} --target-dir target --all-targets -- -D warnings\n")
+                self.assertRegex(quick, rf"cargo \+1\.100\.1 test --locked {re.escape(manifest)} --target-dir target\n")
 
     def test_native_client_jobs_cover_media_and_platform_code(self):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
@@ -614,15 +685,15 @@ class WorkflowSecurityTests(unittest.TestCase):
         for command in (
             "env -u DISPLAY WAYLAND_DISPLAY=zerus-none GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 ZERUS_CLIENT_HEADLESS=1",
             "xvfb-run -a -s \"-screen 0 1440x900x24\"",
-            "cargo +1.99.1 test --locked --manifest-path client/media/Cargo.toml --features video",
-            "cargo +1.99.1 clippy --locked --manifest-path client/src-tauri/Cargo.toml --all-targets --features video -- -D warnings",
-            "cargo +1.99.1 test --locked --manifest-path client/core/Cargo.toml",
-            "cargo +1.99.1 test --locked --manifest-path client/src-tauri/Cargo.toml",
-            "cargo +1.99.1 check --locked --manifest-path client/media/Cargo.toml --all-targets --features video",
-            "cargo +1.99.1 clippy --locked --manifest-path client/src-tauri/Cargo.toml --all-targets -- -D warnings",
+            "cargo +1.100.1 test --locked --manifest-path client/media/Cargo.toml --features video",
+            "cargo +1.100.1 clippy --locked --manifest-path client/src-tauri/Cargo.toml --all-targets --features video -- -D warnings",
+            "cargo +1.100.1 test --locked --manifest-path client/core/Cargo.toml",
+            "cargo +1.100.1 test --locked --manifest-path client/src-tauri/Cargo.toml",
+            "cargo +1.100.1 check --locked --manifest-path client/media/Cargo.toml --all-targets --features video",
+            "cargo +1.100.1 clippy --locked --manifest-path client/src-tauri/Cargo.toml --all-targets -- -D warnings",
         ):
             self.assertIn(command, script)
-        self.assertNotIn("cargo +1.99.1 check --locked --manifest-path client/src-tauri/Cargo.toml --all-targets\n", script)
+        self.assertNotIn("cargo +1.100.1 check --locked --manifest-path client/src-tauri/Cargo.toml --all-targets\n", script)
         for stage in ("macos:core", "macos:media", "macos:tauri-test", "macos:tauri-clippy"):
             self.assertIn(stage, script)
 
@@ -689,19 +760,19 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertIn("uses: actions/checkout@", steps[0])
         self.assertIn("\n        id: revision\n", steps[1])
         quick = job(checks, "quick")
-        self.assertEqual(field(quick, "name"), "Quick checks (source and Rust 1.99)")
+        self.assertEqual(field(quick, "name"), "Quick checks (source and Rust 1.100.1)")
         self.assertIn('run: bash scripts/ci/replica.sh\n', quick)
         quick += '\n' + (ROOT / 'scripts/ci/replica.sh').read_text()
         for line in ("run: python3 scripts/ci/check-source.py", "-p 'test_*publication.py'", "-p test_ci_security.py",
                      "sha256sum --check --ignore-missing actionlint_1.7.12_checksums.txt",
-                     "run: cargo +1.99.1 test --locked",
-                     "cargo +1.99.1 test --locked --manifest-path crates/replica/Cargo.toml --target-dir target",
-                     "cargo +1.99.1 fmt --check --manifest-path crates/replica-ffi/Cargo.toml",
-                     "cargo +1.99.1 clippy --locked --manifest-path crates/replica-ffi/Cargo.toml --target-dir target --all-targets -- -D warnings",
-                     "cargo +1.99.1 test --locked --manifest-path crates/replica-ffi/Cargo.toml --target-dir target",
-                     "cargo +1.99.1 fmt --check --manifest-path crates/watch-protocol/Cargo.toml",
-                     "cargo +1.99.1 clippy --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target --all-targets -- -D warnings",
-                     "cargo +1.99.1 test --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target",
+                     "run: cargo +1.100.1 test --locked",
+                     "cargo +1.100.1 test --locked --manifest-path crates/replica/Cargo.toml --target-dir target",
+                     "cargo +1.100.1 fmt --check --manifest-path crates/replica-ffi/Cargo.toml",
+                     "cargo +1.100.1 clippy --locked --manifest-path crates/replica-ffi/Cargo.toml --target-dir target --all-targets -- -D warnings",
+                     "cargo +1.100.1 test --locked --manifest-path crates/replica-ffi/Cargo.toml --target-dir target",
+                     "cargo +1.100.1 fmt --check --manifest-path crates/watch-protocol/Cargo.toml",
+                     "cargo +1.100.1 clippy --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target --all-targets -- -D warnings",
+                     "cargo +1.100.1 test --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target",
                      'cargo fetch --locked --manifest-path crates/lore-bin/Cargo.toml',
                      'python3 scripts/collect-licenses.py "$RUNNER_TEMP/rust-licenses" --manifest-path Cargo.toml '
                      "--manifest-path crates/lore-bin/Cargo.toml"):
@@ -774,19 +845,19 @@ class WorkflowSecurityTests(unittest.TestCase):
                           "${{ job.services.postgres.ports['5432'] }}/postgres\n"
                           '          ZERUS_REQUIRE_RELAY_E2E: "1"\n', step)
         for contract in ("", " --test contracts postgres_cross_worker -- --ignored"):
-            self.assertIn(f"\n          cargo +1.99.1 test --locked{contract}\n", postgres[0])
+            self.assertIn(f"\n          cargo +1.100.1 test --locked{contract}\n", postgres[0])
         self.assertIn('\n          "$RUNNER_TEMP/relay-venv/bin/python" -m unittest discover -s services/mobile/tests'
                       " -p 'test_[!b]*.py' -v\n", postgres[-1])
         # The end-to-end suites also run the Rust connector, built beside the relay.
-        build = ("\n          cargo +1.99.1 build --locked --manifest-path services/mobile/connector/Cargo.toml"
+        build = ("\n          cargo +1.100.1 build --locked --manifest-path services/mobile/connector/Cargo.toml"
                  " --target-dir services/mobile/relay/target\n")
         export = ('\n          export ZERUS_CONNECTOR_E2E_COMMAND="$GITHUB_WORKSPACE/services/mobile/relay/target/debug/'
                   'zerus-mobile-connector"\n')
         self.assertIn(build, postgres[-1])
         self.assertLess(postgres[-1].index(build), postgres[-1].index(export))
         self.assertLess(postgres[-1].index(export), postgres[-1].index("-p 'test_[!b]*.py'"))
-        self.assertIn("cargo +1.99.1 test --locked --manifest-path services/mobile/crypto/Cargo.toml",postgres[1])
-        self.assertIn("cargo +1.99.1 test --locked --manifest-path services/mobile/workspace-tests/Cargo.toml",postgres[1])
+        self.assertIn("cargo +1.100.1 test --locked --manifest-path services/mobile/crypto/Cargo.toml",postgres[1])
+        self.assertIn("cargo +1.100.1 test --locked --manifest-path services/mobile/workspace-tests/Cargo.toml",postgres[1])
 
     def test_connector_job_runs_the_black_box_suites_against_both_connectors(self):
         connector = job((ROOT / ".github/workflows/checks.yml").read_text(), "connector")
@@ -802,24 +873,24 @@ class WorkflowSecurityTests(unittest.TestCase):
         for command in ("fmt --check", "clippy --locked --all-targets -- -D warnings",
                         "clippy --locked --all-targets --features test-hooks -- -D warnings",
                         "build --locked --features test-hooks", "build --locked"):
-            self.assertIn(f"\n          cargo +1.99.1 {command}\n", rust)
+            self.assertIn(f"\n          cargo +1.100.1 {command}\n", rust)
         self.assertIn("        working-directory: services/mobile/connector\n", rust)
         self.assertIn("""grep -q 'serde_json feature "preserve_order"'""", rust)
         self.assertIn("(axum|sqlx|reqwest|openssl-sys|native-tls)", rust)
         # The plain build, the last one in this step, carries no test seam.
         self.assertIn("\n          if grep -q ZERUS_CONNECTOR_TEST_ target/debug/zerus-mobile-connector; then\n", rust)
-        self.assertLess(rust.index("\n          cargo +1.99.1 build --locked\n"), rust.index("grep -q ZERUS_CONNECTOR_TEST_"))
+        self.assertLess(rust.index("\n          cargo +1.100.1 build --locked\n"), rust.index("grep -q ZERUS_CONNECTOR_TEST_"))
         tests = next(step for step in steps(connector) if "name: Vector, binary and handoff tests" in step)
         for variable in ("ZERUS_CONNECTOR_TEST_PYTHON", "ZERUS_CONNECTOR_TEST_HGS"):
             self.assertIn(f"\n          {variable}: ", tests)
-        self.assertIn("run: cargo +1.99.1 test --locked\n", tests)
+        self.assertIn("run: cargo +1.100.1 test --locked\n", tests)
         python = '"$RUNNER_TEMP/connector-venv/bin/python" -m unittest discover -s services/mobile/tests'
         black_box = next(step for step in steps(connector) if "name: Black-box suites against the" in step)
         self.assertEqual(re.findall(rf"(?m)^ +(.*){re.escape(python)}(.*)$", black_box),
                          [("", " -p 'test_bb_*.py' -v \\"), ("", " -p 'test_bb_*.py' -v \\"),
                           ("", " -p test_bb_soak.py -v \\")])
         # cargo test rebuilt the binary without the test hooks the Rust runs need.
-        hooks = "\n          (cd services/mobile/connector && cargo +1.99.1 build --locked --features test-hooks)\n"
+        hooks = "\n          (cd services/mobile/connector && cargo +1.100.1 build --locked --features test-hooks)\n"
         self.assertTrue(black_box.startswith(f"      - name: Black-box suites against the Python and Rust "
                                              f"connectors, differential traces and soak\n        run: |{hooks}"))
         self.assertIn('\n          rust="$GITHUB_WORKSPACE/services/mobile/connector/target/debug/zerus-mobile-connector"\n',
@@ -857,8 +928,8 @@ class WorkflowSecurityTests(unittest.TestCase):
                 self.assertNotIn(text, smoke)
         self.assertEqual(re.findall(r"uses: ([\w/-]+)@[0-9a-f]{40} # v", smoke), ["actions/checkout"])
         self.assertIn("persist-credentials: false", smoke)
-        self.assertIn("cargo +1.99.1 test --locked --lib ", smoke)
-        self.assertIn("(cd ../connector && cargo +1.99.1 build --locked --features test-hooks)", smoke)
+        self.assertIn("cargo +1.100.1 test --locked --lib ", smoke)
+        self.assertIn("(cd ../connector && cargo +1.100.1 build --locked --features test-hooks)", smoke)
         self.assertIn("test_bb_handoff", smoke)
         self.assertIn("'connector-macos': json.loads(os.environ['RUN_MACOS']),", job(checks, "gate"))
         # Selected with the other macOS jobs: a failure or a skip fails the gate.
@@ -867,7 +938,7 @@ class WorkflowSecurityTests(unittest.TestCase):
         code = compile(textwrap.dedent(script), "workflow-checks-gate", "exec")
         names = ("source", "quick", "client-core", "client-frontend", "relay", "connector", "connector-macos", "ios", "android", "client-native-linux", "client-native-macos-core", "client-native-macos-tauri", "client-native-windows",
                  "cli", "cli-macos-debug", "cli-macos-core", "cli-macos-native", "cli-macos", "clippy-macos", "arch-package",
-                 "windows-tests", "windows-desktop", "windows-host")
+                 "windows-tests", "windows-encrypted-runtime", "windows-desktop", "windows-host")
         for run_macos, smoke_result, success in [("true", "success", True), ("true", "failure", False),
                                                  ("true", "skipped", False), ("false", "skipped", True),
                                                  ("false", "success", False)]:
@@ -911,7 +982,7 @@ class WorkflowSecurityTests(unittest.TestCase):
         code = compile(textwrap.dedent(script), "workflow-checks-gate", "exec")
         names = ("source", "quick", "client-core", "client-frontend", "relay", "connector", "connector-macos", "ios", "android", "client-native-linux", "client-native-macos-core", "client-native-macos-tauri", "client-native-windows",
                  "cli", "cli-macos-debug", "cli-macos-core", "cli-macos-native", "cli-macos", "clippy-macos", "arch-package",
-                 "windows-tests", "windows-desktop", "windows-host")
+                 "windows-tests", "windows-encrypted-runtime", "windows-desktop", "windows-host")
         for run_ios, ios_result, success in [("true", "success", True), ("true", "failure", False),
                                                ("true", "skipped", False), ("true", "cancelled", False),
                                                ("false", "skipped", True), ("false", "success", False)]:
@@ -929,13 +1000,13 @@ class WorkflowSecurityTests(unittest.TestCase):
     def test_relay_job_checks_the_protocol_library_alone(self):
         relay = job((ROOT / ".github/workflows/checks.yml").read_text(), "relay")
         rust = next(step for step in steps(relay) if "name: Rust format, lint and PostgreSQL storage contracts" in step)
-        # The connector links the library without the server feature on Rust 1.99,
+        # The connector links the library without the server feature on Rust 1.100.1,
         # and that build reproduces the golden vectors.
         for command in ("clippy --locked --no-default-features --lib --test codec --test vectors -- -D warnings",
                         "build --locked --no-default-features --lib",
                         "test --locked --no-default-features --test codec --test vectors"):
-            self.assertIn(f"\n          cargo +1.99.1 {command}\n", rust)
-        self.assertIn('library="$(cargo +1.99.1 tree --locked --no-default-features --target all -e normal', rust)
+            self.assertIn(f"\n          cargo +1.100.1 {command}\n", rust)
+        self.assertIn('library="$(cargo +1.100.1 tree --locked --no-default-features --target all -e normal', rust)
         self.assertIn("\n          serde_features\n          serde_features --no-default-features\n", rust)
         self.assertIn("""grep -q 'serde_json feature "preserve_order"'""", rust)
 
@@ -982,7 +1053,7 @@ class WorkflowSecurityTests(unittest.TestCase):
                          {"actions/cache/restore", "actions/cache/save"})
         names = re.findall(r"(?m)^  ([a-z][\w-]*):\n", checks.split("\njobs:\n", 1)[1])
         # Restore-only consumers never save: two jobs saving one key would race.
-        read_only = {"client-core": {"rust-cache"}, "windows-tests": {"rust-cache"}, "windows-host": {"rust-cache"}, "client-native-macos-core": {"rust-cache"},
+        read_only = {"client-core": {"rust-cache"}, "windows-tests": {"rust-cache"}, "windows-encrypted-runtime": {"rust-cache"}, "windows-host": {"rust-cache"}, "client-native-macos-core": {"rust-cache"},
                      "clippy-macos": {"rust-cache"}}
         saves = 0
         for name in names:
@@ -1044,14 +1115,14 @@ class WorkflowSecurityTests(unittest.TestCase):
             for second in families.values():
                 self.assertTrue(first == second or not first.startswith(second))
         identity = "${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-"
-        rust = {"quick": ("msrv-v2-${{ runner.os }}-${{ runner.arch }}-", "rustc +1.99.1 -Vv"),
-                "client-core": ("msrv-v2-${{ runner.os }}-${{ runner.arch }}-", "rustc +1.99.1 -Vv"),
+        rust = {"quick": ("msrv-v2-${{ runner.os }}-${{ runner.arch }}-", "rustc +1.100.1 -Vv"),
+                "client-core": ("msrv-v2-${{ runner.os }}-${{ runner.arch }}-", "rustc +1.100.1 -Vv"),
                 "cli": ("cli-${{ runner.os }}-${{ runner.arch }}-", "rustc -Vv"),
                 "cli-macos-debug": ("cli-${{ runner.os }}-${{ runner.arch }}-", "rustc -Vv"),
                 "cli-macos-core": ("cli-${{ runner.os }}-${{ runner.arch }}-", "rustc -Vv"),
                 "windows-desktop": ("windows-cli-${{ runner.arch }}-", "rustc -Vv"),
                 "windows-host": ("windows-cli-${{ runner.arch }}-", "rustc -Vv"),
-                "connector": ("connector-${{ runner.os }}-${{ runner.arch }}-", "rustc +1.99.1 -Vv")}
+                "connector": ("connector-${{ runner.os }}-${{ runner.arch }}-", "rustc +1.100.1 -Vv")}
         for name, (family, rustc) in rust.items():
             with self.subTest(job=name):
                 self.assertIn(f'echo "rustc=$({rustc} | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"\n'
@@ -1223,29 +1294,32 @@ class WorkflowSecurityTests(unittest.TestCase):
             if "uses: actions/cache/" in step or "uses: actions/upload-artifact@" in step:
                 self.assertFalse([path for path in self.step_paths(step) if "conpty" in path.lower()], step)
 
-    def test_windows_encrypted_runtime_requires_setup_but_not_root_test_success(self):
-        selected = self.checks_steps('windows-tests')
-        root = next(step for step in selected if 'name: Root unit tests and pinned lints\n' in step)
-        encrypted = next(step for step in selected if 'name: Windows encrypted runtime contracts\n' in step)
-        logs = next(step for step in selected if 'name: Retain Windows unit and connector logs\n' in step)
-        self.assertIn('        id: root-tests\n', root)
-        expression = re.search(r'if: \$\{\{ (.*?) \}\}', encrypted)[1]
-        expression = expression.replace('&&', ' and ').replace('||', ' or ')
-        expression = re.sub(r'!(?!=)', 'not ', expression)
-        expression = re.sub(r'\bsteps\.([\w-]+)\.', r"steps['\1'].", expression)
-        for cancelled, outcome in product((False, True), ('success', 'failure', 'skipped', 'cancelled', '')):
-            with self.subTest(cancelled=cancelled, root_outcome=outcome):
-                admitted = eval(expression, {'__builtins__': {}}, {
-                    'cancelled': lambda: cancelled,
-                    'steps': {'root-tests': SimpleNamespace(outcome=outcome)},
-                })
-                self.assertEqual(admitted, not cancelled and outcome in ('success', 'failure'))
-        self.assertIn('--locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --lib encrypted_runtime </dev/null', encrypted)
-        self.assertIn('artifacts/test-results/windows-encrypted-runtime.log', encrypted)
-        self.assertNotIn('continue-on-error', job((ROOT / '.github/workflows/checks.yml').read_text(), 'windows-tests'))
-        self.assertLess(selected.index(root), selected.index(encrypted))
-        self.assertLess(selected.index(encrypted), selected.index(logs))
+    def test_windows_encrypted_runtime_runs_in_parallel_with_the_root_tests(self):
+        checks = (ROOT / '.github/workflows/checks.yml').read_text()
+        root = job(checks, 'windows-tests')
+        encrypted = job(checks, 'windows-encrypted-runtime')
+        for name in ('needs', 'if', 'runs-on'):
+            self.assertEqual(field(encrypted, name), field(root, name))
+        self.assertEqual(field(encrypted, 'needs'), 'source')
+        self.assertEqual(field(encrypted, 'timeout-minutes'), '20')
+        self.assertEqual(field(root, 'timeout-minutes'), '90')
+        self.assertNotIn('--lib encrypted_runtime', root)
+        self.assertNotIn('continue-on-error', encrypted)
+        self.assertIn('git config --global core.autocrlf false', encrypted)
+        self.assertIn('ref: ${{ needs.source.outputs.commit }}', encrypted)
+        self.assertIn('persist-credentials: false', encrypted)
+        self.assertIn('actions/cache/restore@', encrypted)
+        self.assertNotIn('actions/cache/save', encrypted)
+        self.assertNotIn('secrets.', encrypted)
+        self.assertNotIn('environment:', encrypted)
+        steps = self.checks_steps('windows-encrypted-runtime')
+        runtime = next(step for step in steps if 'name: Windows encrypted runtime contracts\n' in step)
+        logs = next(step for step in steps if 'name: Retain Windows encrypted runtime log\n' in step)
+        self.assertIn('--locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --lib encrypted_runtime </dev/null', runtime)
+        self.assertIn('artifacts/test-results/windows-encrypted-runtime.log', runtime)
+        self.assertIn('path: artifacts/test-results/windows-encrypted-runtime.log', logs)
         self.assertIn('        if: always()\n', logs)
+        self.assertLess(steps.index(runtime), steps.index(logs))
 
     def test_windows_real_agents_run_in_a_bounded_credential_free_job_of_their_own(self):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()
@@ -1332,7 +1406,7 @@ class WorkflowSecurityTests(unittest.TestCase):
         dependencies = next(step for step in quick if "sudo apt-get install" in step)
         for package in ("libevent-dev", "libncurses-dev", "bison", "pkg-config"):
             self.assertIn(package, dependencies)
-        root_tests = next(step for step in quick if "run: cargo +1.99.1 test --locked\n" in step)
+        root_tests = next(step for step in quick if "run: cargo +1.100.1 test --locked\n" in step)
         self.assertLess(quick.index(dependencies), quick.index(pinned[0]))
         self.assertLess(quick.index(pinned[0]), quick.index(root_tests))
 

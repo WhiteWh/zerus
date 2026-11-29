@@ -32,6 +32,7 @@ mod history_hint;
 pub mod inbox;
 mod interrupted;
 mod late;
+pub mod outbox;
 pub mod questions;
 pub mod queue;
 pub mod reference;
@@ -81,6 +82,12 @@ pub type Reconnect = Arc<dyn Fn(&str) + Send + Sync>;
 /// One guarded call (`actions::dispatch_as`); blocking. The String is the
 /// request id the delivery made for it.
 pub type Dispatch = Arc<dyn Fn(Target, Action, String) -> Result<Outcome, String> + Send + Sync>;
+
+pub(crate) type OutboxDispatch = Arc<
+    dyn Fn(Target, Action, String, OutboxAdmission) -> Result<Option<Outcome>, String> + Send + Sync,
+>;
+pub(crate) type OutboxStatus = Arc<dyn Fn(&Target, &Action, &str) -> Option<Value> + Send + Sync>;
+pub(crate) use outbox::OutboxAdmission;
 
 const COMPOSERS: usize = 64;
 /// Attachment bytes the idle composers in memory may hold; their drafts stay on disk.
@@ -226,6 +233,10 @@ pub struct SessionRef {
     /// label.
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub conversation_id: String,
 }
 
 impl SessionRef {
@@ -270,7 +281,7 @@ pub fn session_draft_key(session: &SessionRef) -> String {
 }
 
 /// The name key [`session_draft_key`] used before the session ID was known:
-/// the draft found there moves once to the ID key.
+/// a draft with retained matching ownership proof moves once to the ID key.
 pub(crate) fn legacy_draft_key(session: &SessionRef) -> Option<String> {
     let legacy = keyed(session, &session.name);
     (legacy != session_draft_key(session)).then_some(legacy)
@@ -286,6 +297,24 @@ fn keyed(session: &SessionRef, part: &str) -> String {
             )
         },
     )
+}
+
+fn durable_session_id(session: &SessionRef) -> Option<&str> {
+    session
+        .session_id
+        .as_deref()
+        .filter(|id| !session.archived() && zerus_client_core::creation::canonical_uuid(id))
+}
+
+fn same_session(old: &SessionRef, current: &SessionRef) -> bool {
+    if old.computer != current.computer || old.subagent != current.subagent {
+        return false;
+    }
+    match (durable_session_id(old), durable_session_id(current)) {
+        (Some(old), Some(current)) => old == current,
+        (None, None) => old.key == current.key,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -358,7 +387,26 @@ pub struct ComposerView {
     pub delivery_pending: bool,
     pub status: String,
     pub status_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction_notice_id: Option<String>,
     pub can_send: bool,
+    /// Omitted in inspections that cannot observe the earlier-input guard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_message_pending: Option<bool>,
+    /// A definite refusal awaits a fresh release for this target.
+    pub earlier_input_held: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_in_zerus: Vec<outbox::EntryView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_waiting: Option<outbox::SkipWaiting>,
+    /// Exact transport acknowledgements without an identifiable native message.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub terminal_only_outbox: Vec<outbox::TerminalReceiptView>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offers_outbox: bool,
+    pub offers_native_queue: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinary_send_block: Option<String>,
     /// Interface prose; the webview translates it (`client/src/text.ts`).
     pub send_label: zerus_client_core::text::Text,
     /// The session takes messages: no block reason (`setAvailability`).
@@ -426,6 +474,14 @@ pub struct ComposerView {
     pub offer: Option<DraftOffer>,
 }
 
+struct EditorEdit {
+    rev: u64,
+    epoch: u64,
+    text: String,
+    position: i64,
+    anchor: i64,
+}
+
 /// One composer's draft and state (`MessageComposer::Draft` plus its sets).
 pub(crate) struct Composer {
     pub(crate) handle: u64,
@@ -438,6 +494,8 @@ pub(crate) struct Composer {
     /// [`StoredDraft::session_label`]: the label of the session an ID-keyed
     /// draft belongs to, as last opened.
     pub(crate) session_label: String,
+    session_ownership: Option<zerus_client_core::drafts::SessionOwnership>,
+    open_ownership: Option<zerus_client_core::drafts::SessionOwnership>,
     pub(crate) form_state: Map<String, Value>,
     pub(crate) rev: u64,
     pub(crate) text_epoch: u64,
@@ -456,6 +514,8 @@ pub(crate) struct Composer {
     /// (zerus-le5s): its notice goes once the session moves on to work or
     /// readiness, or the kept draft is sent or cleared.
     pub(crate) gave_up: Option<GaveUp>,
+    /// The original timed-out compaction whose presentation can be dismissed.
+    timed_out_compaction: Option<String>,
     pub(crate) storage_error: Option<String>,
     pub(crate) removed: Option<(usize, Attachment)>,
     pub(crate) attaching: bool,
@@ -468,6 +528,7 @@ pub(crate) struct Composer {
     pub(crate) saves: u64,
     /// The newest save has not answered yet (`m_savingKeys`).
     pub(crate) saving: bool,
+    save_waiters: Vec<(u64, tokio::sync::oneshot::Sender<Result<(), String>>)>,
     /// The newest save failed; it is tried again (`m_failedSaves`).
     pub(crate) save_failed: bool,
     /// A Retry that leaves this draft as it is (Qt's `m_preservedDrafts`):
@@ -486,6 +547,22 @@ pub(crate) struct Composer {
     /// compaction. Kept while its outcome is uncertain and loaded back as
     /// data; nothing sends from it.
     pub(crate) checkpoint: Option<Checkpoint>,
+    pub(crate) earlier_input_hold: Option<zerus_client_core::drafts::EarlierInputHold>,
+    /// Any already-started inspection predates this hold.
+    pub(crate) hold_after_inspect: u64,
+    outbox: Vec<zerus_client_core::drafts::outbox::Entry>,
+    terminal_only_outbox: VecDeque<(Target, outbox::TerminalReceiptView)>,
+    outbox_damaged: bool,
+    queue_editing: bool,
+    queue_writing: bool,
+    queue_check_at: f64,
+    /// In-memory generation for explicit Skip confirmations; not a dispatch permit.
+    outbox_revision: u64,
+    /// The native Check result that may admit Restore for this exact head.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    delivery_check: Option<outbox::DeliveryCheck>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    delivery_generation: u64,
     /// The desktop service still reported this draft's send in progress:
     /// it is checked again, read-only (zerus-5wmh.66.4.4).
     pub(crate) handed: Option<handed::Handed>,
@@ -508,6 +585,8 @@ impl Composer {
             anchor: 0,
             label: String::new(),
             session_label: String::new(),
+            session_ownership: None,
+            open_ownership: None,
             form_state: Map::new(),
             rev: 0,
             text_epoch: 0,
@@ -519,6 +598,7 @@ impl Composer {
             error: false,
             notice: String::new(),
             gave_up: None,
+            timed_out_compaction: None,
             storage_error: None,
             removed: None,
             attaching: false,
@@ -526,11 +606,25 @@ impl Composer {
             attachments_rev: 0,
             saves: 0,
             saving: false,
+            save_waiters: Vec::new(),
             save_failed: false,
             kept: None,
             delivering: None,
             digests: None,
             checkpoint: None,
+            earlier_input_hold: None,
+            hold_after_inspect: 0,
+            outbox: Vec::new(),
+            terminal_only_outbox: VecDeque::new(),
+            outbox_damaged: false,
+            queue_editing: false,
+            queue_writing: false,
+            queue_check_at: 0.0,
+            outbox_revision: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            delivery_check: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            delivery_generation: 0,
             handed: None,
             probed: false,
             late: late::Late::default(),
@@ -543,17 +637,26 @@ impl Composer {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.sending
+        self.queue_editing
+            || self.sending
             || self.recording_owner.is_some()
             || self.waiting.is_some()
             || self.attaching
             || self.renaming
     }
 
+    fn outbox_blocks_send(&self) -> bool {
+        self.queue_editing || self.queue_writing || self.outbox_damaged || !self.outbox.is_empty()
+    }
+
     /// Only the memory holds a change the disk may lack, so the composer
     /// stays in memory (`trimDraftCache`'s saving and failed keys).
     fn unsaved(&self) -> bool {
-        self.saving || self.save_failed
+        self.saving || self.save_failed || self.queue_writing
+    }
+
+    fn bind_new_content(&mut self) {
+        self.session_ownership = self.open_ownership.clone();
     }
 
     pub(crate) fn stored(&self) -> StoredDraft {
@@ -564,6 +667,7 @@ impl Composer {
             label: self.label.clone(),
             form_state: self.form_state.clone(),
             session_label: self.session_label.clone(),
+            session_ownership: self.session_ownership.clone(),
             sending: self.sending,
             uncertain: self.uncertain,
             uncertain_reason: if self.uncertain && !self.sending {
@@ -572,6 +676,9 @@ impl Composer {
                 String::new()
             },
             checkpoint: self.checkpoint.clone().map(Box::new),
+            earlier_input_hold: self.earlier_input_hold.clone(),
+            outbox: self.outbox.clone(),
+            outbox_damaged: self.outbox_damaged,
         }
     }
 
@@ -593,6 +700,7 @@ impl Composer {
     pub(crate) fn show_error(&mut self, text: impl Into<String>) {
         // A newer error is not the given-up send's to dismiss.
         self.gave_up = None;
+        self.timed_out_compaction = None;
         self.notice = text.into();
         self.error = true;
     }
@@ -609,6 +717,7 @@ impl Composer {
             .iter()
             .map(|a| a.bytes.len())
             .sum::<usize>()
+            + zerus_client_core::drafts::outbox::attachment_bytes(&self.outbox)
             + self.removed.as_ref().map_or(0, |(_, a)| a.bytes.len())
     }
 }
@@ -637,6 +746,9 @@ pub(crate) struct Followed {
     /// A state frame of this follow arrived: the stream keeps the details
     /// current, and Qt's `inspect()` reads nothing more while it does.
     pub(crate) streamed: bool,
+    /// A new catalog can arrive before the replacement Activity. The old
+    /// details remain visible but cannot select the ordinary Send route.
+    pub(crate) awaiting_outbox_details: bool,
     /// The row's run, conversation and state when the last inspect started.
     pub(crate) inspected: Option<send::Basis>,
     /// Its last 500 Activity events (Qt's `m_events`), for the local rows'
@@ -646,11 +758,17 @@ pub(crate) struct Followed {
 
 #[derive(Default)]
 pub(crate) struct Hub {
+    /// Saved queues are discovered without selecting their sessions.
+    outbox_scan: Option<drafts::outbox::Scan>,
+    outbox_scanning: bool,
+    outbox_rescan_at: Option<f64>,
     pub(crate) composers: HashMap<String, Composer>,
     /// Least recently opened first.
     order: VecDeque<String>,
     pub(crate) open: Option<SessionRef>,
     pub(crate) open_key: Option<String>,
+    /// Invalidates an outstanding Skip confirmation across selection round-trips.
+    selection_epoch: u64,
     next_handle: u64,
     last_view: Option<ComposerView>,
     /// The change counts the last view and the last draft keys were taken
@@ -680,6 +798,10 @@ pub(crate) struct Hub {
     /// oldest go first.
     opened: HashMap<(String, String), String>,
     opened_order: VecDeque<(String, String)>,
+    /// The durable owner of each recently used label. A different session
+    /// reusing that label cannot inherit the old session's legacy fallback.
+    labels: HashMap<(String, String), String>,
+    label_order: VecDeque<(String, String)>,
     /// Resume-then-send: one at a time across all sessions (Qt's `m_startSend`).
     pub(crate) start: Option<(send::Pending, StartSend)>,
     /// Compact-to-send, by draft key (Qt's `m_compacts`).
@@ -702,6 +824,9 @@ pub(crate) struct Hub {
     /// (`SessionsWindow.cpp:2013-2016`); None is Activity's 2.5 s.
     pub(crate) poll: Option<f64>,
     pub(crate) queue: queue::Queue,
+    outbox_probe: bool,
+    /// Invalidates in-flight outbox reads and offers before native dispatch.
+    outbox_route_revision: u64,
     /// The one OpenCode inbox removal that runs (zerus-5wmh.13.6).
     pub(crate) inbox: inbox::Inbox,
     /// Events for the next batch (`composer_events`), at most 16.
@@ -731,6 +856,22 @@ impl Hub {
             }
         }
     }
+
+    fn remember_label(&mut self, session: &SessionRef) {
+        let Some(id) = durable_session_id(session) else { return };
+        let entry = (session.computer.clone(), session.name.clone());
+        if self.labels.get(&entry).is_some_and(|known| known != id) {
+            return;
+        }
+        self.label_order.retain(|known| known != &entry);
+        self.label_order.push_back(entry.clone());
+        self.labels.insert(entry, id.to_owned());
+        while self.label_order.len() > OPENED {
+            if let Some(oldest) = self.label_order.pop_front() {
+                self.labels.remove(&oldest);
+            }
+        }
+    }
 }
 
 pub(crate) struct Shared {
@@ -749,10 +890,13 @@ pub(crate) struct Shared {
     /// The tray reads the same bounded keys as the window, after the hub
     /// lock is released; this callback only wakes its worker.
     pub(crate) draft_listener: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    outbox_dispatch: std::sync::OnceLock<OutboxDispatch>,
+    outbox_status: std::sync::OnceLock<OutboxStatus>,
     /// Wakes the ticker, which sleeps while no composer is open.
     opened: Condvar,
     /// The selected desktop service's deferred send route, if any.
     pub(crate) deferred: Mutex<Option<Arc<handed::DeferredRoute>>>,
+    pub(crate) verified_send: Mutex<Option<Arc<handed::VerifiedRoute>>>,
     /// The selected service's compact-to-send route: Linux and macOS in
     /// desktop-service mode only.
     pub(crate) compact: Mutex<Option<Arc<handed::CompactRoute>>>,
@@ -817,8 +961,11 @@ impl Composers {
             deps,
             changes: AtomicU64::new(0),
             draft_listener: Default::default(),
+            outbox_dispatch: Default::default(),
+            outbox_status: Default::default(),
             opened: Condvar::new(),
             deferred: Mutex::new(None),
+            verified_send: Mutex::new(None),
             compact: Mutex::new(None),
             resume: Mutex::new(None),
             answer_route: Mutex::new(None),
@@ -878,11 +1025,14 @@ impl Composers {
     /// Opens the selected session's composer (None closes it). The same
     /// catalog row under a new draft key, such as a new name, is a rename:
     /// its draft moves (`renameDraft`). A session keyed by its durable ID
-    /// keeps its key across a rename; its draft under the name key moves
-    /// once to the ID key (zerus-ucck P2c-2).
+    /// keeps its key across a rename; its draft under the name key moves once
+    /// to the ID key only with retained matching ownership proof (zerus-ucck P2c-2).
     pub fn open(&self, session: Option<SessionRef>) -> Option<ComposerView> {
         let mut hub = self.lock();
         let next = session.as_ref().map(session_draft_key);
+        if hub.open.as_ref() != session.as_ref() {
+            hub.selection_epoch = hub.selection_epoch.wrapping_add(1);
+        }
         self.push_selection(&mut hub, next.as_deref());
         let Some(session) = session else {
             hub.open = None;
@@ -897,23 +1047,35 @@ impl Composers {
         };
         let key = session_draft_key(&session);
         let legacy = legacy_draft_key(&session);
+        let ownership = zerus_client_core::drafts::SessionOwnership::new(
+            &session.computer,
+            durable_session_id(&session),
+            &session.run_id,
+            &session.conversation_id,
+        );
+        let label_conflict = durable_session_id(&session).is_some_and(|id| {
+            hub.labels
+                .get(&(session.computer.clone(), session.name.clone()))
+                .is_some_and(|known| known != id)
+        });
         let child_open = session.subagent.is_some();
         let renamed = hub
             .open
             .as_ref()
-            .filter(|old| {
-                old.computer == session.computer
-                    && old.key == session.key
-                    && old.subagent == session.subagent
-            })
+            .filter(|old| same_session(old, &session))
             .and_then(|_| hub.open_key.clone())
             .filter(|old| old != &key)
             // The name key's draft, still held, moves like a rename.
             .or_else(|| {
                 legacy.clone().filter(|old| {
-                    hub.composers
+                    !label_conflict && hub.composers
                         .get(old)
-                        .is_some_and(|c| c.loaded && (c.has_content() || c.checkpoint.is_some()))
+                        .is_some_and(|c| {
+                            c.loaded && (c.has_content() || c.checkpoint.is_some())
+                                && ownership.as_ref().is_some_and(|current| {
+                                    c.session_ownership.as_ref().is_some_and(|proof| proof.matches(current))
+                                })
+                        })
                 })
             });
         let child_changed =
@@ -930,6 +1092,7 @@ impl Composers {
             };
         }
         hub.remember((session.computer.clone(), session.key.clone()), &key);
+        hub.remember_label(&session);
         // A start reopened under its new run's catalog key: its continuation
         // follows (the webview hands the selection to the new run).
         if let Some((pending, _)) = hub.start.as_mut().filter(|(p, _)| p.key == key) {
@@ -949,13 +1112,19 @@ impl Composers {
         }
         if let Some(old) = legacy
             .as_ref()
-            .filter(|old| !hub.composers.contains_key(&key) && !hub.composers.contains_key(*old))
+            .filter(|old| {
+                !label_conflict && ownership.is_some()
+                    && !hub.composers.contains_key(&key) && !hub.composers.contains_key(*old)
+            })
         {
-            self.adopt(old, &key, &name);
+            self.adopt(old, &key, &name, ownership.as_ref().expect("checked above"));
         }
         self.ensure(&mut hub, &key);
-        if let Some(composer) = hub.composers.get_mut(&key).filter(|_| legacy.is_some()) {
-            composer.session_label = name;
+        if let Some(composer) = hub.composers.get_mut(&key) {
+            if legacy.is_some() {
+                composer.session_label = name;
+            }
+            composer.open_ownership = ownership;
         }
         hub.order.retain(|k| k != &key);
         hub.order.push_back(key.clone());
@@ -972,10 +1141,16 @@ impl Composers {
 
     /// The store's one-time move of a draft from its name key to its session
     /// ID key, queued before the ID key's load so that load sees it.
-    fn adopt(&self, legacy: &str, key: &str, label: &str) {
+    fn adopt(
+        &self,
+        legacy: &str,
+        key: &str,
+        label: &str,
+        ownership: &zerus_client_core::drafts::SessionOwnership,
+    ) {
         let me = self.clone();
         let (from, to) = (legacy.to_owned(), key.to_owned());
-        self.0.store.adopt(legacy, key, label, move |moved| {
+        self.0.store.adopt(legacy, key, label, ownership, move |moved| {
             if !moved {
                 return;
             }
@@ -1012,6 +1187,7 @@ impl Composers {
 
     fn loaded(&self, key: &str, handle: u64, loaded: Loaded) {
         let mut hub = self.lock();
+        let inspection = hub.next_inspect;
         let Some(composer) = hub
             .composers
             .get_mut(key)
@@ -1029,10 +1205,19 @@ impl Composers {
             composer.session_label = stored.session_label;
         }
         composer.form_state = stored.form_state;
+        composer.session_ownership = stored.session_ownership;
         composer.uncertain = stored.uncertain || stored.sending || loaded.notice.is_some();
         composer.uncertain_reason = stored.uncertain_reason;
         // Its original identity, as data: a reload never continues it.
         composer.checkpoint = stored.checkpoint.map(|checkpoint| *checkpoint);
+        composer.earlier_input_hold = stored.earlier_input_hold;
+        composer.outbox = stored.outbox;
+        composer.outbox_revision = composer.outbox_revision.wrapping_add(1);
+        if composer.outbox.first().is_some_and(outbox::can_probe) {
+            self.0.opened.notify_all();
+        }
+        composer.outbox_damaged = stored.outbox_damaged;
+        composer.hold_after_inspect = inspection;
         if let Some(notice) = loaded.notice {
             composer.show_error(notice);
         }
@@ -1052,7 +1237,12 @@ impl Composers {
         let Some(composer) = hub.composers.get(old) else {
             return;
         };
-        if composer.busy() || !composer.loaded || composer.storage_error.is_some() {
+        if composer.busy()
+            || composer.queue_writing
+            || outbox::reserved(composer)
+            || !composer.loaded
+            || composer.storage_error.is_some()
+        {
             return;
         }
         let stored = composer.stored();
@@ -1060,7 +1250,7 @@ impl Composers {
             if here.busy() || !here.loaded {
                 return;
             }
-            if here.has_content() || here.storage_error.is_some() {
+            if here.has_content() || !here.outbox.is_empty() || here.storage_error.is_some() {
                 here.show_error(ALREADY_EXISTS);
                 return;
             }
@@ -1143,6 +1333,8 @@ impl Composers {
                             newer.checkpoint = moved.checkpoint;
                             newer.error = moved.error;
                             newer.notice = moved.notice;
+                            newer.earlier_input_hold = moved.earlier_input_hold;
+                            newer.hold_after_inspect = moved.hold_after_inspect;
                             newer.removed = moved.removed;
                             newer.loaded = true;
                             newer.storage_error = Some(error);
@@ -1176,12 +1368,18 @@ impl Composers {
                     && hub
                         .composers
                         .get(key)
-                        .is_none_or(|c| c.loaded && !c.busy() && !c.unsaved())
+                        .is_none_or(|c| c.loaded && !c.busy() && !outbox::reserved(c) && !c.unsaved())
             }) else {
                 break;
             };
             let key = hub.order.remove(index).expect("found above");
             if let Some(gone) = hub.composers.remove(&key) {
+                if gone.outbox.first().is_some_and(outbox::can_probe) {
+                    // Reconsider evicted queues without retaining a list of
+                    // offline sessions or their attachment bytes.
+                    hub.outbox_rescan_at.get_or_insert_with(|| self.now() + 30.0);
+                    self.0.opened.notify_all();
+                }
                 hub.stored_keys.retain(|k| k != &key);
                 if gone.has_content() {
                     hub.stored_keys.push_front(key);
@@ -1237,8 +1435,14 @@ impl Composers {
     /// `keep_error`: a success leaves the storage error shown (a refused
     /// rename's mark survives the hub's own save of the moved draft).
     fn save_with(&self, composer: &mut Composer, keep_error: bool) {
+        if composer.queue_editing {
+            return;
+        }
         composer.saves += 1;
         composer.saving = true;
+        for (_, waiter) in std::mem::take(&mut composer.save_waiters) {
+            let _ = waiter.send(Err("The draft edit was superseded before its save completed.".into()));
+        }
         let me = self.clone();
         let (key, handle, revision) = (composer.key.clone(), composer.handle, composer.saves);
         self.0
@@ -1264,6 +1468,9 @@ impl Composers {
         else {
             return;
         };
+        for (_, waiter) in std::mem::take(&mut composer.save_waiters) {
+            let _ = waiter.send(result.clone());
+        }
         composer.saving = false;
         composer.save_failed = result.is_err();
         if result.is_err() || !keep_error {
@@ -1327,24 +1534,61 @@ impl Composers {
         position: i64,
         anchor: i64,
     ) {
+        self.edit_inner(handle, EditorEdit { rev, epoch, text, position, anchor }, None);
+    }
+
+    pub fn edit_saved(
+        &self,
+        handle: u64,
+        rev: u64,
+        epoch: u64,
+        text: String,
+        position: i64,
+        anchor: i64,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let (done, saved) = tokio::sync::oneshot::channel();
+        self.edit_inner(handle, EditorEdit { rev, epoch, text, position, anchor }, Some(done));
+        saved
+    }
+
+    fn edit_inner(
+        &self,
+        handle: u64,
+        edit: EditorEdit,
+        done: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ) {
         let mut hub = self.lock();
         let Some(composer) = Self::editable(&mut hub, handle) else {
-            return self.hand_back(hub, handle);
+            self.hand_back(hub, handle);
+            if let Some(done) = done {
+                let _ = done.send(Err("The draft edit was not accepted.".into()));
+            }
+            return;
         };
-        if epoch != composer.text_epoch || rev <= composer.rev {
+        if edit.epoch != composer.text_epoch || edit.rev <= composer.rev {
+            if let Some(done) = done {
+                let _ = done.send(Err("The draft edit was stale.".into()));
+            }
             return;
         }
-        composer.rev = rev;
-        composer.draft.text = text;
-        composer.position = position;
-        composer.anchor = anchor;
+        let content_changed = composer.draft.text != edit.text;
+        composer.rev = edit.rev;
+        composer.draft.text = edit.text;
+        composer.position = edit.position;
+        composer.anchor = edit.anchor;
         // The webview took the offer, or typed its own text: either ends it.
         composer.offer = None;
         if !composer.error && !composer.uncertain {
             composer.notice.clear();
         }
         composer.draft_cleared();
+        if content_changed {
+            composer.bind_new_content();
+        }
         self.save(composer);
+        if let Some(done) = done {
+            composer.save_waiters.push((composer.saves, done));
+        }
         drop(hub);
         self.changed();
     }
@@ -1420,6 +1664,7 @@ impl Composers {
                     composer.notice.clear();
                     composer.error = false;
                 }
+                composer.bind_new_content();
                 self.save(composer);
             }
             Err(error) => composer.show_error(error),
@@ -1455,6 +1700,7 @@ impl Composers {
             composer.removed = Some((index, removed));
             composer.attachments_changed();
             composer.draft_cleared();
+            composer.bind_new_content();
             self.save(composer);
         }
         drop(hub);
@@ -1513,6 +1759,7 @@ impl Composers {
         let at = index.min(composer.draft.attachments.len());
         composer.draft.attachments.insert(at, attachment);
         composer.attachments_changed();
+        composer.bind_new_content();
         self.save(composer);
         drop(hub);
         self.changed();
@@ -1613,6 +1860,15 @@ impl Composers {
         };
         // The followed session's last state (or end) in this batch, and its
         // events in order: "replace" starts the window anew.
+        let unavailable = |out: &zerus_client_core::ComputerOut| {
+            !matches!(out.status.as_str(), "live" | "polled")
+        };
+        let route_changed = batch.activity.iter().any(|out| out.kind == "connection")
+            || batch.computers.iter().any(unavailable);
+        let mut connection_changed = batch
+            .computers
+            .iter()
+            .any(|out| out.computer.0 == computer && unavailable(out));
         let mut last = None;
         let mut replaced = false;
         let mut events: Vec<&Value> = Vec::new();
@@ -1624,6 +1880,10 @@ impl Composers {
             match out.kind.as_str() {
                 "state" => last = Some(Some(&out.payload["value"])),
                 "ended" => last = Some(None),
+                "connection" => {
+                    connection_changed = true;
+                    last = None;
+                }
                 kind @ ("events" | "replace") => {
                     if kind == "replace" {
                         replaced = true;
@@ -1657,7 +1917,19 @@ impl Composers {
                 hub.local.forget(&gone);
             }
         }
+        if route_changed {
+            hub.outbox_route_revision += 1;
+        }
         let followed = hub.followed.computer == computer && hub.followed.key == key;
+        let lost = followed
+            && connection_changed
+            && self.context(&hub).is_none_or(|ctx| ctx.outbox_candidate());
+        if lost {
+            hub.followed.awaiting_outbox_details = true;
+            hub.followed.streamed = false;
+            hub.followed.inspected = None;
+            hub.followed.inspecting = None;
+        }
         let child = hub.open.as_ref().and_then(|open| open.subagent.clone());
         let allowed = |details: &Value| {
             child.as_ref().is_none_or(|child| {
@@ -1680,12 +1952,13 @@ impl Composers {
             followed && matches!(update, Some(Some((ref details, _))) if allowed(details));
         let state_changed = match update.filter(|_| followed) {
             Some(Some((details, expiry))) if allowed(&details) => {
+                self.observe_outbox_details(&mut hub, &details);
                 hub.followed.details = Some(details);
                 hub.followed.expiry = expiry;
                 hub.followed.inspect_error = None;
                 hub.followed.failures = 0;
                 hub.followed.refreshed_at = Some(self.now());
-                hub.followed.streamed = true;
+                hub.followed.streamed = !hub.followed.awaiting_outbox_details;
                 true
             }
             Some(Some(_)) => false,
@@ -1713,10 +1986,10 @@ impl Composers {
             self.after_observe(accepted_details);
         } else if new_events {
             // An uncertain draft's advisory can change without a local row.
-            if self.reconcile() || touched || history_hint {
+            if self.reconcile() || touched || history_hint || lost {
                 self.changed();
             }
-        } else if touched {
+        } else if touched || lost {
             self.changed();
         }
     }
@@ -1842,6 +2115,8 @@ impl Composers {
     pub(crate) fn view_of(&self, hub: &Hub, key: &str) -> Option<ComposerView> {
         let composer = hub.composers.get(key)?;
         let session = send::session_view(self, hub, composer);
+        let context = self.context(hub).filter(|ctx| ctx.key == key);
+        let manual_send = context.as_ref().map(|ctx| self.manual_send(hub, ctx, composer));
         let (question, question_input) = self.question_part(hub);
         let input_visible = question_input
             && session
@@ -1931,13 +2206,36 @@ impl Composers {
             delivery_pending: composer.handed.is_some(),
             status,
             status_error,
+            compaction_notice_id: composer.compaction_notice_id().map(str::to_owned),
             can_send: composer.loaded
                 && session.available
                 && composer.has_content()
                 && !attachments_blocked
                 && !too_long
                 && !locked
-                && !composer.uncertain,
+                && !composer.uncertain
+                && !composer.outbox_blocks_send()
+                && (session.previous_message_pending != Some(true)
+                    || matches!(manual_send, Some(outbox::ManualSend::TryNativeQueue)))
+                && !session.earlier_input_held,
+            previous_message_pending: session.previous_message_pending,
+            earlier_input_held: session.earlier_input_held,
+            waiting_in_zerus: outbox::view(&composer.outbox, key, context.as_ref()),
+            skip_waiting: (hub.open_key.as_deref() == Some(key))
+                .then(|| self.skip_waiting_binding(hub)).flatten(),
+            terminal_only_outbox: context.as_ref().map_or_else(Vec::new, |ctx| {
+                composer.terminal_only_outbox.iter().filter(|(target, _)| {
+                    target.computer == ctx.session.computer && target.name == ctx.session.name
+                        && ctx.row.run_id.as_ref() == Some(&target.run_id)
+                        && ctx.row.conversation_id.as_ref() == Some(&target.conversation_id)
+                }).map(|(_, receipt)| receipt.clone()).collect()
+            }),
+            offers_outbox: matches!(manual_send, Some(outbox::ManualSend::Wait | outbox::ManualSend::TryNativeQueue)),
+            offers_native_queue: matches!(manual_send, Some(outbox::ManualSend::TryNativeQueue)),
+            ordinary_send_block: match manual_send {
+                Some(outbox::ManualSend::Blocked(reason)) => Some(reason),
+                _ => None,
+            },
             send_label: if composer.sending {
                 zerus_client_core::text!("Sending…")
             } else if composer.waiting.is_some() {
@@ -2016,7 +2314,7 @@ pub fn composer_visibility(state: State<'_, Composers>, hidden: bool) {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn composer_edit(
+pub async fn composer_edit(
     state: State<'_, Composers>,
     handle: u64,
     rev: u64,
@@ -2024,8 +2322,11 @@ pub fn composer_edit(
     text: String,
     position: i64,
     anchor: i64,
-) {
-    state.edit(handle, rev, epoch, text, position, anchor);
+) -> Result<(), String> {
+    state
+        .edit_saved(handle, rev, epoch, text, position, anchor)
+        .await
+        .unwrap_or_else(|_| Err("The draft save answer was lost.".into()))
 }
 
 /// Attach files: the native picker (`attachFiles`), then the reads. As in
@@ -2123,6 +2424,15 @@ pub fn composer_undo_remove(state: State<'_, Composers>, handle: u64) {
 #[tauri::command]
 pub fn composer_allow_retry(state: State<'_, Composers>, handle: u64) {
     state.allow_retry(handle);
+}
+
+#[tauri::command]
+pub fn composer_dismiss_compaction_notice(
+    state: State<'_, Composers>,
+    handle: u64,
+    request_id: String,
+) {
+    state.dismiss_compaction_notice(handle, &request_id);
 }
 
 /// Refresh in the composer's status line (Qt's `sessionRefreshRequested`).
@@ -2287,6 +2597,8 @@ pub(crate) mod tests {
             archive_id: None,
             subagent: None,
             session_id: None,
+            run_id: "run-1".into(),
+            conversation_id: "conv-1".into(),
         }
     }
 
@@ -2310,6 +2622,76 @@ pub(crate) mod tests {
             draft_key("studio", "claude/p/a", Some("a-1")),
             "studio\nclaude/p/a\na-1"
         );
+    }
+
+    #[test]
+    fn edit_save_answers_wait_for_the_exact_durable_result() {
+        let root = dir("edit-save-answer");
+        let store = drafts(&root);
+        let (c, _) = hub_on(&store);
+        c.open(Some(session()));
+        let view = until(&c, |v| v.loaded);
+        let saved = c.edit_saved(
+            view.handle,
+            view.rev + 1,
+            view.text_epoch,
+            "saved before answer".into(),
+            0,
+            0,
+        );
+        saved.blocking_recv().unwrap().unwrap();
+        assert_eq!(
+            read_draft(&root.join("drafts"), KEY).draft.draft.text,
+            "saved before answer"
+        );
+
+        let view = c.current().unwrap();
+        // The writer must not finish the first revision before both edits
+        // are queued. Dropping release on a failed assertion also frees it.
+        let (release, gate) = std::sync::mpsc::channel();
+        store.index(
+            IndexPage {
+                limit: 1,
+                before: None,
+            },
+            move |_| {
+                let _ = gate.recv();
+            },
+        );
+        let superseded = c.edit_saved(
+            view.handle,
+            view.rev + 1,
+            view.text_epoch,
+            "replaced".into(),
+            0,
+            0,
+        );
+        c.edit(
+            view.handle,
+            view.rev + 2,
+            view.text_epoch,
+            "newer edit".into(),
+            0,
+            0,
+        );
+        release.send(()).unwrap();
+        assert!(superseded.blocking_recv().unwrap().is_err());
+        store.flush();
+        assert_eq!(
+            read_draft(&root.join("drafts"), KEY).draft.draft.text,
+            "newer edit"
+        );
+
+        c.lock().composers.get_mut(KEY).unwrap().outbox_damaged = true;
+        let failed = c.edit_saved(
+            view.handle,
+            view.rev + 3,
+            view.text_epoch,
+            "cannot be saved".into(),
+            0,
+            0,
+        );
+        assert!(failed.blocking_recv().unwrap().is_err());
     }
 
     #[test]
@@ -2561,6 +2943,18 @@ pub(crate) mod tests {
         draft
     }
 
+    fn legacy_stored(text: &str) -> StoredDraft {
+        let session = session();
+        let mut draft = stored(text);
+        draft.session_ownership = zerus_client_core::drafts::SessionOwnership::new(
+            &session.computer,
+            None,
+            &session.run_id,
+            &session.conversation_id,
+        );
+        draft
+    }
+
     /// zerus-ucck P2c-2: a live or saved session with a durable ID keys its
     /// drafts by it; archived sessions and rows without one keep their keys.
     #[test]
@@ -2606,7 +3000,7 @@ pub(crate) mod tests {
     fn a_draft_under_the_name_key_moves_once_and_follows_a_rename() {
         let root = dir("adopt");
         let store = drafts(&root);
-        store.save_durable(KEY, stored("typed before the upgrade"), |_| {});
+        store.save_durable(KEY, legacy_stored("typed before the upgrade"), |_| {});
         let (c, _) = hub_on(&store);
         c.open(Some(with_id()));
         let view = until(&c, |v| v.loaded);
@@ -2650,6 +3044,143 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_reused_label_cannot_inherit_the_original_sessions_draft_or_rows() {
+        let root = dir("label-reuse");
+        let store = drafts(&root);
+        let (c, _) = hub_on(&store);
+        c.open(Some(with_id()));
+        let view = until(&c, |v| v.loaded);
+        c.edit(view.handle, 1, view.text_epoch, "original draft".into(), 0, 0);
+        c.flush();
+        store.flush();
+        let mut renamed = with_id();
+        renamed.name = "claude/sample-project/renamed".into();
+        c.open(Some(renamed.clone()));
+        let view = until(&c, |v| v.loaded && v.text == "original draft");
+        assert_eq!(view.key, ID_KEY);
+        store.save_durable(KEY, stored("legacy old-label draft"), |_| {});
+        store.flush();
+
+        let replacement = SessionRef {
+            session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            ..session()
+        };
+        c.open(Some(replacement));
+        let view = until(&c, |v| v.loaded);
+        assert_eq!(view.text, "", "a reused label gets no old draft or local rows");
+        assert_eq!(view.local.len(), 0);
+        store.flush();
+        assert_eq!(read_draft(&root.join("drafts"), KEY).draft.draft.text, "legacy old-label draft");
+        c.open(Some(renamed));
+        let original = until(&c, |v| v.loaded && v.key == ID_KEY);
+        assert_eq!(original.text, "original draft");
+    }
+
+    #[test]
+    fn a_fresh_hub_cannot_adopt_a_legacy_draft_for_a_reused_label() {
+        let root = dir("label-reuse-restart");
+        let store = drafts(&root);
+        let (c, _) = hub_on(&store);
+        c.open(Some(with_id()));
+        let view = until(&c, |v| v.loaded);
+        c.edit(view.handle, 1, view.text_epoch, "original draft".into(), 0, 0);
+        c.flush();
+        let mut legacy = stored("legacy old-label draft");
+        legacy.session_ownership = zerus_client_core::drafts::SessionOwnership::new(
+            "studio",
+            Some(SESSION_ID),
+            "run-1",
+            "conv-1",
+        );
+        store.save_durable(KEY, legacy, |_| {});
+        store.flush();
+        drop(c);
+
+        let (restarted, _) = hub_on(&store);
+        let replacement = SessionRef {
+            session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            ..session()
+        };
+        restarted.open(Some(replacement));
+        let view = until(&restarted, |v| v.loaded);
+        assert_eq!(view.text, "", "a fresh hub has no ownership proof");
+        store.flush();
+        assert_eq!(
+            read_draft(&root.join("drafts"), KEY).draft.draft.text,
+            "legacy old-label draft"
+        );
+    }
+
+    #[test]
+    fn eviction_cannot_adopt_a_legacy_draft_for_a_reused_label() {
+        let root = dir("label-reuse-eviction");
+        let store = drafts(&root);
+        let (c, _) = hub_on(&store);
+        c.open(Some(with_id()));
+        until(&c, |v| v.loaded);
+        store.save_durable(KEY, stored("legacy old-label draft"), |_| {});
+        store.flush();
+        for n in 0..=OPENED {
+            c.open(Some(SessionRef {
+                key: format!("run:other-{n}"),
+                name: format!("codex/sample-project/other-{n}"),
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                ..session()
+            }));
+            until(&c, |v| v.loaded);
+        }
+        let replacement = SessionRef {
+            session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            ..session()
+        };
+        c.open(Some(replacement));
+        let view = until(&c, |v| v.loaded);
+        assert_eq!(view.text, "", "an evicted label has no ownership proof");
+        store.flush();
+        assert_eq!(
+            read_draft(&root.join("drafts"), KEY).draft.draft.text,
+            "legacy old-label draft"
+        );
+    }
+
+    #[test]
+    fn a_cached_unproven_legacy_draft_cannot_acquire_the_current_sessions_proof() {
+        let root = dir("label-reuse-cached-unproven");
+        let store = drafts(&root);
+        store.save_durable(KEY, stored("unproven legacy draft"), |_| {});
+        store.flush();
+        let (c, _) = hub_on(&store);
+        c.open(Some(session()));
+        let loaded = until(&c, |v| v.loaded && v.text == "unproven legacy draft");
+        c.edit(
+            loaded.handle,
+            loaded.rev + 1,
+            loaded.text_epoch,
+            "unproven legacy draft".into(),
+            4,
+            1,
+        );
+        store.flush();
+        let mut renamed = session();
+        renamed.name = "claude/sample-project/renamed".into();
+        c.open(Some(renamed));
+        until(&c, |v| v.loaded && v.text == "unproven legacy draft");
+        let renamed_key = "studio\nclaude/sample-project/renamed";
+        let moved = read_draft(&root.join("drafts"), renamed_key).draft;
+        assert_eq!(moved.draft.text, "unproven legacy draft");
+        assert_eq!(moved.session_ownership, None, "a caret move adds no proof");
+
+        c.open(Some(SessionRef {
+            session_id: Some("11111111-2222-4333-8444-555555555555".into()),
+            ..session()
+        }));
+        let view = until(&c, |v| v.loaded && v.key == ID_KEY.replace(SESSION_ID, "11111111-2222-4333-8444-555555555555"));
+        assert_eq!(view.text, "");
+        store.flush();
+        assert_eq!(read_draft(&root.join("drafts"), KEY).draft, StoredDraft::default());
+    }
+
     /// A downgrade to a GUI that reads only name keys (simulated by a run
     /// whose rows list no session ID): its composer opens empty, nothing it
     /// does touches the ID-keyed draft, and the next run of this build finds
@@ -2659,7 +3190,7 @@ pub(crate) mod tests {
     fn a_downgrade_leaves_the_id_keyed_draft_for_the_next_upgrade() {
         let root = dir("downgrade");
         let store = drafts(&root);
-        store.save_durable(KEY, stored("typed before the upgrade"), |_| {});
+        store.save_durable(KEY, legacy_stored("typed before the upgrade"), |_| {});
         let (upgraded, _) = hub_on(&store);
         upgraded.open(Some(with_id()));
         until(&upgraded, |v| {

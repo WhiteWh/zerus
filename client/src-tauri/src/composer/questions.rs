@@ -208,21 +208,26 @@ fn asked(created: f64) -> (String, String) {
 }
 
 /// Whose session an answer draft names, when that session is keyed by ID.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Owner<'a> {
     /// The session's name key.
     legacy: Option<&'a str>,
     /// Its label; empty for a session keyed by name.
     session: &'a str,
+    ownership: Option<zerus_client_core::drafts::SessionOwnership>,
 }
 
 impl<'a> Owner<'a> {
     /// The answer's name key, and the label it carries.
-    fn of(self, question: &Question) -> (Option<String>, &'a str) {
+    fn of(
+        &self,
+        question: &Question,
+    ) -> (Option<String>, &'a str, Option<zerus_client_core::drafts::SessionOwnership>) {
         (
             self.legacy
                 .and_then(|legacy| rules::store_key(legacy, question)),
             self.session,
+            self.ownership.clone(),
         )
     }
 }
@@ -326,6 +331,12 @@ impl Composers {
             } else {
                 ""
             },
+            ownership: zerus_client_core::drafts::SessionOwnership::new(
+                &ctx.session.computer,
+                super::durable_session_id(&ctx.session),
+                &ctx.session.run_id,
+                &ctx.session.conversation_id,
+            ),
         };
         listed.extend(
             rules::pending(&details)
@@ -392,21 +403,32 @@ impl Composers {
     }
 
     /// Loads a card's draft that is not in memory (`ensureDraft`, 282-309).
-    /// `owner`: the answer's name key and its session's label, when it is
-    /// keyed by session ID.
-    fn ensure_answer(&self, hub: &mut Hub, key: &str, label: &str, owner: (Option<String>, &str)) {
+    /// `owner`: the answer's name key, its session's label and retained
+    /// ownership proof, when it is keyed by session ID.
+    fn ensure_answer(
+        &self,
+        hub: &mut Hub,
+        key: &str,
+        label: &str,
+        owner: (
+            Option<String>,
+            &str,
+            Option<zerus_client_core::drafts::SessionOwnership>,
+        ),
+    ) {
         hub.answers.order.retain(|k| k != key);
         hub.answers.order.push_back(key.to_owned());
         // The app quits: the store takes no more work (`exit`, lib.rs).
         if hub.closed || hub.answers.drafts.contains_key(key) {
             return;
         }
-        let (legacy, session) = owner;
+        let (legacy, session, ownership) = owner;
         hub.answers.drafts.insert(
             key.to_owned(),
             AnswerDraft {
                 label: label.to_owned(),
                 session_label: session.to_owned(),
+                current_ownership: ownership.clone(),
                 ..AnswerDraft::default()
             },
         );
@@ -433,7 +455,9 @@ impl Composers {
                 answers.loads.remove(&legacy);
             }
             if !hub.answers.drafts.contains_key(&legacy) {
-                self.0.store.adopt(&legacy, key, session, |_| {});
+                if let Some(ownership) = ownership {
+                    self.0.store.adopt(&legacy, key, session, &ownership, |_| {});
+                }
             }
         }
         let me = self.clone();
@@ -457,7 +481,13 @@ impl Composers {
         }
         hub.answers.loading.remove(key);
         hub.answers.loads.remove(key);
+        let current = hub
+            .answers
+            .drafts
+            .get(key)
+            .and_then(|draft| draft.current_ownership.clone());
         let mut draft = AnswerDraft::from_loaded(loaded, label);
+        draft.current_ownership = current;
         if draft.session_label.is_empty() {
             draft.session_label = session.to_owned();
         }
@@ -1403,6 +1433,13 @@ pub(crate) mod tests {
 
     fn saved_choice_for(store: &DraftStore, id: &str, option: &str) {
         let mut stored = StoredDraft::default();
+        let session = session();
+        stored.session_ownership = zerus_client_core::drafts::SessionOwnership::new(
+            &session.computer,
+            None,
+            &session.run_id,
+            &session.conversation_id,
+        );
         stored.form_state.insert(
             "answers".into(),
             json!([{"id": "q_0", "text": "", "other": false, "options": [option]}]),
@@ -1652,6 +1689,58 @@ pub(crate) mod tests {
                 "claude/sample-project/review"
             )
         );
+    }
+
+    #[test]
+    fn an_unproven_answer_cannot_acquire_the_current_sessions_proof_on_load() {
+        let root = dir("q-adopt-unproven-cached");
+        let store = drafts(&root);
+        let mut stored = StoredDraft::default();
+        stored.form_state.insert(
+            "answers".into(),
+            json!([{"id": "q_0", "text": "", "other": false, "options": ["opt_0_0"]}]),
+        );
+        store.save_durable(&store_key("tool:t1"), stored, |_| {});
+        store.flush();
+        let (c, _) = send_hub_on(&store);
+        c.open(Some(session()));
+        c.observe(&state(asking(vec![card_json("tool:t1")])));
+        assert_eq!(checked(&with_card(&c)), [true, false]);
+        let (card, _) = shown(&c);
+        c.question_page(&card, 1);
+        store.flush();
+        assert_eq!(c.lock().answers.drafts[&card].session_ownership, None, "a page move adds no proof");
+
+        let original = "3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f";
+        c.open(Some(SessionRef {
+            session_id: Some(original.into()),
+            ..session()
+        }));
+        c.observe(&state(asking(vec![card_json("tool:t1")])));
+        assert_eq!(checked(&with_card(&c)), [false, false]);
+        let original_key = store_key("tool:t1").replace(
+            "studio\\nclaude/sample-project/review",
+            &format!("studio\\nid:{original}"),
+        );
+        assert_eq!(read_draft(&root.join("drafts"), &original_key).draft.form_state, serde_json::Map::new());
+
+        let id = "11111111-2222-4333-8444-555555555555";
+        c.open(Some(SessionRef {
+            session_id: Some(id.into()),
+            ..session()
+        }));
+        c.observe(&state(asking(vec![card_json("tool:t1")])));
+        assert_eq!(checked(&with_card(&c)), [false, false]);
+        store.flush();
+        assert_eq!(
+            read_draft(&root.join("drafts"), &store_key("tool:t1")).draft.form_state["answers"][0]["options"][0],
+            "opt_0_0"
+        );
+        let id_key = store_key("tool:t1").replace(
+            "studio\\nclaude/sample-project/review",
+            &format!("studio\\nid:{id}"),
+        );
+        assert_eq!(read_draft(&root.join("drafts"), &id_key).draft.form_state, serde_json::Map::new());
     }
 
     /// #1418 review: an answer chosen while its row had no ID, still held in

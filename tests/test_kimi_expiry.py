@@ -74,6 +74,20 @@ class KimiExpiry(unittest.TestCase):
   self.assertEqual({path.stem for path in (self.state/'input_receipts').glob('*.json')},expected)
  def test_expired_compact_then_send_original_request_once(self):
   p=self.payload(text='kept original message');self.assert_sent_once(p,self.send(p))
+ @unittest.skipUnless(os.environ.get('HGS_TEST_WHOLE_PID_NAMESPACE') == '1',
+                      'requires the whole-install Linux PID namespace fixture')
+ def test_namespace_send_cannot_start_pre_send_compaction(self):
+  p=self.payload(text='no implicit compaction from namespace input')
+  result=self.send(p)
+  self.assertNotEqual(result.returncode,0)
+  self.assertIn('Kimi needs pre-send compaction',result.stderr)
+  self.assertEqual(self.received(),b'')
+  self.assertFalse((self.root/'compact-started').exists())
+  self.assertFalse((self.root/'messages').exists())
+  test_input.InputTransport.assert_refusal(self,p)
+  record=json.loads(self.record_path.read_text())
+  self.assertNotIn('kimi_pre_send',record)
+  self.assertNotIn('last_send_compaction',record)
  def test_failed_compact_falls_back_to_ordinary_send_once(self):
   (self.root/'mode').write_text('failure');p=self.payload(text='fallback once');self.assert_sent_once(p,self.send(p),'cancelled')
  def test_timeout_falls_back_once(self):

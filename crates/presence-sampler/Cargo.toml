@@ -2,7 +2,7 @@
 name = "zerus-presence-sampler"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 description = "Desktop input idle and screen lock sampling without a presence writer"

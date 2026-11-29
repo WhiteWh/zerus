@@ -50,7 +50,7 @@ class HookHealth(unittest.TestCase):
         self.assertEqual(status['configuration']['compatibility']['state'],'compatible')
         args,body=self.repair(status);result=self.run_hgs(args,body)
         self.assertEqual(result['status'],'repaired');self.assertFalse(result['running_agents_retrofitted'])
-        doc=json.loads(self.config.read_text());self.assertEqual(doc['apiKey'],'synthetic-keep');self.assertEqual(doc['hooks']['Stop'],original['hooks']['Stop']);self.assertEqual(self.config.with_name('settings.json.pre-hgs').read_bytes(),old)
+        doc=json.loads(self.config.read_text());self.assertEqual(doc['apiKey'],'synthetic-keep');self.assertEqual(doc['hooks']['Stop'],[dict(hooks=[dict(type='command',command='personal-hook'),dict(legacy,timeout=15)])]);self.assertEqual(self.config.with_name('settings.json.pre-hgs').read_bytes(),old)
         args,body=self.repair(result);self.assertEqual(self.run_hgs(args,body)['status'],'unchanged');self.assertFalse((self.root/'invoked').exists())
     def wrapper(self):
         """An HGS_EXECUTABLE wrapper with another name that runs this hgs."""

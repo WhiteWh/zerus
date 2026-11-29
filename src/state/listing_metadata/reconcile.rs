@@ -9,7 +9,7 @@ impl Reconcile {
     pub fn step(&mut self, root: &Path) -> anyhow::Result<()> {
         // Drop the RO SQLite transaction BEFORE taking the canonical writer.
         let candidates = {
-            let store = Store::read(root)?;
+            let store = Store::read_index(root, store::Index::Certified)?;
             let ready: bool =
                 store
                     .db
@@ -48,7 +48,10 @@ impl Reconcile {
                 stamp.len() <= 1024 && seed.len() <= model::SEED_BYTES,
                 "Invalid reconciliation hint"
             );
-            let seed = Seed::decode(&key, &seed)?;
+            let seed = model::display_decode(&key, &seed)?;
+            if seed.get("damaged").is_some() {
+                continue;
+            }
             if source.starts_with("dsh/")
                 || source.starts_with("opencode/")
                 || seed["record"]["paused"] == true
@@ -58,7 +61,10 @@ impl Reconcile {
             // Only likely completed bindings are scheduled; canonical guards
             // recheck every fact under the original state writer protocol.
             let hint = &seed["record"];
-            if hint["phase"] != "ended" && hint["completion_reason"] != "clean_exit" {
+            if hint["phase"] != "ended"
+                && hint["completion_reason"] != "clean_exit"
+                && !archive::known_exit(hint)
+            {
                 continue;
             }
             let Some(_guard) = checked(storage::writer_until(until))? else {

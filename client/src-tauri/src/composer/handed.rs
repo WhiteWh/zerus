@@ -64,6 +64,14 @@ pub struct DeferredRoute {
     pub check: Arc<CheckFn>,
 }
 
+type VerifiedSourceFn = dyn Fn(&(String, u64, u64)) -> bool + Send + Sync;
+type VerifiedSendFn = dyn Fn(&super::send::VerifiedTarget, &str, &Checkpoint, &[u8]) -> Outcome + Send + Sync;
+
+pub(crate) struct VerifiedRoute {
+    pub(crate) current: Arc<VerifiedSourceFn>,
+    pub(crate) send: Arc<VerifiedSendFn>,
+}
+
 /// The selected desktop service's compact-to-send route.
 pub struct CompactRoute {
     /// Offers the original once, calling its hand-over hook with the plan
@@ -225,6 +233,30 @@ fn stdin(
 }
 
 impl Composers {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn set_verified_send(&self, route: VerifiedRoute) {
+        *lock(&self.0.verified_send) = Some(Arc::new(route));
+    }
+
+    pub(super) fn verified_route(&self) -> Option<Arc<VerifiedRoute>> {
+        lock(&self.0.verified_send).clone()
+    }
+
+    pub(super) fn offer_verified_send(&self, delivery: &Delivery, target: &super::send::VerifiedTarget) -> Outcome {
+        let refused = || Outcome::Failed { detail: "Session availability unverified".into() };
+        let Some(route) = self.verified_route().filter(|route| (route.current)(&target.source)) else {
+            return refused();
+        };
+        let checkpoint = self.lock().composers.get(&delivery.key)
+            .and_then(|composer| composer.checkpoint.clone())
+            .filter(|checkpoint| checkpoint.kind == Kind::Send && checkpoint.request_id == delivery.request_id);
+        let Some(checkpoint) = checkpoint else { return refused(); };
+        let Some(stdin) = stdin(&delivery.session.name, &checkpoint, &delivery.text, &delivery.attachments) else {
+            return refused();
+        };
+        (route.send)(target, &delivery.session.name, &checkpoint, &stdin)
+    }
+
     /// Sets the route (the app, at start): Linux and macOS in
     /// desktop-service mode. Without one every Send goes direct.
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -540,15 +572,37 @@ impl Composers {
         // The service could not tell what happened: a Terminal draft may hold
         // it (hgs refuses a send while one is there), so it is read once.
         let unknown = matches!(outcome, Outcome::Uncertain { .. });
+        // A resumed plan's send belongs to the run returned by resume.
+        let input_identity = hub
+            .composers
+            .get(key)
+            .and_then(|c| c.checkpoint.as_ref())
+            .map(|checkpoint| {
+                (
+                    run.unwrap_or(&checkpoint.run_id).to_owned(),
+                    checkpoint.conversation_id.clone(),
+                )
+            });
+        if let Some((run, conversation)) = input_identity {
+            Self::retain_earlier_input(&mut hub, key, &run, &conversation, &outcome);
+        }
         let detail = hub.local.finished_as_is(key, plan.row(), &outcome);
         if let Some(composer) = hub.composers.get_mut(key) {
             composer.handed = None;
+            composer.timed_out_compaction = match (&outcome, plan) {
+                (Outcome::Failed { .. }, HandedPlan::Compact(plan))
+                    if detail == compact_to_send::COMPACTION_UNCONFIRMED =>
+                {
+                    Some(plan.compaction_request_id.clone())
+                }
+                _ => None,
+            };
             match outcome {
                 Outcome::Done { .. } => {
                     composer.uncertain = false;
                     composer.error = false;
                     composer.checkpoint = None;
-                    composer.notice = "Submitted to terminal".into();
+                    composer.notice.clear();
                     // Only the unchanged draft was the message.
                     if send::message_digest(&composer.draft.text, &composer.draft.attachments)
                         == plan.message_sha256()
@@ -820,6 +874,7 @@ impl Composers {
             preserve,
             revision,
             request_id: checkpoint.send_request_id.clone()?,
+            verified_send: None,
         };
         Some((delivery, checkpoint))
     }
@@ -865,6 +920,7 @@ impl Composers {
             &delivery.run,
             &delivery.conversation,
             now,
+            None,
         );
         hub.queue.pusher.dispatched(
             key,

@@ -78,8 +78,12 @@ Normally hgs proves the caller against its native process ancestry; `hgs self
 copied `waiter_reference`; hgs verifies the local computer, provider, saved run
 and conversation. This is an explicitly authored dependency, not observed native
 work. Archives, children, unconfirmed identities and self-waits are rejected.
-Renames retain the dependency; a new waiter run or cleared conversation does not
-inherit it.
+Renames retain the dependency. If the producer reference includes a durable
+session ID and run, retrying the same declaration with a freshly copied
+reference uses the original ticket when the computer, session ID, run and
+conversation match. If either field is absent, retry with the original producer
+reference, including any session ID it carries. A new waiter run or cleared
+conversation does not inherit the wait.
 
 The response contains public `wait` metadata, a `reply_host` routing hint and a private `reply_ticket` with
 `wait_id`, `waiter_machine`, `expected_run_id`, `expected_conversation_id` and
@@ -112,6 +116,60 @@ A result can finish a wait before a separate acknowledgement. Repeated
 acknowledgements cannot reopen completed waits; cancelled waits reject late
 results. Operation UUIDs bind exact payloads and produce transactional idempotent
 receipts. Settlement never sends, resumes or retries a native conversation.
+
+## Check a missing result
+
+The waiting session can check one acknowledged dependency with a producer on
+the same computer:
+
+```sh
+printf '%s\n' '{"wait_id":"33333333-3333-4333-8333-333333333333"}' |
+  hgs wait check-provider --json
+```
+
+Use the wait's original producer run reference. A current native policy
+refusal after acknowledgement records one bounded `producer_refusal`
+observation per wait. Later checks return the original evidence.
+The parent can read it alongside completed work and independent open
+dependencies in `hgs wait list`. Session inspection supplies a bounded
+`missing_results` preview for open waits with those observations.
+
+The refusal identifies a producer event. The wait protocol lacks a binding
+between the assignment and a specific native turn, so the observation leaves
+the wait open. The original guarded receipt can still finish it. The parent
+can cancel an abandoned wait after checking the scope. Keep the refused work
+stopped. A transient error, unreadable evidence or an unknown result grants
+no replay authority. The check never sends input.
+
+## Read a supervised child's policy advisory
+
+From the child's original local launch or verified adopt parent, run
+`hgs parent CHILD --json` with `action: "read"` and the child's exact
+`expected_run_id` and `expected_conversation_id`. A current policy refusal
+in a fresh Codex run can add one `policy_advisory` to the parent response. It
+contains only the child session, run and conversation IDs and the native
+event and turn IDs with its timestamp. The same refusal keeps the same
+identity on repeated reads.
+
+This is session-scoped. It does not identify an assignment or settle a wait.
+A completed wait with a verified result submitted at or after the refusal
+for the exact parent and child suppresses the advisory. A different run, a
+forwarded or manually set link, a resumed or forked history, or a refusal
+predating the verified link does not qualify. The read does not send a
+message, retry, or change providers.
+
+On Linux and macOS, a newly launched Codex child with a verified local
+supervisor can also add one **Child provider refusal** notice to the exact
+parent's Activity. An open Activity stream receives it automatically. In
+`hgs watch --json` and `hgs inspect`, the journal event has
+`source: "zerus_child_policy"`, a stable `message_id` and a
+`child_policy_advisory` object with the child's session, run and conversation
+and the typed native event. The child's request and refusal text are omitted.
+Reconnect reads the original journal row. The notice is informational and
+leaves the parent's native input, the child's refused request, and all waits
+and tasks as recorded. A standalone session adopted after launch still has the
+explicit read above. An Activity notice is evidence of publication and does
+not establish that an unattended agent read or acted on it.
 
 ## Retire finished sub-sessions
 

@@ -55,6 +55,21 @@ describe("session tree item names", () => {
     expect(sessionRowName(working)).toBe("Reviewer, Offline, project, Fixture PC");
   });
 
+  it("describes idle OpenCode availability separately from real work and pending attention", () => {
+    const native: Partial<Session> = {
+      title: "OpenCode fixture", cmd: "opencode", state: "running", processState: "running",
+      status: "ready", caption: "Ready", activity: "idle", phase: "idle",
+      runId: "run-a", conversationId: "ses_a", terminalAttachSupported: true,
+    };
+    expect(sessionRowName(card(native))).toContain("Available conversation");
+    expect(sessionRowName(card({ ...native, activity: "busy", phase: "working", status: "working", caption: "Working" }))).toContain("Working");
+    expect(sessionRowName(card({ ...native, activity: "attention", phase: "input", status: "attention", caption: "Needs input" }))).toContain("Needs input");
+    expect(sessionRowName(card({ ...native, draft: true }))).toContain("Draft");
+    expect(sessionRowName(card({ ...native, unread: true, caption: "New reply" }))).toContain("New reply");
+    mocks.online.mockReturnValue(false);
+    expect(sessionRowName(card(native))).toContain("Offline");
+  });
+
   it("includes the parent's child count in both compact and full rows", () => {
     for (const compactRow of [false, true]) expect(sessionRowName(card({}, { compactRow,
       team: { total: 8, working: 3, collapsed: true } }))).toContain("8 child sessions, collapsed");
@@ -82,6 +97,31 @@ describe("supervised child presentation (zerus-sa9qn.3)", () => {
     expect(badgeKind(row({ status: "error" }))).toBe("error");
     expect(emphasis(row({ status: "error" }))).toBe("error");
     expect(emphasis(row({ quiet: true, reviewLater: true }))).toBe("attention");
+  });
+});
+
+// Qt's Attention role includes the person's mark (SessionsWindowRows.cpp:181 at
+// 7aeb1a0af), so statusOf gives the badge and strip tile frame Attention ahead of
+// work; an error stays an error and Mute greys it (SessionCardDelegate.h:169-191).
+describe("Mark needs attention badge", () => {
+  beforeEach(() => mocks.online.mockReturnValue(true));
+
+  it("colours a marked ready, working, offline or quiet session as attention", () => {
+    expect(badgeKind(row({ unreadReply: false, reviewLater: true }))).toBe("attention");
+    expect(badgeKind(row({ status: "working", reviewLater: true }))).toBe("attention");
+    expect(badgeKind(row({ status: "background", reviewLater: true }))).toBe("attention");
+    expect(badgeKind(row({ unreadReply: false, draft: true, reviewLater: true }))).toBe("attention");
+    expect(badgeKind(row({ unreadReply: false, quiet: true, reviewLater: true }))).toBe("attention");
+    mocks.online.mockReturnValue(false);
+    expect(badgeKind(row({ reviewLater: true }))).toBe("attention");
+  });
+
+  it("keeps an error red and greys a muted mark", () => {
+    expect(badgeKind(row({ status: "error", reviewLater: true }))).toBe("error");
+    expect(badgeKind(row({ muted: true, reviewLater: true }))).toBe("muted-attention");
+    expect(emphasis(row({ unreadReply: false, muted: true, reviewLater: true }))).toBe("muted");
+    expect(emphasis(row({ unreadReply: false, reviewLater: true }))).toBe("attention");
+    expect(badgeKind(row({ unreadReply: false, reviewLater: false }))).toBe("neutral");
   });
 });
 

@@ -88,10 +88,13 @@ pub const LAUNCH_ANYWAY: &str = "Launch anyway";
 /// joins them.
 pub const AGENTS: [&str; 7] = ["codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode"];
 
+pub const ANTIGRAVITY_RETIRED: &str =
+    crate::source!("Antigravity integration has been retired from Zerus.");
+
 /// Whether the agent starts detached (`-d`): every one but DeepSeek, which
 /// opens in Native UI, and OpenCode, which runs through its server.
 pub fn detached(agent: &str) -> bool {
-    agent != "dsh" && agent != "opencode"
+    !matches!(agent, "dsh" | "opencode")
 }
 
 /// Whether Start also opens an external terminal: checked, for an agent
@@ -1138,7 +1141,9 @@ pub fn shown(form: &Form) -> Shown {
                 && !(automatic && form.creation_failed)
         }
     };
+    let retired = form.agent == "agy";
     let start_enabled = !form.no_machine
+        && !retired
         && form.account_selected
         && (!form.account_loading || form.agent == "sh")
         && !busy
@@ -1183,6 +1188,8 @@ pub fn shown(form: &Form) -> Shown {
         } else {
             MISSING_ACCOUNT
         })
+    } else if retired {
+        Some(ANTIGRAVITY_RETIRED)
     } else if form.account_count == 0 {
         Some(NO_ACCOUNT)
     } else if repository.is_none() && !form.path.is_empty() && !form.folder_online {

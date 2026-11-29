@@ -2,7 +2,7 @@
 name = "zerus-mobile-crypto"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Endpoint cryptographic primitives for the Zerus encrypted relay transport"
 

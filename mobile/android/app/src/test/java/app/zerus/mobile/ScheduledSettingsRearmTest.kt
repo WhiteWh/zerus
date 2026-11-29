@@ -6,7 +6,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ScheduledSettingsRearmTest {
-    private val target=Target("computer","codex/fixture/settings","run","conversation","workspace")
+    private val target=Target("computer","codex/fixture/settings","run","conversation","workspace",sessionId="00000000-0000-4000-8000-000000000072")
     private val pending="00000000-0000-4000-8000-000000000071"
     private val original=SessionAction("original",target,"settings",JSONObject().put("model","synthetic").toString(),status="scheduled",pendingId=pending,applyAttemptId="child")
     private val child=SessionAction("child",target,"settings",JSONObject().put("model","synthetic").put("expected_pending_id",pending).toString(),status="scheduled",pendingId=pending)
@@ -16,7 +16,7 @@ class ScheduledSettingsRearmTest {
         val result=JSONObject().put("request_id",child.requestId).put("name",target.session).put("run_id",target.run).put("conversation_id",target.conversation)
             .put("status","scheduled").put("apply_when","ready").put("pending_settings_id",pending).put("model","synthetic").put("effort","high")
         assertTrue(tracker.register(original,child,1,result))
-        val raw=JSONObject().put("name",target.session).put("run_id",target.run).put("conversation_id",target.conversation)
+        val raw=JSONObject().put("name",target.session).put("session_id",target.sessionId).put("run_id",target.run).put("conversation_id",target.conversation)
             .put("pending_settings_id",pending).put("pending_model","synthetic").put("pending_effort","high")
             .put("phase","idle").put("activity","idle").put("settings_change_supported",true).put("settings_apply_when","ready")
         assertNull(tracker.inspect(original,child,target,raw,2,3,true,true))

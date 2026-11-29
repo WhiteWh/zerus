@@ -11,8 +11,15 @@ vi.mock("../../store/latest", async (original) => ({
   ...await original<object>(), useNow: () => () => 1_793_000_000,
 }));
 
+const locale = vi.hoisted(() => ({ language: "en" as "en" | "ru" }));
+vi.mock("../../i18n", async original => {
+  const i18n = await original<typeof import("../../i18n")>();
+  const ru = (await import("../../i18n.ru.json")).default;
+  return { ...i18n, uiLanguage: () => locale.language, tr: (source: string, ...args: (string | number)[]) =>
+    locale.language === "ru" ? i18n.translateWithCatalog(ru, "ru", source, ...args) : i18n.tr(source, ...args) };
+});
 let dispose: (() => void) | undefined;
-afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); vi.restoreAllMocks(); });
+afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); vi.restoreAllMocks(); locale.language = "en"; });
 
 const DSH_BALANCE = [
   { kind: "Total", balance: "6.20", currency: "USD" },
@@ -30,6 +37,10 @@ function show(usage: Usage) {
   } as unknown as Profile;
   const account: Account = { key: "dsh-key", label: "DeepSeek API", provider: "dsh", installed: true, machines: ["arch"], members: [member],
     usage, permission: { source: "Bypass" }, identity_lines: [], identity_note: null };
+  return showAccount(account);
+}
+
+function showAccount(account: Account) {
   vi.spyOn(accounts, "accountsPage").mockReturnValue({ ...emptyAccounts(), snapshot: true, accounts: [account] });
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => createComponent(AccountsScreen, {}), host);
@@ -97,4 +108,22 @@ describe("DeepSeek API-key balance on Accounts", () => {
     expect(host.querySelector(".acct-spend")).toBeNull();
     expect(host.querySelector(".acct-local")).toBeNull();
   });
+});
+
+it.each(["en", "ru"] as const)("omits retired Antigravity accounts in %s", lang => {
+  locale.language = lang;
+  const usage = usageOf({ provider: "agy", status: "unknown", auth_status: "unknown" });
+  const profile = {
+    key: "local\u001fnative-agy", host: "local", machine: "arch", id: "native-agy", label: "Google Antigravity", provider: "agy",
+    native: true, installed: true, is_default: false, home: "", auth_revision: "", online: true,
+    state: "unknown", detail: { source: "Historical account" }, signed_in: false,
+    permission: "", permission_label: { source: "" }, permission_hint: { source: "" }, model_supported: false, model_text: { source: "" },
+    usage, opencode: null,
+  } as Profile;
+  const host = showAccount({ key: "agy-account", label: profile.label, provider: "agy", installed: true, machines: ["arch"], members: [profile],
+    usage, permission: { source: "" }, identity_lines: [], identity_note: null });
+  expect(host.querySelector(".acct-row")).toBeNull();
+  expect(host.querySelector(".acct-detail")?.textContent).not.toContain("Google Antigravity");
+  expect(host.querySelector(".acct-add")).toBeNull();
+  expect(host.querySelector(".acct-status button")).toBeNull();
 });

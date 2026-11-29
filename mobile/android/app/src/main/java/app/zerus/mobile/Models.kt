@@ -18,8 +18,21 @@ data class Machine(val connectionId: String, val id: String, val name: String, v
     val route: MachineRoute = MachineRoute.Unknown, val lastKnown: Boolean = false,
     val hgsVersion: String = "", val mobileDelivery: String = "", val lastSeenAt: Double? = null,
     val machineId: String = "", val nativeHost: String = "")
-data class Target(val computerId: String, val session: String, val run: String, val conversation: String, val connectionId: String = "demo", val archiveId: String = "", val agentId: String = "", val parentConversation: String = "") {
-    val key: String get() = JSONArray(listOf(connectionId, computerId, session, run, conversation) + (if (archiveId.isBlank()) emptyList() else listOf(archiveId)) + (if(agentId.isBlank()) emptyList() else listOf("agent",agentId,parentConversation))).toString()
+data class Target(val computerId: String, val session: String, val run: String, val conversation: String, val connectionId: String = "demo", val archiveId: String = "", val agentId: String = "", val parentConversation: String = "", val sessionId: String = "") {
+    /** Identity: the durable catalog session ID when known, else the label [session]. The label never acts as identity. */
+    val key: String get() = JSONArray(listOf(connectionId, computerId, sessionId.ifBlank { session }, run, conversation) + (if (archiveId.isBlank()) emptyList() else listOf(archiveId)) + (if(agentId.isBlank()) emptyList() else listOf("agent",agentId,parentConversation))).toString()
+    /** Connection, machine, run/conversation and archive/child scope must match. Only two legacy targets compare labels. */
+    fun sameDurableIdentity(other: Target): Boolean =
+        connectionId == other.connectionId && computerId == other.computerId &&
+        sessionId == other.sessionId && (sessionId.isNotBlank() || session == other.session) &&
+        run == other.run && conversation == other.conversation && archiveId == other.archiveId &&
+        agentId == other.agentId && parentConversation == other.parentConversation
+    /** Same live session for admission, excluding run (a Resume keeps the session): proven ID when both sides carry one, else the exact label. Two empty IDs never match. */
+    fun sameLiveSession(other: Target): Boolean =
+        connectionId == other.connectionId && computerId == other.computerId &&
+        sessionId == other.sessionId && (sessionId.isNotBlank() || session == other.session) &&
+        conversation == other.conversation && archiveId == other.archiveId &&
+        agentId == other.agentId && parentConversation == other.parentConversation
     fun json(): JSONObject {
         require(archiveId.isBlank()) { "Archived conversations are read-only." }
         return JSONObject().put("expected_run_id", run).put("expected_conversation_id", if(agentId.isBlank()) conversation else parentConversation).also { if(agentId.isNotBlank()) it.put("agent_id",agentId) }

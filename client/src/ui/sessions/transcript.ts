@@ -1,6 +1,6 @@
-import type { ActivityEvent, LocalMessage, Reply } from "../../types";
-import { eventKey } from "../../store/activity";
-import type { ActivityItem, InboxItem, LocalItem, MediaMessage, RouteLine, ToolEvent, TranscriptItem, VoiceState } from "./types";
+import type { ActivityEvent, EventAttachment, LocalMessage, TerminalOutboxReceipt, Reply } from "../../types";
+import { eventKey, opencodePromptId } from "../../store/activity";
+import type { ActivityItem, InboxItem, LocalItem, MediaMessage, OutboxItem, RouteLine, ToolEvent, TranscriptItem, VoiceState } from "./types";
 import type { RouteActivity } from "../../store/questionRouteActivity";
 import { imageSize } from "./attachment-image";
 import { messageTimeOf } from "../lib/dates";
@@ -8,13 +8,16 @@ import { tr, trNoop } from "../../i18n";
 import { systemNotice } from "./notices";
 import { toolMedia } from "./media";
 import { ownMessageText, ownMessageTruncated, restoreOwnMessages } from "./full-own-text";
+import { CODEX_QUEUE_RECEIPT, CODEX_QUEUE_SOURCE, mergeCodexQueueReceipts, type QueueReceiptEvent } from "./codex-queue-receipts";
+import { earlierInputRefusal } from "./send-error";
 
 // A Symbol cannot arrive from a provider's JSON. Only our own local send
 // supplies these immutable-cache preview paths and oriented dimensions.
 const LOCAL_FILES = Symbol("local attachment presentation");
 // Likewise only the service's own route read supplies a route line, never a journal event.
 const ROUTE = Symbol("question route line");
-type DisplayEvent = ActivityEvent & { [LOCAL_FILES]?: LocalMessage["attachments"]; [ROUTE]?: RouteLine };
+const TERMINAL_ACK = Symbol("known transport-only acknowledgement");
+type DisplayEvent = ActivityEvent & { [LOCAL_FILES]?: LocalMessage["attachments"]; [ROUTE]?: RouteLine; [TERMINAL_ACK]?: true };
 const routeOf = (e: ActivityEvent) => (e as DisplayEvent)[ROUTE];
 
 // Journal events as the Activity items of the approved design, after the
@@ -50,11 +53,12 @@ export const voiceStateIssue = (state: VoiceState) => state === "failed" || stat
 const EVENT_TITLE: Record<string, string> = {
   SessionStart: trNoop("Session started"), SessionEnd: trNoop("Session closed"),
   TurnStarted: trNoop("Turn started"), UserPromptQueued: trNoop("Message queued"),
-  PreToolUse: trNoop("Tool started"), PostToolUse: trNoop("Tool finished"),
+  PreToolUse: trNoop("Tool started"), ToolProgress: trNoop("Tool running"), PostToolUse: trNoop("Tool finished"),
   PostToolUseFailure: trNoop("Tool failed"), PermissionRequest: trNoop("Approval requested"),
   PermissionResult: trNoop("Approval resolved"), Stop: trNoop("Response finished"),
   StopFailure: trNoop("Response failed"), Interrupt: trNoop("Turn interrupted"),
   PreCompact: trNoop("Compacting context"), PostCompact: trNoop("Context compacted"),
+  CompactFailure: trNoop("Context compaction failed"), CompactCancelled: trNoop("Context compaction cancelled"),
   SubagentStart: trNoop("Subagent started"), SubagentStop: trNoop("Subagent finished"),
   TaskStarted: trNoop("Background task started"), Notification: trNoop("Agent notification"),
 };
@@ -85,6 +89,8 @@ export function messageRole(e: ActivityEvent): Role {
 /** Approvals and failures open their group and are never merged with others. */
 const attention = (e: ActivityEvent) => e.type === "PermissionRequest" || e.type === "PostToolUseFailure" || e.type === "StopFailure" || e.type === "Interrupt";
 
+const openCodeCompaction = (e: ActivityEvent) => e.source === "opencode_native"
+  && (e.type === "PreCompact" || e.type === "PostCompact" || e.type === "CompactFailure" || e.type === "CompactCancelled");
 
 /** A message's files as Qt's attachment cards show them (ActivityView.cpp:759-782). */
 export function attachments(e: ActivityEvent): ActivityItem["attachments"] {
@@ -146,34 +152,122 @@ function echoMatchesFiles(text: string, files: ActivityEvent["attachments"]): bo
   });
 }
 
+function claudePromptMatch(event: ActivityEvent, request: string, prompt: unknown, run: unknown, conversation: unknown): boolean {
+  return event.type === "UserPromptSubmit" && !event.agent_id && !event.origin && !event.inherited_from
+    && (!event.turn_origin || event.turn_origin === "user")
+    && !!request && event.claude_outbox_request_id === request
+    && typeof prompt === "string" && !!prompt && event.claude_prompt_id === prompt
+    && typeof run === "string" && !!run && event.run_id === run
+    && typeof conversation === "string" && !!conversation && event.conversation_id === conversation;
+}
+
+function dshPromptMatch(event: ActivityEvent, request: string, message: unknown, conversation: unknown): boolean {
+  return event.type === "UserPromptSubmit" && event.source === "dsh_native"
+    && !event.agent_id && !event.origin && !event.inherited_from
+    && !!request && event.dsh_request_id === request
+    && typeof message === "string" && !!message && event.dsh_message_id === message
+    && typeof conversation === "string" && !!conversation && event.conversation_id === conversation;
+}
+
+/** Files are addressed by the original request and native receipt index. */
+export function receiptFiles(id: string, files: unknown): files is EventAttachment[] {
+  return Array.isArray(files) && files.length <= 8 && files.every((file, index) =>
+    file && typeof file === "object" && file.request_id === id && file.index === index
+    && typeof file.name === "string" && typeof file.mime === "string" && typeof file.reference === "string"
+    && typeof file.bytes === "number" && Number.isFinite(file.bytes) && file.bytes >= 0);
+}
+
+function mergeCodexTerminalFiles(events: ActivityEvent[], receipt: ActivityEvent, request: string,
+  conversation: unknown): boolean {
+  if (typeof receipt.run_id !== "string" || !receipt.run_id || typeof receipt.conversation_id !== "string"
+    || !receipt.conversation_id || receipt.conversation_id !== conversation
+    || !receiptFiles(request, receipt.attachments) || eventAt(receipt) <= 0) return false;
+  const sameScope = (event: ActivityEvent) =>
+    event.run_id === receipt.run_id && event.conversation_id === receipt.conversation_id;
+  const native = events.flatMap((event, index) =>
+    sameScope(event) && codexTerminalReceiptId(event) === request
+    && (event.attachment_request_id === undefined || event.attachment_request_id === request) ? [index] : []);
+  const copy = events.findIndex(event => sameScope(event) && event.source === "hgs_delivery" && event.message_id === request);
+  const files = { attachments: receipt.attachments, attachment_request_id: request };
+  if (native.length === 1) {
+    const index = native[0];
+    events[index] = { ...events[index], ...files, detail: receipt.detail,
+      message_text: receipt.detail, message_text_truncated: false };
+    if (copy >= 0) events.splice(copy, 1);
+  } else if (copy >= 0) {
+    events[copy] = { ...events[copy], ...receipt, ...files };
+  } else {
+    // Without the hook's exact request binding the receipt is its own row.
+    const next = events.findIndex(event => eventAt(event) > eventAt(receipt));
+    events.splice(next < 0 ? events.length : next, 0, { ...receipt, ...files });
+  }
+  return true;
+}
+
 /**
  * Reconciles a native numbered prompt echo with its one exact delivery receipt.
  * Public receipt metadata supplies the request and index; an echoed host path
  * is never used to read a file. Unknown or ambiguous echoes stay untouched.
  */
-export function mergeAttachmentMessages(given: readonly ActivityEvent[], summary?: Record<string, unknown>): readonly ActivityEvent[] {
+export function mergeAttachmentMessages(given: readonly ActivityEvent[], summary?: Record<string, unknown>,
+  pending?: ReadonlySet<string>, originals?: ReadonlySet<string>): readonly ActivityEvent[] {
   const receipts = Array.isArray(summary?.attachment_messages) ? summary.attachment_messages as ActivityEvent[] : [];
   if (!receipts.length) return given;
   const events = [...given];
-  const valid = receipts.filter(receipt => receipt.source === "hgs_delivery" && receipt.attachments?.length
-    && typeof receipt.submitted_text === "string" && receipt.submitted_text.trim() && echoMatchesFiles(receipt.submitted_text, receipt.attachments));
+  const valid = receipts.filter(receipt => receipt.source === "hgs_delivery" && receipt.codex_outbox !== true && receipt.attachments?.length
+    && (receipt.codex_terminal === true || (typeof receipt.submitted_text === "string" && receipt.submitted_text.trim()
+      && (receipt.claude_outbox === true || receipt.dsh_outbox === true
+        || echoMatchesFiles(receipt.submitted_text, receipt.attachments)))));
   const own = (event: ActivityEvent) => event.source !== "hgs_voice" && !childEvent(event) && !event.origin
     && (!event.turn_origin || event.turn_origin === "user") && !event.inherited_from && PROMPTS.has(event.type ?? "");
   const requests = (event: ActivityEvent): string[] => [...new Set([
     event.attachment_request_id, ...(event.source === "hgs_delivery" ? [event.message_id] : []),
+    ...(opencodePromptId(event) ? [event.request_id] : []),
     ...(event.attachments ?? []).map(file => file.request_id),
   ].filter((id): id is string => typeof id === "string" && !!id))];
   let changed = false;
   for (const receipt of valid) {
     const request = typeof receipt.message_id === "string" ? receipt.message_id : "";
+    if (!request || receipts.filter(other => other.message_id === request).length !== 1) continue;
+    if (receipt.codex_terminal === true) {
+      if (mergeCodexTerminalFiles(events, receipt, request, summary?.conversation_id)) changed = true;
+      continue;
+    }
     const submitted = String(receipt.submitted_text).trim();
-    if (!request || receipts.filter(other => other.message_id === request).length !== 1 || receipts.filter(other => typeof other.submitted_text === "string" && other.submitted_text.trim() === submitted).length !== 1) continue;
+    const nativeReceipt = receipt.claude_outbox === true || receipt.dsh_outbox === true;
+    if (nativeReceipt && (!receiptFiles(request, receipt.attachments)
+      || receipt.attachments.some(file => file.reference !== "" && !/^\[(Image|File) #[1-9][0-9]{0,8}\]$/.test(file.reference ?? "")))) continue;
+    if (!nativeReceipt && !originals?.has(request) && receipts.filter(other => typeof other.submitted_text === "string"
+      && other.submitted_text.trim() === submitted).length !== 1) continue;
     // Every already bound row reserves its request, including complete rows,
     // local cards and rows that are no longer eligible for body replacement.
-    const owners = events.flatMap((event, index) => requests(event).includes(request) ? [index] : []);
+    const owners = events.flatMap((event, index) => requests(event).includes(request)
+      || (originals?.has(request) && outboxReceiptId(event) === request
+        && exactOutboxScope(event, { run_id: String(summary?.run_id ?? ""),
+          conversation_id: String(summary?.conversation_id ?? "") }, summary)) ? [index] : []);
     if (owners.length > 1) continue;
-    const exact = owners.length ? owners : events.flatMap((event, index) => own(event) && !ownMessageTruncated(event) && !requests(event).length && !event.attachments?.length
-      && ownMessageText(event).trim() === submitted ? [index] : []);
+    if (receipt.claude_outbox === true && receipt.claude_queued_outbox === true) {
+      // A native enqueue has no typed prompt ID. Display its own durable
+      // receipt and keep every native queue or transcript row independent.
+      if (!owners.length && !pending?.has(request) && !receipt.claude_prompt_id
+        && receipt.run_id && receipt.conversation_id && eventAt(receipt) > 0
+        && receipt.run_id === summary?.run_id && receipt.conversation_id === summary?.conversation_id) {
+        const next = events.findIndex(event => eventAt(event) > eventAt(receipt));
+        events.splice(next < 0 ? events.length : next, 0,
+          { ...receipt, attachment_request_id: request, activity_display_key: `claude-queued-${request}` });
+        changed = true;
+      }
+      continue;
+    }
+    const nativeMatch = (event: ActivityEvent) => receipt.dsh_outbox === true
+      ? dshPromptMatch(event, request, receipt.dsh_message_id, receipt.conversation_id)
+      : claudePromptMatch(event, request, receipt.claude_prompt_id, receipt.run_id, receipt.conversation_id);
+    const exact = nativeReceipt
+      ? events.flatMap((event, index) => nativeMatch(event) && requests(event).every(id => id === request) ? [index] : [])
+      : owners.length || originals?.has(request) ? owners : events.flatMap((event, index) => own(event) && !opencodePromptId(event)
+        && !codexTerminalReceiptId(event)
+        && !ownMessageTruncated(event) && !requests(event).length && !event.attachments?.length
+        && ownMessageText(event).trim() === submitted ? [index] : []);
     if (exact.length !== 1 || !own(events[exact[0]])) continue;
     const at = exact[0], event = events[at];
     events[at] = {
@@ -277,7 +371,26 @@ function recordedContext(summary: Record<string, unknown> | undefined): Transcri
 // 1053-1068).
 
 const PROMPTS = new Set(["UserPromptSubmit", "UserPromptQueued", "TurnStarted"]);
+const OUTBOX_SOURCE = "zerus_outbox";
 const LOCAL_STAMP: Record<LocalMessage["status"], string> = { sending: trNoop("Sending…"), error: trNoop("Not sent"), sent: trNoop("Submitted to terminal") };
+const OPENCODE_SOURCE = "opencode_native";
+const CLAUDE_OUTBOX_SOURCE = "zerus_claude_outbox";
+const DSH_OUTBOX_SOURCE = "zerus_dsh_outbox";
+const OPENCODE_SUBMITTED = trNoop("Submitted to OpenCode");
+const agyOffer = (event: ActivityEvent) => event.source === "agy_acp" && event.type === "UserPromptSubmit";
+const agyRequest = (event: ActivityEvent) => typeof event.request_id === "string" && event.request_id
+  ? JSON.stringify([event.run_id, event.conversation_id, event.request_id]) : "";
+
+/** Older workers recorded only the offer. An exact native reply supplies proof for that request. */
+function agyDelivery(events: readonly ActivityEvent[]): readonly ActivityEvent[] {
+  if (!events.some(agyOffer)) return events;
+  const replies = new Set(events.filter(e => e.source === "agy_acp" && e.type === "AgentMessage").map(agyRequest));
+  return events.map(event => {
+    if (!agyOffer(event) || event.delivery_state !== undefined) return event;
+    const request = agyRequest(event);
+    return { ...event, delivery_state: request && replies.has(request) ? "submitted" : "unconfirmed" };
+  });
+}
 /** How far a sent row's own prompt event may be from it, in seconds (ActivityView.cpp:684). */
 const NEAREST = 10;
 
@@ -295,14 +408,23 @@ export const localFileAvailable = (file: Record<string, unknown>) =>
 /** A failed or pending row's stamp, error line and buttons (ActivityView.cpp:1053-1068). */
 export function localItem(row: LocalMessage, summary?: Record<string, unknown>): LocalItem {
   const failed = row.status === "error";
+  const actions: LocalItem["actions"] = [];
+  if (failed && row.id) {
+    // Uncertain delivery can be checked here. Allow retry stays in the composer.
+    if (!row.uncertain) actions.push("retry");
+    if (row.uncertain || earlierInputRefusal(row.error)) actions.push("inspect");
+    actions.push("delete");
+  }
   return {
     id: row.id,
-    stamp: failed && row.uncertain ? tr("Delivery not confirmed") : tr(LOCAL_STAMP[row.status] ?? LOCAL_STAMP.sent),
+    stamp: failed && row.uncertain ? tr("Delivery not confirmed")
+      : tr(row.status === "sent" && row.source === OPENCODE_SOURCE ? OPENCODE_SUBMITTED : LOCAL_STAMP[row.status] ?? LOCAL_STAMP.sent),
     error: failed ? row.error : "",
     uncertain: failed && row.uncertain,
-    // A delivery that may have happened is never retried from here: Check, then Allow retry in the composer.
-    actions: failed && row.id ? (row.uncertain ? ["inspect", "delete"] : ["retry", "delete"]) : [],
-    inspectLabel: summary?.native_ui_available === true ? tr("Check native UI") : tr("Check Terminal"),
+    actions,
+    inspectLabel: summary?.backend === "agy" ? tr("Check Activity")
+      : summary?.native_ui_available === true ? tr("Check native UI") : tr("Check Terminal"),
+    terminalTarget: row.source === "zerus_terminal_status" ? { run: row.run_id, conversation: row.conversation_id } : undefined,
     available: row.attachments.map(localFileAvailable),
   };
 }
@@ -324,12 +446,14 @@ function localEvent(row: LocalMessage): DisplayEvent {
  * nearest prompt within 10 s that starts like it. Every other row is placed by
  * its time, after the events of the same time.
  */
-export function mergeLocal(events: readonly ActivityEvent[], local: readonly LocalMessage[], bindingOnly: readonly LocalMessage[] = []): ActivityEvent[] {
+export function mergeLocal(events: readonly ActivityEvent[], local: readonly LocalMessage[], bindingOnly: readonly LocalMessage[] = [],
+  exactOnly = false): ActivityEvent[] {
   const source = events.slice();
   const appended: ActivityEvent[] = [];
   const claimed = new Set<number>();
   const candidates = [...local, ...bindingOnly];
   for (const row of candidates) {
+    if (row.source === CODEX_QUEUE_SOURCE) continue;
     const append = local.includes(row);
     if (row.source === "hgs_voice") {
       if (append && !source.some((e) => e.source === "hgs_voice" && e.message_id === row.message_id)) appended.push(localEvent(row));
@@ -337,24 +461,64 @@ export function mergeLocal(events: readonly ActivityEvent[], local: readonly Loc
     }
     const submitted = submittedOf(row);
     const sent = row.status !== "error";
+    const fifo = row.source === OUTBOX_SOURCE;
     let match = -1;
     const exact: number[] = [];
     const eligible = (e: ActivityEvent, i: number) => !claimed.has(i) && !childEvent(e) && e.source !== "hgs_voice" && PROMPTS.has(e.type ?? "")
       && (!e.activity_display_key || e.activity_display_key === `local-${row.id}`);
-    if (sent) match = source.findIndex((e, i) => eligible(e, i) && e.activity_display_key === `local-${row.id}`);
-    if (sent && match < 0) match = source.findIndex((e, i) => eligible(e, i)
+    const agy = row.id && (row.status !== "error" || row.uncertain)
+      ? source.findIndex((e, i) => agyOffer(e) && eligible(e, i) && e.request_id === row.id
+        && (e.run_id === undefined || e.run_id === row.run_id)
+        && (e.conversation_id === undefined || e.conversation_id === row.conversation_id)) : -1;
+    if (agy >= 0) {
+      const offer = source[agy];
+      const submitted = offer.delivery_state === "submitted" || row.status === "sent";
+      source[agy] = {
+        ...offer, ...(submitted ? { detail: row.text, message_text: row.text, message_text_truncated: false, delivery_state: "submitted" }
+          : localEvent(row)),
+        activity_journal_key: eventKey(offer), activity_display_key: `local-${row.id}`,
+      };
+      claimed.add(agy);
+      continue;
+    }
+    if (sent && row.source === OPENCODE_SOURCE) {
+      match = source.findIndex((e, i) => {
+        const native = opencodePromptId(e);
+        return !!native && eligible(e, i)
+          && (e.run_id === undefined || e.run_id === row.run_id)
+          && (e.conversation_id === undefined || e.conversation_id === row.conversation_id)
+          && (e.request_id === undefined || e.request_id === row.id)
+          && (row.message_id && row.message_id !== row.id ? row.message_id === native : e.request_id === row.id);
+      });
+    }
+    if (sent && row.source === CLAUDE_OUTBOX_SOURCE) {
+      const matches = source.flatMap((e, i) => eligible(e, i)
+        && claudePromptMatch(e, row.id, row.message_id, row.run_id, row.conversation_id) ? [i] : []);
+      if (matches.length === 1) match = matches[0];
+    }
+    if (sent && row.source === DSH_OUTBOX_SOURCE) {
+      const matches = source.flatMap((e, i) => eligible(e, i) && e.run_id === row.run_id
+        && dshPromptMatch(e, row.id, row.message_id, row.conversation_id) ? [i] : []);
+      if (matches.length === 1) match = matches[0];
+    }
+    const ordinary = (e: ActivityEvent, i: number) => row.source !== OPENCODE_SOURCE
+      && row.source !== CLAUDE_OUTBOX_SOURCE && row.source !== DSH_OUTBOX_SOURCE && e.source !== OPENCODE_SOURCE && eligible(e, i) && !agyOffer(e);
+    if (sent && fifo) match = source.findIndex((e, i) => ordinary(e, i)
+      && outboxReceiptId(e) === row.id && exactOutboxScope(e, row));
+    if (sent && !fifo && match < 0) match = source.findIndex((e, i) => ordinary(e, i) && e.activity_display_key === `local-${row.id}`);
+    if (!exactOnly && sent && !fifo && match < 0) match = source.findIndex((e, i) => ordinary(e, i)
       && !!(e.message_id || e.attachment_request_id) && [row.id, row.message_id].some(id => !!id && (e.message_id === id || e.attachment_request_id === id)));
-    if (sent && match < 0 && row.attachments.length) {
+    if (!exactOnly && sent && !fifo && match < 0 && row.attachments.length) {
       source.forEach((e, i) => {
-        if (eligible(e, i) && !ownMessageTruncated(e) && !e.attachments?.length
+        if (ordinary(e, i) && !ownMessageTruncated(e) && !e.attachments?.length
           && submitted && ownMessageText(e).trim() === submitted) exact.push(i);
       });
       const competing = candidates.filter((other) => other.status !== "error" && other.attachments.length && submittedOf(other) === submitted).length;
       // Qt also remembers which of several exact events a row was bound to; with one it is that one.
       if (competing === 1 && exact.length === 1) match = exact[0];
     }
-    if (sent && match < 0 && !exact.length) {
-      const full = source.flatMap((e, i) => eligible(e, i) && !ownMessageTruncated(e) && !e.attachments?.length
+    if (!exactOnly && sent && !fifo && match < 0 && !exact.length) {
+      const full = source.flatMap((e, i) => ordinary(e, i) && !ownMessageTruncated(e) && !e.attachments?.length
         && !e.message_id && !e.attachment_request_id && submitted && ownMessageText(e).trim() === submitted
         && Math.abs((e.at ?? NaN) - row.submitted_at) <= NEAREST ? [i] : []);
       if (full.length === 1) match = full[0];
@@ -374,8 +538,11 @@ export function mergeLocal(events: readonly ActivityEvent[], local: readonly Loc
   // A native echo may precede both the CLI acknowledgement and its durable
   // receipt. Keep the client's row visible through that short gap; do not
   // invent an identity binding from text. Equal-text sends remain separate.
-  const visible = source.filter((event, index) => claimed.has(index) || !candidates.some((row) => {
-    if (row.status === "error" || !row.attachments.length || !PROMPTS.has(event.type ?? "") || childEvent(event)
+  const visible = exactOnly ? source : source.filter((event, index) => claimed.has(index) || !candidates.some((row) => {
+    if (row.source === OUTBOX_SOURCE || row.source === OPENCODE_SOURCE
+      || row.source === CLAUDE_OUTBOX_SOURCE || row.source === DSH_OUTBOX_SOURCE
+      || event.source === OPENCODE_SOURCE
+      || row.status === "error" || !row.attachments.length || !PROMPTS.has(event.type ?? "") || childEvent(event)
       || event.attachments?.length || Math.abs((event.at ?? NaN) - row.submitted_at) > NEAREST) return false;
     const raw = event.detail ?? "";
     if (!echoMatchesFiles(raw, row.attachments as ActivityEvent["attachments"])) return false;
@@ -421,12 +588,75 @@ export function mergeMessages(given: readonly ActivityEvent[], summary?: Record<
   else if (events.every(event => typeof event.at === "number" && Number.isFinite(event.at) && event.at > 0)) events.sort((a, b) => a.at! - b.at!);
   return events;
 }
-/** How long after a reply reached the transcript its Stop hook may still come. */
-const STOP_LAG_SECONDS = 120;
 const isExcerpt = (excerpt: string, full: string) => {
   const prefix = excerpt.endsWith("…") ? excerpt.slice(0, -1) : excerpt;
   return !!prefix && full.startsWith(prefix);
 };
+
+const eventAt = (e: ActivityEvent) => {
+  const value = e.at;
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+};
+
+const NEARBY_STOP_SECONDS = 2;
+const DELAYED_CLAUDE_STOP_SECONDS = 10;
+type ClaudeReply = { event: ActivityEvent; insertedAt?: number };
+const CLAUDE_TURN_BOUNDARIES = new Set([
+  "SessionStart", "SessionEnd", "SessionCleared", "UserPromptQueued", "UserMessage", "TurnStarted",
+  "QuestionAnswered", "AgentMessage", "StopFailure", "Interrupt",
+]);
+const ordinaryTurn = (e: ActivityEvent) =>
+  !e.inherited_from && !e.origin && (!e.turn_origin || e.turn_origin === "user");
+const completeBody = (e: ActivityEvent) =>
+  !!e.detail?.trim() && !e.detail.endsWith("…") && e.message_text_truncated !== true;
+
+// A Claude Stop is timed on journal arrival. Allow a brief delay only with a
+// visible same-run prompt and a unique, complete final reply in that turn.
+function delayedClaudeCopies(
+  events: readonly ActivityEvent[], journalLength: number, replies: readonly ClaudeReply[], matchedStops: ReadonlySet<number>,
+): Set<number> {
+  const copies = new Set<number>();
+  const pendingBodies = new Set(replies.filter(row => row.insertedAt !== undefined && completeBody(row.event)).map(row => row.event.detail));
+  if (!pendingBodies.size || replies.some(row => eventAt(row.event) <= 0)) return copies;
+  const conflicts = new Set<number>();
+  let prompt: ActivityEvent | undefined;
+  for (let i = 0; i < journalLength; i++) {
+    const event = events[i];
+    if (childEvent(event)) continue;
+    if (event.type === "UserPromptSubmit") {
+      prompt = ordinaryTurn(event) ? event : undefined;
+    } else if (CLAUDE_TURN_BOUNDARIES.has(event.type ?? "")) {
+      prompt = undefined;
+    } else if (event.type === "Stop") {
+      const start = prompt;
+      prompt = undefined;
+      if (!start || typeof start.run_id !== "string" || !start.run_id || start.run_id !== event.run_id || matchedStops.has(i)
+        || !ordinaryTurn(event) || !pendingBodies.has(event.detail) || !completeBody(event)) continue;
+      const from = eventAt(start), until = eventAt(event);
+      if (from <= 0 || until <= from) continue;
+      const inTurn = replies.filter(row => {
+        const at = eventAt(row.event);
+        return at > from && at <= until;
+      });
+      const [reply, other] = inTurn.filter(row => row.event.detail === event.detail);
+      if (reply?.insertedAt === undefined || other) continue;
+      const { run_id, message_phase } = reply.event;
+      // Today's Claude transcript producer omits both fields. If supplied,
+      // they must agree with the journal turn and its final reply.
+      if (run_id !== undefined && run_id !== start.run_id) continue;
+      if (message_phase !== undefined && message_phase !== "final" && message_phase !== "final_answer") continue;
+      const when = eventAt(reply.event);
+      const delay = until - when;
+      if (delay <= NEARBY_STOP_SECONDS || delay > DELAYED_CLAUDE_STOP_SECONDS
+        || !ordinaryTurn(reply.event) || !completeBody(reply.event)) continue;
+      if (inTurn.some(row => row !== reply && eventAt(row.event) >= when)) continue;
+      if (copies.has(reply.insertedAt)) conflicts.add(reply.insertedAt);
+      else copies.add(reply.insertedAt);
+    }
+  }
+  for (const index of conflicts) copies.delete(index);
+  return copies;
+}
 
 /**
  * Qt's provider_messages merge: watch event frames also arrive here, folded
@@ -436,85 +666,71 @@ const isExcerpt = (excerpt: string, full: string) => {
 export function mergeProvider(given: readonly ActivityEvent[], summary?: Record<string, unknown>): readonly ActivityEvent[] {
   const restored = restoreOwnMessages(given, summary);
   if (!Array.isArray(summary?.provider_messages) || !summary.provider_messages.length) return restored;
-  const events = [...restored];
+  let events = [...restored];
   const matchedStops = new Set<number>();
   const identities = new Set<string>();
   const seconds = new Map<number, number[]>();
   const nativeKey = (e: ActivityEvent) => e.message_id ? `${e.source}:${e.type}:${e.message_id}` : "";
-  const at = (e: ActivityEvent) => {
-    const value = e.at;
-    return typeof value === "number" && Number.isFinite(value) ? value : 0;
-  };
+  const claudeReplies: ClaudeReply[] = [];
   // Index only matching candidates once, rather than scanning every loaded
   // journal page for each provider row on every streaming rebuild.
   const index = (e: ActivityEvent, i: number) => {
     if (childEvent(e) || (e.type !== "Stop" && !PROVIDER_SOURCES.has(e.source ?? ""))) return;
     const key = nativeKey(e);
     if (key) identities.add(key);
-    const second = Math.floor(at(e));
+    const second = Math.floor(eventAt(e));
     const bucket = seconds.get(second);
     if (bucket) bucket.push(i); else seconds.set(second, [i]);
   };
   events.forEach(index);
-  let inserted = false;
   for (const value of summary.provider_messages.slice(-100)) {
     if (!value || typeof value !== "object") continue;
     const message = value as ActivityEvent;
     if (!PROVIDER_SOURCES.has(message.source ?? "") || childEvent(message)
       || (message.type !== "AgentMessage" && !(message.type === "AgentThinking" && message.source === "claude_transcript"))) continue;
+    // Even a provider copy already visible in the journal can be evidence
+    // of a later reply. Record it before the display deduplication checks.
+    const claudeReply: ClaudeReply | undefined = message.type === "AgentMessage" && message.source === "claude_transcript"
+      ? { event: message } : undefined;
+    if (claudeReply) claudeReplies.push(claudeReply);
     const key = nativeKey(message);
     if (key && identities.has(key)) continue;
-    const when = at(message);
+    const when = eventAt(message);
     const nearby: number[] = [];
     for (let offset = -3; offset <= 3; offset++) {
-      for (const i of seconds.get(Math.floor(when) + offset) ?? []) if (Math.abs(at(events[i]) - when) <= 3) nearby.push(i);
+      for (const i of seconds.get(Math.floor(when) + offset) ?? []) if (Math.abs(eventAt(events[i]) - when) <= 3) nearby.push(i);
     }
     nearby.sort((a, b) => a - b);
     const same = nearby.some((i) => {
       const e = events[i];
       return e.type === message.type && e.source === message.source
         && !(message.message_id && e.message_id && message.message_id !== e.message_id)
-        && e.detail === message.detail && Math.abs(at(e) - when) < 3;
+        && e.detail === message.detail && Math.abs(eventAt(e) - when) < 3;
     });
     if (same) continue;
     // The hook's final excerpt and the provider's full response are one row.
     // An empty Stop never absorbs commentary immediately before completion.
-    let stop = message.type === "AgentMessage" ? nearby.find((i) => !matchedStops.has(i) && events[i].type === "Stop"
-      && Math.abs(at(events[i]) - when) <= 2
+    const stop = message.type === "AgentMessage" ? nearby.find((i) => !matchedStops.has(i) && events[i].type === "Stop"
+      && Math.abs(eventAt(events[i]) - when) <= NEARBY_STOP_SECONDS
       && (events[i].detail ? isExcerpt(events[i].detail!, message.detail ?? "") : message.message_phase !== "commentary")) : undefined;
-    // Owner, 2026-11-15: Claude's Stop hook can fire seconds after the reply
-    // reached its transcript (05:16:54 and 05:17:00), and the reply showed
-    // twice. A later Stop whose own text is this reply's excerpt is the same
-    // reply, within two minutes and with no other agent message between.
-    // Only the indexed Stops of the two minutes after the reply, never a scan of
-    // every loaded page per provider row.
-    if (stop === undefined && message.type === "AgentMessage" && message.detail) {
-      const later: number[] = [];
-      for (let second = Math.floor(when); second <= Math.floor(when) + STOP_LAG_SECONDS; second++) later.push(...seconds.get(second) ?? []);
-      later.sort((a, b) => a - b);
-      for (const i of later) {
-        const e = events[i];
-        const gap = at(e) - when;
-        if (e.type !== "Stop" || matchedStops.has(i) || !e.detail || gap < 0 || gap > STOP_LAG_SECONDS || childEvent(e)) continue;
-        if (!isExcerpt(e.detail, message.detail)) continue;
-        const between = events.some((other) => other !== e && !childEvent(other) && messageRole(other) && at(other) > when && at(other) < at(e));
-        if (!between) { stop = i; break; }
-      }
-    }
     if (stop !== undefined) {
       matchedStops.add(stop);
       events[stop] = { ...events[stop], detail: message.detail, source: message.source, message_id: message.message_id };
       if (key) identities.add(key);
     } else {
+      if (claudeReply) claudeReply.insertedAt = events.length;
       index(message, events.length);
       events.push(message);
-      inserted = true;
     }
   }
+  // Resolve all ordinary matches before considering any delayed Stop. For an
+  // exact delayed match, keep the original journal row and drop its copy.
+  const copies = delayedClaudeCopies(events, restored.length, claudeReplies, matchedStops);
+  if (copies.size) events = events.filter((_, i) => !copies.has(i));
   // Preserve journal order when no row was inserted, or occurrence times are
   // incomplete. Fully timed rows use occurrence time with sequence tie breaks.
-  if (inserted && events.every((e) => at(e) > 0)) {
-    events.sort((a, b) => at(a) - at(b) || ((a.seq ?? 0) > 0 && (b.seq ?? 0) > 0 ? a.seq! - b.seq! : 0));
+  if (events.length > restored.length && events.every((e) => eventAt(e) > 0)) {
+    events.sort((a, b) => eventAt(a) - eventAt(b) || ((a.seq ?? 0) > 0 && (b.seq ?? 0) > 0 ? a.seq! - b.seq! : 0));
   }
   return events;
 }
@@ -538,6 +754,7 @@ export function mergeRoutes(events: readonly ActivityEvent[], routes: readonly R
     const event: DisplayEvent = { type: "QuestionRoute", at: route.at, activity_display_key: `route-${route.requestId}`, [ROUTE]: line };
     const text = route.text;
     const folds = text === undefined ? [] : out.flatMap((e, i) => !routeOf(e) && e.type !== "LocalMessage" && e.source !== "hgs_voice"
+      && !String(e.activity_display_key ?? "").startsWith("local-")
       && messageRole(e) === "user" && e.detail === text ? [i] : []);
     if (folds.length) {
       line.text = text;
@@ -554,10 +771,9 @@ export function mergeRoutes(events: readonly ActivityEvent[], routes: readonly R
 }
 
 export function buildTranscript(given: readonly ActivityEvent[], summary?: Record<string, unknown>, local: readonly LocalMessage[] = [], routes: readonly RouteActivity[] = []): TranscriptItem[] {
-  const provider = mergeAttachmentMessages(mergeProvider(mergeMessages(given, summary), summary), summary);
-  if (!provider.length && !local.length && !routes.length) return recordedContext(summary);
+  const provider = agyDelivery(mergeAttachmentMessages(mergeProvider(mergeMessages(given, summary), summary), summary));
   const events = mergeRoutes(mergeAttachmentMessages(local.length ? mergeLocal(provider, local) : provider, summary), routes);
-  return transcriptItems(events, summary, !provider.length);
+  return transcriptItems(mergeCodexQueueReceipts(events, summary, local, receiptFiles), summary, !provider.length);
 }
 
 /** The index of the Stop that ends the keep-warm ping at `from`, or -1 while it runs or a person's prompt comes first. */
@@ -592,6 +808,12 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     const role = messageRole(e);
     const at = timeText(e.at);
+    if ((e as QueueReceiptEvent)[CODEX_QUEUE_RECEIPT]) {
+      const label = e.native_queue_state === "consumed" ? tr("Received by Codex")
+        : e.native_queue_state === "queued" ? tr("Queued in Codex") : tr("Accepted into the Codex queue");
+      items.push({ id, kind: "receipt", at, label, body: e.detail, attachments: attachments(e) });
+      i++; continue;
+    }
     const route = routeOf(e);
     if (route) {
       items.push({ id, kind: "receipt", at, sender: route.outcome === "not_sent" ? tr("Question not sent to %1", route.parent.split("/").at(-1) ?? route.parent) : route.outcome === "uncertain" ? tr("Question delivery to %1 uncertain", route.parent.split("/").at(-1) ?? route.parent) : route.role === "child" ? tr("Question sent to the parent session") : tr("Question from a child session"), route });
@@ -619,11 +841,21 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       items.push({ id, kind: "cleared", at, sender: tr("Session cleared"), body: tr("The agent no longer sees the activity above. New messages start with a fresh conversation context.") });
       i++; continue;
     }
+    if (openCodeCompaction(e)) {
+      items.push({ id, kind: "report", at, title: eventTitle(e.type), body: e.detail });
+      i++; continue;
+    }
     if (e.type === "AgentThinking") {
       if ((e.detail ?? "").trim()) items.push({ id, kind: "thinking", at, body: e.detail });
       i++; continue;
     }
     if (role === "notice") {
+      const child = e.child_policy_advisory?.child?.name;
+      if (e.type === "Notification" && e.source === "zerus_child_policy" && typeof child === "string" && child) {
+        items.push({ id, kind: "system", at, sender: tr("Child provider refusal"),
+          body: tr("The provider blocked a request in %1.", child) });
+        i++; continue;
+      }
       const report = typeof e.report === "string" ? e.report : "";
       if (e.origin === "subagent_report") items.push({ id, kind: "report", at, title: preview(e.detail) || tr("Subagent report"), body: report || e.detail, sender: e.sender || undefined });
       else {
@@ -655,17 +887,29 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     if (role) {
       let receipt: string | undefined;
+      let receiptUnconfirmed = false;
       let inbox: InboxItem | undefined;
+      let displayTime = at;
       // OpenCode reports its inbox: a waiting message is queued, and after
       // Stop it stays there, not delivered, until it is sent or removed
       // (ActivityView.cpp:1036-1038, 1072-1087).
       const delivery = role === "user" ? e.delivery_state : undefined;
-      if (delivery === "queued" || delivery === "not_delivered") {
+      if (role === "user" && agyOffer(e)) {
+        receiptUnconfirmed = delivery !== "submitted";
+        receipt = receiptUnconfirmed ? tr("Delivery not confirmed") : tr("Sent");
+      } else if (role === "user" && (codexTerminalReceiptId(e) || (e as DisplayEvent)[TERMINAL_ACK]
+        || (e.source === "hgs_delivery" && (e.codex_terminal === true || e.claude_queued_outbox === true)))) {
+        receipt = tr("Submitted to terminal");
+      } else if (delivery === "queued" || delivery === "not_delivered") {
         receipt = delivery === "queued" ? tr("Queued") : tr("Not delivered");
         const messageId = typeof e.message_id === "string" ? e.message_id : "";
         const allowed = Array.isArray(summary?.allowed_actions) && summary.allowed_actions.includes("remove_queued");
         inbox = { state: delivery, messageId, run: String(summary?.run_id ?? ""), conversation: String(summary?.conversation_id ?? ""),
           removable: delivery === "not_delivered" && !!messageId && allowed };
+        const stamp = e.queued_at;
+        displayTime = e.source === "opencode_native" && /^msg_[a-zA-Z0-9_-]{1,124}$/.test(messageId)
+          && !!inbox.conversation && !!inbox.run && typeof stamp === "number" && stamp > 0 && stamp <= 8.64e12
+          ? tr("Queued at %1", timeText(stamp)) : tr("Queue time unavailable");
       } else if (role === "user") {
         let accepted = e.type !== "UserPromptQueued";
         for (let j = i + 1; !accepted && j < events.length; j++) {
@@ -679,16 +923,16 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       // Qt's order: a queued prompt first, then an answer (ActivityView.cpp:1036-1038).
       const label = role !== "user" ? undefined : e.type === "UserPromptQueued" ? tr("You (queued)")
         : e.type === "QuestionAnswered" || replies ? tr("You (answer)") : undefined;
-      items.push({ id, kind: role === "user" ? "user" : "agent", at, body: role === "user" ? ownMessageText(e) : e.detail ?? "",
+      items.push({ id, kind: role === "user" ? "user" : "agent", at: displayTime, body: role === "user" ? ownMessageText(e) : e.detail ?? "",
         ...(role === "user" ? { bodyTruncated: ownMessageTruncated(e) } : {}),
         echoBody: typeof e.attachment_echo === "string" ? e.attachment_echo : undefined,
-        attachments: attachments(e), receipt, label, replies, ...(inbox ? { inbox } : {}) });
+        attachments: attachments(e), receipt, label, replies, ...(receiptUnconfirmed ? { receiptUnconfirmed } : {}), ...(inbox ? { inbox } : {}) });
       i++; continue;
     }
     // Adjacent operational events form one group; messages and attention stay boundaries.
     const group = [e];
     i++;
-    while (i < events.length && group.length < GROUP_LIMIT && events[i].type !== "AgentThinking" && events[i].type !== "SessionCleared" && !routeOf(events[i])
+    while (i < events.length && group.length < GROUP_LIMIT && events[i].type !== "AgentThinking" && events[i].type !== "SessionCleared" && !routeOf(events[i]) && !(events[i] as QueueReceiptEvent)[CODEX_QUEUE_RECEIPT] && !openCodeCompaction(events[i])
       && events[i].inherited_from === e.inherited_from
       && !messageRole(events[i]) && !attention(e) && !attention(events[i])) group.push(events[i++]);
     const tools: string[] = [];
@@ -706,7 +950,10 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     if (group.length === 1) {
       items.push({ id, kind: "tool", at: timeText(last.at), title: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}`, body: preview(e.detail), events: toolEvents, warn: attention(e), media: shown });
     } else {
-      const title = calls > 0 ? tr("%1, %2 events", calls === 1 ? tr("1 tool call") : tr("%1 tool calls", calls), group.length) : tr("%1 activity events", group.length);
+      const running = group.filter(event => event.type === "ToolProgress").length;
+      const count = calls === 1 ? tr("1 tool call") : tr("%1 tool calls", calls);
+      const title = running > 0 && calls > 0 ? tr("%1, %2 running", count, running)
+        : calls > 0 ? tr("%1, %2 events", count, group.length) : tr("%1 activity events", group.length);
       items.push({ id, kind: "tools", at: timeText(last.at), title, body: shownTools || preview(last.detail), events: toolEvents, warn: group.some(attention), media: shown });
     }
   }
@@ -714,38 +961,370 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
   return items;
 }
 
+type OutboxIdentity = Pick<OutboxItem, "run_id" | "conversation_id"> & { terminalOnly?: "queue" | "local" };
+interface OriginalChanges {
+  removed?: readonly string[];
+  removedNative?: readonly string[];
+  terminalOnly?: readonly TerminalOutboxReceipt[];
+  /** Selected live target, independent of the history frame being painted. */
+  terminalScope?: OutboxIdentity;
+}
+
+/** Only a bound receipt can take over a queued row's display identity. */
+function codexTerminalReceiptId(event: ActivityEvent): string | undefined {
+  if (event.type !== "UserPromptSubmit" || (event.source && event.source !== "journal")
+    || childEvent(event) || !ordinaryTurn(event)
+    || typeof event.run_id !== "string" || !event.run_id
+    || typeof event.conversation_id !== "string" || !event.conversation_id) return undefined;
+  const request = event.codex_terminal_request_id;
+  return typeof request === "string"
+    && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(request)
+    && request !== "00000000-0000-0000-0000-000000000000" ? request : undefined;
+}
+
+function outboxReceiptId(event: ActivityEvent): string | undefined {
+  if (event.inherited_from || childEvent(event) || !ordinaryTurn(event) || messageRole(event) !== "user" || !PROMPTS.has(event.type ?? "")) return undefined;
+  const id = codexTerminalReceiptId(event) ?? (opencodePromptId(event) ? event.request_id
+    : event.source === "hgs_delivery" ? event.message_id
+    : event.type === "TurnStarted" && event.turn_origin === "user" && typeof event.kimi_request_id === "string"
+      && Number.isSafeInteger(event.kimi_turn_id) && event.kimi_conversation_id === event.conversation_id
+      ? event.kimi_request_id
+    : event.dsh_message_id && typeof event.dsh_request_id === "string" && dshPromptMatch(event, event.dsh_request_id, event.dsh_message_id, event.conversation_id)
+      ? event.dsh_request_id
+    : event.claude_prompt_id && typeof event.claude_outbox_request_id === "string"
+      && claudePromptMatch(event, event.claude_outbox_request_id, event.claude_prompt_id, event.run_id, event.conversation_id)
+      ? event.claude_outbox_request_id : undefined);
+  return typeof id === "string" ? id : undefined;
+}
+
+function exactOutboxScope(event: ActivityEvent, target: OutboxIdentity, summary?: Record<string, unknown>): boolean {
+  return !!target.run_id && !!target.conversation_id
+    && (event.run_id ?? summary?.run_id) === target.run_id
+    && (event.conversation_id ?? summary?.conversation_id) === target.conversation_id;
+}
+
+/** Use native evidence over a transport receipt. Two different native claims
+ * for the same original cannot establish a presentation binding. */
+function bindOriginals(events: readonly ActivityEvent[], targets: ReadonlyMap<string, OutboxIdentity>,
+  summary: Record<string, unknown> | undefined, conflicts: Set<string>): ActivityEvent[] {
+  const matches = new Map<string, number[]>();
+  for (const [index, event] of events.entries()) {
+    const request = outboxReceiptId(event);
+    const target = request && targets.get(request);
+    if (!request || !target || !exactOutboxScope(event, target, summary)) continue;
+    const found = matches.get(request);
+    if (found) found.push(index); else matches.set(request, [index]);
+  }
+  const adopted = new Map<number, string>();
+  const hidden = new Set<number>();
+  const terminalCopies = new Set<number>();
+  for (const [request, indices] of matches) {
+    const native = indices.filter(i => events[i].source !== "hgs_delivery");
+    const candidates = native.length ? native : indices;
+    if (targets.get(request)?.terminalOnly) {
+      for (const index of indices) if (events[index].source === "hgs_delivery") terminalCopies.add(index);
+    }
+    if (new Set(candidates.map(i => eventKey(events[i]))).size !== 1) {
+      conflicts.add(`local-${request}`);
+      continue;
+    }
+    adopted.set(candidates[0], `local-${request}`);
+    for (const index of indices) if (index !== candidates[0]) hidden.add(index);
+  }
+  return events.flatMap((event, index) => {
+    if (hidden.has(index)) return [];
+    const id = adopted.get(index);
+    const copy: DisplayEvent = terminalCopies.has(index) ? { ...event, [TERMINAL_ACK]: true } : event;
+    return [id ? { ...copy, activity_display_key: id } : copy];
+  });
+}
+
+interface OriginalRow {
+  item: ActivityItem;
+  anchors: string[];
+  index: number;
+  at: number;
+  awaitingHistory: boolean;
+}
+
+const outgoing = (item: TranscriptItem): item is ActivityItem =>
+  item.kind === "user" || (item.kind === "receipt" && !item.route);
+
+const TERMINAL_RECEIPT = Symbol("transport-only Activity receipt");
+type TerminalReceiptItem = ActivityItem & { [TERMINAL_RECEIPT]?: true };
+
+/** Group presentation only. Every selected native prompt still has one row,
+ * and the original's delivery label and actions come from its own record. */
+function groupCodexBusyActivity(items: TranscriptItem[], events: readonly ActivityEvent[],
+  summary: Record<string, unknown> | undefined, scope: OutboxIdentity | undefined,
+  discarded: ReadonlySet<string>): TranscriptItem[] {
+  const matches = summary?.codex_busy_activity_matches;
+  const run = summary?.run_id, conversation = summary?.conversation_id;
+  if (!Array.isArray(matches) || !run || !conversation
+    || (scope && (scope.run_id !== run || scope.conversation_id !== conversation))) return items;
+  const prompts = new Set(events.flatMap(event => event.type === "UserPromptSubmit"
+    && (!event.source || event.source === "journal") && event.run_id === run
+    && (!event.conversation_id || event.conversation_id === conversation)
+    && !event.inherited_from && !childEvent(event) && ordinaryTurn(event)
+    && !codexTerminalReceiptId(event) && !event.activity_display_key ? [eventKey(event)] : []));
+  const byId = new Map(items.map(item => [item.id, item]));
+  const groups = new Map<string, TranscriptItem>(), consumed = new Set<string>(), requests = new Set<string>();
+  for (const match of matches.slice(0, 64)) {
+    const request = match?.request_id;
+    const submittedAt = match?.submitted_at;
+    if (typeof request !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(request)
+      || discarded.has(request) || requests.has(request)
+      || !Number.isSafeInteger(match.native_seq) || match.native_seq <= 0
+      || typeof submittedAt !== "number" || !Number.isFinite(submittedAt) || submittedAt <= 0
+      || typeof match.has_files !== "boolean") continue;
+    const nativeId = `s${match.native_seq}`;
+    const native = byId.get(nativeId);
+    if (!prompts.has(nativeId) || native?.kind !== "user" || consumed.has(nativeId)) continue;
+    const localId = `local-${request}`;
+    const original = byId.get(localId) ?? byId.get(`r${request}`);
+    // A display match cannot stand in for a missing original. Leave the
+    // native prompt's own row and status intact when it is all we have.
+    if (original?.kind !== "user" || (match.has_files && !original.attachments?.length)) continue;
+    groups.set(original.id, { ...original,
+      codexBusyMatch: { body: native.body, bodyTruncated: native.bodyTruncated, at: native.at },
+    });
+    consumed.add(nativeId);
+    requests.add(request);
+  }
+  return groups.size ? items.flatMap(item => groups.get(item.id) ?? (consumed.has(item.id) ? [] : [item])) : items;
+}
+const terminalReceipt = (item: ActivityItem) => (item as TerminalReceiptItem)[TERMINAL_RECEIPT] === true;
+const evidenceOrder = (item: ActivityItem) => item.outbox ? 0 : item.local || terminalReceipt(item) ? 1 : 2;
+
+/** Remember only outgoing originals visible to this Activity. The composer
+ * and journal are separate readers: neither one's absence releases a row.
+ * Use preceding journal rows as its insertion point, not a later echo's time. */
+function placeOriginals(positions: Map<string, OriginalRow>, items: readonly TranscriptItem[],
+  active: ReadonlyMap<string, number>, removed: ReadonlySet<string>, conflicts: ReadonlySet<string>,
+  times: ReadonlyMap<string, number>): TranscriptItem[] {
+  for (const request of removed) positions.delete(`local-${request}`);
+  // Keep the still-visible composer rows even as old settled positions age out.
+  let excess = positions.size - 50;
+  for (const id of positions.keys()) {
+    if (excess <= 0) break;
+    if (!active.has(id)) {
+      positions.delete(id);
+      excess--;
+    }
+  }
+  const projected = new Map<string, ActivityItem>();
+  const ordinary: TranscriptItem[] = [];
+  const insertion = new Map<string, number>();
+  const originals = new Map<string, ActivityItem>();
+  for (const item of items) {
+    if (!outgoing(item) || (!active.has(item.id) && !positions.has(item.id))) {
+      ordinary.push(item);
+    } else {
+      const previous = projected.get(item.id);
+      if (!previous || evidenceOrder(item) > evidenceOrder(previous)) projected.set(item.id, item);
+      if (!insertion.has(item.id) || item.outbox || terminalReceipt(item)) insertion.set(item.id, ordinary.length);
+      if (item.outbox || terminalReceipt(item)) originals.set(item.id, item);
+    }
+  }
+  // An undated legacy head has no wall-clock anchor. Place it with the
+  // next dated FIFO entry rather than after that entry and newer history.
+  const nextQueueTime = new Map<string, number>();
+  let nextDated = 0;
+  for (const [id, row] of [...originals].reverse()) {
+    if (!row.outbox) continue;
+    const at = active.get(id) ?? 0;
+    if (at > 0) nextDated = at;
+    else if (nextDated > 0) nextQueueTime.set(id, nextDated);
+  }
+  for (const [id, queuedAt] of active) {
+    const at = nextQueueTime.get(id) ?? queuedAt;
+    const item = projected.get(id);
+    if (item && !positions.has(id)) {
+      let index = insertion.get(id) ?? ordinary.length;
+      let awaitingHistory = !ordinary.length;
+      // A restored queue can arrive after a newer reply or a context placeholder.
+      // Use provider timestamps for placement; they never bind a receipt.
+      if (originals.has(id) && at > 0) {
+        const prior = ordinary.findLastIndex(row => {
+          const time = times.get(row.id) ?? 0;
+          return time > 0 && time <= at;
+        });
+        awaitingHistory = prior < 0;
+        index = prior + 1;
+        if (awaitingHistory && ordinary[0]?.kind === "context") index = 1;
+      }
+      const anchors = ordinary.slice(Math.max(0, index - 8), index).reverse().map(item => item.id);
+      // Seed the original time and file metadata even if the exact journal
+      // copy was already present on the first frame.
+      positions.set(id, { item: originals.get(id) ?? item, anchors, index, at, awaitingHistory });
+    }
+  }
+  const indexOf = new Map(ordinary.map((item, index) => [item.id, index]));
+  const slots = new Map<number, ActivityItem[]>();
+  for (const [id, original] of positions) {
+    let item = projected.get(id);
+    if (!item && original.item.local?.error && !active.has(id)) {
+      // Delete and Retry retire a failed local row explicitly.
+      positions.delete(id);
+      continue;
+    }
+    if (!item && conflicts.has(id)) {
+      const { id, kind, at, body, attachments } = original.item;
+      item = { id, kind, at, body, attachments, receipt: tr("Delivery not confirmed"), receiptUnconfirmed: true };
+    }
+    if (item && (conflicts.has(id) || evidenceOrder(item) >= evidenceOrder(original.item))) {
+      const old = original.item;
+      const files = item.attachments?.map((file, index) => {
+        const previous = old.attachments?.[index];
+        return previous?.name === file.name ? { ...previous, ...file } : file;
+      }) ?? old.attachments;
+      item = { ...item, at: old.at || item.at, attachments: files,
+        echoBody: old.attachments?.length ? undefined : item.echoBody };
+      original.item = item;
+    } else {
+      item = original.item;
+      if (item.outbox?.state === "waiting") item = { ...item, outbox: { ...item.outbox, state: "reserved" } };
+    }
+    const anchor = original.anchors.find(key => indexOf.has(key));
+    let index = anchor === undefined ? Math.min(original.index, ordinary.length) : indexOf.get(anchor)! + 1;
+    // The first Activity frame after a restart can contain only the composer.
+    // When older native history arrives, place the original after those rows.
+    if (original.awaitingHistory && original.at > 0) {
+      for (const [position, row] of ordinary.entries()) {
+        const at = times.get(row.id) ?? 0;
+        if (at > 0 && at <= original.at) index = position + 1;
+      }
+    }
+    const slot = slots.get(index);
+    if (slot) slot.push(item); else slots.set(index, [item]);
+  }
+  const result: TranscriptItem[] = [];
+  for (let index = 0; index <= ordinary.length; index++) {
+    const slot = slots.get(index);
+    if (slot) result.push(...slot);
+    if (index < ordinary.length) result.push(ordinary[index]);
+  }
+  return result;
+}
+
 /** One display target only. Remember at most 50 local receipts and 1000 small
  * journal/display-key bindings; never retain another session's transcript.
  * Rust may drop its local row before the corresponding activity batch arrives. */
 export function createTranscriptProjection() {
-  const recent = new Map<string, LocalMessage>(), bindings = new Map<string, string>();
+  const recent = new Map<string, LocalMessage>(), bindings = new Map<string, string>(), outboxRequests = new Map<string, OutboxIdentity>();
+  const positions = new Map<string, OriginalRow>();
   const trim = <T>(map: Map<string, T>, limit: number) => { while (map.size > limit) map.delete(map.keys().next().value!); };
   return {
-    reset() { recent.clear(); bindings.clear(); },
-    build(given: readonly ActivityEvent[], summary?: Record<string, unknown>, local: readonly LocalMessage[] = [], routes: readonly RouteActivity[] = []): TranscriptItem[] {
+    reset() { recent.clear(); bindings.clear(); outboxRequests.clear(); positions.clear(); },
+    build(given: readonly ActivityEvent[], summary?: Record<string, unknown>, local: readonly LocalMessage[] = [],
+      routes: readonly RouteActivity[] = [], outbox: readonly OutboxItem[] = [], changes: OriginalChanges = {}): TranscriptItem[] {
+      const discarded = new Set(changes.removed);
+      const nativeDiscarded = new Set(changes.removedNative);
+      local = local.filter(row => !discarded.has(row.id));
+      given = given.filter(event => !nativeDiscarded.has(opencodePromptId(event) ?? ""));
+      const scope = changes.terminalScope;
+      if (scope) {
+        const foreign = (row: OutboxIdentity) => row.run_id !== scope.run_id || row.conversation_id !== scope.conversation_id;
+        for (const [id, row] of recent) if (row.source === "zerus_terminal_status" && foreign(row)) discarded.add(id);
+        for (const [id, row] of outboxRequests) if (row.terminalOnly && foreign(row)) discarded.add(id);
+      }
+      for (const id of discarded) recent.delete(id);
+      const sent = new Set(local.filter(row => row.status === "sent").map(row => row.id));
+      const queued = outbox.filter(row => !sent.has(row.request_id) && !discarded.has(row.request_id));
+      const terminalOnly = (changes.terminalOnly ?? []).filter(row => !discarded.has(row.request_id)
+        && !!row.run_id && !!row.conversation_id);
+      for (const item of outbox) if (!item.target_changed && !discarded.has(item.request_id)) {
+        outboxRequests.set(item.request_id, { run_id: item.run_id, conversation_id: item.conversation_id });
+      }
+      for (const row of local) if (row.source !== "hgs_voice" && (row.status !== "error" || row.uncertain)) {
+        outboxRequests.set(row.id, { run_id: row.run_id, conversation_id: row.conversation_id,
+          terminalOnly: row.source === "zerus_terminal_status" ? "local" : undefined });
+      }
+      for (const row of terminalOnly) outboxRequests.set(row.request_id, {
+        run_id: row.run_id, conversation_id: row.conversation_id, terminalOnly: "queue",
+      });
+      for (const id of discarded) outboxRequests.delete(id);
+      const live = new Set([...outbox.map(row => row.request_id), ...local.map(row => row.id),
+        ...terminalOnly.map(row => row.request_id)]);
+      let excess = [...outboxRequests.keys()].filter(id => !live.has(id)).length - 50;
+      for (const id of outboxRequests.keys()) {
+        if (excess <= 0) break;
+        if (!live.has(id)) { outboxRequests.delete(id); excess--; }
+      }
       for (const row of local) { recent.set(row.id, row); }
       trim(recent, 50);
       const present = new Set(local.map(row => row.id));
       const bound = new Set(bindings.values());
-      const missing = [...recent.values()].filter(row => !present.has(row.id) && row.status !== "error" && row.source !== "hgs_voice");
+      const missing = [...recent.values()].filter(row => !present.has(row.id) && row.status !== "error" && row.source !== "hgs_voice"
+        // A retired in-flight row has no receipt identity. If Rust removed
+        // it against native history, redisplaying it would duplicate that history.
+        && (row.source !== OPENCODE_SOURCE || row.status === "sent"));
       // A confirmed local receipt can leave Rust's view one batch before its
       // journal event. Keep that one row through the handoff, without actions.
       const waiting = missing.filter(row => !bound.has(`local-${row.id}`));
       const bindingOnly = missing.filter(row => bound.has(`local-${row.id}`));
-      const provider = mergeAttachmentMessages(mergeProvider(mergeMessages(given, summary), summary), summary);
-      const aliased = provider.map(event => {
-        const id = bindings.get(eventKey(event));
-        return id ? { ...event, activity_display_key: id } : event;
+      const exact = new Set([...outboxRequests.keys(), ...recent.keys()]);
+      let provider = agyDelivery(mergeAttachmentMessages(mergeProvider(mergeMessages(given, summary), summary), summary, undefined, exact));
+      // The direct terminal row can retire against an exact attachment receipt
+      // before any matching prompt event appears in the journal window.
+      const attachmentPage = Array.isArray(summary?.attachment_messages) ? summary.attachment_messages as ActivityEvent[] : [];
+      if (attachmentPage.length) {
+        const recorded = new Set(provider.flatMap(event => {
+          const id = outboxReceiptId(event), target = id && outboxRequests.get(id);
+          return id && target && exactOutboxScope(event, target, summary) ? [id] : [];
+        }));
+        const copies = new Map<string, ActivityEvent | undefined>();
+        for (const event of attachmentPage) {
+          const id = outboxReceiptId(event), target = id && outboxRequests.get(id);
+          if (!id || !target || target.terminalOnly !== "local" || recorded.has(id)
+            || event.codex_terminal === true || event.source !== "hgs_delivery" || !exactOutboxScope(event, target, summary)
+            || !event.attachments?.length || !receiptFiles(id, event.attachments)) continue;
+          copies.set(id, copies.has(id) ? undefined : event);
+        }
+        if (copies.size) provider = [...provider, ...[...copies.values()].filter(event => event !== undefined)];
+      }
+      const conflicts = new Set<string>();
+      const keyFor = (event: ActivityEvent, key: string) =>
+        JSON.stringify([event.run_id ?? summary?.run_id, event.conversation_id ?? summary?.conversation_id, key]);
+      const aliased = bindOriginals(provider, outboxRequests, summary, conflicts).map(event => {
+        if (event.activity_display_key || outboxReceiptId(event)) return event;
+        const id = bindings.get(keyFor(event, eventKey(event)));
+        return id && !conflicts.has(id) ? { ...event, activity_display_key: id } : event;
       });
-      let events = mergeLocal(aliased, [...local, ...waiting], bindingOnly);
+      let events = mergeLocal(aliased, [...local, ...waiting].filter(row => !conflicts.has(`local-${row.id}`)),
+        bindingOnly.filter(row => !conflicts.has(`local-${row.id}`)), true);
       events = events.map(event => {
-        const key = typeof event.activity_journal_key === "string" ? event.activity_journal_key : eventKey(event);
+        const key = keyFor(event, typeof event.activity_journal_key === "string" ? event.activity_journal_key : eventKey(event));
         if (typeof event.activity_display_key === "string") bindings.set(key, event.activity_display_key);
-        const id = bindings.get(key);
-        return id ? { ...event, activity_display_key: id } : event;
+        return event;
       });
       trim(bindings, 1000);
-      return transcriptItems(mergeRoutes(mergeAttachmentMessages(events, summary), routes), summary, !provider.length);
+      if (conflicts.size) events.push(...local.filter(row => conflicts.has(`local-${row.id}`)).map(localEvent));
+      const timeline = mergeRoutes(mergeAttachmentMessages(events, summary, undefined, exact), routes);
+      const verified = mergeCodexQueueReceipts(timeline, summary, [...local, ...missing], receiptFiles);
+      const items = transcriptItems(verified, summary, !provider.length);
+      // Waiting entries appear at the live end in FIFO order. Legacy
+      // entries without a timestamp keep their place as well.
+      for (const row of queued) items.push({ id: `local-${row.request_id}`, kind: "user", at: timeText(row.queued_at),
+        body: row.preview, attachments: attachments({ attachments: row.attachments }), outbox: row });
+      for (const row of terminalOnly) {
+        const receipt: TerminalReceiptItem = {
+          id: `local-${row.request_id}`, kind: "user", at: timeText(row.queued_at ?? undefined),
+          body: row.preview, attachments: attachments({ attachments: row.attachments }),
+          receipt: tr("Submitted to terminal"), [TERMINAL_RECEIPT]: true,
+        };
+        items.push(receipt);
+      }
+      const active = new Map([
+        ...terminalOnly.map(row => [`local-${row.request_id}`, row.queued_at ?? 0] as const),
+        ...queued.map(row => [`local-${row.request_id}`, row.queued_at ?? 0] as const),
+        ...local.filter(row => row.source !== "hgs_voice").map(row => [`local-${row.id}`, row.submitted_at] as const),
+      ]);
+      const placed = active.size || positions.size
+        ? placeOriginals(positions, items, active, discarded, conflicts,
+          new Map(verified.map(event => [event.activity_display_key as string || eventKey(event), eventAt(event)])))
+        : items;
+      return groupCodexBusyActivity(placed, verified, summary, scope, discarded);
     },
   };
 }

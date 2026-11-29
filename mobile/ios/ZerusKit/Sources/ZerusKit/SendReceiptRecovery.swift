@@ -132,7 +132,8 @@ public enum SendReceiptRecovery {
     public static func matches(_ message: OutgoingMessage, _ intent: SendIntent) -> Bool {
         guard let v = intent.value(), let p = v.object("payload") else { return false }
         let t = message.target
-        return message.attachments.isEmpty && t.archiveId.isEmpty && exact(p.string("request_id"), message.requestId) && exact(p.string("text"), message.text) &&
+        return message.attachments.isEmpty && t.archiveId.isEmpty && (t.sessionId == nil || t.durableSessionID == v.string("session_id")) &&
+            exact(p.string("request_id"), message.requestId) && exact(p.string("text"), message.text) &&
             exact(v.string("computer_id"), t.computerId) && exact(v.string("session"), t.session) && exact(p.string("expected_run_id"), t.run) &&
             exact(p.string("expected_conversation_id"), t.agentId.isEmpty ? t.conversation : t.parentConversation) && exact(p.string("agent_id"), t.agentId)
     }

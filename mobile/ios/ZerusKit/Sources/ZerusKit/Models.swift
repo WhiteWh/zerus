@@ -49,9 +49,10 @@ public struct Target: Codable, Hashable, Sendable {
     public var archiveId: String
     public var agentId: String
     public var parentConversation: String
+    public var sessionId: String?
 
     public init(computerId: String, session: String, run: String, conversation: String, connectionId: String = "demo",
-                archiveId: String = "", agentId: String = "", parentConversation: String = "") {
+                archiveId: String = "", agentId: String = "", parentConversation: String = "", sessionId: String? = nil) {
         self.computerId = computerId
         self.session = session
         self.run = run
@@ -60,13 +61,34 @@ public struct Target: Codable, Hashable, Sendable {
         self.archiveId = archiveId
         self.agentId = agentId
         self.parentConversation = parentConversation
+        self.sessionId = sessionId
     }
 
+    /// Only canonical IDs can select a durable namespace. Codable still reads older targets.
+    public var durableSessionID: String? { sessionId.flatMap { AttachmentPolicy.validId($0) ? $0 : nil } }
+
     public var key: String {
+        guard let id = durableSessionID else { return legacyKey }
+        return JSON.array([.int(2)] + [connectionId, computerId, id, run, conversation, archiveId, agentId, parentConversation].map(JSON.string)).compact
+    }
+
+    var legacyKey: String {
         var parts = [connectionId, computerId, session, run, conversation]
         if !archiveId.isEmpty { parts.append(archiveId) }
         if !agentId.isEmpty { parts += ["agent", agentId, parentConversation] }
         return JSON(parts).compact
+    }
+
+    public func sameSessionSlot(as other: Target) -> Bool {
+        guard connectionId == other.connectionId, computerId == other.computerId,
+              archiveId == other.archiveId, agentId == other.agentId,
+              parentConversation == other.parentConversation else { return false }
+        if let id = durableSessionID { return id == other.durableSessionID }
+        return sessionId == nil && other.sessionId == nil && SendReceiptRecovery.exact(session, other.session)
+    }
+
+    public func sameDurableIdentity(as other: Target) -> Bool {
+        sameSessionSlot(as: other) && run == other.run && conversation == other.conversation
     }
 
     public struct ReadOnly: Error, LocalizedError {

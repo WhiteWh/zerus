@@ -14,7 +14,8 @@ use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zerus_replica::{
     cancel_message, execution::ReportKind, task_dispatch_content, Actor, Position, ProjectStore,
-    SessionKey, Settings, Stage, Target, TaskAttachment, TaskDoc, Tools, MAX_TEXT,
+    ReviewAssignment, ReviewOwner, SessionKey, Settings, Stage, Target, TaskAttachment, TaskDoc,
+    Tools, MAX_TEXT,
 };
 
 mod answers;
@@ -32,6 +33,8 @@ mod phone;
 mod sessions;
 mod messages;
 mod history;
+mod quick_review;
+pub(crate) mod technical_review;
 mod index;
 mod teams;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -68,7 +71,7 @@ fn paste_uncertain(message: &str) -> bool {
     message.starts_with(SENT_UNRECORDED) || message.starts_with("delivery uncertain")
 }
 
-const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --project P --stage S --limit 1..200 [--after CURSOR|--before CURSOR] [--if-revision R] [--session ID [--host ALIAS]] [--query TEXT] | get REF [--history-limit 1..80 [--history-before CURSOR] [--attachments metadata]] | attachment REF --file N [--entry ID] | add --project P [--backlog] [--start] [--team TEAM [--role ROLE] [--pipeline PIPELINE]] [--target SESSION|any [--host ALIAS]] [--title TITLE [--request-id UUID]] [--position N] | edit REF | rename REF | move REF --top|--before REF|--after REF|--position N | stage REF backlog|todo|done | target REF SESSION|any|new-session|subagent|team TEAM [--role ROLE] [--pipeline PIPELINE] [--parent SESSION] [--host ALIAS] | send REF [--session SESSION [--host ALIAS]] | team-deliver REF --json [--recover-only] | team-done REF --json | team-clear REF --json | team-cancel REF --json | team-stage --json | team-planned --json | start-plan REF --json | start-deliver REF --json [--recover-only] | cancel REF [--reason TEXT] | cancel-attempt REF --attempt UUID [--reason TEXT] | cancel-execution REF --json (guard JSON on stdin) | handoff REF --session SESSION [--host ALIAS] | start REF | report REF [--progress|--ready] [--considered REV] | report-attempt REF --attempt UUID [--progress|--ready] [--considered REV] | comment REF [--content-json] | message REF --request-id UUID --mode queue|send|reopen|note [--expect-dispatch ID] [--content-json] | worker REF --subagent ID --request-id REQUEST | settings --project P [--set] | review-copy --project P --uuid UUID [--confirm FINGERPRINT] --json | cutover --project P [--hold on|off [--confirm]] | digests --json | exchange --json | mobile-send|mobile-cancel|mobile-done --json
+const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --project P --stage S --limit 1..200 [--after CURSOR|--before CURSOR] [--if-revision R] [--session ID [--host ALIAS]] [--query TEXT] [--review-lane all|person|technical|triage|team] [--quick-review work|all|ready|check|rework|parked|unclassified|unresolved] | get REF [--history-limit 1..80 [--history-before CURSOR] [--attachments metadata]] | attachment REF --file N [--entry ID] | add --project P [--backlog] [--start] [--team TEAM [--role ROLE] [--pipeline PIPELINE]] [--target SESSION|any [--host ALIAS]] [--title TITLE [--request-id UUID]] [--position N] | add-technical --start --criterion TEXT [--project P] [--title TITLE [--request-id UUID]] | edit REF | review-owner REF person|technical|unspecified [--expect-revision R] | quick-review REF --json (guard JSON on stdin) | rename REF | move REF --top|--before REF|--after REF|--position N | stage REF backlog|todo|done | target REF SESSION|any|new-session|subagent|team TEAM [--role ROLE] [--pipeline PIPELINE] [--parent SESSION] [--host ALIAS] | send REF [--session SESSION [--host ALIAS]] | team-deliver REF --json [--recover-only] | team-done REF --json | team-clear REF --json | team-cancel REF --json | team-stage --json | team-planned --json | start-plan REF --json | start-deliver REF --json [--recover-only] | cancel REF [--reason TEXT] | cancel-attempt REF --attempt UUID [--reason TEXT] | cancel-execution REF --json (guard JSON on stdin) | handoff REF --session SESSION [--host ALIAS] | start REF | report REF [--progress|--ready] [--considered REV] | report-attempt REF --attempt UUID [--progress|--ready] [--considered REV] | comment REF [--content-json] | message REF --request-id UUID --mode queue|send|reopen|note [--expect-dispatch ID] [--content-json] | message-reviewed REF --request-id UUID --mode reopen --expect-dispatch ID --expect-history-revision REV --expect-report-id ID [--content-json] | worker REF --subagent ID --request-id REQUEST | settings --project P [--set] | review-copy --project P --uuid UUID [--confirm FINGERPRINT] --json | cutover --project P [--hold on|off [--confirm]] | digests --json | exchange --json | mobile-send|mobile-cancel|mobile-done --json
   REF is T-xxxxxx with --project P, or PROJECT/T-xxxxxx; texts and --set settings are read from stdin;
   a change an agent makes prints one line, and --json prints the task";
 
@@ -339,6 +342,7 @@ struct Machines {
     selves: Vec<String>,
     peers: BTreeMap<String, String>,
     bindings: Vec<Value>,
+    bindings_complete: bool,
 }
 
 fn machines(config: &Config) -> Result<Machines> {
@@ -347,7 +351,9 @@ fn machines(config: &Config) -> Result<Machines> {
 
 fn machines_for(config: &Config, here: String) -> Result<Machines> {
     let mut machines = machine_routes(config, here);
-    machines.bindings = crate::state::task_bindings().map_err(fail)?;
+    let inventory = crate::state::task_bindings().map_err(fail)?;
+    machines.bindings = inventory.rows;
+    machines.bindings_complete = inventory.complete;
     Ok(machines)
 }
 
@@ -363,6 +369,7 @@ fn machine_routes(config: &Config, here: String) -> Machines {
         selves: config.selves.clone(),
         peers,
         bindings: Vec::new(),
+        bindings_complete: false,
     }
 }
 
@@ -397,6 +404,60 @@ impl Machines {
     }
 }
 
+/// What an agent needs for an action reserved to the person: the person's own
+/// request in its own conversation (zerus-46l1q). `None` for the person; a
+/// refusal names `rule` and how to ask. The writer records the request's
+/// identity with the action and checks it again before it writes.
+pub(super) fn person_request_for(
+    who: &Actor,
+    rule: &str,
+) -> Result<Option<crate::caller::PersonRequest>> {
+    let Actor::Agent(own) = who else {
+        return Ok(None);
+    };
+    let request = crate::caller::person_request().map_err(|why| fail(format!("{rule}: {why}")))?;
+    if !request.is_of(own) {
+        return Err(fail(format!(
+            "{rule}: the person's request belongs to another session; {}",
+            crate::caller::ASK
+        )));
+    }
+    Ok(Some(request))
+}
+
+/// Checks `request` again just before its writer writes.
+pub(super) fn recheck(request: Option<&crate::caller::PersonRequest>) -> Result<()> {
+    request.map_or(Ok(()), |request| request.recheck().map_err(fail))
+}
+
+/// The final recheck of the person's request `request` under the one
+/// person-authority serialization point (zerus-46l1q, review D3): the guard
+/// it returns is held through the commit that follows, so a revocation
+/// either comes first (refused here) or after that commit. A debug test may
+/// hold the command right after it (`person_commit`). Without a request
+/// nothing is taken. The guard is never held across an input delivery.
+pub(super) fn recheck_held(
+    request: Option<&crate::caller::PersonRequest>,
+    task: &str,
+    deadline: std::time::Instant,
+) -> Result<Option<crate::state::PersonAuthority>> {
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    // Bounded by the command's deadline: a busy state lock is a refusal to
+    // retry, never a wait that holds the project's locks (review R3-2).
+    let authority = crate::state::person_authority_until(deadline).map_err(fail)?;
+    request.recheck().map_err(fail)?;
+    attempts::pause_at(task, "person_commit");
+    Ok(Some(authority))
+}
+
+/// The deadline of a writer's person-authority wait, when the command has
+/// no attempt deadline of its own.
+pub(super) fn person_deadline() -> std::time::Instant {
+    std::time::Instant::now() + attempts::BUDGET
+}
+
 /// The refusal for a resident DeepSeek host's tool call (`HGS_AGENT=dsh`)
 /// whose session cannot be proven.
 const UNPROVEN_HOSTED_AGENT: &str = "a DeepSeek agent's tool call (HGS_AGENT=dsh) never acts as the person, and its session cannot be proven here; run person actions from a terminal outside the DeepSeek host";
@@ -408,8 +469,8 @@ const UNPROVEN_HOSTED_AGENT: &str = "a DeepSeek agent's tool call (HGS_AGENT=dsh
 /// to the session's current name. A send or cancel another computer forwards
 /// (`forwardable`) names its agent with `--agent NODE/SESSION`.
 fn actor(here: &str, args: &[String], forwardable: bool) -> Result<Actor> {
-    if crate::state::dsh::host_check() == crate::state::dsh::HostCheck::Unregistered {
-        return Err(fail(crate::state::dsh::UNREGISTERED_HOST));
+    if let Some(reason) = crate::state::dsh::host_check().ancestry_refusal() {
+        return Err(fail(reason));
     }
     let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
     if let Some(agent) = option(args, "--agent")? {
@@ -487,12 +548,15 @@ fn actor(here: &str, args: &[String], forwardable: bool) -> Result<Actor> {
 }
 
 fn view(task: &TaskDoc, project_name: &str, with_log: bool, machines: &Machines) -> Result<Value> {
-    let task_view = task.view().map_err(fail)?;
+    let mut task_view = task.view().map_err(fail)?;
     if !with_log {
         return label_view(row(task_view, task.revision())?, project_name, false, &[], machines);
     }
-    let dispatch_id = task_view.execution_id();
+    let (dispatch_id, lane, editable) =
+        (task_view.execution_id(), task_view.review_lane(), task_view.review_editable());
+    quick_review::scope_reports(&mut task_view);
     let mut value = serde_json::to_value(task_view).map_err(fail)?;
+    set_review_projection(&mut value, lane, editable, task.revision());
     value["dispatch_id"] = json!(dispatch_id);
     label_view(value, project_name, true, &[], machines)
 }
@@ -503,16 +567,26 @@ fn view(task: &TaskDoc, project_name: &str, with_log: bool, machines: &Machines)
 fn row(mut task_view: zerus_replica::TaskView, history_revision: String) -> Result<Value> {
     let files = std::mem::take(&mut task_view.attachments).iter().map(TaskAttachment::metadata)
         .collect::<std::result::Result<Vec<_>, _>>().map_err(fail)?;
-    let dispatch_id = task_view.execution_id();
-    task_view.log = Vec::new();
+    let (dispatch_id, lane, editable) =
+        (task_view.execution_id(), task_view.review_lane(), task_view.review_editable());
+    task_view.log.clear();
+    quick_review::scope_reports(&mut task_view);
     let mut value = serde_json::to_value(task_view).map_err(fail)?;
     value.as_object_mut().expect("a task view is an object").remove("log");
     value["dispatch_id"] = json!(dispatch_id);
     // A note or receipt changes no other list field. Its clock must change
     // the tasks-topic digest so the selected inspector can refresh.
-    value["history_revision"] = json!(history_revision);
+    set_review_projection(&mut value, lane, editable, history_revision);
     if !files.is_empty() { value["attachments"] = json!(files); }
     Ok(value)
+}
+
+fn set_review_projection(value: &mut Value, lane: Option<&str>, editable: bool, revision: String) {
+    value["history_revision"] = json!(revision);
+    if let Some(lane) = lane {
+        value["review_lane"] = json!(lane);
+        value["review_editable"] = json!(editable);
+    }
 }
 
 fn label_view(mut value: Value, project_name: &str, with_log: bool, files: &[Value], machines: &Machines) -> Result<Value> {
@@ -536,6 +610,12 @@ fn label_view(mut value: Value, project_name: &str, with_log: bool, files: &[Val
             }
         }
     };
+    let assignee_name = value.as_object_mut().expect("task view is an object")
+        .remove("quick_review_assignee_name").unwrap_or_else(|| json!(""));
+    if let Some(assignee) = value.get_mut("quick_review").and_then(|review| review.get_mut("assignee")) {
+        assignee["session"] = assignee_name;
+        name(assignee);
+    }
     for key in ["target", "session", "author"] { name(&mut value[key]); }
     if value["target"]["parent"].is_object() { name(&mut value["target"]["parent"]); }
     if value["worker"]["parent"].is_object() { name(&mut value["worker"]["parent"]); }
@@ -750,9 +830,10 @@ fn execute(config: &Config, args: &[String]) -> Result<Value> {
             };
             Ok(json!({"project": {"id": r.project.0, "name": r.project.1}, "task": value}))
         }
-        "add" => add(config, args),
+        "add" => add(config, args, None),
+        "add-technical" => add_technical(config, args),
         "attachment" => history::attachment(config, args),
-        "message" => messages::execute(config, args),
+        "message" | "message-reviewed" => messages::execute(config, args, action == "message-reviewed"),
         "report-attempt" => reports::execute(config, args),
         "cancel-attempt" => cancel_attempt::execute(config, args),
         "cancel-execution" => {
@@ -760,10 +841,11 @@ fn execute(config: &Config, args: &[String]) -> Result<Value> {
             change_guarded(config, "cancel", args, None, Some(&guard))
         }
         "start-plan" | "start-deliver" => dispatch::execute(config, action, args),
-        "edit" | "rename" | "move" | "stage" | "target" | "comment" | "report" | "start" | "send" | "handoff" | "cancel" | "worker" => {
+        "edit" | "rename" | "move" | "stage" | "target" | "comment" | "report" | "start" | "send" | "handoff" | "cancel" | "worker" | "review-owner" | "quick-review" => {
             change(config, action, args)
         }
         "settings" => settings(config, args),
+        "technical-review-policy" => technical_review::configure(config, args),
         "cutover" => cutover::cutover(config, args),
         "review-copy" => copy_review::execute(config, args),
         // The phone's exchange through the relay; both take exactly --json.
@@ -806,6 +888,8 @@ fn list(config: &Config, args: &[String]) -> Result<Value> {
         "--if-revision",
         "--session",
         "--query",
+        "--review-lane",
+        "--quick-review",
     ] {
         if option(args, paging)?.is_some() {
             return Err(fail(format!("{paging} needs --stage and --limit")));
@@ -889,6 +973,19 @@ fn paged(
     let filter = searched
         .as_ref()
         .or_else(|| session.as_ref().map(|(scope, _)| scope));
+    let review_lane = option(args, "--review-lane")?
+        .map(index::ReviewLane::parse).transpose()?;
+    let quick_review_lane = option(args, "--quick-review")?
+        .map(index::QuickReviewLane::parse).transpose()?;
+    if review_lane.is_some() && quick_review_lane.is_some() {
+        return Err(fail("Choose either --review-lane or --quick-review."));
+    }
+    if (review_lane.is_some() || quick_review_lane.is_some()) && stage != Stage::Review {
+        return Err(fail("Review queues need --stage review."));
+    }
+    let review_scope = review_lane.map(|lane| index::Scope::review(filter.cloned(), lane))
+        .or_else(|| quick_review_lane.map(|lane| index::Scope::quick_review(filter.cloned(), lane)));
+    let filter = review_scope.as_ref().or(filter);
     let cursor_project = filter.map_or_else(|| id.to_owned(), |scope| scope.cursor_project(id));
     let anchor = match (option(args, "--after")?, option(args, "--before")?) {
         (Some(_), Some(_)) => return Err(fail("use --after or --before, not both")),
@@ -914,6 +1011,7 @@ fn paged(
     });
     let mut out = match indexed {
         Some(out) => out,
+        None if review_lane.is_some() || quick_review_lane.is_some() => return Err(fail("The review queues are temporarily unavailable.")),
         None => documents_page_in(&store, stage, limit, &anchor, wanted, filter)?,
     };
     if let Some((_, echo)) = session {
@@ -966,11 +1064,56 @@ fn indexed_page_in(index: &mut index::Index, stage: Stage, limit: usize, anchor:
     // revision means this page is unchanged too.
     let page = index.page_in(stage, limit, anchor, filter)?;
     let revision = index.revision()?;
+    let review = filter.and_then(|scope| scope.review_lane().map(|lane| (scope, lane)));
+    let quick_lane = filter.and_then(index::Scope::quick_review_lane);
+    let revision = match filter {
+        Some(scope) if review.is_some() || quick_lane.is_some() => scope.review_revision(&revision),
+        _ => revision,
+    };
     if wanted == Some(revision.as_str()) {
         return Ok(json!({"unchanged": true, "revision": revision}));
     }
-    Ok(page_reply(stage, limit, page.rows, page.position, page.next, page.previous,
-        &index.counts_in(filter)?, index.damaged()?, revision))
+    let mut counts = index.counts_in(filter)?;
+    let damaged = index.damaged()?;
+    let quick_counts = if stage == Stage::Review {
+        let project = index::Scope::project();
+        let lanes = index.quick_review_counts(filter.unwrap_or(&project))?;
+        if lanes["all"] + lanes["team"] != counts.get("review").copied().unwrap_or_default() {
+            return Err(index::Failure::Damaged);
+        }
+        if let Some(lane) = quick_lane {
+            counts.insert("review".into(), lanes[lane.as_str()]);
+        }
+        Some(lanes)
+    } else {
+        None
+    };
+    let review_counts = match review {
+        Some((scope, lane)) => {
+            let lanes = index.review_counts(scope)?;
+            if lanes.values().sum::<usize>() != counts.get("review").copied().unwrap_or(0) {
+                return Err(index::Failure::Damaged);
+            }
+            if lane != index::ReviewLane::All {
+                counts.insert("review".into(), lanes[lane.as_str()]);
+            }
+            Some((lane, lanes))
+        }
+        None => None,
+    };
+    let mut reply = page_reply(stage, limit, page.rows, page.position, page.next, page.previous,
+        &counts, damaged, revision);
+    if let Some((lane, lanes)) = review_counts {
+        reply["review_lane"] = json!(lane.as_str());
+        reply["review_counts"] = json!(lanes);
+    }
+    if let Some(lanes) = quick_counts {
+        reply["quick_review_counts"] = json!(lanes);
+        if let Some(lane) = quick_lane {
+            reply["quick_review_lane"] = json!(lane.as_str());
+        }
+    }
+    Ok(reply)
 }
 
 /// The same page read from every document, for when the index cannot answer.
@@ -1179,12 +1322,52 @@ fn position_index(args: &[String]) -> Result<Option<usize>> {
         .transpose()
 }
 
-fn add(config: &Config, args: &[String]) -> Result<Value> {
+/// A separate verb makes older helpers refuse before creating a plain task.
+fn add_technical(config: &Config, args: &[String]) -> Result<Value> {
+    const USAGE: &str = "usage: hgs task add-technical --start --criterion TEXT [--project P] [--title TITLE [--request-id UUID]] [--json] [--content-json]";
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ordinary = Vec::with_capacity(args.len());
+    let mut review = None;
+    let mut args = args.iter();
+    while let Some(argument) = args.next() {
+        if !seen.insert(argument.as_str()) {
+            return Err(fail(USAGE));
+        }
+        match argument.as_str() {
+            "--start" | "--json" | "--content-json" => ordinary.push(argument.clone()),
+            "--project" | "--title" | "--request-id" | "--criterion" => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| fail(USAGE))?;
+                if argument == "--criterion" {
+                    review = Some(
+                        ReviewAssignment::new(ReviewOwner::Technical, value.trim().into())
+                            .map_err(fail)?,
+                    );
+                } else {
+                    ordinary.push(argument.clone());
+                    ordinary.push(value.clone());
+                }
+            }
+            _ => return Err(fail(USAGE)),
+        }
+    }
+    let review = review
+        .filter(|_| seen.contains("--start"))
+        .ok_or_else(|| fail(USAGE))?;
+    add(config, &ordinary, Some(&review))
+}
+
+fn add(config: &Config, args: &[String], review: Option<&ReviewAssignment>) -> Result<Value> {
     let team = teams::add(config, args)?;
     let content = stdin_content(args)?;
     let text = content.text;
     let machines = machines(config)?;
     let author = teams::actor(config, &machines, args, false, team.is_some())?;
+    if review.is_some() && !matches!(&author, Actor::Agent(_)) {
+        return Err(fail("start is for an agent working in its own session"));
+    }
     let title = option(args, "--title")?;
     if title.is_none() { agent_text(&text, "add", &author)?; }
     let (id, name) = project_arg(config, args, &author)?;
@@ -1198,11 +1381,20 @@ fn add(config: &Config, args: &[String]) -> Result<Value> {
     if option(args, "--host")?.is_some() && matches!(option(args, "--target")?, None | Some("any")) {
         return Err(fail("--host needs a --target session"));
     }
+    // ... unless the person asked the agent for it in its own conversation
+    // (zerus-46l1q), which the new task's history records.
+    let mut filed_for = None;
     let target = if team.is_some() { Target::Any } else { match (&author, option(args, "--target")?) {
-        (Actor::Agent(_), Some(_)) => {
-            return Err(fail(
-                "a task an agent files is pinned to its own session; --target is for people",
-            ))
+        (Actor::Agent(_), Some(session)) => {
+            filed_for = person_request_for(
+                &author,
+                "a task an agent files is pinned to its own session; --target is for people, or for an agent the person asked in its own conversation",
+            )?;
+            if session == "any" {
+                Target::Any
+            } else {
+                Target::Session(machines.target(machines.node(option(args, "--host")?)?, session, args)?)
+            }
         }
         (Actor::Agent(own), None) => Target::Session(own.clone()),
         (Actor::Person, None | Some("any")) => Target::Any,
@@ -1210,19 +1402,44 @@ fn add(config: &Config, args: &[String]) -> Result<Value> {
     }};
     let position = position_index(args)?.map_or(Position::End, Position::Index);
     let store = store(config, &id)?;
+    // Checked again before the first durable write (placement may renumber
+    // and save other tasks) and held through the card's save (review R3-3).
+    let authority = recheck_held(filed_for.as_ref(), &id, person_deadline())?;
     let request = option(args, "--request-id")?;
     let (mut task, created) = placed(&store, |placement| if let Some(title) = title {
-        store.new_named_task_placed(placement, title, &text, content.attachments.as_deref().unwrap_or_default(), stage, target, author.clone(), &position, &name, now(), request, flag(args, "--start")).map_err(fail)
+        store.new_named_task_placed(
+            placement,
+            title,
+            &text,
+            content.attachments.as_deref().unwrap_or_default(),
+            stage,
+            target,
+            author.clone(),
+            &position,
+            &name,
+            now(),
+            request,
+            flag(args, "--start"),
+            review,
+        ).map_err(fail)
     } else {
         if request.is_some() { return Err(fail("--request-id requires --title")); }
         let mut task = store.new_task_placed(placement, &text, stage, target, author.clone(), &position, &name, now()).map_err(fail)?;
         if let Some(files) = &content.attachments { task.set_attachments(files, &author, now()).map_err(fail)?; }
+        if let Some(review) = review {
+            task.set_review_assignment(Some(review), &author, now()).map_err(fail)?;
+        }
         Ok((task, true))
     })?;
     if created {
         if title.is_none() && flag(args, "--start") { task.record_start(&author, now()).map_err(fail)?; }
+        if let Some(person) = &filed_for {
+            task.at_request(Some(person.reference()));
+            task.record_at_request(&author, "Filed for another session at the person's request", now()).map_err(fail)?;
+        }
         store.save(&mut task).map_err(fail)?;
     }
+    drop(authority);
     let (store, task, team_reply) = if let Some(team) = &team {
         let task_ref = zerus_team_plan::model::TaskRef { project:id.clone(), uuid:task.uuid().into() };
         drop(store);
@@ -1236,6 +1453,39 @@ fn add(config: &Config, args: &[String]) -> Result<Value> {
     out["task"] = view(&task, &name, true, &machines)?;
     if created && flag(args, "--start") { reports::started(&mut out, &task, &name)?; }
     Ok(teams::annotate(with_answer(&author, "add", out, at, "")))
+}
+
+/// A separate command lets older readers refuse rather than ignore a new
+/// option on an existing assignment command.
+fn review_assignment(
+    args: &[String],
+    read_criterion: impl FnOnce() -> Result<String>,
+) -> Result<Option<ReviewAssignment>> {
+    const USAGE: &str = "review-owner needs REF person|technical|unspecified; give the criterion on stdin for person or technical";
+    let [reference, owner, options @ ..] = args else {
+        return Err(fail(USAGE));
+    };
+    if reference.is_empty() || reference.starts_with('-') {
+        return Err(fail(USAGE));
+    }
+    match options {
+        [] => (),
+        [json] if json == "--json" => (),
+        [project, value] | [project, value, _]
+            if project == "--project"
+                && !value.is_empty()
+                && !value.starts_with('-')
+                && options.get(2).is_none_or(|arg| arg == "--json") => (),
+        _ => return Err(fail(USAGE)),
+    }
+    let owner = match owner.as_str() {
+        "person" => ReviewOwner::Person,
+        "technical" => ReviewOwner::Technical,
+        "unspecified" => return Ok(None),
+        _ => return Err(fail(USAGE)),
+    };
+    let criterion = read_criterion()?.trim().to_owned();
+    ReviewAssignment::new(owner, criterion).map(Some).map_err(fail)
 }
 
 fn change(config: &Config, action: &str, args: &[String]) -> Result<Value> {
@@ -1255,6 +1505,32 @@ fn change_guarded(
     wait: Option<std::time::Duration>,
     guard: Option<&cancellation::Guard>,
 ) -> Result<Value> {
+    let quick_review = if action == "quick-review" {
+        Some(quick_review::read()?)
+    } else {
+        None
+    };
+    let review_revision = if action == "review-owner" {
+        option(args, "--expect-revision")?
+    } else {
+        None
+    };
+    let review = if action == "review-owner" {
+        let mut arguments = args.to_vec();
+        if let Some(revision) = review_revision {
+            if revision.len() != 64 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+                return Err(fail("Invalid expected task revision."));
+            }
+            let start = args.iter().position(|arg| arg == "--expect-revision").expect("recognized option");
+            if start < 2 {
+                return Err(fail("--expect-revision must follow the reviewer"));
+            }
+            arguments.drain(start..start + 2);
+        }
+        review_assignment(&arguments, || stdin_text("review criterion"))?
+    } else {
+        None
+    };
     let team = teams::target(config, action, args)?;
     let content = if action == "edit" || (action == "comment" && flag(args, "--content-json")) {
         Some(stdin_content(args)?)
@@ -1290,6 +1566,8 @@ fn change_guarded(
         matches!(action, "send" | "handoff" | "cancel"),
         team.is_some(),
     )?;
+    let assignee_name = quick_review.as_ref()
+        .map(|review| review.assignee_name(&machines)).transpose()?.flatten();
     if let Some(text) = &text {
         if action != "edit" || !text.is_empty() {
             agent_text(text, action, &who)?;
@@ -1317,6 +1595,17 @@ fn change_guarded(
         }
     };
     let mut task = find(&store, &r.task)?;
+    if let Some(review) = &quick_review {
+        review.precheck(&task, project_id)?;
+    }
+    if let Some(revision) = review_revision {
+        if task.revision() != revision {
+            return Err(fail("The task changed. Refresh before choosing a reviewer."));
+        }
+        if !task.view().map_err(fail)?.review_editable() {
+            return Err(fail("Only a settled ordinary task report can be classified."));
+        }
+    }
     if (!attempted || team.is_some())
         && action != "start"
         && task.cutover_seal().map_err(fail)?.is_none()
@@ -1376,10 +1665,20 @@ fn change_guarded(
     if let Some(guard) = guard {
         guard.check(&task)?;
     }
-    {
+    // The person's request a live team's task needs (zerus-46l1q): this
+    // exact request is checked again right before every commit below.
+    let mut person = {
         let mut meeting = crate::teams::tasks::Meeting::Projects(&store);
-        teams::guard(config, &machines, &task, action, args, &mut meeting)?;
-    }
+        teams::guard(
+            config,
+            &machines,
+            &mut task,
+            action,
+            args,
+            &mut meeting,
+            None,
+        )?
+    };
     if let Some(team) = &team {
         let task_ref = zerus_team_plan::model::TaskRef {
             project: project_id.clone(),
@@ -1411,6 +1710,28 @@ fn change_guarded(
     };
     if action == "edit" && text.as_deref() == Some("") && task.title().is_empty() {
         agent_text("", action, &who)?;
+    }
+    if let Some(review) = &quick_review {
+        let mut admitted = store.admit_until(deadline)
+            .ok_or_else(|| fail("The task is currently busy. Refresh its report and try again."))?;
+        let mut reported = admitted.load_complete(task.uuid()).map_err(fail)?;
+        let (op, report_id) = review.apply(config, &mut reported, &r.project, &who, assignee_name.as_deref())?;
+        admitted.save(&mut reported).map_err(fail)?;
+        drop(admitted);
+        return Ok(json!({
+            "op": op, "report_id": report_id, "project_uuid": project_id,
+            "task_uuid": reported.uuid(), "task": view(&reported, project_name, false, &machines)?
+        }));
+    }
+    if let Some(revision) = review_revision {
+        let mut admitted = store.admit_until(deadline)
+            .ok_or_else(|| fail("The task is currently busy. Refresh its report and try again."))?;
+        let mut reported = admitted.load_complete(task.uuid()).map_err(fail)?;
+        reported.classify_review(revision, review.as_ref(), &who, now()).map_err(fail)?;
+        admitted.save(&mut reported).map_err(fail)?;
+        drop(admitted);
+        let out = json!({"task": view(&reported, project_name, false, &machines)?});
+        return Ok(with_answer(&who, action, out, 0, ""));
     }
     enrich(&mut task, &machines)?;
     if let Some(expected) = option(args, "--expect-new-session-parent")? {
@@ -1467,7 +1788,15 @@ fn change_guarded(
             // A cancel goes through while that computer is out of reach: the task
             // moves to In review here and its session is not told.
             Err(reason) if action == "cancel" => cancel_here(
-                config, &machines, &r.project, &uuid, args, &who, reason, guard,
+                config,
+                &machines,
+                &r.project,
+                &uuid,
+                args,
+                &who,
+                reason,
+                guard,
+                person.as_ref(),
             )?,
             Err(reason) => return Err(refuse(fail(reason), &to)),
         };
@@ -1498,6 +1827,7 @@ fn change_guarded(
                 &machines,
                 args,
                 deadline,
+                person.as_ref(),
             )
             .map_err(|e| refuse(e, &to.session))?;
             match sent {
@@ -1511,13 +1841,34 @@ fn change_guarded(
                     let store = self::store(config, project_id)?;
                     let mut task = store.load(&uuid).map_err(fail)?;
                     let mut meeting = crate::teams::tasks::Meeting::Projects(&store);
-                    teams::guard(config, &machines, &task, action, args, &mut meeting)?;
+                    person = teams::guard(
+                        config,
+                        &machines,
+                        &mut task,
+                        action,
+                        args,
+                        &mut meeting,
+                        person.as_ref(),
+                    )?;
                     enrich(&mut task, &machines)?;
                     (store, task)
                 }
             }
         }
         None => (store, task),
+    };
+    // A send or a cancel commits its effect under the request itself (the
+    // send's admission, the cancel's own save), never under this lock, and
+    // keeps that outcome. Every other change is checked again here, at the
+    // one serialization point, before its first durable write (a target's
+    // Teams observation, a move's or stage's renumbering) and holds it through
+    // its last (reviews D3 and R3-3). A debug test may hold the command
+    // right before that check.
+    let authority = if matches!(action, "send" | "handoff" | "cancel") {
+        None
+    } else {
+        attempts::pause_at(task.uuid(), "person_recheck");
+        recheck_held(person.as_ref(), task.uuid(), deadline)?
     };
     let text = text.unwrap_or_default();
     let mut extra = json!({});
@@ -1551,6 +1902,9 @@ fn change_guarded(
                 &who,
                 now(),
             )
+            .map_err(fail)?,
+        "review-owner" => task
+            .set_review_assignment(review.as_ref(), &who, now())
             .map_err(fail)?,
         "report" | "report-attempt" => {
             let progress = flag(args, "--progress");
@@ -1668,6 +2022,7 @@ fn change_guarded(
                 &who,
                 action == "handoff",
                 deadline,
+                person.as_ref(),
             )
             .map_err(|e| refuse(e, &destination))?;
         }
@@ -1680,6 +2035,7 @@ fn change_guarded(
                 cancellation::reason(args, guard)?,
                 &who,
                 None,
+                person.as_ref(),
             )?
         }
         _ => return Err(fail(USAGE)),
@@ -1692,6 +2048,7 @@ fn change_guarded(
             fail(e)
         }
     })?;
+    drop(authority);
     let at = if action == "move" {
         place(&store, &task)?
     } else {
@@ -1891,11 +2248,12 @@ fn cancel_here(
     who: &Actor,
     reason: String,
     guard: Option<&cancellation::Guard>,
+    held: Option<&crate::caller::PersonRequest>,
 ) -> Result<Value> {
     let store = store(config, &project.0)?;
     let mut task = find(&store, uuid)?;
     if let Some(guard) = guard { guard.check(&task)?; }
-    let extra = cancel(&store, machines, &mut task, &project.1, cancellation::reason(args, guard)?, who, Some(reason))?;
+    let extra = cancel(&store, machines, &mut task, &project.1, cancellation::reason(args, guard)?, who, Some(reason), held)?;
     store.save(&mut task).map_err(fail)?;
     let mut out = json!({"task": view(&task, &project.1, guard.is_none(), machines)?});
     out["cancel_message"] = extra["cancel_message"].clone();
@@ -1913,10 +2271,16 @@ fn send(
     who: &Actor,
     handoff: bool,
     deadline: std::time::Instant,
+    held: Option<&crate::caller::PersonRequest>,
 ) -> Result<Value> {
     // Everything that could stop the send from being recorded is checked
     // before the paste; only I/O can fail after it.
     if handoff { task.check_handoff(who).map_err(fail)?; } else { task.check_send().map_err(fail)?; }
+    // At the person's request: checked before counting or rendering, and
+    // again by the input writer under Root right before its first effect
+    // (review D2). Once that admits the send, its outcome stands, even when
+    // the input ends the caller's own request.
+    recheck(held)?;
     let view = task.view().map_err(fail)?;
     let settings = store.project().map_err(fail)?.settings();
     // Only an agent's start under a limit is counted.
@@ -1933,7 +2297,15 @@ fn send(
             .map_err(fail)?;
     }
     let (prompt, attachments) = dispatch_content(&settings, &task.view().map_err(fail)?, project_name, matches!(view.target, Target::Subagent { .. }))?;
-    let receipt = crate::state::submit_task_message(&session, &prompt, &attachments).map_err(fail)?;
+    let receipt = match held {
+        Some(held) => {
+            crate::state::submit_task_message_admitted(&session, &prompt, &attachments, &|| {
+                held.recheck()
+            })
+        }
+        None => crate::state::submit_task_message(&session, &prompt, &attachments),
+    }
+    .map_err(fail)?;
     let request_id = receipt["request_id"].as_str().unwrap_or_default().to_owned();
     (if handoff { task.record_handoff(&session, &request_id, who, now()) }
      else { task.record_send(&session, &request_id, who, now()) })
@@ -1963,6 +2335,7 @@ fn dispatch_content(settings: &Settings, view: &zerus_replica::TaskView, project
 
 /// Moves the task to In review and pastes the cancel message; the turn is not
 /// stopped. `undelivered` says why the message cannot reach the session.
+#[allow(clippy::too_many_arguments)]
 fn cancel(
     store: &ProjectStore,
     machines: &Machines,
@@ -1971,6 +2344,7 @@ fn cancel(
     reason: &str,
     who: &Actor,
     undelivered: Option<String>,
+    held: Option<&crate::caller::PersonRequest>,
 ) -> Result<Value> {
     let stored_session = task
         .view()
@@ -1979,20 +2353,46 @@ fn cancel(
         .ok_or_else(|| fail("only a task In progress can be cancelled"))?;
     let resolved = machines.resolve(&stored_session);
     let session = resolved.as_ref().unwrap_or(&stored_session);
-    if let Actor::Agent(own) = who {
-        if own == session {
-            return Err(fail(format!(
-                "You cannot cancel {project_name}/{}, a task you were sent. If it cannot be done, report what is left undone.",
+    // A task sent to the agent itself: only at the person's own request
+    // (zerus-46l1q), which its history records. A live team's task may
+    // already hold the request its guard needed (`held`).
+    let own = match who {
+        Actor::Agent(own) if own == session => person_request_for(
+            who,
+            &format!(
+                "You cannot cancel {project_name}/{}, a task you were sent, unless the person asks you to in your own conversation. If it cannot be done, report what is left undone",
                 task.id()
-            )));
+            ),
+        )?,
+        _ => None,
+    };
+    // The request this cancel needs is recorded with it and never cleared
+    // by the other rule (review S2-2). A request a live team's guard held is
+    // never replaced by a fresh one for the self-cancel rule: both rules
+    // stand on the same request, or nothing is written (review D3).
+    let person = match (own.as_ref(), held) {
+        (Some(own), Some(held)) if !own.same(held) => {
+            return Err(fail(format!(
+                "the person's request changed during this command; nothing was written; {}",
+                crate::caller::ASK
+            )))
         }
-    }
+        (_, Some(held)) => Some(held),
+        (own, None) => own,
+    };
     let settings = store.project().map_err(fail)?.settings();
     settings
         .check_agent(who, session, false, 0)
         .map_err(fail)?;
+    // Checked again and held through this save, which commits the cancel;
+    // its notice is delivered only after it (review D3).
+    let authority = recheck_held(person, task.uuid(), person_deadline())?;
+    if let Some(person) = person {
+        task.at_request(Some(person.reference()));
+    }
     task.record_cancel(reason, who, now()).map_err(fail)?;
     store.save(task).map_err(fail)?;
+    drop(authority);
     cancel_notice(machines, task, project_name, who, &settings, undelivered)
 }
 
@@ -2156,11 +2556,11 @@ mod tests {
             now: 1,
         })
         .unwrap();
-        let machines = Machines { here: "node-here".into(), selves: vec![], peers: BTreeMap::from([("mac".to_owned(), "node-mac".to_owned())]), bindings: vec![] };
+        let machines = Machines { here: "node-here".into(), selves: vec![], peers: BTreeMap::from([("mac".to_owned(), "node-mac".to_owned())]), bindings: vec![], bindings_complete: true };
         let args = ["--session".to_owned(), "codex/api".to_owned()];
         let error = send_session(&task, &args, &Actor::Person, &machines).unwrap_err().message;
         assert!(error.contains("pinned to codex/api on mac"), "{error}");
-        let unknown = Machines { here: "node-here".into(), selves: vec![], peers: BTreeMap::new(), bindings: vec![] };
+        let unknown = Machines { here: "node-here".into(), selves: vec![], peers: BTreeMap::new(), bindings: vec![], bindings_complete: true };
         let error = send_session(&task, &args, &Actor::Person, &unknown).unwrap_err().message;
         assert!(error.contains("pinned to codex/api on another computer"), "{error}");
     }
@@ -2172,6 +2572,7 @@ mod tests {
             selves: vec!["arch".into(), "arch-lan".into()],
             peers: BTreeMap::from([("mac".to_owned(), "node-mac".to_owned())]),
             bindings: vec![],
+            bindings_complete: true,
         };
         for host in [None, Some(""), Some("arch"), Some("arch-lan")] {
             assert_eq!(machines.node(host).unwrap(), "node-here", "{host:?}");
@@ -2198,7 +2599,7 @@ mod tests {
         let file = |n: u8| format!("{n:064x}.json");
         saved(root, &file(1), json!({"name":"codex/api","run_id":"run-api","launch_id":"launch-api"}));
         saved(root, &format!("bindings/{}", file(2)), json!({"name":"codex/renamed","run_id":"run-renamed","legacy_shadow":{"name":"codex/older","run_id":"run-renamed"}}));
-        let machines = Machines { here: "node-here".into(), selves: vec![], peers: BTreeMap::new(), bindings: crate::state::task_bindings_in(root).unwrap() };
+        let machines = Machines { here: "node-here".into(), selves: vec![], peers: BTreeMap::new(), bindings: crate::state::task_bindings_in(root).unwrap(), bindings_complete: true };
         let legacy = |name: &str| {
             let mut task = TaskDoc::create(NewTask { project: "example", id: "T-abcdef", text: "Description", stage: Stage::Todo, target: Target::Any, author: Actor::Person, rank: "U", now: 1 }).unwrap();
             let key = SessionKey { machine: "node-here".into(), session: name.into(), session_id: String::new() };
@@ -2244,6 +2645,7 @@ mod tests {
             selves: vec![],
             peers: BTreeMap::new(),
             bindings: crate::state::task_bindings_in(root).unwrap(),
+            bindings_complete: true,
         };
         let routed = |session: &str| {
             let key = SessionKey {
@@ -2281,6 +2683,7 @@ mod tests {
             selves: vec![],
             peers: BTreeMap::new(),
             bindings: crate::state::task_bindings_in(root).unwrap(),
+            bindings_complete: true,
         };
         let routed = |session: &str, session_id: &str| {
             let key = SessionKey { machine: "node-here".into(), session: session.into(), session_id: session_id.into() };

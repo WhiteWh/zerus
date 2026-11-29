@@ -82,6 +82,32 @@
         "platform_tools": "37.0.1"
       },
       "version": "20261111.370.1"
+    },
+    {
+      "image": "ubuntu-24.04",
+      "java_home_variable": "JAVA_HOME_17_X64",
+      "java_provisioning": {
+        "action": "actions/setup-java",
+        "commit": "d1374f8ac74474200d16ef8ecee22c7ae7a51880",
+        "java_version": "17.0.20.1+1",
+        "version": "v6.3.0"
+      },
+      "jdk": "17.0.20.1+1",
+      "readme_git_blob": "695c232c4d7884d69b6d0c48fc56fffbba7d499a",
+      "readme_sha256": "c53c1e6ea2dc1c352669ffbc379834e67adff25e4c957eadf6f1e78a6843c9bb",
+      "readme_url": "https://github.com/actions/runner-images/blob/ubuntu24/20261122.23/images/ubuntu/Ubuntu2404-Readme.md",
+      "release_target_commit": "710e8ff2142ab0ff47974681dba1ae59b2ac4982",
+      "release_url": "https://github.com/actions/runner-images/releases/tag/ubuntu24/20261122.23",
+      "reviewed_date": "2026-11-28",
+      "runner_summary_jdk": "17.0.21+2",
+      "scope": "Official runner release and README identities bind this exact image. Its bundled Java differs; SHA-pinned setup-java explicitly supplies the unchanged reviewed Temurin build. Admission retains and verifies the actual bounded release file before checkout.",
+      "sdk": {
+        "build_tools": "36.0.0",
+        "command_line_tools": "12.0",
+        "platform": "android-36",
+        "platform_tools": "37.0.3"
+      },
+      "version": "20261122.23.1"
     }
   ],
   "jdk_release": {
@@ -133,6 +159,22 @@
       "revision": "9.0.0"
     }
   },
+  "platform_tools": {
+    "archive": {
+      "bytes": 9571024,
+      "checksum": "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed",
+      "checksum_type": "sha1",
+      "sha256": "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
+      "url": "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip"
+    },
+    "channel": "channel-0",
+    "metadata": {
+      "bytes": 385664,
+      "sha256": "e0e21658f189fbf221f703cbca947a5c91d661061c993f2cc435bacdf1002e3c",
+      "url": "https://dl.google.com/android/repository/repository2-1.xml"
+    },
+    "revision": "37.0.3"
+  },
   "runtime_packages": {
     "libdrm2": {
       "architecture": "amd64",
@@ -143,10 +185,10 @@
     },
     "libexpat1": {
       "architecture": "amd64",
-      "archive_bytes": 98940,
-      "archive_sha256": "494b8e672f722130c6bca6a7bc4cc31a43ca891a31d60d868bfdd699a3c20b13",
-      "archive_url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.6_amd64.deb",
-      "version": "2.6.1-2ubuntu0.6"
+      "archive_bytes": 102592,
+      "archive_sha256": "780696796d079bd43f559938eb85e57ce2c220f837f363973a250fdebaaac1e0",
+      "archive_url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.7_amd64.deb",
+      "version": "2.6.1-2ubuntu0.7"
     },
     "libnspr4": {
       "architecture": "amd64",
@@ -185,10 +227,10 @@
     },
     "libxi6": {
       "architecture": "amd64",
-      "archive_bytes": 32404,
-      "archive_sha256": "0ea7acb5e8a8ce4d6653b30e03a319bfe136db7bfb5ee7cad34c2aa1272ea8d9",
-      "archive_url": "https://archive.ubuntu.com/ubuntu/pool/main/libx/libxi/libxi6_1.8.1-1build1_amd64.deb",
-      "version": "2:1.8.1-1build1"
+      "archive_bytes": 33200,
+      "archive_sha256": "6838f80980571efd51abd1a7b0f84c5d466c7a57b32bc98dd4b1801b2c358173",
+      "archive_url": "https://archive.ubuntu.com/ubuntu/pool/main/libx/libxi/libxi6_1.8.1-1ubuntu0.1_amd64.deb",
+      "version": "2:1.8.1-1ubuntu0.1"
     },
     "libxkbfile1": {
       "architecture": "amd64",
@@ -200,6 +242,6 @@
   },
   "runtime_selected_date": "2026-11-14",
   "schema": 1,
-  "scope": "Official stable package selection. The exact emulator archive is checked by byte count, published SHA-1 and recorded SHA-256 before private staging; sdkmanager fetches the system image on the disposable hosted VM. Ubuntu runtime packages require exact signed-repository candidate and installed versions. Local archive and dependency probes do not establish native UI qualification. Installed tool/image hashes are retained separately; no mapping of old development-host platform-tools binaries is claimed.",
+  "scope": "Official stable package selection. The exact emulator and Platform-Tools archives are checked by byte count, published SHA-1 and recorded SHA-256 before private staging; sdkmanager fetches the system image on the disposable hosted VM. Ubuntu runtime packages require exact signed-repository candidate and installed versions. Local archive and dependency probes do not establish native UI qualification. Installed tool/image hashes are retained separately; no mapping of old development-host platform-tools binaries is claimed.",
   "selected_date": "2026-10-24"
 }

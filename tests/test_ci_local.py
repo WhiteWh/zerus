@@ -44,7 +44,7 @@ class WorkflowBodies(unittest.TestCase):
                     commands = [json.loads(line) for line in calls.read_text().splitlines()]
                     self.assertIn(failure, ' '.join(commands[-1]))
                     if script == 'replica.sh':
-                        self.assertIn(['+1.99.1', 'test', '--locked', '--manifest-path',
+                        self.assertIn(['+1.100.1', 'test', '--locked', '--manifest-path',
                                        'crates/replica/Cargo.toml', '--target-dir', 'target'], commands)
 
     def test_critical_crate_and_native_checks_use_the_workflows_shared_scripts(self):
@@ -143,8 +143,8 @@ class WorkflowBodies(unittest.TestCase):
         known = [
             'python3 scripts/ci/ubuntu-disk.py prepare',
             'python3 scripts/ci/ubuntu-disk.py report after-root-tests',
-            CI.RUST_CACHE.format(toolchain=' +1.99.1'),
-            'rustup toolchain install 1.99.1 --profile minimal --component clippy',
+            CI.RUST_CACHE.format(toolchain=' +1.100.1'),
+            'rustup toolchain install 1.100.1 --profile minimal --component clippy',
             *CI.APT_PREREQUISITES,
         ]
         for body in known:

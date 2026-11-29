@@ -6,7 +6,13 @@ use crate::state::repositories::directory::Directory;
 use std::io::Read;
 use zerus_client_core::desktop::deferred_send::{refusal, Refusal};
 
-fn retained(receipts: &Directory, filename: &str) -> Result<Refusal> {
+struct Retained {
+    refusal: Refusal,
+    waiting: bool,
+    binding: Option<Value>,
+}
+
+fn retained(receipts: &Directory, filename: &str) -> Result<Retained> {
     if !receipts.private()? {
         return Err("Pre-input refusal store changed".into());
     }
@@ -17,7 +23,18 @@ fn retained(receipts: &Directory, filename: &str) -> Result<Refusal> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     receipts.verify()?;
-    Refusal::from_cli_record(&bytes).map_err(str::to_owned)
+    let refusal = Refusal::from_cli_record(&bytes).map_err(str::to_owned)?;
+    #[derive(Deserialize)]
+    struct QueueIdentity {
+        outbox_waiting: Option<bool>,
+        delivery_binding: Option<Value>,
+    }
+    let queue: QueueIdentity = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    Ok(Retained {
+        refusal,
+        waiting: queue.outbox_waiting == Some(true),
+        binding: queue.delivery_binding,
+    })
 }
 
 fn bound(
@@ -35,6 +52,29 @@ fn bound(
         && value.input_sha256 == digest
 }
 
+// Only a retained Waiting proof can follow a rename for an automatic offer.
+// An Unknown original or an ordinary negative gets no new retry authority.
+fn renamed_waiting(
+    old: &Retained,
+    id: &str,
+    run: &str,
+    conversation: &str,
+    digest: &str,
+    binding: Option<&Value>,
+) -> bool {
+    old.waiting
+        && !conversation.is_empty()
+        && binding.is_some_and(|binding| old.binding.as_ref() == Some(binding))
+        && bound(&old.refusal, id, &old.refusal.session, run, conversation, digest)
+}
+
+fn current_binding(path: &Path, name: &str, run: &str, conversation: Option<&str>) -> Option<Value> {
+    if path.parent()?.parent()? != storage::existing_absolute_root().ok()? {
+        return None;
+    }
+    outcome::selected_binding(name, run, conversation)
+}
+
 /// Called only under the input lock. An exact negative is absence of possible
 /// input, not a cached success. The caller still runs every ordinary guard.
 pub(super) fn admit(
@@ -45,26 +85,53 @@ pub(super) fn admit(
     request: &Request,
     public: bool,
     held: bool,
-) -> Existing {
-    let previous = super::existing(path, digest, name, held);
+) -> (Existing, bool) {
+    let run = &request.expected_run_id;
+    let conversation = &request.expected_conversation_id;
+    let selected = || current_binding(path, name, run, Some(conversation));
+    let previous = super::existing_with(path, |receipt| {
+        if receipt["delivery_binding"]["session_id"].as_str().is_some_and(|original| {
+            session_id::selected().is_some_and(|route| {
+                route.name == name && !route.session_id.is_empty() && route.session_id != original
+            })
+        }) {
+            return Existing::Unknown("request ID belongs to another session".into());
+        }
+        super::existing_value_with_route(receipt, digest, name, held, |original| {
+            // SessionStart can establish the conversation after the first
+            // submission. This exception only returns its same-label receipt.
+            let first_message = original["name"] == name
+                && original["first_message"] == true
+                && conversation.is_empty();
+            original["request_id"] == id
+                && original["run_id"] == *run
+                && original["conversation_id"] == *conversation
+                && (original["name"] == name || !conversation.is_empty())
+                && string(original, "name").split_once('/').is_some_and(|(provider, _)| {
+                    name.split_once('/').is_some_and(|(now, _)| now == provider)
+                })
+                && current_binding(path, name, run, (!first_message).then_some(conversation))
+                    .is_some_and(|binding| original["delivery_binding"] == binding)
+        })
+    });
     if public && matches!(previous, Existing::Unknown(_)) {
         let exact = (|| -> Result<bool> {
             let receipts = Directory::open(path.parent().ok_or("Invalid input receipt path")?)?;
             let value = retained(&receipts, &format!("{id}.json"))?;
-            Ok(bound(
-                &value,
-                id,
-                name,
-                &request.expected_run_id,
-                &request.expected_conversation_id,
-                digest,
-            ))
+            if bound(&value.refusal, id, name, run, conversation, digest) {
+                return Ok(value
+                    .binding
+                    .as_ref()
+                    .is_none_or(|binding| selected().as_ref() == Some(binding)));
+            }
+            Ok(request.only_when_idle
+                && renamed_waiting(&value, id, run, conversation, digest, selected().as_ref()))
         })();
         if exact == Ok(true) {
-            return Existing::Absent;
+            return (Existing::Absent, true);
         }
     }
-    previous
+    (previous, false)
 }
 
 /// Pending settings precede the message's ordinary input marker. Retire an
@@ -83,7 +150,7 @@ pub(super) fn prepare(witness: &NotOffered) -> Result<()> {
     )?;
     let value = retained(&receipts, &format!("{}.json", witness.request_id))?;
     if !bound(
-        &value,
+        &value.refusal,
         &witness.request_id,
         &witness.name,
         &witness.run_id,
@@ -105,7 +172,19 @@ pub(super) fn prepare(witness: &NotOffered) -> Result<()> {
 }
 
 pub(super) fn remember(witness: &NotOffered) -> Result<()> {
-    let value = value(witness)?;
+    let mut value = value(witness)?;
+    value["outbox_waiting"] = json!(witness.waits_for_idle_send());
+    if witness.waits_for_idle_send() && !witness.conversation_id.is_empty() {
+        if let Some(binding) = current_binding(
+            &witness.receipts,
+            &witness.name,
+            &witness.run_id,
+            Some(&witness.conversation_id),
+        ) {
+            value["delivery_binding"] = binding;
+        }
+    }
+    if witness.native_accept { value["terminal_native_accept"] = json!(true); }
     publish(witness, &value)
 }
 
@@ -154,13 +233,21 @@ fn publish(witness: &NotOffered, value: &Value) -> Result<()> {
     // exclusion. Never replace positive, unknown, malformed or foreign evidence.
     if retained(&receipts, &filename).is_ok_and(|old| {
         bound(
-            &old,
+            &old.refusal,
             &witness.request_id,
             &witness.name,
             &witness.run_id,
             &witness.conversation_id,
             &witness.digest,
-        )
+        ) || (value["outbox_waiting"] == true
+            && renamed_waiting(
+                &old,
+                &witness.request_id,
+                &witness.run_id,
+                &witness.conversation_id,
+                &witness.digest,
+                value.get("delivery_binding"),
+            ))
     }) {
         receipts.replace_file(&filename, &bytes)?;
     } else {
@@ -186,6 +273,8 @@ mod tests {
             digest: "a".repeat(64),
             reason: reason.into(),
             waiting: true,
+            idle_refusal: false,
+            native_accept: false,
             dialog: None,
         }
     }
@@ -259,6 +348,7 @@ mod tests {
             attachments: vec![],
             expected_compaction_id: String::new(),
             queue_when_unconfirmed: false,
+            only_when_idle: false,
         }
     }
 
@@ -278,7 +368,7 @@ mod tests {
                 &request(&w),
                 public,
                 false,
-            )
+            ).0
         };
         assert!(matches!(inspect(true), Existing::Absent));
         assert!(
@@ -385,7 +475,7 @@ mod tests {
                 &request(&w),
                 true,
                 false
-            ),
+            ).0,
             Existing::Unknown(_)
         ));
         assert!(

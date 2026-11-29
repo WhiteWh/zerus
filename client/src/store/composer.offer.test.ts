@@ -31,7 +31,7 @@ function setup(lead: Partial<ComposerView> = {}) {
   const port: ComposerPort = {
     open: async (session) => (session ? view(session, session === LEAD ? lead : {}) : null),
     edit: async (_h, rev, _epoch, text) => { calls.push(`edit ${rev} ${text}`); },
-    pick: nothing, attach: nothing, pasteImage: nothing,
+    pick: nothing, attach: nothing, pasteImage: nothing, removeWaiting: async () => view(LEAD), dismissCompactionNotice: nothing,
     send: async () => { calls.push("send"); return { kind: "sending" }; },
     push: async () => { calls.push("push"); return { kind: "sending" }; },
     sendNow: async () => false, answer: async () => ({ kind: "sending" }),

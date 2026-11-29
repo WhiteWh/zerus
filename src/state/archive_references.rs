@@ -178,7 +178,10 @@ pub(super) fn cached_projection(
     let Ok(metadata) = serde_json::from_str::<Metadata>(raw) else {
         return false;
     };
-    metadata.version == 1 && metadata.id == id && !metadata.name.is_empty() && metadata.paths() == paths
+    metadata.version == 1
+        && metadata.id == id
+        && !metadata.name.is_empty()
+        && metadata.paths() == paths
 }
 
 pub(super) fn stamped_bytes(stamp: &str) -> Result<u64> {
@@ -269,6 +272,37 @@ pub(super) fn current_stamp(path: &Path) -> Result<String> {
 }
 
 pub(super) fn reconcile_with_record(db: &Connection, path: &Path) -> Result<Captured> {
+    reconcile_with_record_using(db, path, updates::forget)
+}
+
+/// Background projection does not retire updates before its transaction commits.
+/// Source reads still use the worker's original pinned root.
+pub(super) fn reconcile_with_record_in(
+    db: &Connection,
+    path: &Path,
+    state: &repositories::directory::Directory,
+) -> Result<Captured> {
+    state.verify()?;
+    let result = reconcile_with_record_using(db, path, |_| Ok(()));
+    state.verify()?;
+    result
+}
+
+/// Only the matching committed projection may retire an original-root update.
+pub(super) fn retire_update_in(
+    state: &repositories::directory::Directory,
+    id: &str,
+    stamp: &str,
+    projection: &str,
+) -> Result<()> {
+    updates::retire_in(state, id, stamp, projection)
+}
+
+fn reconcile_with_record_using(
+    db: &Connection,
+    path: &Path,
+    forget: impl FnOnce(&str) -> Result<()>,
+) -> Result<Captured> {
     let id = path.file_stem().and_then(|v| v.to_str()).ok_or(INVALID)?;
     let (record, expected, raw_name) = capture_body(path)?;
     let stamp = serde_json::to_string(&expected).map_err(fail)?;
@@ -277,7 +311,7 @@ pub(super) fn reconcile_with_record(db: &Connection, path: &Path) -> Result<Capt
     let reference_digest = (|| {
         let metadata = Metadata::from_record(id, &record)?;
         store(db, &metadata, &expected)?;
-        let _ = updates::forget(&metadata.id);
+        let _ = forget(&metadata.id);
         let raw = serde_json::to_string(&metadata).map_err(fail)?;
         Ok(digest(&stamp, &raw))
     })();
@@ -572,7 +606,27 @@ fn read_record(file: &fs::File, id: &str, expected: &Version) -> Result<Value> {
     Metadata::from_record(id, &record)?;
     Ok(record)
 }
-/// Compact terminal references and bounded DeepSeek binding metadata, with
+fn visit_native(
+    until: Instant,
+    rows: usize,
+    bytes: usize,
+    mut visit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let (mut remaining_rows, mut remaining_bytes) = (rows, bytes);
+    for store in [
+        dsh::native_archives::STORE,
+        opencode::archives::STORE,
+        native_archive_store::RETIRED_AGY,
+    ] {
+        let (used_rows, used_bytes) =
+            store.visit_references(until, remaining_rows, remaining_bytes, &mut visit)?;
+        remaining_rows -= used_rows;
+        remaining_bytes -= used_bytes;
+    }
+    Ok(())
+}
+
+/// Compact terminal references and bounded native binding metadata, with
 /// complete archive coverage. No conversation journal is opened by review.
 pub(super) fn visit_metadata(
     until: Instant,
@@ -584,7 +638,7 @@ pub(super) fn visit_metadata(
         live(until)?;
         visit(metadata.value())?;
     }
-    super::dsh::native_archives::visit_references(until, remaining, BYTES - snapshot.bytes, visit)
+    visit_native(until, remaining, BYTES - snapshot.bytes, visit)
 }
 /// Select through the folder index, then verify the authoritative relevant
 /// bodies before the first callback. Caller retains repository -> state locks
@@ -618,7 +672,7 @@ pub(super) fn visit_related(
         records.push((id.clone(), expected.clone(), record));
     }
     let mut native = Vec::new();
-    super::dsh::native_archives::visit_references(
+    visit_native(
         until,
         FILES - snapshot.rows.len(),
         BYTES - bytes,
@@ -630,6 +684,14 @@ pub(super) fn visit_related(
                     folder.is_absolute() && folder.starts_with(target)
                 })
             {
+                if record["backend"] == "opencode" {
+                    return Err("An archived OpenCode conversation still needs this folder".into());
+                }
+                if record["backend"] == "agy" {
+                    return Err(
+                        "An archived Antigravity conversation still needs this folder".into(),
+                    );
+                }
                 native.push(record);
             }
             Ok(())

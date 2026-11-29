@@ -1,3 +1,4 @@
+import { trText } from "../../text";
 import type { Account, FolderOut, HeaderOut, MachineMeta, PathStyle, Profile, Usage } from "../../types";
 import { balanceCompact, balanceTitle, current, fromProjected, period, providerName, severest, windowsAt, type Tone, type UsageWindow } from "../lib/usage";
 import { clean, leaf, native, same } from "./paths";
@@ -230,6 +231,7 @@ export function accountRows(groups: Account[], choice: AccountChoice): { rows: A
   const currentId = choice.current && choice.current.host === choice.host && choice.current.provider === choice.agent ? choice.current.id : "";
   const rows: AccountRow[] = [];
   for (const group of groups) {
+    if (group.provider === "agy") continue;
     let chosen: Profile | undefined;
     let best = -1;
     for (const profile of group.members) {

@@ -14,11 +14,17 @@ data class NativeSendIntent(val canonical: String, val bindingSha256: String, va
         require(compactionId==null || compactionId.isEmpty() || NativeSendOutcome.uuid(compactionId))
         v
     }.getOrNull()
-    fun matches(row: OutgoingMessage): Boolean {
-        val v=value() ?: return false;val t=row.target
-        return t.agentId.isEmpty() && t.archiveId.isEmpty() && rowSha256==OutboxRetention.binding(row) &&
-            v.string("message_request_id")==row.requestId && v.string("computer_id")==t.computerId && v.string("session")==t.session &&
-            v.string("run_id")==t.run && v.string("conversation_id")==t.conversation
+    fun matches(row: OutgoingMessage): Boolean = boundSessionId(row) != null
+    internal fun boundSessionId(row: OutgoingMessage): String? {
+        val binding = value() ?: return null
+        val target = row.target
+        return binding.string("session_id").takeIf { id ->
+            (target.sessionId.isBlank() || target.sessionId == id) &&
+                target.agentId.isEmpty() && target.archiveId.isEmpty() && rowSha256 == OutboxRetention.binding(row) &&
+                binding.string("message_request_id") == row.requestId &&
+                binding.string("computer_id") == target.computerId && binding.string("session") == target.session &&
+                binding.string("run_id") == target.run && binding.string("conversation_id") == target.conversation
+        }
     }
     companion object {
         fun decode(v:JSONObject)=NativeSendIntent(v.getString("canonical"),v.getString("binding_sha256"),v.getString("row_sha256"),if(v.has("compaction_id")) v.getString("compaction_id") else null)
@@ -94,7 +100,8 @@ object NativeSendOutcome {
         val index=state.outgoing.indices.singleOrNull { state.outgoing[it].requestId==captured.requestId } ?: return state
         val row=state.outgoing[index]
         if(row.status !in setOf("sending","uncertain") || row.target!=captured.target || row.createdAt!=captured.createdAt || row.nativeSendIntent!=intent || !intent.matches(row)) return state
-        val next=if(result.string("status")=="not_offered") row.copy(status="failed",nativeSendProof=proof,error="The computer rejected this message. Review it before trying again.")
+        val next=if(result.string("status")=="not_offered") row.copy(status="failed",nativeSendProof=proof,
+                error=result.string("reason").ifBlank { "The computer rejected this message. Review it before trying again." })
             else row.copy(status="submitted",nativeSendProof=proof,submittedAt=result.getDouble("submitted_at"),submittedText=row.text,error="")
         return state.copy(outgoing=state.outgoing.mapIndexed { at,current -> if(at==index) next else current })
     }

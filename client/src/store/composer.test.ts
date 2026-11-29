@@ -1,5 +1,5 @@
 import { pasteNative, samePaste, type PasteBinding } from "../ui/sessions/paste-files";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRoot } from "solid-js";
 import { createComposer, draftKey, nameDraftKey, EDIT_MS, flushWhenHidden, MAX_TEXT_BYTES, reportVisibility, statusLine, TOO_LONG, type ComposerPort, type Images, type Notices } from "./composer";
 import { isEmptyBatch, type ComposerView, type SendReply, type SessionRef } from "../types";
@@ -44,10 +44,12 @@ function fakes(reply: SendReply = { kind: "sending" }, opened: ComposerView | nu
     attach: async (_h, paths, start, end) => { calls.push(`attach ${paths.join(",")} ${start}-${end}`); },
     pasteImage: async (_h, bytes) => { calls.push(`paste ${bytes.length}`); },
     send: async (_h, rev, _epoch, text) => { calls.push(`send ${rev} ${text}`); return reply; },
+    removeWaiting: async () => { throw new Error("unexpected remove"); },
     push: async (_h, rev, _epoch, text, position, anchor) => { calls.push(`push ${rev} ${text} ${position} ${anchor}`); return reply; },
     sendNow: async (id) => { calls.push(`send-now ${id}`); return true; },
     answer: async (token, answer) => { calls.push(`answer ${token} ${JSON.stringify(answer)}`); return answerReply; },
     remove: async (_h, index) => { calls.push(`remove ${index}`); }, undo: async () => { calls.push("undo"); },
+    dismissCompactionNotice: async () => { calls.push("dismiss compaction notice"); },
     allowRetry: async () => { calls.push("allow retry"); }, cancelSend: async () => { calls.push("cancel send"); },
     interrupted: async () => { calls.push("interrupted"); return 7; },
     interruptFailed: async (stop: number) => { calls.push(`interruptFailed ${stop}`); },
@@ -1403,5 +1405,211 @@ describe("confirmed Clear target", () => {
       expect(c.text()).toBe("other draft");
       dispose();
     });
+  });
+});
+
+describe("the Composer's Zerus queue", () => {
+  it("queues three busy drafts, including identical text, and keeps Send now explicit", async () => {
+    const initial = { ...view(), offers_outbox: true, previous_message_pending: true };
+    const f = fakes({ kind: "sending" }, initial);
+    let waiting: NonNullable<ComposerView["waiting_in_zerus"]> = [];
+    const port: ComposerPort = {
+      ...f.port,
+      send: async (_h, rev, epoch, text) => {
+        f.calls.push(`send ${rev} ${text}`);
+        waiting = [...waiting, { request_id: String(rev), preview: text, state: "waiting" }];
+        return { kind: "accepted", waiting: true, view: { ...initial, rev, text_epoch: epoch + 1, text: "", waiting_in_zerus: waiting } };
+      },
+    };
+    await createRoot(async () => {
+      const c = createComposer(port, f.timers);
+      await c.open(SESSION);
+      for (const text of ["same", "same", "third"]) {
+        c.input(text, text.length, text.length);
+        expect(c.sendEnabled()).toBe(true);
+        await c.send();
+        expect(c.text()).toBe("");
+      }
+      expect(c.waitingMessages().map(item => item.preview)).toEqual(["same", "same", "third"]);
+      expect(new Set(c.waitingMessages().map(item => item.request_id)).size).toBe(3);
+      expect(f.calls.filter(call => call.startsWith("send ")).map(call => call.split(" ").at(-1))).toEqual(["same", "same", "third"]);
+      c.input("later draft", 11, 11);
+      expect(c.text()).toBe("later draft");
+      expect(c.sendEnabled()).toBe(true);
+      expect(await c.sendNow("native-queue")).toBe(true);
+      expect(f.calls.at(-1)).toBe("send-now native-queue");
+    });
+  });
+
+  it("uses the ordinary Send bridge for a ready session", async () => {
+    const f = fakes({ kind: "sending" }, { ...view(), offers_outbox: true });
+    await createRoot(async () => {
+      const c = createComposer(f.port, f.timers);
+      await c.open(SESSION);
+      c.input("native", 6, 6);
+      expect(c.sendEnabled()).toBe(true);
+      await c.send();
+      expect(f.calls).toContain("send 1 native");
+    });
+  });
+
+  it("does not apply the accepted enqueue of an earlier selection to a successor", async () => {
+    const first = { ...view(), offers_outbox: true, previous_message_pending: true };
+    const second = { ...view(), handle: first.handle + 1, key: "new", text: "second draft" };
+    const f = fakes();
+    const transfer = held<SendReply>();
+    const port: ComposerPort = {
+      ...f.port,
+      open: async (s) => s?.name === SESSION.name ? first : second,
+      send: () => transfer.call(),
+    };
+    await createRoot(async () => {
+      const c = createComposer(port, f.timers);
+      await c.open(SESSION);
+      c.input("first draft", 11, 11);
+      const submitting = c.send();
+      await tick();
+      expect(transfer.count()).toBe(1);
+      await c.open({ ...SESSION, name: "other" });
+      transfer.answer({ kind: "accepted", waiting: true, view: { ...first, text: "", text_epoch: first.text_epoch + 1 } });
+      await submitting;
+      expect(c.text()).toBe("second draft");
+      expect(c.waitingMessages()).toEqual([]);
+    });
+  });
+});
+
+
+it("forwards the exact native Skip intent once and preserves the queue after refusal", async () => {
+  const f = fakes();
+  const original = { request_id: "original", run_id: "run-1", conversation_id: "conv-1", state: "unknown" as const, preview: "same" };
+  const follower = { ...original, request_id: "follower", state: "waiting" as const };
+  const binding = { handle: 1, key: KEY, target: { computer: "studio", name: SESSION.name, run_id: "run-1", conversation_id: "conv-1" },
+    selection_epoch: 3, route_revision: 2, queue_revision: 1, queue: [["original", "unknown"], ["follower", "waiting"]] } as import("../types").SkipWaiting;
+  const remove = vi.fn(async () => { throw new Error("Stale Skip refused"); });
+  await createRoot(async (dispose) => {
+    try {
+      const c = createComposer({ ...f.port, removeWaiting: remove }, f.timers, undefined, f.notify);
+      c.apply(view({ waiting_in_zerus: [original, follower], skip_waiting: binding }));
+      expect(c.skipWaitingBinding(1, "original")).toEqual(binding);
+      const intent = { kind: "skip_unknown", binding } as const;
+      await c.removeWaiting(1, "original", intent);
+      expect(remove).toHaveBeenCalledExactlyOnceWith(1, "original", intent);
+      expect(c.waitingMessages()).toEqual([original, follower]);
+      expect(f.calls.filter((call) => call.startsWith("send ") || call.startsWith("send-now "))).toEqual([]);
+    } finally { dispose(); }
+  });
+});
+
+it("flushes and awaits the pending editor edit before taking a native Restore snapshot", async () => {
+  const f = fakes();
+  const original = { request_id: "original", run_id: "run-1", conversation_id: "conv-1", state: "unknown" as const, preview: "original" };
+  const follower = { ...original, request_id: "follower", state: "waiting" as const };
+  const binding = { handle: 1, key: KEY, target: { computer: "studio", name: SESSION.name, run_id: "run-1", conversation_id: "conv-1" },
+    selection_epoch: 3, route_revision: 2, queue_revision: 1, queue: [["original", "unknown"], ["follower", "waiting"]] } as import("../types").SkipWaiting;
+  const writing = held<void>();
+  const order: string[] = [];
+  const remove = vi.fn(async () => { order.push("restore"); return view({ text: "Latest edit\n\nOriginal", text_epoch: 2, waiting_in_zerus: [follower] }); });
+  await createRoot(async (dispose) => {
+    try {
+      const c = createComposer({ ...f.port, edit: () => { order.push("edit"); return writing.call(); }, removeWaiting: remove }, f.timers);
+      c.apply(view({ waiting_in_zerus: [original, follower], skip_waiting: binding }));
+      c.input("Latest edit", 11, 11);
+      const restoring = c.removeWaiting(1, "original", { kind: "skip_unknown", binding, restore: true });
+      await tick();
+      expect(writing.count()).toBe(1);
+      expect(remove).not.toHaveBeenCalled();
+      writing.answer();
+      await restoring;
+      expect(order).toEqual(["edit", "restore"]);
+      expect(remove).toHaveBeenCalledOnce();
+    } finally { dispose(); }
+  });
+});
+
+it.each(["debounced", "already submitted"])("refuses Restore when the %s editor write fails", async (pending) => {
+  const f = fakes();
+  const original = { request_id: "original", run_id: "run-1", conversation_id: "conv-1", state: "unknown" as const, preview: "original" };
+  const follower = { ...original, request_id: "follower", state: "waiting" as const };
+  const binding = { handle: 1, key: KEY, target: { computer: "studio", name: SESSION.name, run_id: "run-1", conversation_id: "conv-1" },
+    selection_epoch: 3, route_revision: 2, queue_revision: 1, queue: [["original", "unknown"], ["follower", "waiting"]] } as import("../types").SkipWaiting;
+  let fail!: (error: Error) => void;
+  const remove = vi.fn();
+  await createRoot(async (dispose) => {
+    try {
+      const c = createComposer({ ...f.port,
+        edit: () => new Promise<void>((_, reject) => { fail = reject; }), removeWaiting: remove,
+      }, f.timers, undefined, f.notify);
+      c.apply(view({ waiting_in_zerus: [original, follower], skip_waiting: binding }));
+      c.input("Latest unsaved edit", 19, 19);
+      const flushing = pending === "already submitted" ? c.flush() : Promise.resolve(true);
+      await tick();
+      const restoring = c.removeWaiting(1, "original", { kind: "skip_unknown", binding, restore: true });
+      await tick();
+      fail(new Error("editor write refused"));
+      await restoring;
+      await flushing;
+      await tick();
+      expect(remove).not.toHaveBeenCalled();
+      expect(f.notices).toEqual(["error sticky The latest draft edit could not be saved. Restore was refused and the original is still queued."]);
+      expect(c.text()).toBe("Latest unsaved edit");
+      expect(c.waitingMessages()).toEqual([original, follower]);
+    } finally { dispose(); }
+  });
+});
+
+it("retains an earlier rejected edit when the current flush succeeds", async () => {
+  const f = fakes();
+  const original = { request_id: "original", run_id: "run-1", conversation_id: "conv-1", state: "unknown" as const, preview: "original" };
+  const follower = { ...original, request_id: "follower", state: "waiting" as const };
+  const binding = { handle: 1, key: KEY, target: { computer: "studio", name: SESSION.name, run_id: "run-1", conversation_id: "conv-1" },
+    selection_epoch: 3, route_revision: 2, queue_revision: 1, queue: [["original", "unknown"], ["follower", "waiting"]] } as import("../types").SkipWaiting;
+  const writes: { resolve(): void; reject(error: Error): void }[] = [];
+  const remove = vi.fn();
+  await createRoot(async (dispose) => {
+    try {
+      const c = createComposer({ ...f.port,
+        edit: () => new Promise<void>((resolve, reject) => writes.push({ resolve, reject })), removeWaiting: remove,
+      }, f.timers, undefined, f.notify);
+      c.apply(view({ waiting_in_zerus: [original, follower], skip_waiting: binding }));
+      c.input("Earlier edit", 12, 12);
+      const earlier = c.flush();
+      await tick();
+      c.input("Current edit", 12, 12);
+      const restoring = c.removeWaiting(1, "original", { kind: "skip_unknown", binding, restore: true });
+      await tick();
+      expect(writes).toHaveLength(2);
+      writes[0].reject(new Error("earlier write failed"));
+      await earlier;
+      writes[1].resolve();
+      await restoring;
+      expect(remove).not.toHaveBeenCalled();
+      expect(f.notices).toEqual(["error sticky The latest draft edit could not be saved. Restore was refused and the original is still queued."]);
+      expect(c.text()).toBe("Current edit");
+      expect(c.waitingMessages()).toEqual([original, follower]);
+    } finally { dispose(); }
+  });
+});
+
+it("applies a restored original as an ordinary editable draft without sending", async () => {
+  const f = fakes();
+  const original = { request_id: "original", run_id: "run-1", conversation_id: "conv-1", state: "unknown" as const, preview: "original" };
+  const follower = { ...original, request_id: "follower", state: "waiting" as const };
+  const binding = { handle: 1, key: KEY, target: { computer: "studio", name: SESSION.name, run_id: "run-1", conversation_id: "conv-1" },
+    selection_epoch: 3, route_revision: 2, queue_revision: 1, queue: [["original", "unknown"], ["follower", "waiting"]] } as import("../types").SkipWaiting;
+  const attachment = (reference: string) => ({ name: `${reference}.txt`, mime: "text/plain", reference, bytes: 1, path: `cache/${reference}`, excerpt: null });
+  const restored = view({ text: "Existing\n\nOriginal", text_epoch: 2, attachments: [attachment("[File #1]"), attachment("[File #2]")], waiting_in_zerus: [follower] });
+  const remove = vi.fn(async () => restored);
+  await createRoot(async (dispose) => {
+    try {
+      const c = createComposer({ ...f.port, removeWaiting: remove }, f.timers);
+      c.apply(view({ text: "Existing", attachments: [attachment("[File #1]")], waiting_in_zerus: [original, follower], skip_waiting: binding }));
+      await c.removeWaiting(1, "original", { kind: "skip_unknown", binding, restore: true });
+      expect(remove).toHaveBeenCalledOnce();
+      expect(c.text()).toBe("Existing\n\nOriginal");
+      expect(c.view()?.attachments.map((file) => file.reference)).toEqual(["[File #1]", "[File #2]"]);
+      expect(c.waitingMessages()).toEqual([follower]);
+      expect(f.calls.filter((call) => call.startsWith("send ") || call.startsWith("send-now "))).toEqual([]);
+    } finally { dispose(); }
   });
 });

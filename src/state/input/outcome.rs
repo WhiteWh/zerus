@@ -59,10 +59,15 @@ impl Terminal {
 /// Called only while the live NotOffered witness's original input lock is held.
 /// Read one selected slot and an existing machine identity; never initialize it.
 pub(super) fn binding(witness: &NotOffered) -> Option<Value> {
-    let record = storage::read_selected_metadata(&witness.name).ok()?;
-    if record["name"] != witness.name
-        || record["run_id"] != witness.run_id
-        || string(&record, "conversation_id") != witness.conversation_id
+    selected_binding(&witness.name, &witness.run_id, Some(&witness.conversation_id))
+}
+
+/// Identity metadata only. The caller holds Root and supplies its selected route.
+pub(super) fn selected_binding(name: &str, run: &str, conversation: Option<&str>) -> Option<Value> {
+    let record = storage::read_selected_metadata(name).ok()?;
+    if record["name"] != name
+        || record["run_id"] != run
+        || conversation.is_some_and(|id| string(&record, "conversation_id") != id)
         || !matches!(string(&record, "agent"), "claude" | "codex" | "kimi")
     {
         return None;
@@ -199,6 +204,8 @@ mod tests {
             receipts: path.clone(),
             reason: "settings may have been typed".into(),
             waiting: true,
+            idle_refusal: false,
+            native_accept: false,
             dialog: None,
         };
         assert!(matches!(

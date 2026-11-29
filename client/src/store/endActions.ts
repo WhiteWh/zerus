@@ -41,12 +41,15 @@ export interface EndOptions {
   current?: () => boolean;
 }
 export function actionVerb(c: EndCapture) {
-  return c.action.kind === "archive" ? "Archive" : ["terminate", "kill", "terminate_shell"].includes(c.action.kind) ? "Terminate" : c.action.kind === "clear_context" ? "Clear" : "Forget";
+  return c.action.kind === "archive" ? "Archive"
+    : c.action.kind === "stop_saved" ? "Stop"
+    : ["terminate", "kill", "terminate_shell"].includes(c.action.kind) ? "Terminate" : c.action.kind === "clear_context" ? "Clear" : "Forget";
 }
 // One session, then several; the toast title and its cancel notices.
 const ongoing = {
   Archive: [trNoop("Archiving session"), trNoop("Archiving %1 sessions")],
   Terminate: [trNoop("Terminating session"), trNoop("Terminating %1 sessions")],
+  Stop: [trNoop("Stopping session"), trNoop("Stopping %1 sessions")],
   Clear: [trNoop("Clearing session"), trNoop("Clearing %1 sessions")],
   Forget: [trNoop("Forgetting session"), trNoop("Forgetting %1 sessions")],
 };
@@ -54,6 +57,7 @@ const ongoing = {
 const cancelled = {
   Archive: [trNoop("Archive cancelled"), trNoop("Archive cancelled: the session changed.")],
   Terminate: [trNoop("Terminate cancelled"), trNoop("Terminate cancelled: the session changed.")],
+  Stop: [trNoop("Stop cancelled"), trNoop("Stop cancelled: the session changed.")],
   Clear: [trNoop("Clear cancelled"), trNoop("Clear cancelled: the session changed.")],
   Forget: [trNoop("Forget cancelled"), trNoop("Forget cancelled: the session changed.")],
 };

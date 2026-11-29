@@ -27,6 +27,29 @@ function mount(text: string) {
 }
 
 describe("the Activity Markdown body", () => {
+  it("keeps the authored jump in an ordered list and the continuation under item 3", () => {
+    const host = mount([
+      "1. First", "2. Second", "3. Third", "   4-5-6-7-8-9 -- continuation",
+      "10. Tenth", "11. Eleventh", "12. Twelfth", "13. Thirteenth",
+    ].join("\n"));
+    const items = [...host.querySelectorAll("ol > li")];
+    expect(items.map((item) => item.getAttribute("value"))).toEqual(["1", "2", "3", "10", "11", "12", "13"]);
+    expect(items[2].textContent).toBe("Third\n4-5-6-7-8-9 -- continuation");
+  });
+
+  it.each([1, 5])("keeps consecutive numbering starting at %i", (start) => {
+    const numbers = [start, start + 1, start + 2];
+    const host = mount(numbers.map((number) => `${number}. Item`).join("\n"));
+    expect(host.querySelector("ol")?.getAttribute("start")).toBe(String(start));
+    let next = start;
+    const displayed = [...host.querySelectorAll("ol > li")].map((item) => {
+      const marker = item.getAttribute("value");
+      if (marker !== null) next = Number(marker);
+      return next++;
+    });
+    expect(displayed).toEqual(numbers);
+  });
+
   it("renders an address written as inline code as a link styled as code, opened outside", () => {
     const host = mount("See `https://example.com/docs` and **bold** text.");
     const link = host.querySelector("a")!;

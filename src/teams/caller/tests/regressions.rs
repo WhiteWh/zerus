@@ -1167,20 +1167,42 @@ fn a_marked_call_never_waits_on_a_machine_catalog_fifo() {
 }
 
 #[test]
-fn one_rename_hop_is_verified_and_a_second_or_changed_identity_refuses() {
-    for mode in ["one", "two", "changed", "missing"] {
+fn rename_shadows_require_the_original_identity_at_every_hop() {
+    for mode in ["one", "two", "cycle", "changed", "reused", "missing"] {
         let tree = Tree::start("marked", None);
         let path = tree.record(tree.pid, &tree.born());
         let mut current: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let mut shadow = current.clone();
         let target = "claude/example/renamed";
+        let last = "claude/example/renamed-again";
         shadow["rename_shadow"] = json!(true);
         shadow["rename_target"] = json!(target);
         std::fs::write(path, shadow.to_string()).unwrap();
         current["name"] = json!(target);
-        if mode == "two" {
+        if matches!(mode, "two" | "cycle" | "reused") {
             current["rename_shadow"] = json!(true);
-            current["rename_target"] = json!(NAME);
+            current["rename_target"] = json!(if mode == "cycle" { NAME } else { last });
+        }
+        if matches!(mode, "two" | "reused") {
+            let mut final_record = shadow.clone();
+            final_record["name"] = json!(last);
+            final_record
+                .as_object_mut()
+                .unwrap()
+                .remove("rename_shadow");
+            final_record
+                .as_object_mut()
+                .unwrap()
+                .remove("rename_target");
+            if mode == "reused" {
+                final_record["session_id"] = json!("00000000-0000-4000-8000-0000000000ff");
+            }
+            std::fs::write(
+                tree.state
+                    .join(format!("{:x}.json", Sha256::digest(last.as_bytes()))),
+                final_record.to_string(),
+            )
+            .unwrap();
         }
         if mode == "changed" {
             current["session_id"] = json!("00000000-0000-4000-8000-0000000000ff");
@@ -1192,12 +1214,80 @@ fn one_rename_hop_is_verified_and_a_second_or_changed_identity_refuses() {
             std::fs::write(path, current.to_string()).unwrap();
         }
         let text = tree.answer();
-        if mode == "one" {
-            assert!(text.contains("PROBE session:launch_id:"), "{text}");
+        if matches!(mode, "one" | "two") {
+            assert!(
+                text.contains(&format!("PROBE session:launch_id:{ID}")),
+                "{mode}: {text}"
+            );
         } else {
             refused(&text);
         }
     }
+}
+
+#[test]
+fn an_indexed_second_rename_uses_the_live_original_even_if_a_label_is_reused() {
+    for mode in ["marked", "id-marked", "changed"] {
+        let tree = Tree::start(if mode == "changed" { "marked" } else { mode }, None);
+        let path = tree.record(tree.pid, &tree.born());
+        let mut original: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let previous = "claude/example/previous-label";
+        let current = "claude/example/current-label";
+        let mut old = original.clone();
+        if mode == "id-marked" {
+            old["session_id"] = json!("00000000-0000-4000-8000-0000000000ff");
+        } else {
+            old["rename_shadow"] = json!(true);
+            old["rename_target"] = json!(previous);
+        }
+        std::fs::write(path, old.to_string()).unwrap();
+        let mut replacement = original.clone();
+        replacement["name"] = json!(previous);
+        replacement["session_id"] = json!("00000000-0000-4000-8000-0000000000ff");
+        std::fs::write(
+            tree.state
+                .join(format!("{:x}.json", Sha256::digest(previous.as_bytes()))),
+            replacement.to_string(),
+        )
+        .unwrap();
+        original["launch_label"] = json!(NAME);
+        original["name"] = json!(current);
+        if mode == "changed" {
+            original["launch_id"] = json!("different-launch");
+        }
+        std::fs::write(
+            tree.state
+                .join(format!("{:x}.json", Sha256::digest(current.as_bytes()))),
+            original.to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(tree.state.join("ids")).unwrap();
+        std::fs::write(
+            tree.state.join("ids").join(format!("{ID}.json")),
+            json!({"version":1, "kind":"record", "name":current}).to_string(),
+        )
+        .unwrap();
+        let text = tree.answer();
+        if mode == "changed" {
+            refused(&text);
+        } else {
+            assert!(
+                text.contains(&format!("PROBE session:launch_id:{ID}")),
+                "{mode}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reused_launch_label_cannot_stand_in_for_the_missing_original() {
+    let tree = Tree::start("id-marked", None);
+    let path = tree.record(tree.pid, &tree.born());
+    let mut replacement: Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    replacement["session_id"] = json!("00000000-0000-4000-8000-0000000000ff");
+    std::fs::write(path, replacement.to_string()).unwrap();
+    refused(&tree.answer());
 }
 
 #[test]

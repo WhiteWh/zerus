@@ -89,6 +89,54 @@ class IndependentWaits(unittest.TestCase):
         self.assertNotIn('reply_token', json.dumps(self.page()))
         self.assertEqual(self.call('wait', 'ack', '--json', body=self.operation(wait))['state'], 'completed')
 
+    def test_declaration_replay_follows_the_durable_producer_through_rename(self):
+        session = '44444444-4444-4444-8444-444444444444'
+        original = f'{self.producer}&session={session}'
+        renamed = original.replace('worker', 'renamed').replace('host=peer', 'host=new-peer')
+        body = dict(request_id=str(uuid.uuid4()), waiter_reference=self.reference,
+                    producer_reference=original, label='Review the patch')
+        wait = self.call('wait', 'begin', '--json', body=body)
+        replay = self.call('wait', 'begin', '--json', body=dict(body, producer_reference=renamed))
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['reply_ticket'], wait['reply_ticket'])
+        self.assertEqual(replay['wait'], wait['wait'])
+
+        for replacement in (
+            original.replace(session, str(uuid.uuid4())),
+            original.replace('22222222-2222-4222-8222-222222222222', self.machine),
+            original.replace('run-two', 'other-run'),
+            original.replace('conversation-two', 'other-conversation'),
+            self.producer,
+        ):
+            error = self.call('wait', 'begin', '--json',
+                              body=dict(body, producer_reference=replacement), success=False)
+            self.assertIn('Wait request identity changed', error)
+        self.assertEqual(self.page()['items'], [wait['wait']])
+
+        legacy_body = dict(body, request_id=str(uuid.uuid4()), producer_reference=self.producer)
+        legacy = self.call('wait', 'begin', '--json', body=legacy_body)
+        self.assertEqual(self.call('wait', 'begin', '--json', body=legacy_body)['reply_ticket'],
+                         legacy['reply_ticket'])
+        self.assertEqual(self.call('wait', 'begin', '--json',
+                                   body=dict(legacy_body, producer_reference=original))['reply_ticket'],
+                         legacy['reply_ticket'])
+        self.call('wait', 'begin', '--json',
+                  body=dict(legacy_body, producer_reference=renamed), success=False)
+
+        partial = original.replace('&run=run-two', '')
+        partial_body = dict(body, request_id=str(uuid.uuid4()), producer_reference=partial)
+        partial_wait = self.call('wait', 'begin', '--json', body=partial_body)
+        self.assertEqual(self.call('wait', 'begin', '--json', body=partial_body)['reply_ticket'],
+                         partial_wait['reply_ticket'])
+        for changed in (
+            partial.replace('worker', 'renamed'),
+            partial.replace(session, str(uuid.uuid4())),
+            partial.removesuffix(f'&session={session}'),
+        ):
+            error = self.call('wait', 'begin', '--json',
+                              body=dict(partial_body, producer_reference=changed), success=False)
+            self.assertIn('Wait request identity changed', error)
+
     def test_wrong_computer_and_token_cannot_settle_or_retarget(self):
         wait = self.begin()
         for field in ('waiter_machine', 'expected_run_id', 'expected_conversation_id', 'reply_token'):

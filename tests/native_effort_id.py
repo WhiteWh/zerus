@@ -88,16 +88,9 @@ def moved_record(case, name, record, *, existing_machine=False, kind='moved'):
     return current, path, legacy
 
 
-def pending_then_message(case, name, record, path, model, effort, text, attempts, attachments=()):
-    """Seed one exact scheduled intent, then use only the public production send.
-
-    The caller owns this private native record and verifies inference/defaults.
-    This also reaches unprimed Kimi without fabricating or priming its CID.
-    """
+def pending_message_request(case, name, record, path, model, effort, text, attachments=()):
+    """Seed one exact scheduled intent for a public production Send."""
     pending = str(uuid.uuid4())
-    original = {key: record.get(key) for key in (
-        'session_id', 'run_id', 'conversation_id', 'pid', 'process_start',
-        'supervisor', 'terminal_name', 'agent', 'agent_home')}
     record['pending_settings'] = dict(
         request_id=pending, run_id=record['run_id'],
         conversation_id=record.get('conversation_id'), model=model, effort=effort,
@@ -119,6 +112,15 @@ def pending_then_message(case, name, record, path, model, effort, text, attempts
     command = [str(test_input.HGS), 'send', name, '--session-id', record['session_id'], '--json']
     case.env['ZERUS_PENDING_SEND_RECEIPT'] = str(Path(case.env['HGS_STATE_DIR']) /
                                                'input_receipts' / (request['request_id'] + '.json'))
+    return scheduled, request, raw, command
+
+
+def pending_then_message(case, name, record, path, model, effort, text, attempts, attachments=()):
+    original = {key: record.get(key) for key in (
+        'session_id', 'run_id', 'conversation_id', 'pid', 'process_start',
+        'supervisor', 'terminal_name', 'agent', 'agent_home')}
+    scheduled, request, raw, command = pending_message_request(
+        case, name, record, path, model, effort, text, attachments)
     before = attempts()
     started = time.monotonic()
     result = subprocess.run(command, env=case.env, input=raw, text=True, capture_output=True, timeout=30)
@@ -180,7 +182,7 @@ def pending_then_message(case, name, record, path, model, effort, text, attempts
     case.assertEqual(attempts(), after)
     print('ZERUS_NATIVE_PENDING_SEND=' + json.dumps(dict(
         case=case.id(), agent=record['agent'], request_id=request['request_id'],
-        pending_id=pending, hgs_sha256=image_digest(test_input.HGS),
+        pending_id=scheduled.stem, hgs_sha256=image_digest(test_input.HGS),
         seed_sha256=os.environ['ZERUS_PICKER_EFFORT_SEED_SHA256'],
         seconds=round(time.monotonic() - started, 3), submitted=True,
         empty_conversation=not original['conversation_id'], replay_typed=False)), flush=True)

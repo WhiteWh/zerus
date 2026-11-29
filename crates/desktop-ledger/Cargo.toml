@@ -2,7 +2,7 @@
 name = "zerus-desktop-ledger"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Durable identity and receipt guards owned by the hgs desktop writer actor"
 publish = false

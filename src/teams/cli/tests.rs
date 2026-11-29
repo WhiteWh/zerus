@@ -39,6 +39,7 @@ mod recorded_timings;
 #[cfg(unix)]
 mod rework;
 mod session_groups;
+mod team_page_screen;
 mod status_items;
 mod storage_failure;
 // Upstream merge 2026-11-17: the fork keeps upstream's team client unwired;

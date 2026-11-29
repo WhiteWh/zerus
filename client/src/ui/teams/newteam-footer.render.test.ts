@@ -39,3 +39,7 @@ describe("New team footer (task #328)", () => {
     expect(button).not.toContain("disabled");
   });
 });
+
+// zerus-26ltc: a long refusal scrolls inside its box (newteam.css; measured in
+// WebKitGTK by scripts/newteam-footer-smoke.py), so the box takes focus and the
+// keyboard can scroll it too. The whole text stays in the footer.

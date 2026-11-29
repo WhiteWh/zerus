@@ -124,7 +124,7 @@ class ClientNativeCandidateCli(unittest.TestCase):
         self.assertEqual(len(tests), 1, cargo_calls)
         build, test = cargo_calls[builds[0]], cargo_calls[tests[0]]
         # Built from this source with the pinned toolchain into the same target directory.
-        self.assertEqual(build["args"], ["+1.99.1", "build", "--locked", "--bin", "hgs"])
+        self.assertEqual(build["args"], ["+1.100.1", "build", "--locked", "--bin", "hgs"])
         self.assertEqual(Path(build["cwd"]).resolve(), self.workspace.resolve())
         self.assertEqual(tests[0], builds[0] + 1, "the CLI build directly precedes the Tauri tests")
         expected = (target / "debug" / "hgs").resolve()
@@ -142,7 +142,7 @@ class ClientNativeCandidateCli(unittest.TestCase):
         result, calls = self.run_stage(fixture, "linux")
         self.assertEqual(result.returncode, 0, result.stderr)
         _, test = self.assert_fresh_cli_before_tauri_tests(calls, fixture.workspace / "target/client-native")
-        self.assertEqual(test["args"], ["+1.99.1", "test", "--locked", "--manifest-path", "client/src-tauri/Cargo.toml"])
+        self.assertEqual(test["args"], ["+1.100.1", "test", "--locked", "--manifest-path", "client/src-tauri/Cargo.toml"])
         names = [call["name"] for call in calls]
         # The tests still run under the existing headless display wrapper.
         self.assertEqual(names[names.index("xvfb-run") + 1], "cargo")

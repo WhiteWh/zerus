@@ -7,6 +7,7 @@
 //! the path advertises complete label support. Original actor status/recovery
 //! calls and archived conversations keep their original form.
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 
 /// The help line of an `hgs` that selects a session by `--session-id`.
 pub const LABELS_MARKER: &str = "session-labels-v1";
@@ -68,15 +69,18 @@ pub fn selects(operation: &str, payload: &Value) -> bool {
         && payload.get("archive_id").is_none()
 }
 
-/// The listed session ID for each live run, from listing rows. Archived rows,
-/// rows without a run and IDs that are not canonical are left out.
-pub fn index<'a>(
-    rows: impl IntoIterator<Item = &'a Map<String, Value>>,
-) -> std::collections::HashMap<String, String> {
-    let mut runs = std::collections::HashSet::new();
-    let mut ambiguous = std::collections::HashSet::new();
-    let mut ids = std::collections::HashMap::<String, String>::new();
-    let mut result = std::collections::HashMap::new();
+pub(crate) struct RunIndex {
+    pub ids: HashMap<String, String>,
+    pub ambiguous: HashSet<String>,
+}
+
+/// The listed session ID for each live run and the runs whose binding
+/// conflicts. A missing ID alone is distinct from a conflicting binding.
+pub(crate) fn index<'a>(rows: impl IntoIterator<Item = &'a Map<String, Value>>) -> RunIndex {
+    let mut runs = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    let mut ids = HashMap::<String, String>::new();
+    let mut result = HashMap::new();
     for row in rows
         .into_iter()
         .filter(|row| row.get("state").and_then(Value::as_str) != Some("archived"))
@@ -108,7 +112,10 @@ pub fn index<'a>(
         result.insert(run.to_owned(), id.to_owned());
     }
     result.retain(|run, _| !ambiguous.contains(run));
-    result
+    RunIndex {
+        ids: result,
+        ambiguous,
+    }
 }
 
 /// `argv` with `--session-id ID` right after the session's name, which
@@ -385,8 +392,9 @@ mod tests {
             json!({"name": "h", "run_id": "run-h", "session_id": "00000000-0000-0000-0000-000000000000"}),
         ];
         let index = index(rows.iter().filter_map(Value::as_object));
-        assert_eq!(index.len(), 1);
-        assert_eq!(index.get("run-a").map(String::as_str), Some(ID));
+        assert_eq!(index.ids.len(), 1);
+        assert_eq!(index.ids.get("run-a").map(String::as_str), Some(ID));
+        assert!(index.ambiguous.is_empty());
     }
 
     #[test]
@@ -395,7 +403,7 @@ mod tests {
             json!({"name":NAME,"run_id":"one","session_id":ID}),
             json!({"name":NAME,"run_id":"two","session_id":OTHER}),
         ];
-        assert_eq!(index(rows.iter().filter_map(Value::as_object)).len(), 2);
+        assert_eq!(index(rows.iter().filter_map(Value::as_object)).ids.len(), 2);
         for second in [
             json!({"name":NAME,"run_id":"one","session_id":OTHER}),
             json!({"name":NAME,"run_id":"two","session_id":ID}),
@@ -407,7 +415,10 @@ mod tests {
                 if reverse {
                     candidates.reverse();
                 }
-                assert!(index(candidates.iter().filter_map(Value::as_object)).is_empty());
+                let index = index(candidates.iter().filter_map(Value::as_object));
+                assert!(index.ids.is_empty());
+                assert!(index.ambiguous.contains("one"));
+                assert_eq!(index.ambiguous.contains("two"), second["run_id"] == "two");
             }
         }
     }

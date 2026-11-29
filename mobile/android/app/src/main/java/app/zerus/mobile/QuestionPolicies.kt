@@ -108,7 +108,7 @@ object QuestionPolicies {
     /** The draft of this exact question (target, question ID and hash); a changed question has none. */
     fun savedDraft(drafts: List<Draft>, target: Target, question: Question?): Draft? {
         val questionId = question?.id.orEmpty(); val hash = question?.hash.orEmpty()
-        return drafts.find { it.target == target && it.questionId == questionId && it.questionHash == hash && it.detachedId.isBlank() }
+        return drafts.find { it.target.sameDurableIdentity(target) && it.questionId == questionId && it.questionHash == hash && it.detachedId.isBlank() }
     }
     /** Answer rows saved in a draft, by item ID. */
     fun savedAnswers(answers: String): Map<String, NativeQuestionAnswer> = runCatching { JSONArray(answers).objects().associate { answer ->

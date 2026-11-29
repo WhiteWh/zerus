@@ -284,9 +284,9 @@ class ClearContext(unittest.TestCase):
   test_input.InputTransport.screen(self,'\x1b[2J\x1b[H› unsent draft', '14:0');self.clear(success=False);self.assertEqual(self.received(),b'')
  def test_replaced_kimi_hook_entry_keeps_ready_actions_consistent(self):
   # Kimi's native catalog replaces the profile hooks; a missed profile Stop
-  # leaves their entry working. The listing reports Ready, and inspect,
-  # dispatch, forks and settings agree, while a working catalog child still
-  # keeps every action waiting.
+  # leaves their entry working. Native child completion enables Ready actions,
+  # while Fork separately requires Pause to close Kimi's source instance lock.
+  # A working catalog child still keeps every action waiting.
   import os,signal
   (self.root/'provider').write_text('kimi');os.kill(self.record['pid'],signal.SIGUSR1)
   self.wait_for(lambda:'│ >' in self.tmux('capture-pane','-p','-t',self.pane))
@@ -309,7 +309,8 @@ class ClearContext(unittest.TestCase):
   self.assertEqual(info['subagent_source'],'kimi_native')
   for action in ('clear_context','compact_context'):
    self.assertFalse(info[action+'_supported'],action);self.assertEqual(info[action+'_reason'],waiting,action)
-  self.assertFalse(info['fork_supported']);self.assertEqual(info['settings_apply_when'],'ready')
+  self.assertFalse(info['fork_supported']);self.assertEqual(info['fork_reason'],'Wait for Ready before forking the saved context')
+  self.assertNotIn('fork',info['allowed_actions']);self.assertEqual(info['settings_apply_when'],'ready')
   self.assertIn('busy',self.clear(success=False));self.assertEqual(self.received(),b'')
   child('agent.turn.started','agent.turn.ended')
   ls=subprocess.run([str(test_input.HGS),'ls','--local','--json'],env=self.env,text=True,capture_output=True,timeout=12)
@@ -318,8 +319,11 @@ class ClearContext(unittest.TestCase):
   self.assertEqual((row['activity'],row['activity_summary'],row['subagent_active_count']),('idle','Ready',0))
   self.assertEqual(json.loads(self.record_path.read_text())['subagents']['coder']['state'],'working')
   info=self.inspect()
-  for action in ('clear_context','compact_context','fork'):
+  for action in ('clear_context','compact_context'):
    self.assertTrue(info[action+'_supported'],action);self.assertEqual(info[action+'_reason'],'',action)
+  self.assertFalse(info['fork_supported'])
+  self.assertEqual(info['fork_reason'],'Pause or close this Kimi session before forking its saved context')
+  self.assertNotIn('fork',info['allowed_actions'])
   self.assertEqual(info['settings_apply_when'],'now')
   self.assertEqual(self.clear()['status'],'confirmed');self.assertEqual(self.received(),b'/clear\r')
  def test_uncertain_input_does_not_press_enter_or_retry(self):

@@ -144,7 +144,7 @@ def build(label, work, evidence):
     source, seal = prepare(label, work, evidence)
     env = environment(work)
     env["CARGO_TARGET_DIR"] = str(work / label / "cargo")
-    command = ["cargo", "+1.99.1", "test", "--locked", "-j", "4", "--bin", "hgs", "--no-run", "--message-format=json"]
+    command = ["cargo", "+1.100.1", "test", "--locked", "-j", "4", "--bin", "hgs", "--no-run", "--message-format=json"]
     with (evidence / (label + "-build.jsonl")).open("w") as output, (evidence / (label + "-build.stderr")).open("w") as error:
         result = subprocess.run(command, cwd=source, env=env, stdout=output, stderr=error)
     result.check_returncode()
@@ -155,7 +155,7 @@ def build(label, work, evidence):
         raise ContractError(f"Expected one actual {label} test image, got {images}")
     image = work / label / "engine"
     shutil.copy2(images[0], image)
-    seal.update(image=str(image), image_sha256=digest(image), toolchain="1.99.1",
+    seal.update(image=str(image), image_sha256=digest(image), toolchain="1.100.1",
                 profile={key: env[key] for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG", "CARGO_INCREMENTAL"]})
     (work / (label + "-image.json")).write_text(json.dumps(seal, indent=2) + "\n")
     (evidence / (label + "-image.json")).write_text(json.dumps(seal, indent=2) + "\n")
@@ -167,7 +167,7 @@ def lint_current(work, evidence):
     source, _seal = prepare("current", work, evidence)
     env = environment(work)
     env["CARGO_TARGET_DIR"] = str(work / "current" / "cargo")
-    command = ["cargo", "+1.99.1", "clippy", "--locked", "-j", "4", "--all-targets", "--", "-D", "warnings"]
+    command = ["cargo", "+1.100.1", "clippy", "--locked", "-j", "4", "--all-targets", "--", "-D", "warnings"]
     with (evidence / "current-clippy.log").open("w") as output:
         result = subprocess.run(command, cwd=source, env=env, stdout=output, stderr=subprocess.STDOUT)
     result.check_returncode()

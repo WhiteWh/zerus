@@ -110,4 +110,45 @@ final class NativeSendOutcomeTests: XCTestCase {
         var corrupt = row; corrupt.status = "submitted"
         XCTAssertEqual(corrupt.recover().status, "uncertain")
     }
+
+    func testScopedCheckAfterRenameUsesOnlyTheFrozenOriginal() async throws {
+        let vector = try XCTUnwrap(vectors().first)
+        let (row, _, intent) = try fixture(vector)
+        var current = row.target.with(session: "codex/example/renamed")
+        current.sessionId = intent.value()?.string("session_id")
+        var replacement = row.target
+        replacement.sessionId = "66666666-6666-4666-8666-666666666666"
+        XCTAssertTrue(row.belongs(to: current))
+        XCTAssertFalse(row.belongs(to: replacement))
+        var changed = row
+        changed.text += "changed"
+        XCTAssertFalse(changed.belongs(to: current))
+        let result = try XCTUnwrap(vector.object("read_not_sent"))
+        let original = row.requestId
+        StubProtocol.reset { request in
+            if request.method == "GET" {
+                return StubProtocol.json(200, JSON.object(["request_id": .string(original), "state": "failed"]).compact)
+            }
+            let id = request.json!.string("request_id")
+            return StubProtocol.json(200, JSON.object(["request_id": .string(id), "state": "completed",
+                                                      "result": .object(result.putting("request_id", .string(id)))]).compact)
+        }
+        let connection = Connection(id: "gateway", label: "Fixture", url: "https://gateway.example.test", token: "synthetic")
+        let client = StubProtocol.client()
+        guard case .unconfirmed = try await client.checkDelivery(connection, message: row, intent: nil, limit: .seconds(1),
+                                                                  nativeOutcomeSupported: true, currentTarget: replacement) else {
+            return XCTFail("Replacement session inherited the original receipt check")
+        }
+        XCTAssertTrue(StubProtocol.requests.isEmpty)
+        guard case .outcome(let proof, _) = try await client.checkDelivery(connection, message: row, intent: nil, limit: .seconds(1),
+                                                                           nativeOutcomeSupported: true, currentTarget: current) else {
+            return XCTFail("Renamed session could not check the original")
+        }
+        XCTAssertEqual(proof.value?.string("status"), "not_offered")
+        let post = try XCTUnwrap(StubProtocol.requests.last?.json)
+        XCTAssertEqual(post.string("operation"), NativeSendOutcome.read)
+        XCTAssertEqual(post.string("session"), row.target.session)
+        XCTAssertEqual(post.object("payload")?.object("binding"), intent.value())
+        XCTAssertEqual(StubProtocol.requests.filter { $0.method == "POST" }.count, 1)
+    }
 }

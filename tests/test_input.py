@@ -65,10 +65,20 @@ signal.signal(signal.SIGUSR2, launch)
 composer, pasting, processing = '', None, False
 def claude(text):
     rule = '\u2500' * 40
-    shown = text if '\n' not in text.strip() else '[Pasted text #1 +%d lines]' % text.strip().count('\n')
-    footer = 'Pasting\u2026' if (root / 'claude-pasting').exists() else 'paste again to expand'
-    os.write(1, ('\x1b[2J\x1b[H\u25cf done\r\n' + rule + '\r\n\u276f ' + shown + '\r\n' + rule + '\r\n  ' + footer
-                 + '\x1b[3;%dH' % (3 + len(shown))).encode())
+    paths = [line for line in text.splitlines() if line.startswith('/') and line.endswith('.png')]
+    if paths:
+        text = '\n'.join(line for line in text.splitlines() if line.strip() and line not in paths)
+    lines = text.count('\n') + 1
+    collapsed = lines > 3 or len(text.encode('utf-16-le')) > 1600
+    prefix = ' '.join('[Image #%d]' % i for i in range(1, len(paths) + 1))
+    if collapsed:
+        suffix = ' +%d lines' % (lines - 1) if lines > 1 else ''
+        text = '[Pasted text #%d%s]' % (len(paths) + 1, suffix)
+    shown = (prefix + text).split('\n')
+    footer = 'Pasting\u2026' if (root / 'claude-pasting').exists() else ('paste again to expand' if collapsed else '')
+    os.write(1, ('\x1b[2J\x1b[H\u25cf done\r\n' + rule + '\r\n\u276f ' + '\r\n  '.join(shown)
+                 + '\r\n' + rule + '\r\n  ' + footer
+                 + '\x1b[%d;%dH' % (2 + len(shown), 3 + len(shown[-1]))).encode())
 try:
     while True:
         value = read_input(fd)
@@ -277,14 +287,14 @@ class InputTransport(unittest.TestCase):
         self.record.pop('last_event_at',None)
         self.write_record()
 
-    def resumed_unconfirmed(self, fork_parent=None, native=None):
+    def resumed_unconfirmed(self, fork_parent=None, native=None, *, rollout=None):
         # A native executable name, exact parent PID and an open rollout are
         # all checked by the bridge. No real provider or model call is involved.
         # `native` replaces the C source of that executable; it takes the same
         # arguments and writes agent-pid and received the same way.
         self.tmux('kill-session', '-t', self.name)
         (self.root / 'agent-pid').unlink()
-        self.rollout = self.root / 'saved.jsonl'
+        self.rollout = rollout if rollout is not None else self.root / 'saved.jsonl'
         meta = dict(type='session_meta', payload=dict(id=self.conversation_id))
         if fork_parent:
             self.rollout = self.root / '.codex/sessions/rollout-fork.jsonl'
@@ -468,6 +478,52 @@ int main(int argc,char **argv) {
                 self.assertFalse(self.inspect()['input_queue']['can_send_now'])
                 self.assertNotEqual(send(dict(payload, request_id=str(uuid.uuid4()))).returncode, 0)
                 self.assertEqual(self.received(), before+keys)
+
+    def test_kimi_queued_peer_and_retained_draft_use_different_input_paths(self):
+        self.tmux("resize-window", "-t", self.pane, "-x", "98", "-y", "52")
+        self.record.update(agent="kimi", run_identity_version=1, activity="busy", phase="working",
+                           supervisor=dict(pid=self.record["pid"], start=self.record["process_start"]),
+                           input_pending_at=time.time(), input_seen_at=0)
+        self.write_record()
+        helper = '<zerus-message from="kimi/example/helper" host="fixture" reference="zerus://session?…'
+        box = ' ╭──────────────────╮\r\n │ >                │\r\n ╰──────────────────╯'
+        self.screen('\x1b[2J\x1b[H──────────────────────────────\r\n  ❯ ' + helper
+                    + '\r\n  ↑ to edit · ctrl-s to steer immediately\r\n' + box + '\x1b[5;6H', '5:4')
+        details = self.inspect()
+        self.assertIs(details["previous_message_pending"], True)
+        queue = details["input_queue"]
+        self.assertIn(helper, queue["text"])
+        self.assertTrue(queue["can_send_now"])
+
+        draft = "Please summarize the synthetic findings."
+        refused = self.payload(text=draft)
+        self.assertIn("previous input has not been confirmed", self.send(refused, success=False))
+        self.assert_refusal(refused)
+        self.assertEqual(self.received(), b"")
+
+        push = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
+                    expected_conversation_id=self.conversation_id, queue_id=queue["id"])
+        result = subprocess.run([str(HGS), "send-now", self.name, "--json"], input=json.dumps(push),
+                                text=True, capture_output=True, env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(lambda: self.received() == b"\x13")
+
+        self.screen('\x1b[2J\x1b[H' + box + '\x1b[2;6H', '5:1')
+        details = self.inspect()
+        self.assertIsNone(details["input_queue"])
+        self.assertIs(details["previous_message_pending"], True)
+        self.record = json.loads(self.record_path.read_text())
+        # The terminal fixture supplies evidence of acceptance independently
+        # of the queue panel disappearing.
+        self.record["input_seen_at"] = self.record["input_pending_at"] + 0.001
+        self.record.update(activity="idle", phase="idle")
+        self.write_record()
+        self.assertIs(self.inspect()["previous_message_pending"], False)
+        self.assertEqual(self.received(), b"\x13")
+        retry = self.send(self.payload(text=draft))
+        self.assertEqual(retry["submitted_text"], draft)
+        self.wait_for(lambda: self.received().endswith(b"\r"))
+        self.assertEqual(self.received(), b"\x13\x1b[200~" + draft.encode() + b"\x1b[201~\r")
 
     def test_resumed_codex_can_send_before_deferred_session_start(self):
         self.resumed_unconfirmed()
@@ -976,13 +1032,13 @@ while True: signal.pause()
     def test_a_swallowed_claude_enter_is_uncertain_with_the_composer_residue(self):
         self.claude_ready()
         (self.root / "claude-swallow").write_text("")
-        text = "Peer report\nwith two lines"
+        text = "Peer report\nFirst update.\nNext update.\nEnd of report."
         payload = self.payload(text=text)
         result = self.slow_send(payload)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("delivery uncertain: Claude recorded no submission of this message; the composer holds: [Pasted text #1 +1 lines]", result.stderr)
+        self.assertIn("delivery uncertain: Claude recorded no submission of this message; the composer holds: [Pasted text #1 +3 lines]", result.stderr)
         receipt = self.receipt_file(payload)
-        self.assertEqual((receipt["status"], receipt["delivery"], receipt["composer"]), ("in_progress", "uncertain", "[Pasted text #1 +1 lines]"))
+        self.assertEqual((receipt["status"], receipt["delivery"], receipt["composer"]), ("in_progress", "uncertain", "[Pasted text #1 +3 lines]"))
         self.assertEqual(self.received().count(b"\r"), 1, "exactly one Enter, never a blind second one")
         self.assertEqual(self.claude_rows(), [])
         # The unconfirmed input, and the residue behind it, keep every later message out.
@@ -1250,7 +1306,7 @@ while True: signal.pause()
         self.screen('\x1b[2J\x1b[H❯\u00a0\r\n──────────────\r\n auto mode on\x1b[1;3H','2:0')
         self.claude_composer()
         data=b'fake docx test content'
-        receipt=self.send(self.payload(text='[File #1] Изучи документ',attachments=[dict(name='review.docx',
+        receipt=self.send(self.payload(text='[File #1] Изучи документ\nRead the header.\nRead the body.\nSummarize the document.',attachments=[dict(name='review.docx',
             mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             reference='[File #1]',data_base64=base64.b64encode(data).decode())]))
         self.wait_for(lambda:self.received().endswith(b'\r'))
@@ -1738,6 +1794,55 @@ os.execv('/bin/sh',['sh','-c',sys.argv[-1]])
         self.assertEqual(self.received(), b'\x1b[200~continue\x1b[201~\r')
         self.assertFalse(self.inspect()['interrupted_message_can_send'])
         self.send(success=False)
+
+    def test_desktop_outbox_recognizes_the_interrupted_codex_goal_footer(self):
+        transcript = self.root / f'rollout-{self.conversation_id}.jsonl'
+        header = {'type':'session_meta','payload':{'id':self.conversation_id}}
+        transcript.write_text(json.dumps(header)+'\n')
+        self.record['transcript'] = str(transcript)
+        self.write_record()
+        self.interrupted_turn()
+        placeholder = '\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m'
+        footer = ('\r\n\r\n  GPT-6.2-Astra high · /fixture · Fixture · Main [default]'
+                  '\r\n  ← for agents · ? for shortcuts       Goal paused (/goal resume) · ⚠ 2 warnings · f2 to view')
+        empty = '\x1b[2J\x1b[27;1H' + placeholder + footer + '\x1b[27;3H'
+        def attempt(**changes):
+            payload = self.payload(only_when_idle=True, **changes)
+            result = subprocess.run([str(HGS), 'send', self.name, '--when-idle', '--json'], env=self.env,
+                                    input=json.dumps(payload), text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)['status']
+        self.screen(empty, '2:26')
+        original = self.record.copy()
+        for changes in [dict(phase='approval'), dict(activity='busy', phase='tool'),
+                        dict(input_pending_at=time.time()+10), dict(transcript=''),
+                        dict(transcript=str(self.root / 'wrong-name.jsonl'))]:
+            self.record = dict(original, **changes)
+            self.write_record()
+            self.assertNotEqual(attempt(), 'submitted')
+        self.record = original
+        self.write_record()
+        self.assertNotEqual(attempt(expected_run_id='other-run'), 'submitted')
+        for payload in [{'id':'other-conversation'}, {'id':self.conversation_id,'source':{'subagent':{'id':'child'}}}]:
+            transcript.write_text(json.dumps({'type':'session_meta','payload':payload})+'\n')
+            self.assertNotEqual(attempt(), 'submitted')
+        transcript.write_text(json.dumps(header)+'\n')
+        for frame, pos in [
+            (empty.replace(placeholder, '› Goal paused (/goal resume)'), '2:26'),
+            (empty.replace('Goal paused (/goal resume)', 'Unknown dialog'), '2:26'),
+            (empty.replace(placeholder, '• Queued follow-up inputs\r\n  ↳ keep me\r\n' + placeholder)
+                  .replace('\x1b[27;1H', '\x1b[25;1H'), '2:26'),
+        ]:
+            self.screen(frame, pos)
+            self.assertNotEqual(attempt(), 'submitted')
+        self.screen(empty, '2:26')
+        self.assertTrue(self.inspect()['interrupted_message_can_send'])
+        # Team inbox uses ordinary send with only_when_idle; it still waits for idle.
+        self.send(self.payload(only_when_idle=True), success=False)
+        self.assertEqual(self.received(), b'')
+        self.assertEqual(attempt(text='queued after Interrupt'), 'submitted')
+        self.wait_for(lambda: self.received().endswith(b'\r'))
+        self.assertEqual(self.received(), b'\x1b[200~queued after Interrupt\x1b[201~\r')
 
     def test_interrupted_turn_cannot_bypass_terminal_or_identity_checks(self):
         self.interrupted_turn()

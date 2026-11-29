@@ -7,9 +7,22 @@ import type { Session } from "../sessions/types";
 import { toSession } from "../../store/catalog";
 
 const f = vi.hoisted(() => ({
-  read: vi.fn(), project: { id: "example-project", name: "Example", accessible: true },
+  read: vi.fn(), reviewRead: vi.fn(), write: vi.fn(), project: { id: "example-project", name: "Example", accessible: true },
   setSelected: (_session: Session | undefined) => {}, setOnly: (_only: boolean) => {},
+  locale: "en" as "en" | "ru",
 }));
+vi.mock("../../i18n", async (original) => {
+  const module = await original<typeof import("../../i18n")>();
+  const catalog = (await import("../../i18n.ru.json")).default;
+  return { ...module, tr: (source: string, ...args: import("../../i18n").TranslationArgument[]) =>
+    module.translateWithCatalog(catalog, f.locale, source, ...args),
+    trc: (context: string, source: string, ...args: import("../../i18n").TranslationArgument[]) =>
+      module.translateWithCatalog(f.locale === "ru" ? { ...catalog, [source]: catalog[`${context}\u0004${source}` as keyof typeof catalog] ?? catalog[source as keyof typeof catalog] } : catalog, f.locale, source, ...args) };
+});
+vi.mock("../../bridge", async (original) => {
+  const module = await original<typeof import("../../bridge")>();
+  return { ...module, taskBoardAction: f.write, readTaskPage: f.reviewRead };
+});
 vi.mock("../../store/ui", async (original) => {
   const module = await original<typeof import("../../store/ui")>();
   const { createSignal } = await import("solid-js");
@@ -36,7 +49,7 @@ vi.mock("../../store/taskContext", async () => {
   const { STAGES: stages } = await import("./tasks-ui");
   return {
     taskProject: () => f.project,
-    projectSessions: () => [], findTaskSession: () => () => undefined, projectTasks: () => [],
+    projectSessions: () => [], findTaskSession: () => () => undefined, projectTasks: tasks.tasks,
     sessionTaskRows: () => tasks.session.active() ? Object.fromEntries(stages.map((s) => [s, tasks.session.rows(s)])) : undefined,
   };
 });
@@ -45,7 +58,7 @@ import { tasks } from "../../store/tasks";
 import { TasksPanel } from "./Tasks";
 
 let dispose: (() => void) | undefined;
-afterEach(() => { dispose?.(); dispose = undefined; tasks.follow(undefined); f.setSelected(undefined); f.setOnly(false); document.body.replaceChildren(); vi.useRealTimers(); vi.clearAllMocks(); });
+afterEach(() => { dispose?.(); dispose = undefined; tasks.follow(undefined); f.setSelected(undefined); f.setOnly(false); f.locale = "en"; document.body.replaceChildren(); vi.useRealTimers(); vi.clearAllMocks(); });
 const tick = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); };
 
 it("binds the search field to bounded reads, keeps stage tabs and clears an empty result", async () => {
@@ -122,4 +135,379 @@ it("drops in-flight global results when an identity-less session filter is selec
   await tick();
   expect(f.read).toHaveBeenCalledWith(f.project.id, "review", 50, null, { host: "", sessionId: "launch_id:identified" }, "Needle");
   expect(f.read).toHaveBeenLastCalledWith(f.project.id, "active", 50, null, { host: "", sessionId: "launch_id:identified" }, "Needle");
+});
+
+it.each([
+  ["en", "In review", "Accept", ["Your decision", "Coordinator or reviewer next", "Coordinator to triage", "Coordinator to triage"]],
+  ["ru", "На проверке", "Принять", ["Вам на решение", "Дальше проверяет координатор или ревьюер", "Координатору нужно уточнить, что дальше", "Координатору нужно уточнить, что дальше"]],
+] as const)("shows who is expected to review each task in the shared review page in %s", async (locale, stageLabel, acceptLabel, owners) => {
+  const reviewRows = (await import("./fixtures/task-review-assignment.json")).default;
+  f.locale = locale;
+  vi.useFakeTimers();
+  f.read.mockImplementation(async (_project, stage) => ({
+    tasks: stage === "review" ? reviewRows : [],
+    page: { next: null },
+    counts: { review: reviewRows.length, active: 0, todo: 0, backlog: 0, done: 0 },
+  }));
+  tasks.follow(f.project.id);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  const input = host.querySelector<HTMLInputElement>('.tk-search input')!;
+  input.value = "sample";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.advanceTimersByTimeAsync(200); await tick();
+
+  expect(host.querySelector('[data-filter="review"]')?.textContent).toContain(stageLabel);
+  const cards = [...host.querySelectorAll(".tk-card")];
+  expect(cards).toHaveLength(4);
+  expect(cards.map((card) => card.querySelector(".tk-review-owner")?.textContent)).toEqual(owners);
+  expect(cards.every((card) => !!card.querySelector(`button[aria-label="${acceptLabel}"]`))).toBe(true);
+  expect(f.write).not.toHaveBeenCalled();
+  for (const n of [0, 1, 2]) {
+    cards[n].querySelector<HTMLButtonElement>(`button[aria-label="${acceptLabel}"]`)!.click();
+    await tick();
+    expect(f.write).toHaveBeenLastCalledWith(f.project.id, reviewRows[n].uuid, "review", { kind: "accept" });
+  }
+  expect(f.write).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ["en", "Review needed", "Review needed", "History reconciliation", "Team review"],
+  ["ru", "Нужна проверка", "Нужна проверка", "Сверка истории", "Проверка командой"],
+] as const)("uses projected execution across the normal board and bounded search in %s", async (locale, person, technical, triage, team) => {
+  const { stream, search } = (await import("./fixtures/task-review-projected.json")).default;
+  expect(search.tasks[4].execution?.conflict).toBe(true);
+  expect(search.tasks[4].execution?.has_unknown).toBe(false);
+  expect(search.tasks[5].execution?.has_unknown).toBe(true);
+  f.locale = locale;
+  vi.useFakeTimers();
+  let failReview = false;
+  f.read.mockImplementation(async (_project, stage) => {
+    if (failReview && stage === "review") throw new Error("fixture review refresh failed");
+    return stage === "review" ? search : { ...search, tasks: [] };
+  });
+  tasks.follow(f.project.id);
+  tasks.apply([stream]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  const labels = () => [...host.querySelectorAll(".tk-card")].map((card) => card.querySelector(".tk-review-owner")?.textContent);
+  const expected = [person, technical, person, team, triage, triage];
+  expect(labels()).toEqual(expected);
+  expect(f.read).not.toHaveBeenCalled();
+
+  // Normal streamed failure withdraws the labels, even though the model
+  // keeps the last rows. A fresh stream publication restores them.
+  tasks.apply([{ ...stream, kind: "failed", payload: { message: "fixture stream ended" } }]);
+  expect(host.querySelector(".tk-review-owner")).toBeNull();
+  tasks.apply([stream]);
+  expect(labels()).toEqual(expected);
+
+  // Use Current so Review and In progress refresh independently.
+  host.querySelector<HTMLButtonElement>('[data-filter="current"]')!.click();
+  const input = host.querySelector<HTMLInputElement>(".tk-search input")!;
+  input.value = "sample";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.advanceTimersByTimeAsync(200); await tick();
+  expect(f.read).toHaveBeenCalledWith(f.project.id, "review", 50, null, undefined, "sample");
+  expect(labels()).toEqual(expected);
+  expect(host.querySelector('[data-filter="review"] .tk-tile-count')?.textContent).toBe("6");
+
+  failReview = true;
+  tasks.session.changed(); await tick();
+  expect(host.querySelector(".tk-line[role=status]")?.textContent).toContain("fixture review refresh failed");
+  expect(labels()).toEqual(Array(6).fill(undefined));
+  expect(host.querySelector('[data-filter="review"] .tk-tile-count')?.textContent).toBe("6");
+
+  failReview = false;
+  tasks.session.changed(); await tick();
+  expect(labels()).toEqual(expected);
+  expect(host.querySelector(".tk-line[role=status]")).toBeNull();
+  expect(f.write).not.toHaveBeenCalled();
+});
+
+it("stream reconnect keeps old search routing labels hidden until the scoped Review read completes", async () => {
+  const { stream, search } = (await import("./fixtures/task-review-projected.json")).default;
+  vi.useFakeTimers();
+  const pending: ((page: unknown) => void)[] = [];
+  let reconnect = false;
+  f.read.mockImplementation(async (_project, stage) => {
+    if (stage !== "review") return { ...search, tasks: [] };
+    if (reconnect) return new Promise(resolve => { pending.push(resolve); });
+    return search;
+  });
+  tasks.follow(f.project.id);
+  tasks.apply([stream]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  const input = host.querySelector<HTMLInputElement>('.tk-search input')!;
+  input.value = "sample";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.advanceTimersByTimeAsync(200); await tick();
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(6);
+  reconnect = true;
+  tasks.session.changed(); await tick();
+  expect(pending).toHaveLength(1);
+  tasks.apply([{ ...stream, kind: "failed", payload: { message: "project stream ended" } }]);
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(0);
+  tasks.apply([{ ...stream, payload: { ...stream.payload, tasks: [], digest: "reconnected-window" } }]);
+  await tick();
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(0);
+  pending[0](search); await tick();
+  expect(pending).toHaveLength(2);
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(0);
+  pending[1](search); await tick();
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(6);
+});
+
+it("stream reconnect waits for retained window pages before showing their next-reviewer labels", async () => {
+  const { stream, search } = (await import("./fixtures/task-review-projected.json")).default;
+  let resolveReview!: (page: unknown) => void;
+  let reconnect = false;
+  f.read.mockImplementation(async (_project, stage, _limit, after) => {
+    expect(stage).toBe("review");
+    if (reconnect) return new Promise(resolve => { resolveReview = resolve; });
+    expect(after).toBe("review-tail");
+    return { ...search, tasks: search.tasks.slice(1) };
+  });
+  const windowed = { ...stream, payload: { ...stream.payload, tasks: stream.payload.tasks.slice(0, 1),
+    window: { window: { stages: { review: { total: 6, next: "review-tail" } } } } } };
+  tasks.follow(f.project.id);
+  tasks.apply([windowed]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  const showMore = host.querySelector<HTMLButtonElement>(".tk-more")!;
+  expect(showMore).not.toBeNull();
+  showMore.click(); await tick();
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(6);
+  tasks.apply([{ ...windowed, kind: "failed", payload: { message: "project stream ended" } }]);
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(0);
+  reconnect = true;
+  tasks.apply([{ ...windowed, payload: { ...windowed.payload, digest: "reconnected-window" } }]);
+  await tick();
+  expect(typeof resolveReview).toBe("function");
+  const tail = () => host.querySelector(`[data-task="${search.tasks[1].uuid}"] .tk-review-owner`);
+  expect(tail()).toBeNull();
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(1);
+  resolveReview(search); await tick();
+  expect(tail()?.textContent).toBe("Review needed");
+  expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(6);
+});
+
+it.each(["older first", "newer first"] as const)("bounds retained tail rereads and accepts only the latest Review window (%s)", async (order) => {
+  const { stream, search } = (await import("./fixtures/task-review-projected.json")).default;
+  const waiting: { after: string | null, limit: number, reply: (page: unknown) => void }[] = [];
+  let delay = false;
+  f.read.mockImplementation(async (_project, stage, limit, after) => {
+    expect(stage).toBe("review");
+    if (delay) return new Promise(reply => waiting.push({ after, limit, reply }));
+    expect(after).toBe("initial-tail");
+    return { ...search, tasks: search.tasks.slice(1) };
+  });
+  const windowed = { ...stream, payload: { ...stream.payload, tasks: stream.payload.tasks.slice(0, 1),
+    window: { window: { stages: { review: { total: 6, next: "initial-tail" } } } } } };
+  tasks.follow(f.project.id);
+  tasks.apply([windowed]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  host.querySelector<HTMLButtonElement>(".tk-more")!.click(); await tick();
+  const label = (n: number) => host.querySelector(`[data-task="${search.tasks[n].uuid}"] .tk-review-owner`)?.textContent;
+  // The separate Show more test pins routing metadata on retained rows.
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(6);
+  delay = true;
+  tasks.apply([{ ...windowed, payload: { ...windowed.payload, digest: "older" } }]);
+  tasks.apply([{ ...windowed, kind: "ended", payload: null }]);
+  tasks.apply([{ ...windowed, payload: { ...windowed.payload, digest: "current" } }]);
+  await tick();
+  expect(waiting.map(({ after, limit }) => [after, limit])).toEqual([[null, 6], [null, 6]]);
+  expect(label(0)).toBe("Review needed");
+  expect(label(1)).toBeUndefined();
+  if (order === "older first") {
+    waiting[0].reply(search); await tick();
+    expect(label(1)).toBeUndefined();
+  }
+  waiting[1].reply({ ...search, tasks: search.tasks.slice(0, 2), page: { ...search.page, next: "current-tail" } });
+  await tick();
+  expect(waiting.map(({ after, limit }) => [after, limit])).toEqual([[null, 6], [null, 6], ["current-tail", 4]]);
+  expect(label(1)).toBeUndefined();
+  waiting[2].reply({ ...search, tasks: [search.tasks[4]] });
+  await tick();
+  expect(label(1)).toBe("Review needed");
+  expect(label(4)).toBe("History reconciliation");
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(3);
+  if (order === "newer first") {
+    waiting[0].reply(search); await tick();
+    expect(host.querySelectorAll(".tk-card")).toHaveLength(3);
+    expect(label(1)).toBe("Review needed");
+    expect(label(5)).toBeUndefined();
+  }
+});
+
+it.each(["project window", "scoped search"] as const)("Show more preserves the routing of existing rows in %s", async (mode) => {
+  const { stream, search } = (await import("./fixtures/task-review-projected.json")).default;
+  vi.useFakeTimers();
+  const first = search.tasks.slice(0, 4), tail = search.tasks.slice(4);
+  if (mode === "scoped search") {
+    // Request the normal 50-row head, so the store waits for Show more.
+    for (let n = 0; n < 46; n++) first.push({ ...search.tasks[2],
+      uuid: `10000000-0000-4000-8000-${String(n).padStart(12, "0")}` });
+  }
+  f.read.mockImplementation(async (_project, stage, _limit, after) => {
+    if (stage !== "review") return { ...search, tasks: [] };
+    const counts = { ...search.counts, review: first.length + tail.length };
+    if (after) return { ...search, counts, tasks: tail };
+    return { ...search, counts, tasks: first, page: { ...search.page, next: "show-more-tail" } };
+  });
+  const windowed = { ...stream, payload: { ...stream.payload, tasks: first,
+    window: { window: { stages: { review: { total: 6, next: "show-more-tail" } } } } } };
+  tasks.follow(f.project.id);
+  tasks.apply([mode === "project window" ? windowed : stream]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  if (mode === "scoped search") {
+    const input = host.querySelector<HTMLInputElement>('.tk-search input')!;
+    input.value = "sample";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.advanceTimersByTimeAsync(200); await tick();
+  }
+  const labels = () => [...host.querySelectorAll(".tk-card")].map((card) => card.querySelector(".tk-review-owner")?.textContent);
+  const expectedHead = ["Review needed", "Review needed", "Review needed", "Team review"];
+  expect(labels().slice(0, 4)).toEqual(expectedHead);
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(first.length);
+  host.querySelector<HTMLButtonElement>(".tk-more")!.click(); await tick();
+  if (mode === "scoped search") {
+    expect(host.querySelectorAll(".tk-card")).toHaveLength(2);
+    expect(labels()).toEqual(["History reconciliation", "History reconciliation"]);
+    host.querySelector<HTMLButtonElement>(".tasks-navigation button")!.click();
+    expect(host.querySelectorAll(".tk-card")).toHaveLength(50);
+  } else {
+    expect(host.querySelectorAll(".tk-card")).toHaveLength(6);
+  }
+  expect(labels().slice(0, 4)).toEqual(expectedHead);
+});
+
+
+it.each([
+  ["en", "Your decision", "Technical review", "Coordinator triage"],
+  ["ru", "Вам на решение", "Техническая проверка", "Разбор координатором"],
+] as const)("opens the full scoped review queues and leaves old peers' counts blank in %s", async (locale, personLabel, technicalLabel, triageLabel) => {
+  const { stream } = (await import("./fixtures/task-review-projected.json")).default;
+  const base = stream.payload.tasks[0];
+  f.locale = locale;
+  const started: ((page: unknown) => void)[] = [];
+  f.reviewRead.mockImplementation(() => new Promise((resolve) => started.push(resolve)));
+  f.read.mockResolvedValue({ tasks: [], page: { next: null }, counts: Object.fromEntries(STAGES.map((stage) => [stage, 0])) });
+  tasks.follow(f.project.id);
+  tasks.apply([stream]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  const queues = () => [...host.querySelectorAll<HTMLButtonElement>(".tk-review-queues button")];
+  const page = (lane: string, counts: Record<string, number>, rows: unknown[] = [], cursor: string | null = null) => ({
+    review_lane: lane, review_counts: { ...counts, team: 0 }, damaged_total: 0,
+    revision: "rev-1", tasks: rows, page: { next: cursor, position: 0, total: lane === "all" ? 484 : counts[lane] },
+  });
+  expect(f.reviewRead).toHaveBeenLastCalledWith(f.project.id, "review", 1, null, undefined, "", "all", undefined);
+  started[0](page("all", { person: 123, technical: 50, triage: 311 }));
+  await tick();
+  expect(queues().map((button) => button.textContent)).toEqual([
+    personLabel + "123", technicalLabel + "50", triageLabel + "311",
+  ]);
+
+  queues()[0].click(); await tick();
+  expect(f.reviewRead).toHaveBeenLastCalledWith(f.project.id, "review", 50, null, undefined, "", "person", undefined);
+  started[1](page("person", { person: 2, technical: 50, triage: 311 }, [{ ...base, review_lane: "person" }], "person cursor"));
+  await tick();
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(1);
+  host.querySelector<HTMLButtonElement>(".tasks-navigation button:last-child")!.click(); await tick();
+  expect(f.reviewRead).toHaveBeenLastCalledWith(f.project.id, "review", 50, "person cursor", undefined, "", "person", undefined);
+
+  f.setSelected(toSession("", "launch:identified", { name: "codex/example/identified", launch_id: "identified" }));
+  f.setOnly(true);
+  started[2](page("person", { person: 2, technical: 50, triage: 311 }, [{ ...base, uuid: "stale" }]));
+  await tick();
+  expect(f.reviewRead).toHaveBeenLastCalledWith(f.project.id, "review", 50, null, { host: "", sessionId: "launch_id:identified" }, "", "person", undefined);
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(0);
+  // An old CLI can return a successful ordinary page after ignoring the lane flag.
+  started[3]({ tasks: [base], page: { next: null } });
+  await tick();
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(0);
+  expect(queues().map((button) => button.textContent)).toEqual([personLabel, technicalLabel, triageLabel]);
+  expect(host.querySelector(".tk-review-queues + [role=status]")).not.toBeNull();
+  f.setOnly(false);
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  await tick();
+  expect(host.querySelectorAll(".tk-card").length).toBeGreaterThan(0);
+  expect(f.write).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["en", "Review work", "Ready to accept", "Parked", "History reconciliation", "All ordinary reviews", "Team review"],
+  ["ru", "Проверки к выполнению", "Готово к приёмке", "Отложено", "Сверка истории", "Все обычные проверки", "Проверка командой"],
+] as const)("shows independent quick scopes and shares outcomes with bounded search in %s", async (locale, work, ready, parked, unresolved, all, team) => {
+  const { stream } = (await import("./fixtures/task-review-projected.json")).default;
+  const [a, b, c, d, e] = stream.payload.tasks;
+  const report = { history_revision: "e".repeat(64), review_report_id: "report:fixture" };
+  const rows = [
+    { ...a, ...report, quick_review_status: "ready", quick_review: { kind: "ready", evidence: "Existing trace" } },
+    { ...b, ...report, quick_review_status: "parked", quick_review: { kind: "parked", reopen_when: "Run a new witness" } },
+    { ...c, ...report, quick_review_status: "unclassified" },
+    { ...d, quick_review_status: "team" },
+    { ...e, quick_review_status: "unresolved", execution: null },
+  ];
+  const counts = { all: 4, work: 1, ready: 1, parked: 1, check: 0, rework: 0, unclassified: 1, unresolved: 1, team: 1 };
+  const expectRows = (lane: string) => lane === "work" ? [rows[2]] : lane === "unresolved" ? [rows[4]]
+    : lane === "all" ? rows.filter(r => r.quick_review_status !== "team") : rows.filter(r => r.quick_review_status === lane);
+  f.locale = locale;
+  vi.useFakeTimers();
+  f.reviewRead.mockImplementation(async (_p, _s, _l, _after, _scope, _query, legacy, _before, quick) => ({
+    ...(quick ? { quick_review_lane: quick } : { review_lane: legacy,
+      review_counts: { person: 0, technical: 0, triage: 4, team: 1 } }),
+    revision: "rev-fixture", quick_review_counts: counts, damaged_total: 0, tasks: quick ? expectRows(quick) : rows.slice(0, 1),
+    page: { position: 0, total: quick ? expectRows(quick).length : 5, next: null },
+  }));
+  f.read.mockImplementation(async (_p, stage) => ({
+    tasks: stage === "review" ? rows : [], page: { next: null },
+    counts: { review: 5, active: 0, todo: 0, backlog: 0, done: 0 },
+  }));
+  tasks.follow(f.project.id);
+  tasks.apply([{ ...stream, payload: { ...stream.payload, tasks: rows } }]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  const labels = () => [...host.querySelectorAll(".tk-review-owner")].map(r => r.textContent);
+  expect(labels()).toContain(team);
+  expect(host.querySelector('[data-filter="current"] .tk-tile-count')?.textContent).toBe("5");
+  const aggregate = host.querySelector<HTMLButtonElement>('[data-filter="current"]')!;
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  await tick();
+  const queue = (label: string, count: number) => [...host.querySelectorAll<HTMLButtonElement>(".tk-review-queues button")].find(el => el.textContent === label + count)!;
+  expect(queue(all, 4).getAttribute("aria-pressed")).toBe("true");
+  expect(labels().some(v => v?.startsWith(ready))).toBe(true);
+  expect(labels()).toContain(parked); expect(labels()).toContain(unresolved);
+  expect(labels()).not.toContain(team);
+  queue(work, 1).click(); await tick();
+  expect(f.reviewRead).toHaveBeenLastCalledWith(f.project.id, "review", 50, null, undefined, "", undefined, undefined, "work");
+  expect(host.querySelectorAll(".tk-card")).toHaveLength(1);
+  queue(unresolved, 1).click(); await tick();
+  expect(labels()).toEqual([unresolved]);
+
+  aggregate.click();
+  const input = host.querySelector<HTMLInputElement>(".tk-search input")!;
+  input.value = "fixture"; input.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.advanceTimersByTimeAsync(200); await tick();
+  expect(labels()).toContain(team);
+  const teamRow = host.querySelector(`[data-task="${d.uuid}"]`)!;
+  expect(teamRow.querySelector(".tk-primary")).toBeNull();
+  expect(f.write).not.toHaveBeenCalled();
 });

@@ -27,19 +27,19 @@ conservative change selection, including both sides of renames.
 | Job | Automatic CI | Checks |
 | --- | --- | --- |
 | Resolve commit | Always | Exact test commit and suite selection for every other job |
-| Quick checks | Always | Privacy, Gitleaks 8.30.1 on the tree and every fetched branch and tag, Python/Bash syntax, version consistency, actionlint, stable/nightly publication contracts, locked Rust 1.99 unit tests, the replica crate (format, clippy, tests, golden vectors), Rust license notices |
+| Quick checks | Always | Privacy, Gitleaks 8.30.1 on the tree and every fetched branch and tag, Python/Bash syntax, version consistency, actionlint, stable/nightly publication contracts, locked Rust 1.100.1 unit tests, the replica crate (format, clippy, tests, golden vectors), Rust license notices |
 | Desktop client core | Always | The unchanged `client-core.sh` format, strict Clippy and test sequence on Ubuntu, in parallel with Quick and bound to the same resolved commit; required by Suite results |
-| Rust relay | Always | Rust 1.99 format, clippy, and every storage contract (cross-worker ones included) on its own PostgreSQL database; every `services/mobile/tests` module, with the Rust relay fixtures on per-test PostgreSQL databases and no skips; the speech suites against the Python reference relay; the deployment image and its 256 MiB envelope |
-| Rust mobile connector | Always | Rust 1.99 format, clippy, vector, binary and journal handoff tests; the black-box suites against the Python and Rust connectors concurrently with differential traces compared against the reviewed allowlist, and a 300 s soak of the Rust build (`services/mobile/tests/BLACKBOX.md`) |
-| Rust mobile connector on macOS | Always | Cold Rust 1.99 build, unit, vector and binary tests, and the black-box modules that need no real `hgs`, journal handoffs with the Python connector included |
-| iOS core tests and simulator build | Affected PR; full nightly/stable | The project task replica built with Rust 1.99.1 for the iPhone, the simulator and macOS (`mobile/ios/scripts/build-replica.sh`, without the release profile's LTO in this check), then `swift test` for the ZerusKit core and an unsigned Release build of the app for the iOS simulator, with the newest installed Xcode 26 or later and no signing identity |
+| Rust relay | Always | Rust 1.100.1 format, clippy, and every storage contract (cross-worker ones included) on its own PostgreSQL database; every `services/mobile/tests` module, with the Rust relay fixtures on per-test PostgreSQL databases and no skips; the speech suites against the Python reference relay; the deployment image and its 256 MiB envelope |
+| Rust mobile connector | Always | Rust 1.100.1 format, clippy, vector, binary and journal handoff tests; the black-box suites against the Python and Rust connectors concurrently with differential traces compared against the reviewed allowlist, and a 300 s soak of the Rust build (`services/mobile/tests/BLACKBOX.md`) |
+| Rust mobile connector on macOS | Always | Cold Rust 1.100.1 build, unit, vector and binary tests, and the black-box modules that need no real `hgs`, journal handoffs with the Python connector included |
+| iOS core tests and simulator build | Affected PR; full nightly/stable | The project task replica built with Rust 1.100.1 for the iPhone, the simulator and macOS (`mobile/ios/scripts/build-replica.sh`, without the release profile's LTO in this check), then `swift test` for the ZerusKit core and an unsigned Release build of the app for the iOS simulator, with the newest installed Xcode 26 or later and no signing identity |
 | Android unit tests and lint | Always | `testDebugUnitTest` and `lintRelease` of the Firebase variant that Dev ships, with a synthetic `google-services.json` and no credentials |
 | Linux CLI | Always | Stable Rust unit tests, terminal smoke tests, Python integration modules, release build |
-| Native desktop client | Linux with the CLI; macOS/Windows with their desktop jobs | Linux `client/media` audio/video tests, including synthetic GStreamer recordings, and `client/src-tauri` tests under headless Xvfb plus clippy with video; native macOS `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite runs on the local Mac gate until `zerus-5wmh.78` is fixed); native Windows `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite stays pending `zerus-5wmh.52`), all on standard runners with Rust 1.99.1 |
+| Native desktop client | Linux with the CLI; macOS/Windows with their desktop jobs | Linux `client/media` audio/video tests, including synthetic GStreamer recordings, and `client/src-tauri` tests under headless Xvfb plus clippy with video; native macOS `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite runs on the local Mac gate until `zerus-5wmh.78` is fixed); native Windows `client/core` tests, `client/media` video checks and `client/src-tauri` clippy (its test suite stays pending `zerus-5wmh.52`), all on standard runners with Rust 1.100.1 |
 | Arch package | Always | Production package with the recipe's `check()`, namcap, staged and installed bundle checks; the only producer of the `arch-x86_64-<commit>` candidate artifact |
 | macOS CLI | Always | Native CLI integration and the maintained Next core/Tauri checks |
-| macOS CLI Clippy | Always | Rust 1.99.1 Clippy of the root `hgs` for macOS with all targets (`--all-targets -D warnings`), check only on a standard runner; it restores the CLI cache and never saves (zerus-3ldf4, zerus-8evem) |
-| Windows client and desktop | Affected PR; full nightly/stable | Rust tests, Rust 1.99 clippy for the Windows target, Windows client and session host integration tests, Tauri build with video and frontend notices, and the portable zip checked from an isolated extraction |
+| macOS CLI Clippy | Always | Rust 1.100.1 Clippy of the root `hgs` for macOS with all targets (`--all-targets -D warnings`), check only on a standard runner; it restores the CLI cache and never saves (zerus-3ldf4, zerus-8evem) |
+| Windows client and desktop | Affected PR; full nightly/stable | Rust tests, Rust 1.100.1 clippy for the Windows target, Windows client and session host integration tests, Tauri build with video and frontend notices, and the portable zip checked from an isolated extraction |
 | Windows real agents | Affected PR; full nightly/stable | One latest `win32-x64` Claude Code and Codex release in isolated session hosts of the release build, each against a local fake API; skipped or empty suites fail |
 | CI gate | Always | Requires every selected suite to succeed; fails on unexpected skips, cancellation and errors |
 
@@ -221,8 +221,8 @@ save them.
 | --- | --- | --- | --- | --- |
 | `msrv-v2-` | Quick checks | OS/arch, hash of `rustc -Vv`, month, `Cargo.lock` hash | Exact key missed; Rust checks passed | Shared Cargo target, incremental state and debug symbols disabled; monthly restart |
 | `cli-`, `windows-cli-` | CLI, Windows (macOS CLI Clippy restores `cli-` only) | OS/arch, hash of `rustc -Vv`, month, `Cargo.lock` hash | Exact key missed; Rust build passed | Monthly restart |
-| `connector-` | Rust mobile connector | OS/arch, hash of `rustc +1.99.1 -Vv`, month, `services/mobile/connector/Cargo.lock` hash | Exact key missed; connector tests passed | Monthly restart; about 400 MB before compression, without incremental state |
-| `client-native-` | Native desktop client | OS/arch, hash of `rustc +1.99.1 -Vv`, month, hashes of the three client lockfiles | Exact key missed; native checks passed | Monthly restart; Cargo registry and Git checkouts only, so multi-GB native target directories are never cached |
+| `connector-` | Rust mobile connector | OS/arch, hash of `rustc +1.100.1 -Vv`, month, `services/mobile/connector/Cargo.lock` hash | Exact key missed; connector tests passed | Monthly restart; about 400 MB before compression, without incremental state |
+| `client-native-` | Native desktop client | OS/arch, hash of `rustc +1.100.1 -Vv`, month, hashes of the three client lockfiles | Exact key missed; native checks passed | Monthly restart; Cargo registry and Git checkouts only, so multi-GB native target directories are never cached |
 | `arch-cargo-v1-` | Arch package | Month, hash of `Cargo.lock` and the connector's lock | Exact key missed; package built | Cargo registry only |
 | `android-gradle-v1-` | Android | Month, hash of the Gradle wrapper properties and `*.gradle.kts` | Exact key missed; tests and lint passed | Monthly restart; about 700 MB (`~/.gradle/caches` and `wrapper`) |
 | `arch-package-ccache-v1-` | Arch package | Run ID | Build passed with ccache misses | `CCACHE_MAXSIZE` 100 MB |
@@ -404,7 +404,7 @@ and [Dependabot options](https://docs.github.com/en/code-security/reference/supp
 ```sh
 python3 scripts/ci/check-source.py
 bash scripts/ci/cli.sh
-cargo +1.99.1 test --locked
+cargo +1.100.1 test --locked
 # Arch only, as an ordinary user with the documented build dependencies:
 bash scripts/ci/arch.sh
 ```
@@ -618,10 +618,10 @@ host in its session host step
 The `windows-desktop` job runs on a standard `windows-2025` runner. It disables
 Git's CRLF conversion before checkout, so fixtures and scripts keep LF, and every
 Python step uses one exact CPython 3.13 from the SHA-pinned `actions/setup-python`.
-It runs `cargo test` with stable Rust and `cargo +1.99.1 clippy --all-targets -- -D
+It runs `cargo test` with stable Rust and `cargo +1.100.1 clippy --all-targets -- -D
 warnings`: clippy is pinned like the relay lints, so a new stable release cannot
 fail an unchanged commit, and Windows-only code, compiled nowhere else, is checked
-against Rust 1.99. It builds the release `hgs.exe` and the `fake_ssh` and
+against Rust 1.100.1. It builds the release `hgs.exe` and the `fake_ssh` and
 `fake_agent` examples and runs `tests/test_windows_client.py` and the session host
 suites (`tests/test_windows_host.py`, `tests/test_windows_host_conpty.py`,
 `tests/test_windows_host_survival.py`, `tests/test_windows_lifecycle.py`,
@@ -653,19 +653,19 @@ client-native job.
 
 WebView2 Evergreen is a shared prerequisite. The app installer checks the
 Microsoft-documented user and machine registration and stops before changing
-Zerus files when it is missing. Winget declares `Microsoft.EdgeWebView2Runtime`
-as a dependency; portable users install it separately. Only the disposable
-Windows CI runner uses `scripts/ci/ensure-webview2.py`: it first checks for an
-existing runtime, otherwise downloads the official HTTPS bootstrapper within a
-4 MiB/time bound, verifies a valid Microsoft Authenticode signature, runs it
-with a fixed timeout and checks the registration again. It refuses owner and
-non-Windows environments and never removes the shared runtime. See Microsoft's
+Zerus files when it is missing. Portable users install it separately if needed.
+Only the disposable Windows CI runner uses `scripts/ci/ensure-webview2.py`: it
+checks for an existing runtime, otherwise downloads the official HTTPS
+bootstrapper within a 4 MiB/time bound, verifies a valid Microsoft Authenticode
+signature, runs it with a fixed timeout and checks the registration again. It
+refuses owner and non-Windows environments and never removes the shared runtime.
+See Microsoft's
 [WebView2 distribution guidance](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution).
 
 `scripts/package-windows.py` copies the exact tested `hgs.exe`, Tauri
 `hgs-tray.exe` and `zerus-mobile-connector.exe` into
 `zerus-windows-x86_64.zip`, preserving the top-level
-`zerus-windows-x86_64/hgs-tray.exe` path winget uses. It adds the app-local MSVC
+`zerus-windows-x86_64/hgs-tray.exe` path. It adds the app-local MSVC
 runtime from Visual Studio's default redistributable directory and the pinned
 ConPTY pair next to `hgs.exe`. No Qt runtime or plugins are deployed.
 
@@ -701,9 +701,8 @@ pending; they create no ad-hoc scheduled task or claim active background duties.
 The job uploads the zip, installer and logs in `windows-x86_64-<commit>` for seven
 days (three for schedules). Stable/nightly assembly includes the tested zip
 unchanged and its paired per-user installer; both are present in the published
-0.48.0 release. The installer stays on GitHub, outside the v1 feed and mirror
-downloads, and winget keeps the portable zip layout. Windows Dev builds remain
-absent.
+0.48.0 release. Both Windows assets stay on GitHub, outside the v1 feed and
+mirror downloads. Windows Dev builds remain absent.
 
 #### The bundled ConPTY pair
 
@@ -744,7 +743,7 @@ test compares them) and run the host suites, including
 
 From Linux or macOS, `scripts/ci/check-windows-target.sh` type-checks all targets
 for `x86_64-pc-windows-msvc` without the MSVC toolchain (`clippy` instead of the
-default `check` runs `cargo +1.99.1 clippy -D warnings`). It needs `rustup target add
+default `check` runs `cargo +1.100.1 clippy -D warnings`). It needs `rustup target add
 x86_64-pc-windows-msvc` for the toolchains it uses. Build scripts that compile C get a
 stand-in compiler that writes empty objects, since nothing is linked; only the
 Windows job builds and tests the real binary.
@@ -877,13 +876,13 @@ All selected packages must resolve before any native execution. The report saves
 their exact versions, URLs and digests before the first test; a missing release,
 platform package or valid digest fails without falling back to historical pins.
 
-Kimi's standalone image selection reads three official current-release pointers
-once: the standalone `code.kimi.com/kimi-code/latest`, npm's
-`@moonshot-ai/kimi-code` latest metadata and the published stable release at
-`MoonshotAI/kimi-code` on GitHub. The highest stable numeric version must be named
-by at least two sources. An unavailable or invalid source, three-way disagreement,
-or an uncorroborated higher version fails before execution; an older agreeing pair
-never supplies a fallback. This handles a lagging standalone pointer without
+Kimi's standalone image selection compares `code.kimi.com/kimi-code/latest`, npm's
+`@moonshot-ai/kimi-code` latest metadata and GitHub's `MoonshotAI/kimi-code`
+release for the highest stable tag in the `@moonshot-ai/kimi-code@` namespace.
+GitHub's exact tag must have a published stable release. At least two sources must
+name the highest stable numeric version. Unavailable or invalid metadata and
+three-way disagreement fail before execution. An uncorroborated higher version
+blocks any older agreeing pair. This handles a lagging standalone pointer without
 qualifying an older native agent. The exact selected version's official manifest
 and image HEAD bind the platform filename, manifest digest, image size and SHA-256;
 the download must match them. Selection provenance retains all three observations
@@ -893,9 +892,10 @@ Discovery retries only the same official metadata URL and method, through the
 shared `scripts/ci/native_discovery.py` reader used by Kimi, Claude Code, Codex,
 OpenCode and DeepSeek. Each request has at most three attempts, each in a private
 child with a 30-second wall timeout, normally with 2- and 4-second backoff: a 96-second
-request budget, further clamped by any original caller deadline. Kimi resolves
-five metadata requests (the three current pointers, that exact manifest and the
-image HEAD), so its metadata phase has at most 480 seconds; image download keeps
+request budget, further clamped by any original caller deadline. Kimi's GitHub
+tag and exact-release lookups share one request budget. The standalone pointer,
+npm metadata, the exact manifest and image HEAD each use a separate budget,
+so the metadata phase has at most 480 seconds. Image download keeps
 its separate bound.
 Each attempt logs URL, stage, attempt and outcome as `ZERUS_DISCOVERY` JSON.
 Transient network errors and HTTP 408/429/5xx may retry; invalid metadata,
@@ -1141,7 +1141,7 @@ start from the exact clean, committed source. The builder uses the existing Carg
 target directory; these paths show its default location:
 
 ```sh
-RUSTUP_TOOLCHAIN=1.99.1 python3 scripts/ci/native-effort-seed.py build \
+RUSTUP_TOOLCHAIN=1.100.1 python3 scripts/ci/native-effort-seed.py build \
   --source-sha "$(git rev-parse HEAD)" --hgs target/debug/hgs \
   --image target/debug/hgs-effort-seed --receipt target/debug/hgs-effort-seed.json
 python3 scripts/ci/agent-compatibility.py
@@ -1297,7 +1297,7 @@ Before any Python interpreter starts, the workflow creates a short private Unix
 `TMPDIR` (at most 24 bytes), with separate fresh private Cargo/rustup caches and
 home. It uses no shared Actions cache, provider credential or signing environment.
 Linux reuses the pinned tmux installer, macOS the existing Homebrew setup, and
-Windows the reviewed ConPTY fetcher and MSVC environment helper. Rust 1.99.1 is
+Windows the reviewed ConPTY fetcher and MSVC environment helper. Rust 1.100.1 is
 installed explicitly; preparation uses direct cargo/rustc paths with at most two
 compiler jobs. Public dependency downloads belong to this hosted preparation
 scope and never target an owner's installation.
@@ -1438,7 +1438,7 @@ No blanket formatting/clippy gate was added over legacy source: it would reject
 unrelated existing formatting rather than verify this change. Existing unit,
 integration and Qt suites provide the initial gate. Add stricter linting with a
 separate, reviewed baseline cleanup. The Windows job is the exception: it runs
-the pinned Rust 1.99 clippy with `-D warnings` over every module compiled for the
+the pinned Rust 1.100.1 clippy with `-D warnings` over every module compiled for the
 Windows target, which is clean today; Linux-only modules are not linted.
 Logs are under ignored
 `artifacts/test-results/`; packaging outputs are under ignored `artifacts/` and
@@ -1461,8 +1461,8 @@ part of the Dev gate or of Nightly: a red run is visible and holds nothing back.
 - **Static tests.** Run the suite's static parts from the repository root with the
   tests folder on the path, as `scripts/ci/python-tests.py` does:
   `PYTHONPATH=tests python3 -m unittest test_ci_security test_kimi_native_ci
-  test_agent_compatibility test_teams_native`. The native classes skip without a pinned
-  agent.
+  test_agent_compatibility test_teams_native test_check_no_person_fixture`. The native
+  classes skip without a pinned agent.
 - **Setup.** Each class creates one private root (`hgs-tn-*` in `TMPDIR`)
   with:
   - `HOME`, every XDG folder and a 0700 `XDG_RUNTIME_DIR`;
@@ -1473,11 +1473,53 @@ part of the Dev gate or of Nightly: a red run is visible and holds nothing back.
   - `PATH` limited to the root's wrappers and the system folders.
 
   It then starts a private `hgs desktop serve --background` with the Teams preview
-  turned on by the person, and creates one team: a lead and one member of the agent
-  under test. The service launches both.
+  turned on by the person, and the person creates one team: a lead and one member of
+  the agent under test. The service launches both.
+- **The person's native Team actions.**
+  - **The refusal, proven first.** The shipped `hgs` refuses a person's `team create`,
+    `team stop` and `task add --team` without the window's native confirmation
+    (`person_gesture_required`). Each class proves it first: the real `hgs team create`
+    must answer with that refusal.
+  - **How the three steps run.** The person's create, stop and sending of a task to the
+    team then run through the ignored contract entry of the hgs unit-test executable
+    (`cargo test --no-run --bin hgs`, passed as `--person-bin`, `HGS_TEAMS_PERSON_BIN`).
+    The entry performs the native Person action the window confirms: plan staging, the
+    review that binds the intent, the original and the writer. It models only the
+    window's proof. A task is first added to the project by the person's ordinary
+    `task add`.
+  - **Only the private root.** The entry acts only on the class's marked private root
+    (`.zerus-teams-contract-root` with the class's nonce, and the state, configuration
+    and home inside it). It refuses a root that holds the account's own home or lies in
+    its default Zerus folders.
+  - **The rest stays real.** Every other command, the desktop service and the agents use
+    the hgs under test.
+  - **Test-only, checked in CI.** The entry is test-only (`#[cfg(all(test, unix))]`).
+    Each Teams job and the Linux CLI job run `scripts/ci/check-no-person-fixture.py`,
+    which fails the job unless:
+    - the debug and release `hgs` hold neither the entry's marker nor its name, nor,
+      where they keep symbols, a test-only model's symbol; and
+    - the unit-test executable holds them (the positive control).
+  - **Not runnable from an agent.** The Teams caller proof refuses every person command
+    below a live agent, team reads included, so these classes cannot run from an agent's
+    shell. Hosted CI is their evidence.
 - **Model.** A keyless loopback fixture (`tests/model_api_fixture.py`) answers text,
   or a scripted shell step for a delivered task prompt or a typed `ZT-RUN <step>`.
   No account and no model quota are used, and only fixture keys exist in the root.
+  Claude Code 2.1.328 sends pasted text, as `hgs` delivers a task, inside
+  `<pasted_content id="…">`. The fixture reads only the inner text as the prompt, as the
+  product's journal does (`pasted_text` in `src/state/journal.rs`). A recording of the
+  real agent's request is kept in `tests/fixtures/claude-pasted-prompt.json`.
+- **Listings.** On Linux, `hgs ls` answers from its metadata index and never returns a
+  partial body. While the index is incomplete it refuses with "Session listing is
+  building, stale or unavailable", for example seconds after a member exits. The
+  first `hgs ls` of a fresh state root starts the index's worker and can also answer
+  `hgs: Missing private file` before the index exists. The fixture reads the listing
+  again for up to 30 seconds:
+  - after either refusal, but after the second only until one listing has succeeded;
+  - recording each read in `transient-reads.jsonl`.
+
+  Any other failure fails, and so does a listing still incomplete at the bound. A
+  refusal is never read as an empty listing.
 
 It runs these steps in order:
 
@@ -1569,9 +1611,11 @@ Each class checks its own isolation and fails rather than skipping:
   `HOME/.kimi-code`): auto-update off, plugins off and the provider's base URL on
   loopback where the agent allows it.
 - **Teardown.** It terminates the team's sessions as the person, stops the service
-  (exit 0 on SIGTERM) and ends the private tmux server. It then requires that no
-  process refers to the root by its working folder, executable or environment.
-  Otherwise the root is kept and the class fails.
+  (exit 0 on SIGTERM) and ends the private tmux server. The listing metadata worker
+  that a Linux `hgs ls` starts runs until its state root's listing index is disabled,
+  so teardown runs `hgs listing-index disable` and waits until the worker releases its
+  lock. It then requires that no process refers to the root by its working folder,
+  executable or environment. Otherwise the root is kept and the class fails.
 - **A killed run.** A run killed after a session started (the row's bound, a
   cancelled job) runs no teardown. What remains is the evidence written as it goes:
   the calls, waits, census, model requests, account inspection, preflight, and the
@@ -1597,15 +1641,13 @@ Each class checks its own isolation and fails rather than skipping:
 
 #### Kimi account inspection
 
-Kimi signs an account in only through `api.kimi.com`. The Kimi class therefore puts
-an expiring fixture token in the account home and a logged `node` stand-in on `PATH`
-for the one call `hgs account inspect` makes to refresh it. The stand-in prints a
-value its producer, `src/accounts/kimi-read.mjs`, writes: a signed-in profile with no
-usage windows, built from the producer's starting object by changing named keys
-only. `TeamsFixtureProducers` compares it with that file, so a key the producer does
-not write fails. Kimi's account choice is
-not evidence here (a loopback inspection seam is a follow-up for the accounts owner); everything after it
-is the real Kimi image. `kimi-native.py --teams` runs only on a disposable
+The Kimi class writes a current synthetic credential to its private account home.
+Its model fixture serves the identity and usage routes over the inspection
+loopback test endpoint, on the same origin as the native platform URL.
+`TeamsFixtureProducers` uses the source-built CLI to check the synthetic account
+and verifies that removing the loopback seam causes the custom platform to be
+refused. The fixture tests account selection with synthetic identity and quota.
+The agent steps use the real Kimi image. `kimi-native.py --teams` runs only on a disposable
 GitHub-hosted runner. It runs the class in a child of its own under a 2400-second
 bound and sets the `ZERUS_TEAMS_KIMI_HOSTED` marker, without which the class skips.
 A skip is reported as no evidence.
@@ -2092,11 +2134,7 @@ with a zip: older mirror code accepts a zip only in nightlies and fails the whol
 where the same job also runs `--dev-platform desktop`, the previous desktop Dev
 catalog too.
 
-A separate `winget` job then proposes that zip to `microsoft/winget-pkgs` as
-`ufna.Zerus` ([winget](public-distribution.md#winget)). It runs after the release
-is public, reads only published assets and never proposes a version twice, so a
-failed submission is retried with **Re-run failed jobs** without repeating the
-release, AUR or Homebrew steps.
+Zerus no longer submits this zip to [winget](public-distribution.md#winget).
 
 The VCS flavor follows `main` automatically when users rebuild. Release-time sync
 updates its recipe when dependencies/build/package logic change; pure `pkgver`
@@ -2107,8 +2145,9 @@ Publication runs are serialized across versions. Existing public assets must
 match exactly; missing or different public assets stop publication. Uploads never
 use `--clobber`, tags never move and AUR pushes never force. An interrupted draft
 can resume only with matching existing assets and the exact commit. If an AUR push
-fails after GitHub publication, **rerun Publish release with the same candidate
-run and version**. Completed recipes become no-ops; the remaining updates retry.
+fails after GitHub publication, **run Publish release from current `main` with
+the same candidate run and version**. Do not rerun a pre-retirement publisher
+execution. Completed recipes become no-ops; the remaining updates retry.
 The two services are not an atomic transaction, so inspect the failed job's output.
 Do not rebuild or replace published archives to recover a partial AUR update.
 
@@ -2129,12 +2168,9 @@ needs an explicit `pkgrel` bump and a separately reviewed recipe change.
 The dedicated AUR SSH public key is registered to **ufna** and SSH authentication
 was verified on **2026-10-08**. Its private key is configured as the GitHub
 **release environment** secret `AUR_SSH_PRIVATE_KEY`. That environment permits
-only the `main` branch. CI/candidate jobs receive no AUR key. Publication jobs use
-`actions: read` and `contents: write`; only the `winget` job needs a personal token:
-the `release` secret `WINGET_TOKEN`, a classic token with the `public_repo` scope of
-the account that owns the `microsoft/winget-pkgs` fork. Without it the job warns
-and stable publication still succeeds.
-The owner starts publication manually; environment reviewers may be added later.
+only the `main` branch. CI/candidate jobs receive no AUR key. The Stable publication
+job uses `actions: read` and `contents: write`. The owner starts publication
+manually; environment reviewers may be added later.
 
 `packaging/aur/known_hosts` pins AUR's Ed25519 host key, independently verified
 against the [official AUR homepage](https://aur.archlinux.org). SSH uses strict

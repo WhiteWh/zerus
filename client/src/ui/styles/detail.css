@@ -177,6 +177,13 @@
   .act-stamp.failed { color: color-mix(in srgb, var(--z-color-warn) 78%, var(--z-color-text)); }
   .act-error { margin-top: 6px; font-size: var(--fs-sm); color: color-mix(in srgb, var(--z-color-warn) 78%, var(--z-color-text)); white-space: pre-wrap; }
   .act-local-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; white-space: normal; }
+  .act-outbox { position: relative; }
+  .act-outbox header { flex-wrap: wrap; row-gap: 2px; padding-inline-end: 30px; }
+  .act-outbox-preview { margin: 0; overflow-wrap: anywhere; }
+  .act-outbox-actions { margin-top: 2px; }
+  .act-outbox-actions .icon-btn { position: absolute; inset-inline-end: 9px; inset-block-start: 5px; }
+  .act-outbox-confirm { margin-top: 6px; font-size: var(--fs-sm); white-space: normal; }
+  .act-outbox-confirm p { margin: 0; }
   .act-inbox-hint { margin-top: 6px; font-size: var(--fs-sm); color: var(--z-color-text-muted, inherit); white-space: pre-wrap; }
   .att-chip.unavailable { color: var(--z-color-dim); }
   .act-copy { opacity: 0; transition: opacity var(--z-motion-fast); }
@@ -336,7 +343,12 @@
   .act-queue-head > svg { color: var(--z-color-muted); flex-shrink: 0; }
   .act-queue-text { max-height: 220px; overflow-y: auto; user-select: text; }
   .act-queue-message { margin-top: 8px; padding-left: 10px; border-left: 2px solid var(--z-color-accent-muted); }
+  .act-queue-source { color: var(--z-color-muted); overflow-wrap: anywhere; }
+  .act-queue-meta { display: flex; flex-wrap: wrap; column-gap: 12px; }
+  .act-queue-time { color: var(--z-color-muted); font-size: 12px; }
   .act-queue-message + .act-queue-message { padding-top: 8px; border-top: 1px dashed var(--z-color-border); }
+  .act-zerus-submission { width: min(var(--col), calc(100% - 32px)); margin: 0 auto 8px; padding: 0 12px;
+    display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--z-color-muted); font-size: 12px; overflow-wrap: anywhere; }
   .act-held-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .act-held-note { margin: 8px 0 0; color: var(--z-color-muted); font-size: 12px; }
   /* U35 held messages and the Terminal draft bar (Qt HeldInputBar, TerminalDraftBar). */
@@ -428,6 +440,7 @@
   .file-reference-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
   .file-reference-row .field { flex: 1; min-width: 0; }
   .file-reference .dlg-detail.error { color: var(--z-color-danger); }
+
   .cmp-status { font-size: var(--fs-xs); color: var(--z-color-dim); }
   .cmp-model { gap: 4px; max-width: 330px; font-size: var(--fs-xs); }
   /* The status line's colours (MessageComposer updateControls 1224-1226): an
@@ -466,6 +479,10 @@
   .cmp-history-hint { margin: 0; padding: 0 12px 4px; color: var(--z-color-muted); font-size: var(--fs-xs); }
 
   /* A disabled Send shows the status at the field for 5 s (Qt's QToolTip there). */
+  .cmp-draft-status { margin: 4px 12px; color: var(--z-color-muted); overflow-wrap: anywhere; }
+  .cmp-draft-status.error { color: var(--z-color-danger); }
+  .cmp-draft-status.dismissible { display: flex; align-items: center; gap: 8px; }
+  .cmp-draft-status.dismissible button { flex: none; }
   .cmp-hint { position: absolute; z-index: 2; left: 12px; bottom: 46px; max-width: calc(100% - 24px); padding: 4px 8px; border-radius: var(--z-radius-sm);
     border: 1px solid var(--z-color-border); background: var(--z-color-raised); box-shadow: var(--z-shadow-popover); color: var(--z-color-text);
     font-size: var(--fs-xs); white-space: pre-line; pointer-events: none; animation: fadeIn var(--z-motion-fast) both; }

@@ -27,7 +27,7 @@ internal class OutgoingSend(
         try {
             settle(withTimeout(timeoutMillis) {
                 val initial = try { submit(attempt) }
-                catch (e: RelayException) { if (e.status in REJECTED) rejected = e; throw e }
+                catch (e: RelayException) { if (e.rejectsMutation) rejected = e; throw e }
                 await(initial)
             })
         } catch (e: Exception) {
@@ -45,10 +45,6 @@ internal class OutgoingSend(
             failed(status, SendSettlement.message(attempt.stage, rejected, SendSettlement.localReason(e)))
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
         }
-    }
-
-    private companion object {
-        val REJECTED = listOf(400, 401, 403, 404, 409, 413, 429)
     }
 }
 

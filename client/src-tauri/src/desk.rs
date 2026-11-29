@@ -589,7 +589,7 @@ fn resolve_service(
                 && row.conversation_id.as_deref().unwrap_or("") == target.conversation
                 && target.startup_question.as_deref().is_none_or(|question| {
                     row.state == "running"
-                        && row.process_state != "exited"
+                        && zerus_client_core::view::process_may_be_live(&row.process_state)
                         && row.notify.needs_action
                         && row.notify.attention_id == question
                 })
@@ -1091,13 +1091,15 @@ fn apply(app: &AppHandle, outcome: Outcome) {
             },
             move || {
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                if completion
-                    .as_ref()
-                    .is_some_and(|completion| !completion.current())
                 {
-                    return false;
+                    !completion
+                        .as_ref()
+                        .is_some_and(|completion| !completion.current())
                 }
-                true
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                {
+                    true
+                }
             },
         );
     }
@@ -1106,13 +1108,15 @@ fn apply(app: &AppHandle, outcome: Outcome) {
         let completion = outcome.completion.clone();
         window_notice_if(app, "Zerus", &text, move || {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            if completion
-                .as_ref()
-                .is_some_and(|completion| !completion.current())
             {
-                return false;
+                !completion
+                    .as_ref()
+                    .is_some_and(|completion| !completion.current())
             }
-            true
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            {
+                true
+            }
         });
     }
     if crate::main_window(app).is_some() {

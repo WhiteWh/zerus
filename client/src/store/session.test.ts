@@ -35,7 +35,7 @@ describe("receive", () => {
     const unfollow = vi.spyOn(bridge.activityPort, "unfollow").mockResolvedValue();
     const turn = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
     try {
-      const old = { ...rowOut("", 991, { name: "claude/sample-project/resume-status", conversation_id: "same", state: "paused" }), key: "run:resume-old" };
+      const old = { ...rowOut("", 991, { name: "claude/sample-project/resume-status", run_id: "991", conversation_id: "same", state: "paused" }), key: "run:resume-old" };
       receive({ ...emptyBatch(), upserts: [old] });
       setSelectedKey("\nrun:resume-old");
       await turn();
@@ -45,6 +45,7 @@ describe("receive", () => {
         removes: [{ computer: "", key: old.key, reason: "replaced" }] });
       await turn();
       expect(open.mock.calls.at(-1)?.[0]?.key).toBe("run:resume-new");
+      expect(open.mock.calls.at(-1)?.[0]).toMatchObject({ run_id: "991", conversation_id: "same" });
       expect(activity.target()?.key).toBe("run:resume-new");
       expect(follow).not.toHaveBeenCalled();
       opened();

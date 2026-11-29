@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import time
 import unittest
@@ -16,6 +17,7 @@ import uuid
 from tests import test_tasks
 
 HGS = test_tasks.HGS
+PHONE = Path(os.environ.get("HGS_TEST_TASK_PHONE_BIN", Path(__file__).resolve().parents[1] / "target/debug/examples/task_phone_cache")).resolve()
 EMPTY = {"project": {}, "tasks": {}}
 # Comments that make one task larger than a page, yet small enough that the
 # phone stand-in imports it whole through its own exchange, which takes 1 MiB.
@@ -33,6 +35,7 @@ def noise(seed, length):
 class Exchange(test_tasks.DeliveryFixture):
     def setUp(self):
         super().setUp()
+        self.assertTrue(PHONE.is_file(), "Build the public phone-cache fixture before the Python workers")
         # The phone: its own replica of the same projects.
         (self.root / "phone-state").mkdir()
         self.phone = dict(self.env, HGS_CONFIG_DIR=str(self.root / "phone-config"),
@@ -42,7 +45,30 @@ class Exchange(test_tasks.DeliveryFixture):
                                      text=True, capture_output=True, timeout=30)
         self.assertEqual(initialized.returncode, 0, initialized.stderr)
 
+    def phone_call(self, operation, data=None, project="project-1", ok=True):
+        result = subprocess.run([str(PHONE), str(self.root / "phone-state/replica"), project, operation],
+                                input=json.dumps({} if data is None else data), env=self.phone,
+                                text=True, capture_output=True, timeout=60)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result
+
     def run_hgs(self, args, env, data=None, ok=True):
+        if env is self.phone:
+            if args[:2] == ["swarm", "replica-inventory"]:
+                return self.phone_call("inventory", project=data["project"], ok=ok)
+            if args[:2] == ["task", "digests"]:
+                return {"projects": {project: self.phone_call("digest", project=project)
+                                     for project in ("project-1", "project-2")}}
+            if args[:2] == ["task", "list"]:
+                return self.phone_call("list", ok=ok)
+            if args[:2] == ["task", "get"]:
+                return self.phone_call("get", {"reference": args[2]}, ok=ok)
+            if args[:2] == ["task", "stage"]:
+                return self.phone_call("stage", {"reference": args[2], "stage": args[3]}, ok=ok)
+            self.assertEqual(args, ["swarm", "export"], "Phone operations must not fall back to native custody")
         result = subprocess.run([str(HGS), *args], input=None if data is None else json.dumps(data), env=env,
                                 text=True, capture_output=True, timeout=60)
         if ok:
@@ -53,6 +79,8 @@ class Exchange(test_tasks.DeliveryFixture):
 
     def exchange(self, request, env=None, ok=True):
         """An answer, or the text of the JSON refusal the connector passes on."""
+        if env is self.phone:
+            return self.phone_call("exchange", request, project=request["project"], ok=ok)
         result = subprocess.run([str(HGS), "task", "exchange", "--json"], input=json.dumps(request),
                                 env=env or self.env, text=True, capture_output=True, timeout=60)
         if ok:
@@ -131,7 +159,7 @@ class Exchange(test_tasks.DeliveryFixture):
     def phone_tasks(self, *args):
         return self.run_hgs(["task", "list", "--project", "orchard", *args], self.phone)["tasks"]
 
-    def test_a_phone_can_accept_after_explicit_review_without_an_agent_report(self):
+    def test_sealed_phone_cache_refuses_accept_and_the_original_computer_can_accept(self):
         task = self.add("Phone review", "--target", self.name)
         self.hgs("send", task["ref"])
         self.confirm()
@@ -139,10 +167,24 @@ class Exchange(test_tasks.DeliveryFixture):
                                 {"schema": 1, "project": "project-1", "task": task["uuid"]})
         self.assertEqual(reviewed["stage"], "review")
         self.pull()
-        accepted = self.run_hgs(["task", "stage", task["ref"], "done"], self.phone)
+        cache_root = self.root / "phone-state/replica"
+        def canonical_cache():
+            return {str(path.relative_to(cache_root)): path.read_bytes()
+                    for path in cache_root.rglob('*')
+                    if path.is_file() and path.suffix in ('.loro', '.updates', '.cutover', '.prepare', '.proposal')}
+        cached = canonical_cache()
+        self.assertTrue(cached)
+        refused = self.run_hgs(["task", "stage", task["ref"], "done"], self.phone, ok=False)
+        self.assertIn("This sealed task is read-only on the phone", refused.stderr)
+        self.assertEqual(canonical_cache(), cached)
+        refused_comment = self.phone_call("comment", {"reference": task["uuid"], "text": "Must stay on its original computer"}, ok=False)
+        self.assertIn("This sealed task is read-only on the phone", refused_comment.stderr)
+        self.assertEqual(canonical_cache(), cached)
+        self.assertEqual(self.hgs("get", task["ref"])["task"]["stage"], "review")
+        accepted = self.hgs("stage", task["ref"], "done")
         self.assertEqual(accepted["task"]["stage"], "done")
-        self.push()
-        self.assertEqual(self.hgs("get", task["ref"])["task"]["stage"], "done")
+        self.pull()
+        self.assertEqual(self.phone_tasks()[0]["stage"], "done")
 
     def test_digests_name_every_project_and_change_with_a_task(self):
         before = self.digests()
@@ -170,12 +212,12 @@ class Exchange(test_tasks.DeliveryFixture):
         digests, answer = self.digests(), self.exchange(request)
         self.assertEqual(answer["digest"], digests["project-1"])
         self.assertFalse(cache.exists())
-        index = folder / "task-index-v3.sqlite3"
+        index = folder / "task-index-v4.sqlite3"
         self.assertTrue(index.exists())
 
         def remove():
             for suffix in ("", "-wal", "-shm"):
-                path = folder / f"task-index-v3.sqlite3{suffix}"
+                path = folder / f"task-index-v4.sqlite3{suffix}"
                 if path.is_dir():
                     path.rmdir()
                 elif path.exists():
@@ -200,9 +242,7 @@ class Exchange(test_tasks.DeliveryFixture):
         self.assertEqual(self.digests(self.phone)["project-1"], self.digests()["project-1"])
 
     def test_the_phone_s_updates_are_imported(self):
-        added = subprocess.run([str(HGS), "task", "add", "--project", "orchard"], input="Filed on the phone",
-                               env=self.phone, text=True, capture_output=True, timeout=30)
-        self.assertEqual(added.returncode, 0, added.stderr)
+        self.phone_call("add", {"text": "Filed on the phone"})
         answer = self.push()
         self.assertGreaterEqual(answer["imported"], 1)
         here = self.hgs("list", "--project", "orchard")["tasks"]
@@ -210,12 +250,11 @@ class Exchange(test_tasks.DeliveryFixture):
         self.assertEqual(answer["digest"], self.digests()["project-1"])
 
     def test_the_last_answer_names_what_this_computer_holds(self):
-        task = self.add("Add rate limiting")
+        # A phone-origin legacy document remains data, never native custody.
+        task = self.phone_call("add", {"text": "Add rate limiting"})["task"]
+        self.push()
         self.pull()
-        # The phone's copy moves ahead; this computer has nothing it lacks.
-        commented = subprocess.run([str(HGS), "task", "comment", "orchard/" + task["id"]], input="From the phone",
-                                   env=self.phone, text=True, capture_output=True, timeout=30)
-        self.assertEqual(commented.returncode, 0, commented.stderr)
+        self.phone_call("comment", {"reference": task["uuid"], "text": "From the phone"})
         self.assertNotEqual(self.digests(self.phone)["project-1"], self.digests()["project-1"])
         answer = self.exchange({"schema": 1, "project": "project-1", "inventory": self.inventory(self.phone)})
         self.assertEqual(answer["updates"], [])
@@ -258,9 +297,7 @@ class Exchange(test_tasks.DeliveryFixture):
         self.assertNotEqual(again["sha256"], first["sha256"])
 
     def test_damaged_updates_are_refused_and_named(self):
-        added = subprocess.run([str(HGS), "task", "add", "--project", "orchard"], input="Filed on the phone",
-                               env=self.phone, text=True, capture_output=True, timeout=30)
-        self.assertEqual(added.returncode, 0, added.stderr)
+        self.phone_call("add", {"text": "Filed on the phone"})
         sent = self.exchange({"schema": 1, "project": "project-1", "inventory": self.inventory(self.env)}, env=self.phone)
         damaged = {"task": "00000000-0000-4000-8000-000000000001", "bytes": base64.b64encode(os.urandom(64)).decode()}
         answer = self.exchange({"schema": 1, "project": "project-1", "inventory": EMPTY,

@@ -60,6 +60,8 @@ pub(crate) mod program_stop;
 #[allow(dead_code)] // The private final-cleanup adapter is the next caller.
 pub(crate) mod program_cleanup;
 mod protocol;
+/// The person message marks of the person-request leaf (zerus-46l1q, S1).
+pub(crate) mod person_mark;
 /// The owner-approved question route leaf (zerus-sa9qn.8, slice a).
 pub(crate) mod question_route;
 mod registration;
@@ -88,6 +90,8 @@ mod termination_outcome;
 mod transport;
 mod ui_authority;
 mod upgrade;
+#[cfg(target_os = "linux")]
+pub(crate) mod verified_send;
 #[cfg(windows)]
 mod windows_registration;
 #[cfg(any(windows, test))]
@@ -198,6 +202,9 @@ pub fn launch_configuration(args: &[String]) -> cli::Result<()> {
 }
 
 pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cli::Result<i32> {
+    if args.first().is_some_and(|arg| arg == "verified-send") {
+        return Err(cli::Error::new(2, "verified send requires an original local native frontend child"));
+    }
     #[cfg(test)]
     use swarm_cli_test::Location;
     let run = || -> Result<()> {
@@ -609,6 +616,10 @@ fn projection(
             "feed_producers":1,"feed_frame_bytes":feed::LINE_BYTES,"connections":protocol::CONNECTIONS},
         "components":{"fleet":"awaiting_handoff","presence":"awaiting_handoff","reads":"awaiting_handoff","attention":"awaiting_handoff","approvals":"awaiting_handoff"}});
     delivery::decorate_passive(store, &mut value);
+    #[cfg(target_os = "linux")]
+    {
+        value["native_readiness"] = json!({"version":zerus_client_core::desktop::verified_send::VERSION,"send":true});
+    }
     question_route::decorate(&store.db, &mut value);
     task_controls::decorate(&mut value);
     value["desktop_ownership"] = ownership::status(store, &location.configuration)
@@ -620,6 +631,11 @@ fn projection(
 enum Event {
     TaskControl(Box<task_controls::Incoming>),
     ApprovalAudit(Hello, mpsc::SyncSender<approval_audit::worker::Reply>),
+    TerminationObservation(
+        Hello,
+        mpsc::SyncSender<termination_outcome::observation::Reply>,
+        Instant,
+    ),
     ImportOwner(String, mpsc::SyncSender<import_evidence::held::Loan>),
     Command(Hello, Arc<Queue>, Option<Box<ui_authority::Authorized>>),
     #[cfg(windows)]
@@ -687,6 +703,9 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
         &location,
         &epoch,
         stopped.clone(),
+    ));
+    let termination_observation = Arc::new(termination_outcome::observation::Reader::new(
+        config, &location, &epoch, stopped.clone(),
     ));
     let mut notification_controls =
         notification_controls::Runtime::new(&store, &location.configuration, &epoch)?;
@@ -978,6 +997,13 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                     if !upgrade.requested() {
                         let _ = reply.try_send(audit.admit(hello, owner.clone(), seq));
                     } // Dropping the one-shot refuses new audit admission.
+                }
+                Ok(Event::TerminationObservation(hello, reply, until)) => {
+                    if !upgrade.requested() {
+                        let _ = reply.try_send(termination_observation.admit(
+                            &store, hello, owner.clone(), seq, until,
+                        ));
+                    }
                 }
                 #[cfg(windows)]
                 Ok(Event::SwarmRestart(queue, peer)) => {
@@ -1720,10 +1746,10 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                             } else if matches!(request_value["op"].as_str(), Some("read_intent")) {
                                 runtime.delivery_request(&mut store, request_value)
                             } else {
-                                request(&location, &mut store, hello.request.as_ref())
+                                request(&location, &mut store, &epoch, hello.request.as_ref())
                             }
                         } else {
-                            request(&location, &mut store, hello.request.as_ref())
+                            request(&location, &mut store, &epoch, hello.request.as_ref())
                         };
                         let held = background.as_ref().and_then(background::Runtime::handoff);
                         migration = handoff::inspect_held(&location, held.as_deref());
@@ -1856,6 +1882,11 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
         upgrade::actor_tests::connection_wait(replaced, &active);
         thread::sleep(Duration::from_millis(10));
     }
+    // A timed-out reply is not the end of an original receipt worker or
+    // its helper pipes. Keep the serving owner until those resources close.
+    while termination_observation.pending() {
+        thread::sleep(Duration::from_millis(10));
+    }
     if let Some(runtime) = task_runtime.as_mut() {
         runtime.drain();
     }
@@ -1958,6 +1989,10 @@ fn client(
         drop(reader);
         return approval_audit::worker::client(stream, hello, send);
     }
+    if termination_outcome::observation::recognizes(&hello) {
+        drop(reader);
+        return termination_outcome::observation::client(stream, hello, send);
+    }
     if hello.op == "feed" {
         return feed::client(stream, reader, hello, send, stopped, ingress);
     }
@@ -2043,7 +2078,7 @@ fn frontend_refused(request: Option<&Value>, code: &str) -> Value {
         "accepted":false,"durable":false,"code":code})
 }
 
-fn request(location: &Location, store: &mut Store, value: Option<&Value>) -> Value {
+fn request(location: &Location, store: &mut Store, epoch: &str, value: Option<&Value>) -> Value {
     let id = value
         .and_then(|v| v["request_id"].as_str())
         .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id));
@@ -2053,7 +2088,17 @@ fn request(location: &Location, store: &mut Store, value: Option<&Value>) -> Val
     let op = value.and_then(|v| v["op"].as_str()).unwrap_or("");
     // Revocation only reduces authority. Every positive effect remains fenced.
     if op == "ping" {
-        json!({"request_id":id,"accepted":true,"durable":false,"op":"pong"})
+        use zerus_client_core::desktop::team_person_actions as teams;
+        let mut pong = json!({"request_id":id,"accepted":true,"durable":false,"op":"pong"});
+        if value.and_then(|input| input["capability"].as_str())
+            == Some(teams::REVIEW_LABELS_CAPABILITY)
+        {
+            pong[teams::REVIEW_LABELS_CAPABILITY] = json!({
+                "version": teams::REVIEW_LABELS_VERSION,
+                "epoch": epoch,
+            });
+        }
+        pong
     } else if matches!(op, "revoke" | "revoke_status") {
         revoke::request(location, store, value.expect("validated request"))
     } else {

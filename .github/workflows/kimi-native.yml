@@ -94,8 +94,8 @@ jobs:
       - name: Build the exact CLI and private test seed with pinned Rust and at most two jobs
         shell: bash
         run: |
-          rustup toolchain install 1.99.1 --profile minimal
-          RUSTUP_TOOLCHAIN=1.99.1 python -s -B scripts/ci/native-effort-seed.py build --source-sha "$SOURCE_SHA" \
+          rustup toolchain install 1.100.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.100.1 python -s -B scripts/ci/native-effort-seed.py build --source-sha "$SOURCE_SHA" \
             --hgs "$CARGO_TARGET_DIR/debug/hgs" --image "$RUNNER_TEMP/kimi-seed/hgs-effort-seed" \
             --receipt "$RUNNER_TEMP/kimi-seed/hgs-effort-seed.json"
       - name: One official latest release, original fourteen plus one ID Effort native case

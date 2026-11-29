@@ -164,7 +164,7 @@ function listScope() {
     childDraft: (s: Session, child: { id: string }) => hasDraftKey(`${s.computer}\n${s.name}\n${s.conversationId ?? ""}\n${child.id}`),
     teamOf: (s: Session) => teams.teamOf(s),
     teamFolded: (id: string) => teamsCollapsed(id),
-    parentKey: parentKeyOf(), nestKey: nestKeyOf(), teamCollapsed, teamExpanded, favorite,
+    parentKey: parentKeyOf(), nestKey: nestKeyOf(), projectOf: (key: string) => groups[key]?.group, teamCollapsed, teamExpanded, favorite,
     containers: true, machineOf: (s: Session) => machineCards[s.computer]?.machine_id,
   };
 }

@@ -161,6 +161,9 @@ fn an_already_discovered_rewrite_converges_after_rewitnessing() {
 
 #[test]
 fn a_catch_up_retries_after_a_change_and_gives_up_after_its_attempts() {
+    // Observe retry transitions independently of descheduling and the cheap
+    // old-row path: each listing must yield to the controlled writer.
+    let _clock = CountOnlySlice::new();
     let temp = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(temp.path(), true).unwrap();
     for n in 1..=150 {
@@ -169,6 +172,7 @@ fn a_catch_up_retries_after_a_change_and_gives_up_after_its_attempts() {
     // One change during the walk and one during the first catch-up listing:
     // the second listing is quiet and seals.
     let mut migration = walker(temp.path());
+    migration.light = 1;
     let mut next = 2_000;
     let attempts = drive(&mut migration, |migration| {
         let first = migration
@@ -180,12 +184,17 @@ fn a_catch_up_retries_after_a_change_and_gives_up_after_its_attempts() {
             next += 1;
         }
     });
+    assert_eq!(
+        next, 2_002,
+        "both controlled writes must occur before sealing"
+    );
     assert_eq!(attempts, 2);
     assert_eq!(state(&migration), (152, true));
     assert!(migration.catalog.coverage_verified());
     // A change during every listing: the walk ends after its attempts,
     // unknown, instead of listing forever.
     let mut migration = walker(temp.path());
+    migration.light = 1;
     let mut next = 3_000;
     let attempts = drive(&mut migration, |_| {
         raw(&catalog, next, next as f64);

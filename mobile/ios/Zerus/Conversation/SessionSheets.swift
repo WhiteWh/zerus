@@ -319,7 +319,8 @@ struct SessionDetailsSheet: View {
             Text(details.goalNotice).font(.footnote).foregroundStyle(Theme.muted)
         }
         let actions = model.sessionActions.filter { action in
-            action.target == target && (["sending", "uncertain", "failed", "scheduled"].contains(action.status) ||
+            (action.target.sameDurableIdentity(as: target) || model.messageState.sessionActionTarget(action).sameDurableIdentity(as: target)) &&
+                (["sending", "uncertain", "failed", "scheduled"].contains(action.status) ||
                 (action.status == "completed" && action.resultTarget != nil && ["fork", "restore", "rename", "resume"].contains(action.operation)))
         }
         if !actions.isEmpty {

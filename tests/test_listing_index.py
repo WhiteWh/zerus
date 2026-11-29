@@ -18,7 +18,7 @@ HGS = Path(os.environ.get('HGS_TEST_BIN', Path(__file__).resolve().parents[1] / 
 
 
 def worker_leased(state):
-    with (state/'listing-metadata/worker.lock').open('rb') as handle:
+    with (state/'listing-coverage-v1/certified-worker.lock').open('rb') as handle:
         try:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return True
     return False
@@ -27,7 +27,7 @@ def worker_leased(state):
 def seed_aggregate(state,generation):
     import sqlite3
     from contextlib import closing
-    with closing(sqlite3.connect(f'file:{state}/listing-metadata/index.sqlite3?mode=ro',uri=True)) as db:
+    with closing(sqlite3.connect(f'file:{state}/listing-metadata/certified/index.sqlite3?mode=ro',uri=True)) as db:
         return db.execute('SELECT count(*),sum(length(CAST(seed AS BLOB))),max(length(CAST(seed AS BLOB))) FROM snapshots WHERE generation=?',(generation,)).fetchone()
 
 
@@ -70,7 +70,7 @@ class ListingIndex(unittest.TestCase):
             deadline = time.monotonic()+5
             while time.monotonic() < deadline:
                 try:
-                    with (directory/'worker.lock').open('rb') as handle:
+                    with (directory.parent/'listing-coverage-v1/certified-worker.lock').open('rb') as handle:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except FileNotFoundError:
@@ -191,14 +191,14 @@ class ListingIndex(unittest.TestCase):
         deadline=time.monotonic()+8
         while time.monotonic()<deadline:
             try:
-                with (directory/'worker.lock').open('rb') as probe:fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                with (directory.parent/'listing-coverage-v1/certified-worker.lock').open('rb') as probe:fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 break
             except BlockingIOError:time.sleep(.02)
         else:self.fail('private old-format fixture worker did not stop')
         before={str(path):path.read_bytes() for _,path in sources}
         # Faithful v3 PROJECTION fixture, not corruption or a production writer.
         # No canonical file/native stamp changes. v3 did not have live_public.
-        with sqlite3.connect(directory/'index.sqlite3') as db:
+        with sqlite3.connect(directory/'certified/index.sqlite3') as db:
             for table in ['sources','snapshots']:
                 for key,encoded in db.execute(f'SELECT source,seed FROM {table}').fetchall():
                     value=json.loads(encoded);value['version']=3;value['record']['_listing'].pop('live_public',None)
@@ -212,7 +212,7 @@ class ListingIndex(unittest.TestCase):
             self.assertNotEqual(result.returncode,0);self.assertEqual(result.stdout,'')
             self.assertIn('Display seed identity changed',result.stderr)
         body=self.complete();self.assertEqual(len(body['sessions']),300)
-        with sqlite3.connect(directory/'index.sqlite3') as db:
+        with sqlite3.connect(directory/'certified/index.sqlite3') as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sources WHERE json_extract(seed,'$.version')!=4").fetchone()[0],0)
             generation=db.execute('SELECT generation FROM meta').fetchone()[0]
             self.assertEqual(db.execute("SELECT count(*) FROM snapshots WHERE generation=? AND json_extract(seed,'$.version')!=4",(generation,)).fetchone()[0],0)
@@ -225,8 +225,52 @@ class ListingIndex(unittest.TestCase):
         result=self.call('listing-index','disable','--json');self.assertEqual(result.returncode,0,result.stderr)
         self.assertTrue((self.state/'listing-metadata/disabled').is_file(),'explicit disable was forgotten before automatic bootstrap')
         body=self.complete();self.assertEqual(len(body['sessions']),1)
-        self.assertFalse((self.state/'listing-metadata/index.sqlite3').exists())
+        self.assertFalse((self.state/'listing-metadata/certified/index.sqlite3').exists())
         self.assertFalse(json.loads(self.call('listing-index','status','--json').stdout)['enabled'])
+
+    def test_first_rename_after_qualified_setup(self):
+        record, _ = self.saved(1)
+        self.assertFalse((self.state / 'renames').exists())
+        self.ready()
+        self.assertTrue((self.state / 'renames').is_dir())
+        renamed = self.call('rename', record['name'], 'codex/example/renamed')
+        self.assertEqual(renamed.returncode, 0, renamed.stderr)
+        body = self.complete()
+        self.assertEqual([row['name'] for row in body['sessions']], ['codex/example/renamed'])
+
+    def test_an_unrelated_canonical_writer_still_refuses_the_listing(self):
+        self.saved(1)
+        self.ready()
+        (self.state / '.lock').touch(mode=0o600)
+        with (self.state / '.lock').open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            result = self.call('ls', '--json', '--local', '--no-archives')
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertIn('Session listing is waiting for the canonical writer', result.stderr)
+
+    def test_one_ordinary_listing_waits_for_the_cold_publisher(self):
+        directory = self.state / "listing-metadata"
+        directory.mkdir(mode=0o700)
+        lock = directory / "writer.lock"
+        lock.touch(mode=0o600)
+        with lock.open("rb") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            with subprocess.Popen([str(HGS), "ls", "--json", "--local", "--no-archives"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True) as command:
+                try:
+                    deadline = time.monotonic() + 3
+                    while not (directory.parent / "listing-coverage-v1/certified-attempt.json").exists() and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    self.assertTrue((directory.parent / "listing-coverage-v1/certified-attempt.json").is_file())
+                    time.sleep(.15)
+                    fcntl.flock(gate, fcntl.LOCK_UN)
+                    stdout, stderr = command.communicate(timeout=5)
+                finally:
+                    if command.poll() is None:
+                        command.kill()
+        self.assertEqual(command.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["sessions"], [])
 
     def test_resident_worker_keeps_large_incremental_seed_copy_bounded_and_live(self):
         sources=[]
@@ -435,7 +479,7 @@ class ListingIndex(unittest.TestCase):
         directory=self.state/'listing-metadata';directory.mkdir(exist_ok=True);(directory/'disabled').write_text('1\n');(directory/'disabled').chmod(0o600)
         self.saved(1);self.saved(2);expected=self.canonical()
         self.assert_rows(expected,self.complete()['sessions'])
-        self.assertFalse((self.state/'listing-metadata/index.sqlite3').exists())
+        self.assertFalse((self.state/'listing-metadata/certified/index.sqlite3').exists())
 
     def test_default_off_large_inventory_refuses_before_full_record_loading(self):
         directory=self.state/'listing-metadata';directory.mkdir(exist_ok=True);(directory/'disabled').write_text('1\n');(directory/'disabled').chmod(0o600)
@@ -445,7 +489,7 @@ class ListingIndex(unittest.TestCase):
         self.assertNotEqual(reply.returncode,0,'large default-off ls silently loaded the whole inventory')
         self.assertEqual(reply.stdout,'','a refused complete listing leaked a partial body')
         self.assertIn('listing',reply.stderr.lower())
-        self.assertFalse((self.state/'listing-metadata/index.sqlite3').exists(),'disabled listing created an index')
+        self.assertFalse((self.state/'listing-metadata/certified/index.sqlite3').exists(),'disabled listing created an index')
 
     def test_enabled_corrupt_index_never_falls_back_to_whole_records(self):
         record,path=self.saved(1)
@@ -453,8 +497,13 @@ class ListingIndex(unittest.TestCase):
         directory=self.state/'listing-metadata';directory.mkdir(mode=0o700)
         (directory/'enabled').write_text('1\n')
         (directory/'enabled').chmod(0o600)
-        (directory/'index.sqlite3').write_bytes(b'corrupt private display index')
-        with (directory/'worker.lock').open('wb') as lease:
+        (directory/'certified').mkdir(mode=0o700)
+        (directory/'certified/index.sqlite3').write_bytes(b'corrupt private display index')
+        coverage = self.state/'listing-coverage-v1'
+        coverage.mkdir(mode=0o700)
+        lock = coverage/'certified-worker.lock'
+        lock.touch(mode=0o600)
+        with lock.open('rb') as lease:
             fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
             reply=self.call('ls','--json','--local','--no-archives')
         self.assertNotEqual(reply.returncode,0,'enabled corrupt index used a whole-record rescue')
@@ -486,7 +535,7 @@ class ListingIndex(unittest.TestCase):
         import sqlite3
         import contextlib
         _,path=self.saved(1);original=path.read_bytes();self.ready()
-        database=self.state/'listing-metadata/index.sqlite3'
+        database=self.state/'listing-metadata/certified/index.sqlite3'
         with contextlib.closing(sqlite3.connect(database,timeout=1)) as connection:
             source,raw=connection.execute('SELECT source,seed FROM sources WHERE tombstone=0').fetchone()
             envelope=json.loads(raw);hint=envelope['record']
@@ -555,7 +604,7 @@ class ListingIndex(unittest.TestCase):
             deadline=time.monotonic()+8
             while time.monotonic()<deadline:
                 active=[worker for worker in workers if worker.poll() is None]
-                status=directory/'worker-status.json'
+                status=directory/'certified/worker-status.json'
                 if len(active)==1 and status.exists() and json.loads(status.read_text()).get('state')=='ready':break
                 time.sleep(.05)
             else:self.fail('worker lease did not coalesce eight contenders to one ready worker')
@@ -587,7 +636,7 @@ class ListingIndex(unittest.TestCase):
         worker=subprocess.Popen([str(copied),'__state','listing-metadata-worker'],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         try:
             deadline=time.monotonic()+8
-            while not (directory/'worker-status.json').exists() and time.monotonic()<deadline:time.sleep(.05)
+            while not (directory/'certified/worker-status.json').exists() and time.monotonic()<deadline:time.sleep(.05)
             self.assertIsNone(worker.poll())
             replacement=self.root/'replacement-hgs';shutil.copy2(HGS,replacement);os.replace(replacement,copied)
             worker.wait(timeout=4)
@@ -610,7 +659,7 @@ class LiveListingIndex(test_pause.Harness):
             deadline=time.monotonic()+5
             while time.monotonic()<deadline:
                 try:
-                    with (directory/'worker.lock').open('rb') as handle:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    with (directory.parent/'listing-coverage-v1/certified-worker.lock').open('rb') as handle:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     break
                 except FileNotFoundError:break
                 except BlockingIOError:time.sleep(.02)
@@ -618,6 +667,105 @@ class LiveListingIndex(test_pause.Harness):
         super().tearDown()
 
     def assert_rows(self,expected,actual):ListingIndex.assert_rows(self,expected,actual)
+
+    @unittest.skipUnless(os.environ.get("HGS_TEST_LISTING_LEGACY_BIN"), "requires a pre-certificate Linux hgs")
+    def test_distinct_cli_paths_publish_with_the_old_worker_resident(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        older = Path(os.environ["HGS_TEST_LISTING_LEGACY_BIN"]).resolve()
+        self.assertTrue(older.is_file())
+        self.assertFalse(older.samefile(HGS))
+        state = self.root / "state"
+        directory = state / "listing-metadata"
+        coverage = state / "listing-coverage-v1/certified-cut.json"
+        args = ("ls", "--json", "--local", "--no-archives")
+
+        def call(binary, *arguments):
+            return subprocess.run([str(binary), *arguments], env=self.env, text=True,
+                                  capture_output=True, timeout=8)
+
+        def saved_by(binary, tag):
+            name = f"claude/p/{tag}"
+            result = call(binary, "claude", "p", "-n", tag, "-d")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.wait(lambda: self.binding(name).get("conversation_id"))
+            result = call(binary, "pause", name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.binding(name).get("paused"))
+            return name
+
+        first = saved_by(older, "before-upgrade")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        enabled = directory / "enabled"
+        enabled.write_text("1\n")
+        enabled.chmod(0o600)
+        started = subprocess.Popen([str(older), "__state", "listing-metadata-worker"],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def retained():
+                self.assertIsNone(started.poll(), "the original worker exited")
+                with (directory / "worker.lock").open("rb") as lease:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def assert_pair(names):
+                # Let both independently bounded publishers reach a complete cut.
+                for binary in (older, HGS):
+                    def ready():
+                        result = call(binary, *args)
+                        if result.returncode:
+                            self.assertEqual(result.stdout, "", result.stderr)
+                            return False
+                        return {row["name"] for row in json.loads(result.stdout)["sessions"]} == names
+                    self.wait(ready)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    outputs = list(pool.map(lambda binary: call(binary, *args), (older, HGS)))
+                for result in outputs:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual({row["name"] for row in json.loads(result.stdout)["sessions"]}, names)
+                retained()
+                print(f"both CLIs returned {len(names)} complete rows with old PID {started.pid} still leased",
+                      flush=True)
+
+            def older_ready():
+                reply = call(older, "listing-index", "status", "--json")
+                return reply.returncode == 0 and json.loads(reply.stdout)["state"] == "ready"
+
+            self.wait(older_ready)
+            retained()
+            self.assertFalse(coverage.exists())
+            with (directory / "writer.lock").open("rb") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                incomplete = call(HGS, *args, "--paged")
+                self.assertEqual((incomplete.returncode, incomplete.stdout), (1, ""))
+                self.assertIn("still being built", incomplete.stderr)
+                self.assertFalse(coverage.exists())
+
+            assert_pair({first})
+            self.assertTrue(coverage.is_file())
+            with (directory / "writer.lock").open("rb") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                second = saved_by(older, "after-upgrade")
+                for extra in ((), ("--paged",)):
+                    stale = call(HGS, *args, *extra)
+                    self.assertEqual((stale.returncode, stale.stdout), (1, ""))
+                    self.assertIn("stale or unavailable", stale.stderr)
+                    print(f"new CLI refused stale {extra or 'ordinary'} body after old CLI write",
+                          flush=True)
+                retained()
+
+            assert_pair({first, second})
+            paged = call(HGS, *args, "--paged")
+            self.assertEqual(paged.returncode, 0, paged.stderr)
+            self.assertTrue(json.loads(paged.stdout)["listing_page"]["complete"])
+        finally:
+            (directory / "disabled").write_text("1\n")
+            try:
+                started.wait(timeout=5)
+            finally:
+                if started.poll() is None:
+                    started.terminate()
+                    started.wait(timeout=4)
 
     def measured_full(self):
         import threading
@@ -689,17 +837,18 @@ class LiveListingIndex(test_pause.Harness):
         self.assertEqual(len(names),len(set(names)),'one live native identity appeared on multiple explicit pages')
         self.assertEqual(set(names),{r['name'] for r in expected})
 
-    def page_rows(self):
+    def page_rows(self, size=1):
         deadline=time.monotonic()+8
         while time.monotonic()<deadline:
             rows=[];counts=[];cursor=None;generation=None;retry=False
             for _ in range(32):
-                args=['ls','--json','--local','--no-archives','--paged','--page-size','1']
+                args=['ls','--json','--local','--no-archives','--paged']
+                if size is not None:args+=['--page-size',str(size)]
                 if cursor:args+=['--cursor',cursor]
                 result=subprocess.run([str(HGS),*args],env=self.env,capture_output=True,text=True,timeout=12)
                 if result.returncode:
                     self.assertEqual(result.stdout,'')
-                    if any(reason in result.stderr for reason in ['database is locked','building, stale or unavailable','still rebuilding','changed before publication']):
+                    if any(reason in result.stderr for reason in ['database is locked','building, stale or unavailable','still rebuilding','changed before publication','The session listing index is still being built. Try again shortly.']):
                         retry=True;break
                     self.fail(result.stderr)
                 raw=result.stdout;self.assertLessEqual(len(raw.encode()),512<<10)
@@ -917,42 +1066,72 @@ class LiveListingIndex(test_pause.Harness):
         self.hgs('listing-index','enable','--json')
         self.wait(lambda:json.loads(self.hgs('listing-index','status','--json'))['state']=='ready')
         errors=[];stop=threading.Event();started=threading.Event();writes=[]
+        reader_ready=threading.Event();final_waiting=threading.Event()
+        advance=threading.Event();finished=threading.Event();deadline=0;final_completion=[]
         def writer():
             try:
                 for n in range(4):
-                    if stop.is_set():break
+                    if n==3:
+                        # Retain one real write until the exact final read and
+                        # its parity checks finish. The original read deadline
+                        # bounds this handoff as well as the final commit.
+                        final_waiting.set()
+                        if not reader_ready.wait(8):raise TimeoutError('reader did not establish its budget')
+                        if stop.is_set():return
+                        if not advance.wait(max(0,deadline-time.monotonic())):
+                            raise TimeoutError('final writer handoff exceeded the original deadline')
+                    if stop.is_set():return
                     self.send_event(owners[13],'UserPromptSubmit',prompt=f'Private mixed writer {n}')
+                    completed_at=time.monotonic()
+                    if n==3:final_completion.append(completed_at)
                     writes.append(n);started.set()
-                    if stop.wait(1.5):break
+                    if n<2 and stop.wait(1.5):return
             except Exception as error:errors.append(repr(error));started.set()
-        thread=threading.Thread(target=writer);thread.start();self.assertTrue(started.wait(8))
-        attempts=[]
+            finally:finished.set()
+        thread=threading.Thread(target=writer);thread.start();attempts=[]
         try:
-            deadline=time.monotonic()+12
+            self.assertTrue(started.wait(8))
+            deadline=time.monotonic()+12;reader_ready.set()
             while time.monotonic()<deadline:
-                began=time.monotonic()
+                began=time.monotonic();held=final_waiting.is_set()
                 result,resources=self.measured_full()
-                attempts.append(dict(resources=resources,code=result.returncode,seconds=time.monotonic()-began,bytes=len(result.stdout.encode()),error=result.stderr.strip(),writer_alive=thread.is_alive()))
-                if result.returncode==0 or 'overlays exceeded their' in result.stderr:break
-                self.assertEqual(result.stdout,'');time.sleep(.05)
-        finally:stop.set();thread.join(10)
-        print(json.dumps(dict(control='root-mix94',writes=writes,attempts=attempts)),flush=True)
-        self.assertFalse(errors,errors);self.assertFalse(thread.is_alive());self.assertEqual(result.returncode,0,result.stderr)
-        self.assertTrue(attempts[-1]['writer_alive'])
-        body=json.loads(result.stdout);rows=body['sessions']
-        self.assertEqual(len(rows),len(owners));self.assertEqual({row['name'] for row in rows},set(owners))
-        before={name:self.binding(name) for name in owners}
-        for row in rows:
-            for key in ['session_id','run_id','conversation_id']:self.assertEqual(row[key],before[row['name']][key])
-            self.assertNotIn('listing_details',row,'withdrawn inert representation escaped')
-        oracle=subprocess.run([str(HGS),'__state','merge'],input=json.dumps(body),env=self.env,capture_output=True,text=True,timeout=12)
-        self.assertEqual(oracle.returncode,0,oracle.stderr)
-        self.assert_rows(json.loads(oracle.stdout)['sessions'],rows)
-        self.assertEqual({name:self.binding(name) for name in owners},before,'listing changed canonical records')
-        target=owners[-1];detail=json.loads(self.hgs('inspect',target,'--skip-processes'))
-        for key in ['name','run_id','conversation_id']:self.assertEqual(detail[key],before[target][key])
-        capture=os.environ.get('ZERUS_LISTING_MIXED_CAPTURE')
-        if capture:Path(capture).write_text(result.stdout)
+                attempts.append(dict(resources=resources,code=result.returncode,seconds=time.monotonic()-began,bytes=len(result.stdout.encode()),error=result.stderr.strip(),writer_alive=thread.is_alive(),writer_waiting_before_read=held))
+                if result.returncode==0:
+                    if held:break
+                else:
+                    if 'overlays exceeded their' in result.stderr:break
+                    self.assertEqual(result.stdout,'')
+                time.sleep(.05)
+            self.assertFalse(errors,errors);self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue(attempts[-1]['writer_alive'])
+            self.assertTrue(attempts[-1]['writer_waiting_before_read'])
+            self.assertTrue(final_waiting.is_set());self.assertFalse(finished.is_set())
+            self.assertEqual(writes,[0,1,2],'the fourth original write must still be pending')
+            body=json.loads(result.stdout);rows=body['sessions']
+            self.assertEqual(len(rows),len(owners));self.assertEqual({row['name'] for row in rows},set(owners))
+            before={name:self.binding(name) for name in owners}
+            for row in rows:
+                for key in ['session_id','run_id','conversation_id']:self.assertEqual(row[key],before[row['name']][key])
+                self.assertNotIn('listing_details',row,'withdrawn inert representation escaped')
+            oracle=subprocess.run([str(HGS),'__state','merge'],input=json.dumps(body),env=self.env,capture_output=True,text=True,timeout=12)
+            self.assertEqual(oracle.returncode,0,oracle.stderr)
+            self.assert_rows(json.loads(oracle.stdout)['sessions'],rows)
+            self.assertEqual({name:self.binding(name) for name in owners},before,'listing changed canonical records')
+            target=owners[-1];detail=json.loads(self.hgs('inspect',target,'--skip-processes'))
+            for key in ['name','run_id','conversation_id']:self.assertEqual(detail[key],before[target][key])
+            capture=os.environ.get('ZERUS_LISTING_MIXED_CAPTURE')
+            if capture:Path(capture).write_text(result.stdout)
+            advance.set()
+            self.assertTrue(finished.wait(max(0,deadline-time.monotonic())),
+                            'the fourth original write exceeded the original deadline')
+            self.assertFalse(errors,errors);self.assertEqual(writes,[0,1,2,3])
+            self.assertEqual(len(final_completion),1)
+            self.assertLessEqual(final_completion[0],deadline,
+                                 'the fourth hook completed after the original deadline')
+        finally:
+            stop.set();reader_ready.set();advance.set();thread.join(10)
+            print(json.dumps(dict(control='root-mix94-held-final-write',writes=writes,attempts=attempts)),flush=True)
+            self.assertFalse(thread.is_alive(),'the private writer did not physically settle')
 
     def test_full_mobile_snapshot_supports_live_inventory_without_whole_record_overlays(self):
         import threading
@@ -1043,6 +1222,174 @@ class LiveListingIndex(test_pause.Harness):
         self.hgs('listing-index','enable','--json');actual=self.ready_rows();self.assert_rows(expected,actual)
         self.assertIn(renamed,[row['name'] for row in actual])
 
+    def shifted_start_binding(self, name):
+        from datetime import datetime, timedelta
+
+        record = self.binding(name)
+        pin = record['process_index_pin']
+        state = self.root / 'state'
+        candidates = [state / (hashlib.sha256(name.encode()).hexdigest() + '.json'),
+                      state / 'sessions' / (record['session_id'] + '.json')]
+        path = next(path for path in candidates if path.is_file() and json.loads(path.read_text()) == record)
+        self.assertEqual(pin['child']['pid'], record['pid'])
+        self.assertEqual(pin['supervisor']['pid'], record['supervisor']['pid'])
+        for role in ('child', 'supervisor'):
+            proc = Path(f"/proc/{pin[role]['pid']}/stat").read_text().rsplit(')', 1)[1].split()
+            self.assertEqual(int(proc[19]), pin[role]['birth']['Linux'])
+
+        # Shift the persisted compatibility text without changing either native
+        # birth. A fresh hgs process sees an exact pane and the real kernel PIDs.
+        form = '%a %b %d %H:%M:%S %Y'
+        shifted = datetime.strptime(record['process_start'], form) - timedelta(seconds=1)
+        record['process_start'] = pin['child_start'] = shifted.strftime('%a %b %e %H:%M:%S %Y')
+        return path, record
+
+    def save_listing_binding(self, path, record):
+        pending = path.with_suffix('.test-pending')
+        # Match the private canonical publication, including its mode.
+        with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as file:
+            json.dump(record, file)
+        pending.replace(path)
+
+    def test_native_birth_disagreement_is_unverified_in_listing_and_watch(self):
+        from test_watch import Stream
+
+        name = self.start('codex', 'clock-drift')
+        self.send_event(name, 'Stop', last_assistant_message='Private fixture reply')
+        path, record = self.shifted_start_binding(name)
+
+        def selected(rows):
+            return next(row for row in rows if row['name'] == name)
+
+        self.save_listing_binding(path, record)
+        canonical = selected(self.projected())
+        proof = {"version": 1, "session_id": record["session_id"], "run_id": record["run_id"],
+                 "conversation_id": record["conversation_id"], "send": True,
+                 "pause": True, "terminate": True}
+        self.assertEqual((canonical['runtime_state'], canonical['process_state']), ('live', 'unverified'))
+        self.assertEqual(canonical.get('native_readiness'), proof)
+        self.assertFalse(canonical['terminal_supported'])
+        self.assertNotIn('pause', canonical['allowed_actions'])
+        self.assertNotIn('terminate', canonical['allowed_actions'])
+        self.hgs('listing-index', 'enable', '--json')
+        indexed = selected(self.ready_rows())
+        self.assertEqual(indexed['process_state'], 'unverified')
+        self.assertEqual(indexed.get('native_readiness'), proof)
+        self.assertFalse(indexed['terminal_supported'])
+        self.assertEqual(self.binding(name), record)
+
+        stream = Stream(self, executable=HGS)
+        snapshot = stream.next(lambda frame: frame['t'] == 'snapshot' and frame['topic'] == 'catalog')
+        watched = selected(item['row'] for item in snapshot['items'])
+        self.assertEqual(watched['process_state'], 'unverified')
+        self.assertEqual(watched.get('native_readiness'), proof)
+        observed = subprocess.run([str(HGS), 'send', name, '--observe', '--json'], env=self.env,
+                                  input=json.dumps({'expected_run_id': record['run_id'],
+                                                    'expected_conversation_id': record['conversation_id']}),
+                                  capture_output=True, text=True, timeout=5, check=True)
+        readiness = json.loads(observed.stdout)
+        self.assertFalse(readiness['ready'])
+        self.assertIn('the exact agent process is no longer running', readiness['reason'])
+        blocked = subprocess.run([str(HGS), 'terminate', name, '--expected-run-id', record['run_id']],
+                                 env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('Agent process identity changed; terminal kept', blocked.stderr)
+        self.assertEqual(self.binding(name), record)
+
+        # The PID is still occupied, but its reported birth must match the pin.
+        record['process_index_pin']['child']['birth']['Linux'] += 1
+        self.save_listing_binding(path, record)
+        update = stream.next(lambda frame: frame['t'] == 'delta' and frame['topic'] == 'catalog' and
+                             any(item['row']['name'] == name and item['row']['process_state'] == 'exited'
+                                 for item in frame['upsert']))
+        changed = selected(item['row'] for item in update['upsert'])
+        self.assertFalse(changed['terminal_supported'])
+        self.assertNotIn('native_readiness', changed)
+        self.assertEqual(stream.close(), 0)
+
+    def test_correlated_clock_disagreement_keeps_indexed_page_available(self):
+        # The explicit page permits only 16 canonical overlays. Produce an
+        # ordinary public inventory where more than 16 saved starts disagree.
+        frame = '› \n\n  gpt-6 high · /srv/example\n'
+        code = self.bin / 'codex'
+        script = code.read_text()
+        entry = '\nfor line in sys.stdin:'
+        self.assertIn(entry, script)
+        code.write_text(script.replace(entry, f'\nprint({frame!r}, flush=True){entry}', 1))
+        owners = [self.start('codex', f'clock-drift-page-{i}') for i in range(19)]
+        for name in owners:
+            self.send_event(name, 'Stop', last_assistant_message='Private fixture reply')
+        replaced, unpinned = owners[-2:]
+        for name in owners:
+            path, record = self.shifted_start_binding(name)
+            if name == replaced:
+                record['process_index_pin']['child']['birth']['Linux'] += 1
+            if name == unpinned:
+                del record['process_index_pin']
+            self.save_listing_binding(path, record)
+
+        self.hgs('listing-index', 'enable', '--json')
+        rows, counts = self.page_rows(size=None)
+        self.assertEqual(counts, [len(owners)])
+        self.assertEqual(len(rows), len(owners))
+        expected = {name: 'exited' if name in (replaced, unpinned) else 'unverified' for name in owners}
+        self.assertEqual({row['name']: row['process_state'] for row in rows}, expected)
+        for row in rows:
+            self.assertFalse(row['terminal_supported'])
+            self.assertNotIn('process_index_pin', row)
+        self.assertEqual({row['name']: row['process_state'] for row in self.ready_rows()}, expected)
+
+    def test_large_native_prompt_can_keep_the_previous_listing_seed(self):
+        from contextlib import closing
+        import sqlite3
+
+        # Let the private agent's real hook child read the long prompt from a
+        # fixture file. The synthetic hook-control socket has a smaller bound.
+        code = self.bin / 'codex'
+        script = code.read_text()
+        entry = '    if line.strip() == "switch":'
+        self.assertIn(entry, script)
+        code.write_text(script.replace(entry, '''    if line.strip() == "listing-size-fixture":
+        event("UserPromptSubmit", prompt=(home / "listing-size-prompt").read_text())
+    elif line.strip() == "switch":''', 1))
+        name = self.start('codex', 'listing-large-prompt')
+        self.hgs('listing-index', 'enable', '--json')
+        database = self.root / 'state/listing-metadata/certified/index.sqlite3'
+        source = hashlib.sha256(name.encode()).hexdigest() + '.json'
+
+        def seed_for(prompt):
+            (self.root / 'listing-size-prompt').write_text(prompt)
+            self.t('send-keys', '-t', self.binding(name)['pane'], 'listing-size-fixture', 'Enter')
+            self.wait(lambda: self.binding(name).get('recovery_user_text') == prompt)
+            self.assertIn(name, [row['name'] for row in self.ready_rows()])
+            with closing(sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True)) as db:
+                seed, = db.execute('SELECT seed FROM sources WHERE source=? AND issue IS NULL', (source,)).fetchone()
+            self.assertEqual(json.loads(seed)['record']['recovery_user_text'], prompt)
+            return seed
+
+        def size(value):
+            return len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode())
+
+        anchor = json.loads(seed_for('"' * 1024))
+        pin = anchor['record'].pop('process_index_pin')
+        self.assertTrue(anchor['record']['_listing'].pop('process_pin_checked'))
+        anchor['record']['recovery_user_text'] = ''
+        limit = 256 << 10
+        escaped_bytes = limit - size(anchor) - 96
+        prompt = '"' * (escaped_bytes // 2) + 'x' * (escaped_bytes % 2)
+        self.assertLessEqual(len(prompt), limit // 2)
+        preserved = seed_for(prompt)
+        self.assertGreater(len(preserved.encode()), limit - 192)
+        self.assertLessEqual(len(preserved.encode()), limit)
+        legacy = json.loads(preserved)
+        self.assertTrue(legacy['record']['_listing']['live_public'])
+        self.assertNotIn('process_index_pin', legacy['record'])
+        self.assertNotIn('process_pin_checked', legacy['record']['_listing'])
+        legacy['record']['process_index_pin'] = pin
+        legacy['record']['_listing']['process_pin_checked'] = True
+        self.assertGreater(size(legacy), limit)
+        self.assertEqual(self.page_rows(size=None)[1], [1])
+
 
 import test_process_control
 
@@ -1061,7 +1408,7 @@ class BackgroundListingIndex(unittest.TestCase):
             deadline=time.monotonic()+5
             while time.monotonic()<deadline:
                 try:
-                    with (directory/'worker.lock').open('rb') as handle:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    with (directory.parent/'listing-coverage-v1/certified-worker.lock').open('rb') as handle:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     break
                 except FileNotFoundError:break
                 except BlockingIOError:time.sleep(.02)

@@ -451,9 +451,11 @@ impl Loop {
                     key,
                     legacy,
                     session,
+                    ownership,
                 } => {
-                    if !legacy.is_empty() {
-                        self.drafts.adopt(&legacy, &key, &session, |_| {});
+                    if let Some(ownership) = ownership.filter(|_| !legacy.is_empty()) {
+                        self.drafts
+                            .adopt(&legacy, &key, &session, &ownership, |_| {});
                     }
                     let feed = self.feed.clone();
                     self.drafts.load(&key, move |loaded| {
@@ -462,7 +464,7 @@ impl Loop {
                 }
                 Effect::Save { token, key, draft } => {
                     let feed = self.feed.clone();
-                    self.drafts.save_durable(&key, draft, move |result| {
+                    self.drafts.save_durable(&key, *draft, move |result| {
                         if token != 0 {
                             let _ = feed.send(Message::Saved(token, result.is_ok()));
                         }

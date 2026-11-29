@@ -8,7 +8,7 @@ extension ConversationModel {
 
     func draft(_ target: Target, _ question: Question? = nil) -> Draft {
         let questionId = question?.id ?? "", hash = question?.hash ?? ""
-        if let existing = drafts.first(where: { $0.target == target && $0.questionId == questionId && $0.questionHash == hash && $0.detachedId.isEmpty }) {
+        if let existing = messageState.composerDraft(target, questionId: questionId, hash: hash) {
             return existing
         }
         let key = JSON.array([.string(target.key), .string(questionId), .string(hash)]).compact
@@ -21,18 +21,18 @@ extension ConversationModel {
     func save(_ draft: Draft) { app.editMessages { MessageChanges.draft($0, draft) } }
 
     func contextBlocked(_ target: Target) -> Bool {
-        messageState.sessionActions.contains { $0.target == target && $0.blocksSending } ||
+        messageState.pendingSessionAction(target) ||
             clearExpectation.map { ContextPolicies.sameSessionRun($0.target, target) } == true ||
             messageState.contextOperations.contains { ContextPolicies.sameSessionRun($0.target, target) && $0.blocksSending }
     }
 
     func sendingBlocked(_ target: Target) -> Bool {
         app.voice.recording || contextBlocked(target) || preparingTargets.contains(target.key) || normalizedOutgoing.contains { $0.belongs(to: target) && $0.blocksSending } ||
-            messageState.pickerDraft?.target == target
+            messageState.pendingAttachmentSelection(target)
     }
 
     func ownSendId(_ target: Target) -> String {
-        guard let send = lastOwnSend, send.target == target || send.target.resolves(to: target) else { return "" }
+        guard let send = lastOwnSend, send.target.sameDurableIdentity(as: target) || send.target.resolves(to: target) else { return "" }
         return send.id
     }
 
@@ -271,9 +271,14 @@ extension ConversationModel {
         let nativeIntent = capturedNative
         let frozen = nativeIntent == nil && original.attachments.isEmpty ? captureSendIntent(target, id: id, text: original.text,
             compactionId: expectedCompactionId.isEmpty ? nil : expectedCompactionId) : nil
+        guard fresh(target) else {
+            preparingTargets.remove(target.key)
+            return
+        }
         let written: MessageState
         do {
-            written = try await app.durableMessages({ try $0.enqueue(original, requestId: id, at: at, sendIntent: frozen, nativeSendIntent: nativeIntent) },
+            written = try await app.durableMessages({ try $0.enqueue(original, requestId: id, at: at, sendIntent: frozen,
+                                                                   nativeSendIntent: nativeIntent, currentTarget: target) },
                                                     acknowledge: { current, committed in MessageChanges.enqueueAcknowledged(current, original: original, written: committed, requestId: id) })
         } catch {
             app.error = (error as? ZerusError).map(\.message) ?? "Could not save the outgoing message. It was not sent. Your composition is preserved."
@@ -368,7 +373,8 @@ extension ConversationModel {
               let machine = SendReceiptRecovery.machine(app.machines, target: target),
               let encoding = SendReceiptRecovery.encoding(version: connection.protocolVersion, route: machine.route) else { return nil }
         let candidates = app.sessions.filter { $0.target.connectionId == target.connectionId && $0.target.computerId == target.computerId &&
-            $0.target.run == target.run && $0.target.agentId.isEmpty && $0.target.archiveId.isEmpty }
+            $0.target.run == target.run && $0.target.agentId.isEmpty && $0.target.archiveId.isEmpty &&
+            (target.sessionId == nil || $0.target.sameDurableIdentity(as: target)) }
         guard candidates.count == 1, let source = candidates.first else { return nil }
         return SendReceiptRecovery.freeze(target: target, id: id, text: text, provider: source.agent, machineId: machine.machineId,
             sessionId: source.raw.string("session_id"), encoding: encoding, compactionId: compactionId)
@@ -423,7 +429,8 @@ extension ConversationModel {
 
     /// Reads the original receipt of an unconfirmed message; it never sends again. An automatic check stays silent
     /// when the receipt is unavailable, and both give up after 45 seconds.
-    func checkOutgoing(_ message: OutgoingMessage, automatic: Bool = false) async {
+    func checkOutgoing(_ message: OutgoingMessage, automatic: Bool = false, currentTarget: Target? = nil) async {
+        if let currentTarget, selected?.target != currentTarget || !message.belongs(to: currentTarget) { return }
         guard let connection = app.connections.first(where: { $0.id == message.target.connectionId }) else { return }
         let flight = "outgoing:\(message.requestId)"
         guard !receiptFlights.contains(flight), message.status != "sending" else { return }
@@ -432,8 +439,9 @@ extension ConversationModel {
         do {
             let supported = SendReceiptRecovery.supported(relay: app.relayOperations[message.target.connectionId],
                 native: app.machineOperations[MachineKey(connectionId: message.target.connectionId, computerId: message.target.computerId)])
-            let intent = supported && message.nativeSendIntent == nil ? (message.hasOriginalSendIdentity ? message.originalSendIntent() : captureSendIntent(message.target, id: message.requestId, text: message.text)) : nil
-            switch try await app.client.checkDelivery(connection, message: message, intent: intent, nativeOutcomeSupported: nativeOutcomeSupported(message.target)) {
+            let intent = supported && message.nativeSendIntent == nil ? message.originalSendIntent() : nil
+            switch try await app.client.checkDelivery(connection, message: message, intent: intent, nativeOutcomeSupported: nativeOutcomeSupported(message.target),
+                                                       currentTarget: currentTarget) {
             case .original(let receipt, let deadline): await settleOutgoing(message, receipt, deadline: deadline)
             case .native(let intent, let proof, let deadline):
                 _ = try await app.durableMessages { current in
@@ -472,8 +480,10 @@ extension ConversationModel {
         let restored = Draft(target: message.target, text: message.text, attachments: message.attachments)
         let parkedId = UUID().uuidString.lowercased()
         app.editMessages { state in
-            guard let current = state.outgoing.first(where: { $0.requestId == message.requestId }), current.status == "failed" else { return state }
-            let editor = state.drafts.first { $0.target == message.target && $0.questionId.isEmpty && $0.detachedId.isEmpty }
+            guard let current = state.outgoing.first(where: { $0.requestId == message.requestId }), current.status == "failed",
+                  current.target == message.target, SendReceiptRecovery.exact(current.text, message.text),
+                  current.attachments == message.attachments else { return state }
+            let editor = state.composerDraft(message.target)
             var parked: Draft?
             if let editor, !editor.text.isEmpty || !editor.attachments.isEmpty {
                 var copy = editor

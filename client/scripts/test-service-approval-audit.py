@@ -80,7 +80,7 @@ def main():
             time.sleep(.02)
         test_env = {key: val for key, val in os.environ.items() if key not in ('HGS_SESSION', 'HGS_RUN_ID')}
         test_env['ZERUS_TEST_DESKTOP_AUDIT_RELAY'] = str(relay)
-        result = subprocess.run(['cargo', '+1.99.1', 'test', '--locked', '--manifest-path',
+        result = subprocess.run(['cargo', '+1.100.1', 'test', '--locked', '--manifest-path',
                                  'client/src-tauri/Cargo.toml', '--lib',
                                  'desktop_service::audit::tests::real_service_owned_journal_reaches_the_settings_read_path',
                                  '--', '--exact', '--ignored', '--nocapture'], cwd=repo, env=test_env).returncode

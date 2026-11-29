@@ -153,7 +153,11 @@ pub(crate) fn agent_refusal() -> Option<Value> {
         super::dsh::HostCheck::Under | super::dsh::HostCheck::Unregistered => {
             Some(json!({"ok": false, "error": "agent_refused"}))
         }
-        super::dsh::HostCheck::Unverified(message) => {
+        super::dsh::HostCheck::NamespaceBoundary(_) => Some(json!({
+            "ok": false, "error": "host_unverified", "message": super::dsh::NAMESPACE_REFUSAL
+        })),
+        super::dsh::HostCheck::UnverifiedAncestry(message)
+        | super::dsh::HostCheck::Unverified(message) => {
             Some(json!({"ok": false, "error": "host_unverified", "message": message}))
         }
     }

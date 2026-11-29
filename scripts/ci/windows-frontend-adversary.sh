@@ -28,7 +28,7 @@ case "$1" in
 esac
 mkdir -p artifacts/test-results
 log="artifacts/test-results/windows-frontend-adversary-$1.log"
-CARGO_TERM_COLOR=never cargo +1.99.1 test --locked "${args[@]}" "$selected" -- \
+CARGO_TERM_COLOR=never cargo +1.100.1 test --locked "${args[@]}" "$selected" -- \
     --ignored --exact --nocapture --test-threads=1 --color=never 2>&1 | tee "$log"
 python - "$log" "$selected" <<'PY'
 import sys

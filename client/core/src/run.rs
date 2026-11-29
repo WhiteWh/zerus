@@ -66,6 +66,33 @@ pub fn run_with_env(hgs: &Path, inv: &Invocation, parent_env: &[(&str, &str)]) -
     }
 }
 
+type StartChild<'a> = Box<dyn FnOnce() -> std::io::Result<Child> + 'a>;
+
+/// Runs the ordinary invocation with an admission check at the original
+/// child spawn, preserving the usual environment, pipes and platform setup.
+#[doc(hidden)]
+pub fn run_with_admission(
+    hgs: &Path,
+    inv: &Invocation,
+    admit: impl for<'a> FnOnce(StartChild<'a>) -> std::io::Result<Child> + Send + 'static,
+) -> Exit {
+    match limited(
+        hgs,
+        inv,
+        &[],
+        usize::MAX,
+        Pipes {
+            spawn: Some(Box::new(move |command, input| {
+                admit(Box::new(move || spawn_helper(command, input)))
+            })),
+            ..Pipes::default()
+        },
+    ) {
+        Ok(exit) => exit,
+        Err(TooLarge { stderr, .. }) => Exit::Abnormal { stderr },
+    }
+}
+
 /// Standard output passed the cap of a [`run_limited`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TooLarge {
@@ -145,8 +172,9 @@ pub enum Stopped {
     Cancelled,
 }
 
-/// [`run_limited`] that ends the child, within one poll (20 ms), once
-/// `cancel` is set, and reports [`Stopped::Cancelled`].
+/// [`run_limited`] with cancellation checked at spawn admission. After
+/// admission it checks `cancel` every poll (20 ms), ends the child, and
+/// reports [`Stopped::Cancelled`].
 pub fn run_cancellable(
     hgs: &Path,
     inv: &Invocation,
@@ -504,6 +532,8 @@ struct Pipes {
     group: bool,
     #[cfg(any(windows, test))]
     hidden_stop: Option<Arc<hidden::State>>,
+    #[cfg(test)]
+    before_spawn: Option<Box<dyn FnOnce() + Send>>,
     /// Runs in the writer thread right after it signals completion.
     #[cfg(test)]
     after_written: Option<Box<dyn FnOnce() + Send>>,
@@ -888,7 +918,19 @@ fn run_inner(
     let group = pipes.group;
     let has_input =
         pipes.input.is_some() || inv.stdin.as_ref().is_some_and(|bytes| !bytes.is_empty());
-    let input_spawn = match InputSpawn::new(has_input) {
+    let input_spawn = InputSpawn::new(has_input);
+    #[cfg(test)]
+    if let Some(before_spawn) = pipes.before_spawn {
+        before_spawn();
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        // No child or pipe worker started. Retire this admission's child witness.
+        if let Some(exited) = &stop_context.exited {
+            exited.store(true, Ordering::Release);
+        }
+        return Err(Stopped::Cancelled);
+    }
+    let input_spawn = match input_spawn {
         Ok(input) => input,
         Err(error) => return Ok(Exit::StartFailed(error.to_string())),
     };
@@ -1314,6 +1356,81 @@ fn reader(
         completion.register(worker, state.expect("completion state"));
     }
     buffer
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::reads::{invocation, Read};
+    use crate::ComputerId;
+
+    #[test]
+    fn an_accounted_cancellation_at_spawn_admission_releases_its_charge() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_at_spawn = cancel.clone();
+        let completion = Arc::new(Completion::new());
+        let resources = Arc::new(());
+        let retained = Arc::downgrade(&resources);
+        let result = accounted(
+            Path::new("a-helper-that-must-not-start"),
+            &crate::actions::help_invocation(),
+            &[],
+            1024,
+            &cancel,
+            resources,
+            Pipes {
+                completion: Some(completion.clone()),
+                before_spawn: Some(Box::new(move || {
+                    cancel_at_spawn.store(true, Ordering::Release);
+                })),
+                spawn: Some(Box::new(|_, _| {
+                    panic!("cancelled accounted helper reached spawn")
+                })),
+                ..Pipes::default()
+            },
+        );
+        assert_eq!(result, Err(Stopped::Cancelled));
+        assert!(
+            retained.upgrade().is_none(),
+            "the no-child admission stayed charged"
+        );
+        assert_eq!(completion.join(), Retirement::Retired);
+    }
+
+    #[test]
+    fn an_archive_page_cancelled_after_capability_resolution_never_spawns() {
+        let request = Read::ArchivePage {
+            from: 1.0,
+            until: 2.0,
+            cursor: String::new(),
+            query: String::new(),
+            bounded: true,
+        };
+        let invocation = invocation(&ComputerId::from("studio"), &request).unwrap();
+        assert_eq!(
+            invocation.args,
+            ["@studio", "archives", "--json", "--bounded"]
+        );
+
+        // Capability resolution already selected the bounded page. A
+        // cancellation before its launch must never reach the spawn callback.
+        let cancel = AtomicBool::new(true);
+        let result = run_inner(
+            Path::new("a-helper-that-must-not-start"),
+            &invocation,
+            &[],
+            &[],
+            1024,
+            Some(&cancel),
+            Pipes {
+                spawn: Some(Box::new(|_, _| {
+                    panic!("cancelled archive page reached spawn")
+                })),
+                ..Pipes::default()
+            },
+        );
+        assert_eq!(result, Err(Stopped::Cancelled));
+    }
 }
 
 #[cfg(test)]

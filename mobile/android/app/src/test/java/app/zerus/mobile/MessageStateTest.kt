@@ -77,6 +77,41 @@ class MessageStateTest {
         assertEquals(draft, state.pickerDraft)
     }
 
+    @Test fun renamedSessionStillWaitsForItsExactPendingAction() {
+        val original = target.copy(sessionId = "33333333-3333-4333-8333-333333333333")
+        val draft = Draft(original.copy(session = "renamed"), "Keep composition", attachments = listOf(attachment))
+        val action = SessionAction(secondRequest, original, "settings", """{"effort":"low"}""", status = "uncertain")
+        val state = MessageState(listOf(draft), sessionActions = listOf(action))
+
+        val failure = assertThrows(IllegalArgumentException::class.java) { state.enqueue(draft, request, 100.0) }
+        assertEquals("Resolve the pending session action first.", failure.message)
+        assertEquals(draft, state.drafts.single())
+        assertTrue(state.outgoing.isEmpty())
+
+        val replacement = Draft(original.copy(sessionId = "44444444-4444-4444-8444-444444444444"), "Different session")
+        val sent = state.enqueue(replacement, request, 100.0)
+        assertEquals(replacement.target, sent.outgoing.single().target)
+        assertEquals(action, sent.sessionActions.single())
+    }
+
+    @Test fun renamedSessionStillWaitsForItsExactFilePicker() {
+        val original = target.copy(sessionId = "33333333-3333-4333-8333-333333333333")
+        val picker = Draft(original, "Before Rename", attachments = listOf(attachment))
+        val draft = picker.copy(target = original.copy(session = "renamed"), text = "After Rename")
+        val state = MessageState(listOf(draft), pickerDraft = picker, pickerId = secondRequest)
+
+        val failure = assertThrows(IllegalArgumentException::class.java) { state.enqueue(draft, request, 100.0) }
+        assertEquals("Wait for the selected files to finish importing.", failure.message)
+        assertEquals(draft, state.drafts.single())
+        assertTrue(state.outgoing.isEmpty())
+
+        val replacement = Draft(original.copy(sessionId = "44444444-4444-4444-8444-444444444444"), "Different session")
+        val sent = state.enqueue(replacement, request, 100.0)
+        assertEquals(replacement.target, sent.outgoing.single().target)
+        assertEquals(picker, sent.pickerDraft)
+        assertEquals(secondRequest, sent.pickerId)
+    }
+
     @Test fun settlingAnOutgoingMessageDoesNotReplaceFutureDraftOrItsAttachments() {
         val draft = Draft(target, "First", attachments = listOf(attachment))
         val enqueued = MessageState(listOf(draft)).enqueue(draft, request, 100.0)

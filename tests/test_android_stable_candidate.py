@@ -44,7 +44,8 @@ class StablePolicy(unittest.TestCase):
         self.assertTrue(expected <= {job['name'] for job in self.jobs})
         self.assertEqual(len(self.jobs), 14)
         checked_names = set(re.findall(r'(?m)^    name: (.+)$', checks))
-        fixture_names = {j['name'].split(' / ', 1)[-1] for j in self.jobs if ' / ' in j['name']}
+        current = [{**j, 'name': j['name'].replace('Rust 1.99', 'Rust 1.100.1')} for j in self.jobs]
+        fixture_names = {j['name'].split(' / ', 1)[-1] for j in current if ' / ' in j['name']}
         self.assertLessEqual(fixture_names, checked_names)
         self.assertNotIn('Arch desktop', fixture_names)
         self.assertNotIn('macOS desktop', fixture_names)
@@ -53,6 +54,20 @@ class StablePolicy(unittest.TestCase):
                         if job['name'] != name(ci, 'gate') else job for job in self.jobs]
         with self.assertRaises(ValueError):
             C.validate_ci(self.run, self.workflow, wrong_nested, self.request)
+
+    def test_rust_gate_versions_are_complete_and_never_mixed(self):
+        current = [{**j, 'name': j['name'].replace('Rust 1.99', 'Rust 1.100.1')} for j in self.jobs]
+        self.assertEqual(C.validate_ci(self.run, self.workflow, current, self.request)['run_id'], 123)
+        # Previously qualified sources retain their original, complete gate names.
+        self.assertEqual(C.validate_ci(self.run, self.workflow, self.jobs, self.request)['run_id'], 123)
+        rust = [j for j in current if 'Rust 1.100.1' in j['name']]
+        mixed = [{**j, 'name': j['name'].replace('Rust 1.100.1', 'Rust 1.99')}
+                 if 'Quick checks' in j['name'] else j for j in current]
+        unknown = [{**j, 'name': j['name'].replace('Rust 1.100.1', 'Rust 1.101.0')} for j in current]
+        skipped = [{**j, 'conclusion': 'skipped'} if j in rust else j for j in current]
+        for jobs in (mixed, unknown, skipped, current + rust, current + self.jobs):
+            with self.subTest(jobs=jobs), self.assertRaises(ValueError):
+                C.validate_ci(self.run, self.workflow, jobs, self.request)
 
     def test_exact_trusted_main_dispatch_and_stable_values(self):
         self.assertEqual(C.context(self.env)['ci_run_id'], 123)

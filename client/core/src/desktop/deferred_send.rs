@@ -32,6 +32,8 @@ pub const SUBMITTED: &str = "submitted";
 /// The closed code of an original child that never started: refused before
 /// any child existed. Nothing ran, so the message counts as never sent.
 pub const NOT_STARTED: &str = "deferred_send_not_started";
+/// A drained send with a verified, terminal pre-input outcome for this original.
+pub const NOT_OFFERED: &str = "deferred_send_not_offered";
 /// The service refused the original before its ledger admission, with
 /// its ledger proving no row for the request, and sealed the request for
 /// its epoch, so no copy of it ever admits (zerus-tlb9q). The one refusal
@@ -514,6 +516,16 @@ impl Intent {
     }
     /// The person's deferred send, admitted only by their native UI permit.
     pub fn verify(self) -> Result<Verified, &'static str> {
+        self.verify_send(true)
+    }
+
+    /// The exact ordinary Send original. Its closed stdio caller applies its
+    /// own bound before starting a helper. The service still uses verify().
+    pub(super) fn verify_original(self) -> Result<Verified, &'static str> {
+        self.verify_send(false)
+    }
+
+    fn verify_send(self, service_control: bool) -> Result<Verified, &'static str> {
         if !self.scope.valid()
             || !local_name(&self.session)
             || !uuid(&self.request_id)
@@ -525,11 +537,11 @@ impl Intent {
         if !terminal_agent(&self.session) {
             return Err(AGENT_REFUSED);
         }
-        // The complete service line must fit the existing control frame; a
-        // larger original stays on the direct path, decided before any offer.
-        if !super::ui_requests::fits_frontend_line(&super::ui_requests::Request::DeferredSend {
-            intent: Box::new(self.clone()),
-        }) {
+        if service_control
+            && !super::ui_requests::fits_frontend_line(&super::ui_requests::Request::DeferredSend {
+                intent: Box::new(self.clone()),
+            })
+        {
             return Err("deferred_send_original_too_large");
         }
         // Typed, strict decoding: unknown and duplicate keys are refused, as
@@ -653,7 +665,8 @@ pub enum Phase {
     Recorded,
     /// Only at the closed no-spawn boundary ([`NOT_STARTED`]): nothing ran.
     Failed,
-    /// Anything else after a possibly started child: an `in_progress`,
+    /// A possibly started child. A drained `NOT_OFFERED` receipt is definite;
+    /// older readers conservatively treat it as Unknown. Otherwise an `in_progress`,
     /// missing, corrupt, mismatched, inaccessible or replaced receipt, a
     /// timeout or a lost worker. Never resent.
     Unknown,
@@ -746,7 +759,7 @@ pub struct Receipt {
     pub drained: bool,
     pub code: String,
     pub outcome: Option<Outcome>,
-    /// Original child diagnostic, retained across drain and read-only recovery.
+    /// Original child diagnostic, or the verified refusal reason for `NOT_OFFERED`.
     /// Omitted for old receipts so their serialized CAS identity stays unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_exit: Option<CliExit>,
@@ -780,6 +793,14 @@ impl Receipt {
             && self.cli_exit.as_ref().is_none_or(|exit| {
                 exit.valid() && matches!(self.phase, Phase::Recorded | Phase::Unknown)
             })
+            && (self.code != NOT_OFFERED
+                || (self.phase == Phase::Unknown
+                    && self.drained
+                    && self.binding.kind == Kind::DeferredSend
+                    && self
+                        .cli_exit
+                        .as_ref()
+                        .is_some_and(|exit| exit.code == 1 && !exit.stderr.trim().is_empty())))
             && (self.code == refusal::CODE) == self.refusal.is_some()
             && self.refusal.as_ref().is_none_or(|refusal| {
                 self.phase == Phase::Unknown && self.drained && refusal.agrees(&self.binding)
@@ -802,6 +823,12 @@ impl Receipt {
     /// never started. Nothing ran, so the message counts as never sent.
     pub fn not_started(&self, plan: &Plan) -> bool {
         self.valid() && self.drained && self.binding.agrees(plan) && self.phase == Phase::Failed
+    }
+    /// The service verified the original's closed, bound pre-input outcome.
+    pub fn not_offered(&self, plan: &Plan) -> Option<&str> {
+        let exit = self.cli_exit.as_ref()?;
+        (self.code == NOT_OFFERED && self.valid() && self.binding.agrees(plan))
+            .then_some(exit.stderr.as_str())
     }
     /// Only the exact original's drained receipt settles it: Recorded is the
     /// CLI's own submission receipt, Failed the closed no-spawn boundary.

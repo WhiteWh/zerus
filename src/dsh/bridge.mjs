@@ -28,6 +28,8 @@ const IDENTITY_BYTES = 4096;
 const RESUME_REQUEST = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const RESUME_RECEIPTS = 4096;
 const NATIVE_SESSION = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const FILE_BYTES = 10 * 1024 * 1024;
+const FILE_TOTAL_BYTES = 20 * 1024 * 1024;
 
 // Only an ordinary forever-waiting request of this exact owned root may
 // grant parent routing. Timed waits and typed approval/plan intents stay manual.
@@ -409,6 +411,28 @@ export async function manageSchedule(schedule, p) {
   return result.code ? { ...result, updated: false } : { id: p.id, updated: true, record: scheduleRecord(result) };
 }
 
+// Older harnesses keep root membership in the Agent registry. On hosts
+// with activation-owned trees, rootOf validates the exact live instance.
+export function requireTopLevelAgent(agents, subagents, agent) {
+  if (!agent) return agent;
+  const child = () => new Error('Use the parent to manage a subagent');
+  if (agent.session.header.origin === 'subagent') throw child();
+  if (typeof agents.roots === 'function') {
+    if (!agents.roots().includes(agent)) throw child();
+  } else if (typeof subagents?.rootOf === 'function') {
+    let root;
+    try { root = subagents.rootOf(agent); }
+    catch (error) {
+      if (error?.code === 'UNAUTHORIZED') throw child();
+      throw error;
+    }
+    if (root !== agent) throw child();
+  } else {
+    throw new Error('Native DeepSeek root verification is unavailable');
+  }
+  return agent;
+}
+
 export function apply(ctx, config) {
   const api = ctx.sessionController;
   const control = api.agents;
@@ -417,6 +441,48 @@ export function apply(ctx, config) {
   const scopedResumes = new Map();
   registerAgentHint(ctx, config?.agentHint, owned);
   const generation = randomUUID();
+  function fileUploadService() {
+    const uploads = ctx.get('fileUploads');
+    return typeof uploads?.upload === 'function' && typeof uploads.resolve === 'function'
+      ? uploads : undefined;
+  }
+  function fileCapabilities() {
+    // The host stores upload receipts only for ordinary sessions. The native
+    // subagent continuation API uses inline images and cannot resolve them.
+    return { root: Boolean(fileUploadService()), child: false };
+  }
+  async function prepareFiles(p) {
+    if (p.generation !== generation) throw new Error('DeepSeek host changed before file preparation');
+    const agent = topLevel(ctx.agents.get(p.sessionId));
+    if (!agent) throw new Error('Resume this session before attaching files');
+    const uploads = fileUploadService();
+    if (!uploads) throw new Error('This DeepSeek host does not support file attachments');
+    if (!Array.isArray(p.files) || p.files.length === 0 || p.files.length > 8)
+      throw new Error('Expected 1 to 8 DeepSeek file attachments');
+    let total = 0;
+    for (const file of p.files) {
+      const data = file?.data;
+      if (typeof data !== 'string' || data.length === 0 || data.length % 4 !== 0
+        || data.length > Math.ceil(FILE_BYTES / 3) * 4 || /[^A-Za-z0-9+/=]/.test(data)
+        || (file.name != null && (typeof file.name !== 'string' || Buffer.byteLength(file.name) > 1024)))
+        throw new Error('Invalid DeepSeek file attachment');
+      const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+      if (data.indexOf('=') !== (padding ? data.length - padding : -1))
+        throw new Error('Invalid DeepSeek file attachment');
+      const size = data.length * 3 / 4 - padding;
+      total += size;
+      if (size > FILE_BYTES || total > FILE_TOTAL_BYTES) throw new Error('DeepSeek file attachments exceed the size limit');
+    }
+    const receipts = [];
+    const signal = AbortSignal.timeout(30_000);
+    for (const { data, name } of p.files) {
+      if (ctx.agents.get(p.sessionId) !== agent) throw new Error('DeepSeek session changed before file preparation');
+      const { receiptId } = await uploads.upload(agent, { data, ...(name ? { name } : {}) }, signal);
+      receipts.push(receiptId);
+    }
+    if (ctx.agents.get(p.sessionId) !== agent) throw new Error('DeepSeek session changed before file preparation');
+    return { generation, sessionId: p.sessionId, receipts };
+  }
   // An end is the host's own lifecycle event, never a failed list/inspect
   // or a turn that finished while its Agent remains alive. Keep bounded
   // evidence only; a pruned or pre-bridge session has an unknown end.
@@ -631,11 +697,7 @@ export function apply(ctx, config) {
   // commands and interrupts it only through its parent's address. HGS messages
   // it through send-child. Send, settings, compact and interrupt refuse any
   // other than a top-level Agent before they change it.
-  const topLevel = agent => {
-    if (agent && (agent.session.header.origin === 'subagent' || !ctx.agents.roots().includes(agent)))
-      throw new Error('Use the parent to manage a subagent');
-    return agent;
-  };
+  const topLevel = agent => requireTopLevelAgent(ctx.agents, ctx.subagents, agent);
   const publicQuestions = sessionId => [...questions.values()].filter(q => q.sessionId === sessionId)
     .map(({ id, items, approval, tool, command, blocking }) => ({ id, questions: items, approval: Boolean(approval),
       blocking: blocking === true, ...(tool ? { tool } : {}), ...(command === undefined ? {} : { command }) }));
@@ -749,6 +811,80 @@ export function apply(ctx, config) {
       pendingQuestions: publicQuestions(row.sessionId), nativeRecovery: recoveryPublic(row.sessionId),
       ...(scheduled ? { schedules: scheduled.get(row.sessionId) ?? { count: 0, recurring: 0, nextAt: null } } : {}) };
   }
+  function outboxReady(agent, sessionId, nativeQueue = false) {
+    if (!agent || agent.session.id !== sessionId) return false;
+    try { if (topLevel(agent) !== agent) return false; } catch { return false; }
+    const accepts = nativeQueue ? ['idle', 'running'].includes(agent.status) && Array.isArray(agent.inbox.nextTurn)
+      : agent.status === 'idle' && agent.inbox.nextStep.length === 0 && agent.inbox.nextTurn.length === 0;
+    return accepts
+      && publicQuestions(sessionId).length === 0
+      && (!nativeQueue || !recovery.has(sessionId))
+      && compactionPublic(sessionId)?.status !== 'compacting';
+  }
+  function outboxState(sessionId) {
+    if (typeof sessionId !== 'string' || !NATIVE_SESSION.test(sessionId)) throw new Error('Invalid DeepSeek outbox conversation');
+    const agent = ctx.agents.get(sessionId);
+    return { sessionId, generation, ready: outboxReady(agent, sessionId),
+      queueReady: outboxReady(agent, sessionId, true), fileAttachments: fileCapabilities() };
+  }
+  const outboxAdmission = new AsyncLocalStorage();
+  const followupGuards = new WeakMap();
+  function outboxWait(p) {
+    return { status: 'waiting_for_idle', proof: 'native_dsh_idle_guard',
+      requestId: p.requestId, sessionId: p.sessionId, generation };
+  }
+  // The official controller awaits image and attachment admission before
+  // calling followup. Keep that controller, its file receipts and deduplication.
+  // Check this RPC at the synchronous insertion seam. Other clients keep the
+  // original method, including calls while this one awaits native preparation.
+  async function outboxPrompt(agent, p, nativeQueue) {
+    let entry = followupGuards.get(agent);
+    if (!entry) {
+      const old = Object.getOwnPropertyDescriptor(agent, 'followup');
+      const original = agent.followup;
+      if (typeof original !== 'function' || (old && !('value' in old)))
+        throw new Error('DeepSeek native outbox admission is unavailable');
+      const guarded = function (message, ...args) {
+        const scope = outboxAdmission.getStore();
+        if (scope?.agent === this && scope.active) {
+          scope.active = false;
+          if (rpcIdOf(message) !== scope.requestId) throw new Error('DeepSeek outbox request identity changed');
+          if (ctx.agents.get(scope.sessionId) !== this || !outboxReady(this, scope.sessionId, scope.nativeQueue)) {
+            scope.waiting = true;
+            throw new Error('DeepSeek became busy before the outbox offer');
+          }
+          if (!scope.nativeQueue || this.status === 'idle') {
+            const compact = compactionPublic(scope.sessionId);
+            if (compact) compact.status = 'cancelled';
+            recovery.get(scope.sessionId)?.finish(undefined);
+          }
+        }
+        return Reflect.apply(original, this, [message, ...args]);
+      };
+      Object.defineProperty(agent, 'followup', old
+        ? { ...old, value: guarded } : { configurable: true, writable: true, value: guarded });
+      entry = { old, guarded, users: 0 };
+      followupGuards.set(agent, entry);
+    }
+    if (agent.followup !== entry.guarded) throw new Error('DeepSeek native outbox admission changed');
+    entry.users++;
+    const scope = { agent, sessionId: p.sessionId, requestId: p.requestId, nativeQueue, active: true, waiting: false };
+    try {
+      return await outboxAdmission.run(scope, () => api.prompt(p, new AbortController().signal));
+    } catch (error) {
+      if (scope.waiting) return outboxWait(p);
+      throw error;
+    } finally {
+      scope.active = false;
+      if (--entry.users === 0) {
+        if (agent.followup === entry.guarded) {
+          if (entry.old) Object.defineProperty(agent, 'followup', entry.old);
+          else delete agent.followup;
+        }
+        followupGuards.delete(agent);
+      }
+    }
+  }
   async function inspect(request) {
     const { sessionId, agentId } = request;
     let baseline = await api.projections({ sessionId }, new AbortController().signal);
@@ -772,7 +908,9 @@ export function apply(ctx, config) {
     const goal = live ? ctx.goals.get(live) ?? null : baseline.values.goal ?? null;
     const status = await accountStatus();
     const jobs = ctx.get('jobs');
-    return { generation, baseline, page,
+    return { generation, baseline, page, fileAttachments: fileCapabilities(),
+      outboxReady: !agentId && !needsSignIn(selection, status) && outboxReady(parentLive, sessionId),
+      outboxQueueReady: !agentId && !needsSignIn(selection, status) && outboxReady(parentLive, sessionId, true),
       lifecycleActions: agentId ? [] : ["rename", ...(!parentLive ? ["resume", "forget"] : owned.get(sessionId)?.agent === parentLive ? [...(lifecycleIdle ? ["pause"] : []), "forget"] : [])],
       jobs: jobs && request.includeProcesses !== false ? jobOwners.flatMap(owner => jobs.list(owner).filter(job => shellTools.has(job.kind) && job.owner === owner)
         .map(job => ({ ...job, callId:jobCalls.get(job.id)?.callId, controllable: owned.has(sessionId) && Boolean(ctx.agents.get(owner)) }))) : undefined,
@@ -907,6 +1045,8 @@ export function apply(ctx, config) {
       hash.update(`${block?.type ?? ''}\0${block?.type === 'text' ? block.text ?? '' : ''}\0`);
     return hash.digest('hex');
   };
+  const witnessAttachments = content => Array.isArray(content) ? content.filter(block =>
+    block?.type === 'image' || block?.type === 'file').map(block => block.attachment?.attachmentId ?? null) : null;
   const rememberWitness = (requestId, record) => {
     witnesses.delete(requestId); witnesses.set(requestId, record);
     while (witnesses.size > WITNESS_LIMIT) witnesses.delete(witnesses.keys().next().value);
@@ -983,7 +1123,8 @@ export function apply(ctx, config) {
       const d = event.data;
       if (event.type === 'agent/inbox/spliced') events.push({ seq: event.seq, type: event.type, target: d.target, start: d.start,
         removedCount: d.removedCount ?? 0, outcome: d.outcome ?? null, inserted: d.inserted.map(m => ({ id: m.id, rpcId: rpcIdOf(m) })) });
-      else if (event.type === 'user/message') events.push({ seq: event.seq, type: event.type, id: d.id, rpcId: rpcIdOf(d), digest: witnessDigest(d.content) });
+      else if (event.type === 'user/message') events.push({ seq: event.seq, type: event.type, id: d.id, rpcId: rpcIdOf(d),
+        digest: witnessDigest(d.content), attachmentIds: witnessAttachments(d.content) });
       else if (event.type === 'turn/end') events.push({ seq: event.seq, type: event.type, turn: d.turn, reason: d.reason?.kind ?? null });
     }
     const live = ctx.agents.get(record.sessionId);
@@ -992,7 +1133,22 @@ export function apply(ctx, config) {
       idle: !live || live.status === 'idle', events,
       disposals: (disposals.get(session) ?? []).filter(([first, last]) => last > spliceSeq && first < end) };
   }
-  // {sessionId, requestId, generation, waitMs, fromSeq?}: see witnessFacts.
+  function queuedInput(record, requestId) {
+    const agent = ctx.agents.get(record.sessionId);
+    if (agent?.session !== record.session) return null;
+    const [event] = record.session.snapshotEvents(record.spliceSeq, record.spliceSeq + 1);
+    if (event?.type !== 'agent/inbox/spliced' || event.seq !== record.spliceSeq
+      || event.data.target !== 'next-turn' || (event.data.removedCount ?? 0) !== 0 || event.data.inserted.length !== 1) return null;
+    const [message] = event.data.inserted;
+    if (message.id !== record.messageId || rpcIdOf(message) !== requestId || !Array.isArray(message.content)) return null;
+    const inbox = agent.inbox.nextTurn;
+    const pending = inbox.slice(-WITNESS_LIMIT).find(item => item.id === message.id && rpcIdOf(item) === requestId);
+    const digest = witnessDigest(message.content), attachmentIds = witnessAttachments(message.content);
+    if (!pending || witnessDigest(pending.content) !== digest
+      || JSON.stringify(witnessAttachments(pending.content)) !== JSON.stringify(attachmentIds)) return null;
+    return { seq: event.seq, id: message.id, rpcId: requestId, digest, attachmentIds };
+  }
+  // {sessionId, requestId, generation, waitMs, fromSeq?, queue?}: see witnessFacts.
   async function inputWitness(p) {
     if (p.generation !== generation) return { generation, state: 'host_gone' };
     const record = witnesses.get(p.requestId);
@@ -1004,7 +1160,9 @@ export function apply(ctx, config) {
     }
     // Wait, bounded, until the message is delivered or can no longer be.
     const deadline = Date.now() + Math.min(Math.max(Number(p.waitMs) || 0, 0), WITNESS_WAIT);
+    let queued = null;
     for (;;) {
+      if (p.queue === true && (queued = queuedInput(record, p.requestId))) break;
       const facts = witnessFacts(record, record.session.seq);
       const delivered = facts.events.some(e => e.type === 'user/message' && e.id === record.messageId);
       if (delivered || (!facts.pending && facts.idle) || Date.now() >= deadline) break;
@@ -1015,6 +1173,8 @@ export function apply(ctx, config) {
     const through = record.session.seq;
     let durable = false;
     try { durable = Boolean(await ctx.get('sessions')?.flush(record.session)); } catch {}
+    if (durable && queued) return { generation, state: 'tracked', durable,
+      messageId: record.messageId, spliceSeq: record.spliceSeq, queued };
     return { generation, state: 'tracked', durable, ...witnessFacts(record, through, p.fromSeq) };
   }
   // zerus-yj7ef: every list row carries `listJobs`, a bounded summary of the
@@ -1050,8 +1210,9 @@ export function apply(ctx, config) {
       // (building one replays its stored history) until this host loads it.
       case 'ping': {
         const environment = callEnvironmentInstalled();
-        return { protocol: 1, version: '0.2.1-rc.2', generation, accountPermissions: true, sessionActions: true, sessionRows: true, fileAttachments: true,
-          inputWitness: true, listJobs: true, teamLifecycle: true,
+        return { protocol: 1, version: '0.2.1-rc.2', generation, accountPermissions: true, sessionActions: true, sessionRows: true,
+          fileAttachments: fileCapabilities(),
+          inputWitness: true, outboxSend: true, outboxQueueSend: true, listJobs: true, teamLifecycle: true,
           shellIdentity: environment, callTokens: environment,
           loadedSessions: typeof ctx.sessions?.keys === 'function' ? [...ctx.sessions.keys()].slice(0, 5000) : undefined,
           nativeOperations: ['fork', 'history-search', 'schedules', 'permission-preset', 'permissions'], schedule: Boolean(scheduleService()) };
@@ -1086,6 +1247,8 @@ export function apply(ctx, config) {
       }
       case 'inspect': return inspect(p);
       case 'input-witness': return inputWitness(p);
+      case 'outbox-state': return outboxState(p.sessionId);
+      case 'outbox-proof': return { ...await inputWitness(p), sessionId: p.sessionId, requestId: p.requestId };
       case 'session-lifecycle': {
         if (typeof p.sessionId !== 'string' || !p.sessionId || p.sessionId.length > 2048) throw new Error('Invalid session identity');
         const live = ctx.agents.get(p.sessionId);
@@ -1320,22 +1483,49 @@ export function apply(ctx, config) {
         return { stopped: true };
       }
       case 'rename': return api.rename(p);
+      case 'prepare-files': return prepareFiles(p);
       case 'send-child': {
-        const parent = ctx.agents.get(p.parentSessionId);
+        if (p.content?.some(part => part?.type === 'file'))
+          throw new Error('DeepSeek child conversations support image attachments only');
+        const parent = topLevel(ctx.agents.get(p.parentSessionId));
         if (!parent) throw new Error('Resume the parent session before messaging this agent');
-        return ctx.subagents.prompt(p, new AbortController().signal);
+        const signal = new AbortController().signal;
+        // Newer hosts authorize their own RPC at the gateway and accept only
+        // the child ID in prompt(). The private bridge must verify its parent.
+        const baseline = await api.projections({ sessionId: p.parentSessionId }, signal);
+        const child = baseline?.values.subagentCatalog?.find(entry => entry.id === p.childSessionId);
+        if (ctx.agents.get(p.parentSessionId) !== parent || child?.mode !== 'continuable')
+          throw new Error('This child is not continuable with the addressed parent');
+        return ctx.subagents.prompt(p, signal);
       }
+      case 'outbox-queue-send':
+      case 'outbox-send':
       case 'send': return witnessedSend(p, async () => {
-        topLevel(ctx.agents.get(p.sessionId));
+        const nativeQueue = request.method === 'outbox-queue-send';
+        const outbox = nativeQueue || request.method === 'outbox-send';
+        if (outbox && (p.generation !== generation || !RESUME_REQUEST.test(p.requestId)
+          || !NATIVE_SESSION.test(p.sessionId) || p.mode !== 'queue'))
+          throw new Error('DeepSeek outbox target changed');
+        let agent = topLevel(ctx.agents.get(p.sessionId));
+        const files = p.content?.filter(part => part?.type === 'file') ?? [];
+        if (files.length) {
+          if (p.generation !== generation) throw new Error('DeepSeek host changed after file preparation');
+          const uploads = fileUploadService();
+          if (!agent || !uploads || files.some(part => typeof part.receiptId !== 'string'
+            || uploads.resolve(agent, part.receiptId)?.type !== 'file'))
+            throw new Error('DeepSeek file receipts are not available for this conversation');
+        }
         const compact = compactionPublic(p.sessionId);
         if (p.expectedCompactionId && (compact?.request_id !== p.expectedCompactionId || compact.status !== 'completed'))
           throw new Error('Compaction is not confirmed; message was not sent');
         if (p.expectedCompactionId && compactions.get(p.sessionId).revision !== (await api.projections({sessionId:p.sessionId}, new AbortController().signal)).asOfSeq)
           throw new Error('Conversation changed after compaction; message was not sent');
-        // A message consumes the continuation even if another client sent it.
-        if (compact) compact.status = 'cancelled';
-        recovery.get(p.sessionId)?.finish(undefined);
-        const agent = ctx.agents.get(p.sessionId);
+        // Ordinary sends retain their established continuation behavior.
+        if (!outbox) {
+          if (compact) compact.status = 'cancelled';
+          recovery.get(p.sessionId)?.finish(undefined);
+        }
+        if (!files.length) agent = ctx.agents.get(p.sessionId);
         if (!agent) throw new Error('Resume this session before sending a message');
         // Read as list and inspect do. A top-level Agent upstream composed has an
         // installed selection; another one, such as a webhook root, gets none here.
@@ -1343,18 +1533,13 @@ export function apply(ctx, config) {
           : (await api.projections({ sessionId: p.sessionId }, new AbortController().signal))?.values);
         if (needsSignIn(selection, await accountStatus()))
           throw new Error('Sign in to DeepSeek in the native UI before sending a message');
-        // WhiteWh fork: a file from HGS is stored by the host's own upload
-        // service, as the native composer stores it, and sent by its receipt.
-        const content = [];
-        for (const part of p.content ?? []) {
-          if (part?.type !== 'file' || part.receiptId !== undefined) { content.push(part); continue; }
-          const uploads = ctx.get('fileUploads');
-          if (!uploads) throw new Error('This DeepSeek host cannot take file attachments; use the native UI');
-          const { receiptId } = await uploads.upload(agent, { data: part.data, ...(part.name ? { name: part.name } : {}) },
-            new AbortController().signal);
-          content.push({ type: 'file', receiptId });
+        if (files.length && ctx.agents.get(p.sessionId) !== agent)
+          throw new Error('DeepSeek session changed after file preparation');
+        if (outbox) {
+          if (ctx.agents.get(p.sessionId) !== agent || !outboxReady(agent, p.sessionId, nativeQueue)) return outboxWait(p);
+          return outboxPrompt(agent, p, nativeQueue);
         }
-        return api.prompt({ ...p, content }, new AbortController().signal);
+        return api.prompt(p, new AbortController().signal);
       });
       case 'settings': {
         // A launch applying account defaults binds the exact host generation

@@ -50,7 +50,7 @@ function blocks(list: MarkdownBlock[], session?: () => Session | undefined, quer
       case "quote": return <blockquote class="md-quote">{blocks(b.blocks, session, query)}</blockquote>;
       case "list": {
         const items = b.items.map((item) => (
-          <li classList={{ "md-task": item.task }}>
+          <li value={item.number} classList={{ "md-task": item.task }}>
             <Show when={item.task}><input type="checkbox" class="md-check" checked={item.checked} disabled aria-label={item.checked ? tr("Done") : tr("Not done")} /></Show>
             {blocks(item.blocks, session, query)}
           </li>

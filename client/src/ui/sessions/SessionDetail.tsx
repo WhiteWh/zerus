@@ -17,7 +17,7 @@ import { Icon } from "../lib/icons";
 import { ActivityView, columnStyle } from "./Activity";
 import { KeepWarmChip } from "./KeepWarmChip";
 import { ShowInListButton } from "./ShowInList";
-import { AgentBadge, MachineBadge, StatusBadge, captionText, headerState, statusOf, folderOf } from "./SessionCard";
+import { AgentBadge, MachineBadge, StatusBadge, captionText, headerState, openCodeAvailabilityCaption, statusOf, folderOf } from "./SessionCard";
 import { detailTab, page, selected, setDetailTab, setMenu, subagentOpen, type MenuEntry } from "../../store/ui";
 import { fallbackTab } from "./fallbackTab";
 import { activity, subagentActivity } from "../../store/session";
@@ -26,12 +26,13 @@ import { archiveActivity } from "../../store/archiveActivity";
 import { catalog, computerOffline } from "../../store/catalog";
 import { copyIdentity, detailsFor, followedFor } from "../../store/actions";
 import { headerClearSlot, sessionIdentity } from "./actions-ui";
-import { actionEntries, copyEntries, freshActionEntry } from "./ActionDialogs";
+import { actionEntries, copyEntries, freshActionEntry, switchEntry } from "./ActionDialogs";
 import { snapshotOf } from "./actions-ui";
 import { markEntry } from "./mark-entries";
 import { followViewedReplies } from "./viewed-reply";
 import { Composer } from "./Composer";
 import { QueuePanel } from "./QueuePanel";
+import { PendingZerusSubmission } from "./PendingZerusSubmission";
 import { HeldInputBar, HeldMessage, TerminalDraftBar } from "./HeldMessage";
 import { onCommand } from "../../store/shortcuts";
 import { stepArea, stepTab } from "../../store/navigation";
@@ -74,7 +75,7 @@ let reportedRemovedDetail = false;
 function headerCaption(): string {
   const s = selected();
   if (!s) return "";
-  return statusOf(s) === "offline" ? tr("Offline") : captionText(s.caption);
+  return statusOf(s) === "offline" ? tr("Offline") : openCodeAvailabilityCaption(s) ?? captionText(s.caption);
 }
 
 function EmptyDetail() {
@@ -115,7 +116,7 @@ function Header() {
   const act = createMemo(() => actionEntries(s(), details()));
   const copies = createMemo(() => copyEntries(s(), details()));
   const mark = createMemo(() => markEntry(s()));
-  const slot = () => headerClearSlot(!subagentOpen(), s().state);
+  const slot = () => headerClearSlot(!subagentOpen() && s().cmd !== "agy", s().state);
   const fresh = createMemo(() => freshActionEntry(s(), true));
   // Clear session goes through the composer's clear_context (Qt's clearContext): its dialog shows the identity it sends back.
   const clear = () => composer.view()?.clear;
@@ -129,6 +130,7 @@ function Header() {
     { separator: true },
     act().rename,
     act().fork,
+    switchEntry(s()),
     { separator: true },
     copies().command,
     copies().name,
@@ -141,6 +143,7 @@ function Header() {
     { separator: true },
     ...(slot() === "fresh" && fresh() ? [fresh()!] : slot() === "clear" ? [clearEntry()] : []),
     ...(act().archive ? [act().archive!] : []),
+    ...(act().stopSaved ? [act().stopSaved!] : []),
     act().end,
   ];
   return (
@@ -215,17 +218,26 @@ createRoot(() => {
   // The inputs of terminal_status as one string: a row change that leaves them alone calls nothing.
   const inputs = createMemo(() => {
     const s = selected();
-    if (!s) return undefined;
+    if (!s || s.cmd === "agy") return undefined;
     const followed = followedFor(s.key);
     const details = detailsFor(s, !computerOffline(s.computer), followed);
     return JSON.stringify([s.key, s.name, s.runId, s.terminalConversationId ?? s.conversationId, s.cmd, s.state, s.terminalSupported, s.terminalReported, s.terminalAttachSupported,
       s.terminalAttachReported, !computerOffline(s.computer), followed.value ?? details ?? null]);
   });
-  // Another selection: input stops reaching the previous session before anything is awaited.
-  createEffect(on(() => selected()?.key, () => { terminal.leaveSession(); }, { defer: true }));
+  // A new row or known OpenCode binding withdraws old input before status I/O.
+  createEffect(on(() => {
+    const s = selected();
+    return JSON.stringify(s?.cmd === "opencode"
+      ? [s.key, s.runId, s.terminalConversationId ?? s.conversationId] : [s?.key]);
+  }, () => { terminal.leaveSession(); }, { defer: true }));
+  let terminalStatusRequest = 0;
   createEffect(on(inputs, (input) => {
+    const request = ++terminalStatusRequest;
     const s = selected();
     if (!input || !s) { setTerminalTexts(undefined); void terminal.setTarget(undefined, undefined); return; }
+    const target = { computer: s.computer, name: s.name, run_id: s.runId ?? "",
+      conversation_id: s.terminalConversationId ?? s.conversationId, machine: s.machine };
+    const provider = s.cmd === "opencode" ? "opencode" : undefined;
     const followed = followedFor(s.key);
     void bridge.terminalStatus({
       facts: { cmd: s.cmd, terminal_supported: s.terminalSupported, terminal_reported: s.terminalReported, terminal_attach_supported: s.terminalAttachSupported,
@@ -233,9 +245,9 @@ createRoot(() => {
       details: followed.value ?? detailsFor(s, !computerOffline(s.computer), followed) ?? {},
       state: s.state, online: !computerOffline(s.computer), restored_pending: false, name: s.name, machine: s.machine,
     }).then((status) => {
-      if (selected()?.key !== s.key) return;
+      if (request !== terminalStatusRequest || inputs() !== input) return;
       setTerminalTexts(status);
-      void terminal.setTarget({ computer: s.computer, name: s.name, run_id: s.runId ?? "", conversation_id: s.terminalConversationId ?? s.conversationId, machine: s.machine }, status);
+      void terminal.setTarget(target, status, provider);
     });
   }));
   // Leaving the Sessions page disconnects, and coming back does not connect (SessionsWindow.cpp:1637, QStackedWidget::currentChanged).
@@ -247,7 +259,7 @@ export const tabs = () => {
   const count = processes.view()?.count ?? 0;
   const all = [
     { id: "activity" as const, label: tr("Activity"), show: true },
-    { id: "terminal" as const, label: tr("Terminal"), show: !!terminalTexts()?.supported && !subagentOpen() },
+    { id: "terminal" as const, label: tr("Terminal"), show: selected()?.cmd !== "agy" && !!terminalTexts()?.supported && !subagentOpen() },
     { id: "native" as const, label: tr("Native UI"), show: selected()?.agent === "deepseek" && !subagentOpen() },
     processesTab(flag("processes/enabled"), count),
     { id: "taskview" as const, label: tr("Task View"), show: detailTab() === "taskview" && !!selectedTask() },
@@ -427,7 +439,7 @@ export function SessionDetail() {
                           <p class="qcard-body">{tr("Sign in to DeepSeek to start using this session. Complete sign-in in the official DeepSeek UI, then return here.")}</p>
                           <div class="qcard-actions"><button class="btn small" onClick={() => nativeRoute(selected())()}>{tr("Sign in to DeepSeek…")}</button></div>
                         </div></div></Show>
-                        <HeldMessage /><QueuePanel /><LeadProposals /><QuestionSlot /><HeldInputBar /><TerminalDraftBar />
+                        <HeldMessage /><PendingZerusSubmission /><QueuePanel /><LeadProposals /><QuestionSlot /><HeldInputBar /><TerminalDraftBar />
                       </Show>
                       <div class="cmp-col"><Composer /></div>
                     </div>

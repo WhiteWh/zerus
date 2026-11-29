@@ -1,3 +1,4 @@
+import { switchReport } from "../ui/sessions/switch-ui";
 import { pendingEnd, isEndAction, captureEnd, sameEnd, type EndReference } from "./endActionBusy";
 import { createSignal, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
@@ -6,7 +7,7 @@ import { catalog as appCatalog, computerOffline, type CatalogState } from "./cat
 import { marks as appMarks, type Marks } from "./marks";
 import { activityReadOnly } from "./activitySource";
 import { bus as appBus, createNoticeBus, sessionNoticeKey, type NoticeBus } from "./notices";
-import { copyState, sessionIdentity, detailsFromInspection, MUTE_PENDING, STATE_CHANGED, forgetsBindingOnly, notificationsStillAllowed, snapshotOf, terminates, type ActionRow, type ChildIdentity, type ForgetScope, type PendingNotifications } from "../ui/sessions/actions-ui";
+import { copyState, sessionIdentity, detailsFromInspection, lifecycleReady, MUTE_PENDING, STATE_CHANGED, forgetsBindingOnly, notificationsStillAllowed, snapshotOf, terminates, type ActionRow, type ChildIdentity, type ForgetScope, type PendingNotifications } from "../ui/sessions/actions-ui";
 import type { Action, Details, Outcome, Target } from "../types";
 import type { Session } from "../ui/sessions/types";
 import type { MuteOutcome } from "../ui/sessions/selection";
@@ -47,7 +48,7 @@ export const errorText = (error: unknown) => (typeof error === "string" ? error 
  * it they have no target. The other actions name the session only.
  */
 export function targetOf(s: Pick<ActionRow, "computer" | "name" | "runId" | "conversationId">, kind: Action["kind"]): Target | undefined {
-  const identity = kind === "interrupt" || kind === "mark_read" || kind === "terminate" || kind === "forget_binding";
+  const identity = kind === "interrupt" || kind === "mark_read" || kind === "terminate" || kind === "stop_saved" || kind === "forget_binding" || kind === "compact_context" || kind === "switch";
   if (identity && (!s.runId || (kind !== "terminate" && !s.conversationId))) return undefined;
   return { computer: s.computer, name: s.name, run_id: s.runId ?? "", conversation_id: s.conversationId ?? "" };
 }
@@ -86,7 +87,17 @@ export function createActions(
       else notify("error", tr("Stop %1 failed: %2\nOpen Terminal to check the agent before trying again.", target, out.detail), true);
       return;
     }
+    if (action.kind === "compact_context") {
+      if (out.outcome === "done") notify("info", tr("Context compaction requested."));
+      else if (out.outcome === "uncertain") notify("warn", tr("Compaction is unconfirmed. Check this conversation before trying again."), true);
+      else notify("error", tr(out.detail), true);
+      return;
+    }
     if (key && out.outcome === "failed" && out.detail === STATE_CHANGED && isEndAction(action)) {
+      if (action.kind === "stop_saved") {
+        notify("info", tr("Stop cancelled: the session changed."));
+        return;
+      }
       const verb = action.kind === "archive" ? "Archive" : ["terminate", "kill", "terminate_shell"].includes(action.kind) ? "Terminate" : "Forget";
       notify("info", `${verb} cancelled: the session changed.`); return;
     }
@@ -103,7 +114,17 @@ export function createActions(
       return;
     }
     if (out.outcome === "failed") { notify("error", out.detail, true); return; }
+    if (out.outcome === "uncertain" && (action.kind === "archive" || action.kind === "restore" || action.kind === "stop_saved")) {
+      notify("warn", tr(out.detail), true);
+      return;
+    }
     if (action.kind === "forget_binding") { notify("info", tr("Zerus forgot %1. The conversation stays in OpenCode.", row.name)); return; }
+    if (action.kind === "switch") {
+      // A switch that did not report back is never repeated.
+      if (out.outcome === "uncertain") { notify("warn", tr("The switch of %1 did not report back. Check its sessions before trying again.", row.name), true); return; }
+      notify("info", switchReport(row.name, action.agent, action.archive, out.receipt));
+      return;
+    }
     if (!cleanupHandled && out.outcome === "done" && out.cleanup && ["kept", "unconfirmed"].includes(out.cleanup.status)) {
       reportCleanup(out, row); return;
     }
@@ -133,6 +154,9 @@ export function createActions(
       return { out: await (cleanupId ? (delay ? bridge.terminationCleanupConfirm(cleanupId, delay) : bridge.terminationCleanupConfirm(cleanupId)) : (delay ? bridge.runAction(target, action, delay) : bridge.runAction(target, action))), busy: false };
     } catch (error) {
       const detail = typeof error === "string" ? error : error instanceof Error ? error.message : String(error);
+      if (action.kind === "stop_saved" && detail !== "busy") {
+        return { out: { outcome: "uncertain", detail }, busy: false };
+      }
       return { out: failed(detail), busy: detail === "busy" };
     } finally {
       if (interrupt) setInterrupts(id, false); else setWrites(id, undefined);
@@ -149,7 +173,10 @@ export function createActions(
   async function perform(row: ActionRow, action: Action, options: PerformOptions = {}): Promise<Outcome> {
     const live = catalog.rows[row.key];
     const target = targetOf(row, action.kind);
-    if (!live || !target || (row.runId && live.runId !== row.runId)) {
+    if (!live || !target || (row.runId && live.runId !== row.runId)
+      || ((action.kind === "compact_context" || action.kind === "stop_saved" || action.kind === "switch")
+        && (!online(row.computer) || live.conversationId !== row.conversationId))
+      || (action.kind === "stop_saved" && !sameEnd(row, live))) {
       if (!options.quiet) notify("info", tr(CHANGED));
       return failed(tr(CHANGED));
     }
@@ -183,13 +210,25 @@ export function createActions(
    * offline meanwhile gets no call and no notice, as in Qt.
    */
   async function end(row: ActionRow, action: "terminate" | "kill" | Extract<Action, { kind: "terminate_shell" }>, cleanupId?: string): Promise<Outcome> {
-    if (!online(row.computer)) return failed("offline");
-    const live = catalog.rows[row.key];
-    if (live && terminates(live) !== terminates(row)) {
-      notify("error", tr(STATE_CHANGED), true);
-      return failed(STATE_CHANGED);
+    try {
+      if (!online(row.computer)) return failed("offline");
+      const live = catalog.rows[row.key];
+      const verified = action === "terminate" && live && lifecycleReady(row, "terminate") && lifecycleReady(live, "terminate")
+        && live.sessionId === row.sessionId && live.runId === row.runId && live.conversationId === row.conversationId
+        && live.name === row.name;
+      if (!verified && (row.processState === "unverified" || live?.processState === "unverified")) {
+        const reason = tr("Session availability unverified");
+        notify("error", reason, true);
+        return failed(reason);
+      }
+      if (live && terminates(live) !== terminates(row)) {
+        notify("error", tr(STATE_CHANGED), true);
+        return failed(STATE_CHANGED);
+      }
+      return await perform(row, typeof action === "string" ? { kind: action } : action, { cleanupId: action === "terminate" ? cleanupId : undefined });
+    } finally {
+      if (cleanupId) await bridge.terminationCleanupCancel(cleanupId).catch(() => {});
     }
-    return perform(row, typeof action === "string" ? { kind: action } : action, { cleanupId: action === "terminate" ? cleanupId : undefined });
   }
 
   /**
@@ -425,6 +464,7 @@ export function createActions(
   async function copyCommand(row: ActionRow): Promise<Outcome> {
     const live = current(row);
     if (!live) return failed(tr(GONE));
+    if (live.cmd === "agy") return failed(tr("Antigravity integration has been retired from Zerus."));
     const archived = live.state === "archived";
     if (archived && !live.archiveId) return failed("nothing to copy");
     let command: string;
@@ -496,10 +536,6 @@ const app = createActions(withArchived(appCatalog, (key) => archivedRow(key) ?? 
     appBus.notify("warn", tr("Working folder kept for review."), false, sessionNoticeKey(row.computer, row.name), tr("Session archived"));
   }); }, async (row, action, execute, current, remove, cleanupId) => {
     const { endActions } = await import("./endActions");
-    try {
-      return await endActions.schedule([captureEnd(row, action)], ([ref], key) => execute(ref, key), { current, remove, cleanupId });
-    } finally {
-      if (cleanupId) await bridge.terminationCleanupCancel(cleanupId).catch(() => {});
-    }
+    return endActions.schedule([captureEnd(row, action)], ([ref], key) => execute(ref, key), { current, remove, cleanupId });
   });
 export const { perform, performComputer, end, forget, toggleMute, setMute, stillListed, pendingNotifications, copy, copyName, copySessionId, copyIdentity, copyFolder, lastCopied, copyCommand, copyReference, change, updating, interrupting, detailsFor, notices, dismiss, notify, clearNotice } = app;

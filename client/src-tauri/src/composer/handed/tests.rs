@@ -211,8 +211,71 @@ fn a_never_started_send_releases_its_identity_and_an_unknown_one_waits_for_allow
 }
 
 #[test]
+fn a_bound_not_offered_receipt_keeps_the_draft_and_allows_one_explicit_new_attempt() {
+    use zerus_client_core::desktop::deferred_send as wire;
+
+    let root = dir("handed-not-offered");
+    let (c, fake) = send_hub_on(&drafts(&root));
+    let service = Arc::new(Service::default());
+    route(&c, &service);
+    let service_ref = Arc::downgrade(&service);
+    answer(&service, move |plan| {
+        // The route invokes this answer while it owns the answer lock and
+        // after it records the exact original; checking it here proves the
+        // outcome came through the same classifier as the native service.
+        let service = service_ref.upgrade().unwrap();
+        let offered = lock(&service.offered);
+        if offered.len() == 2 {
+            return recorded(plan);
+        }
+        let (name, checkpoint, original) = &offered[0];
+        let scope = wire::Scope {
+            configuration: "a".repeat(64),
+            service_epoch: "33333333-3333-4333-8333-333333333333".into(),
+        };
+        let verified = deferred_send::intent(&scope, name, checkpoint, original)
+            .unwrap()
+            .verify()
+            .unwrap();
+        let receipt = wire::Receipt {
+            binding: verified.binding,
+            admission_epoch: scope.service_epoch,
+            revision: 3,
+            phase: wire::Phase::Unknown,
+            drained: true,
+            code: wire::NOT_OFFERED.into(),
+            cli_exit: Some(wire::CliExit::new(1, "the composer has a draft")),
+            refusal: None,
+            outcome: None,
+        };
+        deferred_send::settled(&receipt, plan).unwrap()
+    });
+    let view = open_local(&c);
+    send(&c, &view, "keep this draft");
+    let view = until(&c, |v| !v.sending && v.text == "keep this draft");
+    assert_eq!(view.local[0].status, Status::Error);
+    assert!(view.local[0].error.contains("the composer has a draft"));
+    assert!(!view.local[0].uncertain && !view.uncertain && view.can_send);
+    assert!(held(&c).is_none());
+    assert_eq!(lock(&service.offered).len(), 1);
+
+    assert_eq!(
+        c.retry(view.handle, &view.local[0].id),
+        send::SendReply::Sending
+    );
+    until(&c, |v| !v.sending && v.text.is_empty());
+    let offered = lock(&service.offered);
+    assert_eq!(offered.len(), 2);
+    assert_ne!(offered[0].1.request_id, offered[1].1.request_id);
+    assert!(sent(&fake).is_empty());
+}
+
+#[test]
 fn a_retained_refusal_stays_visible_in_the_failed_row_and_after_a_read_only_reload() {
-    let detail = "Message was not sent. hgs refused before typing: the composer has a draft";
+    let detail = concat!(
+        "Delivery is not confirmed by the desktop service. Check Terminal before retrying.",
+        "\nthe composer has a draft"
+    );
     for pending in [false, true] {
         let root = dir(&format!("handed-retained-refusal-{pending}"));
         let store = drafts(&root);
@@ -733,6 +796,133 @@ fn a_handed_compact_and_continue_ends_as_its_send_ended() {
         assert!(direct_calls(&fake).is_empty(), "{line}");
         assert_eq!(view.local.len(), 1, "{line}");
         assert_eq!(view.local[0].uncertain, uncertain, "{line}");
+    }
+}
+
+#[test]
+fn dismiss_the_exact_compaction_timeout_from_immediate_and_readback_service_receipts() {
+    use zerus_client_core::desktop::compact_to_send as wire;
+
+    for mode in ["immediate", "checked", "reopened"] {
+        let root = dir(mode);
+        let store = drafts(&root);
+        let (mut c, mut fake) = send_hub_on(&store);
+        let session = SessionRef {
+            name: "kimi/sample-project/review".into(),
+            ..local()
+        };
+        let select = |c: &Composers, fake: &send::tests::Fake, details: Value| {
+            {
+                let mut row = lock(&fake.row);
+                row.agent = "kimi".into();
+                row.name = session.name.clone();
+            }
+            c.open(Some(session.clone()));
+            let mut batch = state(details);
+            batch.activity[0].computer = zerus_client_core::ComputerId::from("");
+            c.observe(&batch);
+            until(c, |v| v.loaded)
+        };
+        let settled = Arc::new(Mutex::new(None::<wire::Receipt>));
+        let (retained, readback) = (settled.clone(), settled.clone());
+        let check: Arc<CompactCheckFn> = Arc::new(move |plan| {
+            match lock(&readback)
+                .as_ref()
+                .and_then(|receipt| compact_to_send::settled(receipt, plan))
+            {
+                Some(answer) => Checked::Settled(answer),
+                None => Checked::InProgress,
+            }
+        });
+        c.set_compact(CompactRoute {
+            offer: Arc::new(move |name, checkpoint, compaction, input, handing| {
+                let scope = wire::Scope {
+                    configuration: "a".repeat(64),
+                    service_epoch: "33333333-3333-4333-8333-333333333333".into(),
+                };
+                let verified = compact_to_send::intent(&scope, name, checkpoint, compaction, input)
+                    .unwrap()
+                    .verify()
+                    .unwrap();
+                assert!(handing(&verified.plan));
+                let receipt = compact_to_send::tests::receipt(
+                    &verified,
+                    wire::Step::Recorded,
+                    wire::Step::NotStarted,
+                    true,
+                );
+                let answer = if mode == "immediate" {
+                    CompactAnswer::Settled(
+                        compact_to_send::settled(&receipt, &verified.plan).unwrap(),
+                    )
+                } else {
+                    CompactAnswer::Pending(verified.plan)
+                };
+                *lock(&retained) = Some(receipt);
+                answer
+            }),
+            check: check.clone(),
+        });
+        let file = root.join("private.txt");
+        std::fs::write(&file, b"private fixture bytes").unwrap();
+        let view = select(&c, &fake, cold());
+        c.attach_paths(view.handle, vec![file], Default::default());
+        let attached = until(&c, |v| !v.attaching && v.attachments.len() == 1);
+        let text = format!("Keep {}", attached.text);
+        compact_and_continue(&c, &attached, &text);
+        if mode != "immediate" {
+            let pending = until(&c, |v| v.delivery_pending);
+            assert!(
+                pending.uncertain && !pending.can_send && pending.compaction_notice_id.is_none()
+            );
+        }
+        if mode == "reopened" {
+            c.flush();
+            store.flush();
+            drop(c);
+            (c, fake) = send_hub_on(&store);
+            c.set_compact(CompactRoute {
+                offer: Arc::new(|_, _, _, _, _| panic!("must not reoffer after reopening")),
+                check,
+            });
+            select(&c, &fake, ready());
+        }
+        let timed_out = ticks(&c, &fake, FIRST, |view| {
+            view.status == compact_to_send::COMPACTION_UNCONFIRMED
+        });
+        let request = timed_out.compaction_notice_id.as_deref().expect(mode);
+        assert!(timed_out.status_error && !timed_out.uncertain && !timed_out.delivery_pending);
+        assert_eq!(
+            request,
+            lock(&settled)
+                .as_ref()
+                .unwrap()
+                .binding
+                .compaction_request_id
+        );
+        c.dismiss_compaction_notice(timed_out.handle, request);
+        let dismissed = c.current().unwrap();
+        assert!(dismissed.compaction_notice_id.is_none());
+        assert_eq!(dismissed.text, text);
+        assert_eq!(dismissed.attachments.len(), 1);
+        let visible = &dismissed.attachments[0];
+        let original = &attached.attachments[0];
+        assert_eq!(
+            (&visible.name, &visible.reference, visible.bytes),
+            (&original.name, &original.reference, original.bytes)
+        );
+        store.flush();
+        let saved = zerus_client_core::drafts::read_draft(store.root(), &dismissed.key);
+        assert_eq!(
+            saved.draft.draft.attachments[0].bytes.as_ref(),
+            b"private fixture bytes"
+        );
+        assert_eq!(
+            (dismissed.uncertain, dismissed.can_send),
+            (timed_out.uncertain, timed_out.can_send)
+        );
+        assert!(held(&c).is_none());
+        assert!(direct_calls(&fake).is_empty());
     }
 }
 

@@ -51,12 +51,7 @@ extension ConversationModel {
             preparingTargets.remove(target.key)
         }
         do {
-            try await app.durableMessages { state in
-                var copy = state
-                copy.pickerDraft = origin
-                copy.pickerId = id
-                return copy
-            }
+            try await app.durableMessages { $0.withAttachmentPicker(origin, id: id) }
             return id
         } catch {
             app.error = "Could not save the file selection. Your draft is preserved."
@@ -168,7 +163,7 @@ extension ConversationModel {
     }
 
     func removeAttachment(_ target: Target, id: String) async {
-        guard target.archiveId.isEmpty, messageState.pickerDraft?.target != target else { return }
+        guard target.archiveId.isEmpty, !messageState.pendingAttachmentSelection(target) else { return }
         if continuation?.draft.target == target { cancelCompactContinuation() }
         let current = draft(target)
         guard current.status == "editing" else { return }

@@ -160,8 +160,8 @@ def prepare(args):
         # selection independent of the runner's default Rust toolchain.
         env['PATH'] = str(args.rustc.parent) + os.pathsep + env['PATH']
         command('rustc-version', [args.rustc, '-vV'], ROOT, 15, env)
-        if not (output / 'rustc-version.log').read_text().startswith('rustc 1.99.1 '):
-            raise ValueError('The direct reviewed Rust 1.99.1 toolchain is required')
+        if not (output / 'rustc-version.log').read_text().startswith('rustc 1.100.1 '):
+            raise ValueError('The direct reviewed Rust 1.100.1 toolchain is required')
         if os.name == 'nt':
             env.update(CC=report['tools_before']['cl']['path'], AR=report['tools_before']['lib']['path'],
                        CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=report['tools_before']['link']['path'])

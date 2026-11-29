@@ -52,10 +52,7 @@ pub(crate) fn within(raw: &[u8], depth_limit: usize, value_limit: usize) -> bool
             return false;
         }
     }
-    if quoted || depth != 0 {
-        return false;
-    }
-    true
+    !quoted && depth == 0
 }
 #[cfg(test)]
 mod tests {

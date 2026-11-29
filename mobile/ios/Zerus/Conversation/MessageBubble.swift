@@ -181,7 +181,7 @@ struct MessageBubble: View {
             }
             HStack {
                 if message.status == "uncertain" {
-                    Button("Check delivery") { Task { await app.conversation.checkOutgoing(message) } }.disabled(flight)
+                    Button("Check delivery") { Task { await app.conversation.checkOutgoing(message, currentTarget: target) } }.disabled(flight)
                 }
                 Button("Review") { onReviewOutgoing(message) }.disabled(flight)
                 if message.status == "uncertain" && !message.deliveryDismissed {

@@ -3,7 +3,8 @@ import { steadyTitle } from "../lib/steady-title";
 import { FavoriteMark } from "./FavoriteMark";
 import { tr, trNoop } from "../../i18n";
 import { AGENT_LABEL, AgentLogo, Icon } from "../lib/icons";
-import { computerFresh, computerOffline } from "../../store/catalog";
+import { terminal } from "../../store/terminal";
+import { catalog, computerFresh, computerOffline } from "../../store/catalog";
 import { quietAttention, visibleUnreadReply } from "../../store/attention";
 import { optionalQuestionCount, optionalQuestionCountText } from "./optional-questions";
 import { now } from "../../store/ui";
@@ -41,11 +42,22 @@ function elapsed(s: Session): number | undefined {
 const CAPTIONS = new Set<string>([
   trNoop("Agent exited"), trNoop("Archived"), trNoop("Background"), trNoop("Compacting"), trNoop("Connecting"), trNoop("Error"),
   trNoop("Interrupted"), trNoop("Model unavailable"), trNoop("Needs approval"), trNoop("Needs attention"), trNoop("Needs input"),
-  trNoop("Not tracked"), trNoop("Paused"), trNoop("Provider error"), trNoop("Ready"), trNoop("Retrying"), trNoop("Scheduled"),
+  trNoop("Not tracked"), trNoop("Paused"), trNoop("Provider error"), trNoop("Ready"), trNoop("Request blocked by provider"), trNoop("Retrying"), trNoop("Scheduled"),
+  trNoop("Session availability unverified"),
   trNoop("Sign in"), trNoop("Sign in required"), trNoop("Starting"), trNoop("Status unknown"), trNoop("Stopped"),
   trNoop("Using a tool"), trNoop("Waiting for acceptance"), trNoop("Waiting for result"), trNoop("Waiting to retry"), trNoop("Warming cache"), trNoop("Working"),
 ]);
 export const captionText = (caption: string) => (CAPTIONS.has(caption) ? tr(caption) : caption);
+
+/** The provider's idle availability and this window's own attach are separate
+ * from active work. An unavailable/offline row has no current client claim. */
+export function openCodeAvailabilityCaption(s: Session): string | undefined {
+  if (s.cmd !== "opencode" || s.state !== "running" || s.status !== "ready" || s.activity !== "idle"
+    || s.phase !== "idle" || !s.terminalAttachSupported || !s.runId || !s.conversationId
+    || s.draft || s.unread || s.reviewLater || computerOffline(s.computer)) return;
+  return terminal.openCodeAttached(s.computer, s.runId, s.conversationId)
+    ? tr("Terminal attached") : tr("Available conversation");
+}
 
 /** The Qt caption (SessionPresentation::status) with the Working clock, as Qt shows it. */
 /**
@@ -57,13 +69,14 @@ export function statusCaption(s: Session, seconds = true): string {
   if (statusOf(s) === "offline") return tr("Offline");
   const state = cardState(s);
   if (state.kind && state.caption) return state.caption;
+  if (verifiedRunningAfterRefusal(s)) return tr("Session running");
   if (s.status === "ready" && s.draft) return tr("Draft");
   // Task 315 (F2): the unread badge reads "New reply", as Qt's card says it
   // (SessionCardDelegate::statusOf), not the state under it ("Stopped").
   const kind = badgeKind(s);
   if (kind === "unread" || kind === "muted-unread") return tr("New reply");
   const worked = elapsed(s);
-  if (worked === undefined) return captionText(s.caption);
+  if (worked === undefined) return openCodeAvailabilityCaption(s) ?? captionText(s.caption);
   const h = Math.floor(worked / 3600), m = Math.floor((worked % 3600) / 60), sec = worked % 60;
   return `${captionText(s.caption)} (${h ? `${h}h ${m}m` : seconds ? `${m}m ${String(sec).padStart(2, "0")}s` : `${m}m`})`;
 }
@@ -123,12 +136,17 @@ export function headerState(s: Session): { kind: BadgeKind; caption: string; tit
 
 export function badgeKind(s: Session): BadgeKind {
   const status = statusOf(s);
+  if (verifiedRunningAfterRefusal(s)) return "neutral";
   if (status === "attention") return quietAttention(s) ? "muted-attention" : "attention";
   // A supervised child's error is its parent's to handle: gray, like its other requests (zerus-rxz9k).
   if (status === "error" && s.quiet && !s.muted) return "muted-attention";
   const state = cardState(s).kind;
   if (state) return state;
-  if (status === "error" || status === "working" || status === "background") return status;
+  if (status === "error") return status;
+  // The person's Mark needs attention is part of Qt's Attention role
+  // (SessionsWindowRows.cpp:181): ahead of work, grey only when muted, like the edge.
+  if (s.reviewLater) return s.muted ? "muted-attention" : "attention";
+  if (status === "working" || status === "background") return status;
   if (s.draft && status !== "offline") return "draft";
   if (visibleUnreadReply(s, computerFresh(s.computer))) return quietAttention(s) ? "muted-unread" : "unread";
   if (status === "scheduled" || status === "waiting" || status === "paused") return status;
@@ -138,7 +156,7 @@ export function badgeKind(s: Session): BadgeKind {
 // Edge mark: attention/error > draft > unread; muted rows turn it grey.
 export function emphasis(s: Session): string | undefined {
   const status = statusOf(s);
-  if (quietAttention(s) && !(s.quiet && !s.muted && s.reviewLater) && (status === "attention" || visibleUnreadReply(s, computerFresh(s.computer)))) return "muted";
+  if (quietAttention(s) && !(s.quiet && !s.muted && s.reviewLater) && (status === "attention" || s.reviewLater || visibleUnreadReply(s, computerFresh(s.computer)))) return "muted";
   if (status === "attention" || s.reviewLater) return "attention";
   if (status === "error") return s.quiet && !s.muted ? "muted" : "error";
   if (s.draft) return "draft";
@@ -183,6 +201,7 @@ const PROVIDER_GLYPH: Record<AgentKind, string> = {
   qwen: `<path d="M9 9L10.5 10.5M6 2.5A3.5 3.5 0 1 0 6 9.5A3.5 3.5 0 1 0 6 2.5Z"/>`,
   hermes: `<path d="M6 1.5V10.5M6 4C4.5 2.5 2.5 3 1.5 4C3 4 4 4.5 6 5.5C8 4.5 9 4 10.5 4C9.5 3 7.5 2.5 6 4"/>`,
   opencode: `<path d="M4 3L1 6L4 9M8 3L11 6L8 9"/>`,
+  agy: `<path d="M1.5 9l3-4.5a1.8 1.8 0 0 1 3 0L10.5 9"/>`,
   codex: `<path d="M2 3L5 6L2 9M7 9H10"/>`,
   deepseek: `<path d="M2 3L5 6L2 9M7 9H10"/>`,
   ollama: `<path d="M4 2V5M8 2V5M2.5 6A3.5 3.5 0 0 1 9.5 6V8A3.5 3.5 0 0 1 2.5 8Z"/>`,
@@ -288,13 +307,26 @@ export function TeamToggle(props: { team: Team; onToggle?: () => void }) {
   );
 }
 
-/** A child shown away from its parent: the parent's name, opening it when listed. */
-export function FromParent(props: { parent: { name: string; key?: string }; onOpen?: (key: string) => void }) {
-  const short = () => props.parent.name.split("/").pop() || props.parent.name;
+type ParentBadge = { name: string; key?: string };
+
+function parentBadgeName(parent: ParentBadge) {
+  const listed = parent.key ? catalog.rows[parent.key] : undefined;
+  return listed?.title || parent.name.split("/").pop() || parent.name;
+}
+
+export function parentBadgeText(parent: ParentBadge, live: boolean) {
+  return tr(live ? "Supervised by %1" : "from %1", parentBadgeName(parent));
+}
+
+/** Name the identified parent, with its recorded label when it is no longer listed. */
+function FromParent(props: { parent: ParentBadge; live: boolean; compact?: boolean; onOpen?: (key: string) => void }) {
+  const label = () => parentBadgeText(props.parent, props.live);
+  // Reserve the compact badge's visible space for the name.
+  const content = () => props.compact ? parentBadgeName(props.parent) : label();
   return (
-    <Show when={props.parent.key} fallback={<span class="sc-from" title={tr("Started by %1\nThat session is not listed.", props.parent.name)}>{tr("from %1", short())}</span>}>
-      {(key) => <button class="sc-from link" title={tr("Started by %1\nClick to open it.", props.parent.name)}
-        onClick={(e) => { e.stopPropagation(); props.onOpen?.(key()); }} onDblClick={(e) => e.stopPropagation()}>{tr("from %1", short())}</button>}
+    <Show when={props.parent.key} fallback={<span class="sc-from" title={label()}>{content()}</span>}>
+      {(key) => <button type="button" class="sc-from link" title={label()} aria-label={label()}
+        onClick={(e) => { e.stopPropagation(); props.onOpen?.(key()); }} onDblClick={(e) => e.stopPropagation()}>{content()}</button>}
     </Show>
   );
 }
@@ -632,12 +664,51 @@ export function fullTooltip(s: Session, team?: TeamSummary): string {
     folderOf(s) + (s.branch ? ` / ${s.branch}` : ""),
     s.cwd,
     s.model + (s.effort ? `  ${s.effort}` : ""),
-    s.summary,
+    // A provider's refusal detail stays in Activity, not in the row tooltip.
+    s.providerRefusal === "current" ? "" : s.summary,
     visibleUnreadReply(s, computerFresh(s.computer)) ? tr("New reply (not viewed yet)") : "",
     (s.subagents ?? []).length ? tr("Subagents: %1", agentsLabel(s)) : "",
     team ? tr("Team: %1, %2 of %3 phases", team.name, team.phases_done, team.phases_total) : "",
   ];
   return lines.filter(Boolean).join("\n");
+}
+
+export function refusalCaption(s: Session): string {
+  if (statusOf(s) === "offline" || s.state !== "running") return "";
+  if (s.providerRefusal === "earlier") return tr("Earlier request refused");
+  return s.providerRefusal === "current" ? tr("Request blocked by provider") : "";
+}
+
+const verifiedRunningAfterRefusal = (s: Session) =>
+  s.providerRefusal === "current" && s.state === "running" && s.processState === "running" && statusOf(s) !== "offline";
+
+function RequestRefusal(props: { session: Session; onOpenActivity?: () => void }) {
+  const label = () => refusalCaption(props.session);
+  return <Show when={label()}>
+    <button type="button" class="sc-refusal" classList={{ current: props.session.providerRefusal === "current" && !quietAttention(props.session) }}
+      aria-label={tr("%1. Open Activity", label())} title={tr("%1. Open Activity", label())}
+      onClick={(e) => { e.stopPropagation(); props.onOpenActivity?.(); }} onDblClick={(e) => e.stopPropagation()}>
+      <Icon name="triangle-alert" size={12} /><span class="ell">{label()}</span>
+    </button>
+  </Show>;
+}
+
+function RowDensityButton(props: { expanded: boolean; onToggle: () => void; description?: string }) {
+  const label = () => props.expanded ? tr("Collapse session row") : tr("Expand session row");
+  const title = steadyTitle(() => [label(), props.description].filter(Boolean).join("\n"));
+  return <button type="button" class="cc-expand" aria-label={label()} aria-expanded={props.expanded}
+    aria-description={props.description} title={title.title()} onPointerEnter={title.enter} onPointerLeave={title.leave}
+    onPointerDown={(e) => e.stopPropagation()} onDblClick={(e) => e.stopPropagation()}
+    onClick={(e) => {
+      e.stopPropagation();
+      const button = e.currentTarget;
+      const row = button.closest(".rowhit");
+      const focused = document.activeElement === button;
+      props.onToggle();
+      if (focused) queueMicrotask(() => row?.querySelector<HTMLButtonElement>(".cc-expand")?.focus());
+    }}>
+    <Icon name={props.expanded ? "compact-row" : "expand-row"} size={16} />
+  </button>;
 }
 
 export function SessionCard(props: {
@@ -650,10 +721,12 @@ export function SessionCard(props: {
   onCold?: (action: "new" | "resume") => void;
   /** A chip's click: where its count lives. */
   onChip?: (kind: "services" | "background" | "git") => void;
+  onCompact?: () => void;
+  onOpenActivity?: () => void;
   team?: Team;
   onToggleTeam?: () => void;
   onOpenTeam?: () => void;
-  fromParent?: { name: string; key?: string };
+  fromParent?: ParentBadge;
   onOpenParent?: (key: string) => void;
   /** A Teams lead's team: its strip, and the fold of its members under it. */
   teamSummary?: TeamSummary;
@@ -718,6 +791,7 @@ export function SessionCard(props: {
         </Show>
         <OptionalQuestionsChip session={s()} />
         <span class="grow" />
+        <Show when={props.onCompact}><RowDensityButton expanded onToggle={() => props.onCompact?.()} /></Show>
       </div>
       <div class="sc-l2" ref={measureLine}>
         <Icon name={s().branch ? "git-branch" : "folder"} size={14} class="sc-meta-ico" />
@@ -727,12 +801,15 @@ export function SessionCard(props: {
         <MachineBadge alias={s().machine} computer={s().computer} offline={statusOf(s()) === "offline"} />
       </div>
       <div class="sc-l3" classList={{ "s-deps": line().tone === "deps" }}>
-        <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} onOpen={props.onOpenParent} />}</Show>
+        <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} live={s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
         <Show when={s().reviewLater}><Icon name="attention" size={14} class="sc-review" /></Show>
+        <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
         <Show when={line().icon}>
           {(icon) => <svg class={`sc-state-ico k-${line().tone ?? ""}`} width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" innerHTML={STATE_GLYPH[icon()]} />}
         </Show>
-        <span class="ell" title={state().shown.reason && line().tone ? state().shown.reason : undefined}>{line().text}</span>
+        <Show when={s().providerRefusal !== "current" || !refusalCaption(s())}>
+          <span class="ell" title={state().shown.reason && line().tone ? state().shown.reason : undefined}>{line().text}</span>
+        </Show>
         <Show when={state().shown.coldActions && props.onCold}>
           <span class="grow" />
           <span class="sc-cold">
@@ -879,7 +956,7 @@ function CompactTeam(props: { team: Team; onToggle?: () => void }) {
  * row draws as an icon only. The session's name follows a title that differs.
  */
 export function compactDescription(s: Session): string {
-  return [s.title, s.name !== s.title ? s.name : "", statusCaption(s, false), AGENT_LABEL[s.agent]].filter(Boolean).join("\n");
+  return [s.title, s.name !== s.title ? s.name : "", statusCaption(s, false), refusalCaption(s), AGENT_LABEL[s.agent]].filter(Boolean).join("\n");
 }
 
 /** The ended parent container's tooltip (zerus-sa9qn.17): what it is and what it is not. */
@@ -917,11 +994,10 @@ export function ContainerCard(props: { container: Container; selected: boolean; 
 
 export function CompactCard(props: { session: Session; selected: boolean; onExpand: () => void; team?: Team; onToggleTeam?: () => void;
   /** A session another one started: it keeps its own row, so no supervised arrow (task 467). */
-  fromParent?: { name: string; key?: string } }) {
+  fromParent?: { name: string; key?: string }; onOpenParent?: (key: string) => void; onOpenActivity?: () => void }) {
   const s = () => props.session;
   // Tooltips hold still under the pointer (zerus-5ryrx).
   const described = steadyTitle(() => compactDescription(s()));
-  const expand = steadyTitle(() => `${tr("Expand session row")}\n${compactDescription(s())}`);
   return (
     <div class="scard compact" classList={{ selected: props.selected, two: !!props.team }} data-emphasis={emphasis(s())}
       aria-description={tr("Collapsed session row. Press Right to expand.")}>
@@ -934,10 +1010,9 @@ export function CompactCard(props: { session: Session; selected: boolean; onExpa
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} />
       <OptionalQuestionsChip session={s()} />
-      <button class="cc-expand" title={expand.title()} onPointerEnter={expand.enter} onPointerLeave={expand.leave} aria-description={compactDescription(s())}
-        onClick={(e) => { e.stopPropagation(); props.onExpand(); }} onDblClick={(e) => e.stopPropagation()}>
-        <Icon name="expand-row" size={16} />
-      </button>
+      <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
+      <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />
+      <RowDensityButton expanded={false} onToggle={props.onExpand} description={compactDescription(s())} />
       </div>
       <Show when={props.team}>{(team) => <CompactTeam team={team()} onToggle={props.onToggleTeam} />}</Show>
     </div>

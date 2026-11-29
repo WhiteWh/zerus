@@ -4023,6 +4023,151 @@ class Archive(Harness):
                 self.wait(lambda: self.binding(name).get("activity") == "idle")
                 self.assertEqual(self.binding(name)["conversation_id"], before["conversation_id"])
 
+    def check_stop_saved_and_resume(self, agent, *, busy=False):
+        # Keep the fake interpreter interruptible by the Python SIGTERM handler
+        # even if a different thread receives the process-directed signal.
+        path = self.bin / agent
+        source = path.read_text()
+        loop = 'for line in sys.stdin:\n'
+        self.assertEqual(source.count(loop), 1)
+        poll = ('import select\nwhile True:\n'
+                '    if not select.select([sys.stdin], [], [], .05)[0]: continue\n'
+                '    line = sys.stdin.readline()\n    if not line: break\n')
+        source = source.replace(loop, poll)
+        if busy:
+            hook = '        event("UserPromptSubmit")\n'
+            self.assertEqual(source.count(hook), 1)
+            held_turn = ('        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                         '        (home / "busy-child").write_text(str(child.pid))\n'
+                         '        while True: time.sleep(.02)\n')
+            source = source.replace(hook, hook + held_turn)
+        path.write_text(source)
+        name = self.start(agent, "keep-saved")
+        self.wait(lambda: self.binding(name).get("activity") == "idle")
+        if busy:
+            self.t("send-keys", "-t", "=" + name + ":", "busy", "Enter")
+            child_file = self.root / "busy-child"
+            self.wait(lambda: child_file.is_file() and child_file.read_text())
+            self.assertEqual(self.binding(name)["activity"], "busy")
+        before = self.binding(name)
+        live = json.loads(self.hgs("inspect", name))
+        self.assertIn("stop_saved", live["allowed_actions"])
+        if not busy:
+            self.t("set-window-option", "-t", "=" + name + ":", "remain-on-exit", "on")
+        retained = self.project / "retain.txt"
+        retained.write_text("local content")
+        if busy:
+            request = dict(request_id=str(uuid.uuid4()), action="stop_saved",
+                           expected_run_id=before["run_id"], expected_conversation_id=before["conversation_id"])
+            result = self.stop_saved_action(name, request)
+            self.assertEqual(result["status"], "completed", result)
+            self.assertEqual(result["result_target"], dict(
+                name=name, run_id=before["run_id"], conversation_id=before["conversation_id"]))
+        else:
+            self.assertIn("kept", self.hgs("terminate", name, "--expected-run-id", before["run_id"], "--keep-saved"))
+        self.wait_stopped(name)
+        original_pids = [before["pid"]]
+        if busy:
+            original_pids.append(int(child_file.read_text()))
+        for pid in original_pids:
+            status = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
+            state = status.stdout.strip()
+            self.assertTrue(not state or state.startswith(("X", "Z")), state)
+        saved, = self.rows(name)
+        self.assertEqual(saved["state"], "stopped")
+        self.assertTrue(saved["resumable"])
+        self.assertEqual(saved["conversation_id"], before["conversation_id"])
+        stopped = self.binding(name)
+        self.assertEqual(stopped["completion_reason"], "user_stopped")
+        for field in ("session_id", "name", "base", "launch_dir", "conversation_id"):
+            self.assertEqual(stopped.get(field), before.get(field), field)
+        self.assertEqual(retained.read_text(), "local content")
+        self.resume(name)
+        resumed = self.binding(name)
+        self.assertEqual(resumed["conversation_id"], before["conversation_id"])
+        self.assertEqual(resumed.get("session_id"), before.get("session_id"))
+        # Replaying the old capture must refuse before touching the now-live run.
+        self.hgs("terminate", name, "--keep-saved", "--expected-run-id", before["run_id"], rc=1)
+        self.t("has-session", "-t", "=" + name)
+        self.assertEqual(self.binding(name)["pid"], resumed["pid"])
+        self.assertNotIn("terminating", self.binding(name))
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "Saved Stop uses pinned Unix processes")
+    def test_stop_saved_keeps_idle_session_resumable(self):
+        self.check_stop_saved_and_resume("claude")
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "Saved Stop uses pinned Unix processes")
+    def test_stop_saved_keeps_busy_session_resumable(self):
+        self.check_stop_saved_and_resume("codex", busy=True)
+
+    def stop_saved_action(self, name, request):
+        result = subprocess.run([str(HGS), "session-action", name, "--json"],
+                                input=json.dumps(request), env=self.env, capture_output=True,
+                                text=True, timeout=20, check=True)
+        return json.loads(result.stdout)
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "Saved Stop uses pinned Unix processes")
+    def test_stop_saved_reports_unconfirmed_exit_and_never_forces(self):
+        (self.root / "ignore-term").touch()
+        name = self.start("claude", "keep-saved")
+        before = self.binding(name)
+        request = dict(request_id=str(uuid.uuid4()), action="stop_saved",
+                       expected_run_id=before["run_id"], expected_conversation_id=before["conversation_id"])
+        result = self.stop_saved_action(name, request)
+        self.assertEqual(result["status"], "uncertain")
+        self.assertEqual(self.stop_saved_action(name, request), result)
+        self.t("has-session", "-t", "=" + name)
+        self.assertEqual(self.binding(name)["pid"], before["pid"])
+        self.assertFalse(self.archived(name))
+
+    @unittest.skipUnless(sys.platform == "linux", "A group pidfd observes every original thread")
+    def test_stop_saved_waits_for_a_thread_after_its_leader_exits(self):
+        path = self.bin / "claude"
+        source = path.read_text()
+        handler = "def stop(*args):\n"
+        self.assertEqual(source.count(handler), 1)
+        source = source.replace(handler, handler + "    ctypes.CDLL(None).pthread_exit(None)\n")
+        start = 'event("SessionStart")\nfor line in sys.stdin:'
+        self.assertEqual(source.count(start), 1)
+        source = source.replace(start, """
+import ctypes, threading
+def hold_thread():
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    until = time.monotonic() + 25
+    while time.monotonic() < until and not (home / "release-thread").exists():
+        (home / "thread-heartbeat").touch()
+        time.sleep(.04)
+    os._exit(0)
+threading.Thread(target=hold_thread, daemon=True).start()
+event("SessionStart")
+import select
+while True:
+    if not select.select([sys.stdin], [], [], .05)[0]: continue
+    line = sys.stdin.readline()
+    if not line: break""")
+        path.write_text(source)
+        heartbeat = self.root / "thread-heartbeat"
+        try:
+            name = self.start("claude", "keep-saved")
+            self.wait(heartbeat.is_file)
+            original = self.binding(name)
+            request = dict(request_id=str(uuid.uuid4()), action="stop_saved",
+                           expected_run_id=original["run_id"], expected_conversation_id=original["conversation_id"])
+            result = self.stop_saved_action(name, request)
+            self.assertEqual(result["status"], "uncertain", result)
+            self.assertEqual(Path(f"/proc/{original['pid']}/stat").read_text().rsplit(")", 1)[1].split()[0], "Z")
+            last_beat = heartbeat.stat().st_mtime_ns
+            self.wait(lambda: heartbeat.stat().st_mtime_ns > last_beat)
+            self.assertEqual(self.stop_saved_action(name, request), result)
+            self.t("has-session", "-t", "=" + name)
+            self.assertNotEqual(self.binding(name).get("completion_reason"), "user_stopped")
+            self.assertFalse(self.archived(name))
+            # The tree wait itself must withhold confirmation. A later refusal
+            # to close a terminal does not make a leader-only test correct.
+            self.assertIn("original binding and terminal were kept", result["error"])
+        finally:
+            (self.root / "release-thread").touch()
+
     def test_terminate_dry_run_does_not_change_binding_or_process(self):
         name = self.start("codex")
         before = self.binding(name)
@@ -4634,6 +4779,7 @@ exit $status
         # and moves the binding only after the listing has finished must
         # still list the session once, with its saved state (zerus-gd02).
         old_name, new_name = self.start(), "claude/p/renamed"
+        self.prepare_indexed_rename()
         saved = self.binding(old_name)
         armed, snapshot, renamed, release, status, trace = (
             self.root / name for name in ("rename-armed", "panes-read", "terminal-renamed",
@@ -4693,6 +4839,13 @@ exec {tmux} "$@"
         self.assertEqual((session["run_id"], session["conversation_id"], session["resumable"]),
                          (saved["run_id"], saved["conversation_id"], True))
         self.assertEqual([row["name"] for row in self.rows()], [new_name])
+
+    def prepare_indexed_rename(self):
+        (self.root / "state/renames").mkdir(exist_ok=True)
+        if sys.platform.startswith("linux"):
+            self.rows()
+            self.wait(lambda: json.loads(self.hgs("listing-index", "status", "--json"))["state"] == "ready")
+            self.rows()
 
     def rename_during_folder_query(self, old_name, new_name, *command):
         """Run `hgs *command` while `hgs rename old_name new_name` lands
@@ -4755,6 +4908,7 @@ exec {tmux} "$@"
         # between lists under the name of its snapshot, still with the live
         # folder of its pane rather than its saved one (zerus-18u1).
         old_name, new_name = self.start(), "claude/p/renamed"
+        self.prepare_indexed_rename()
         listing = self.rename_during_folder_query(old_name, new_name, "ls", "--local", "--json")
         sessions = json.loads(listing.stdout)["sessions"]
         self.assertEqual([s["name"] for s in sessions], [old_name])
@@ -4762,6 +4916,72 @@ exec {tmux} "$@"
         self.assertEqual(Path(sessions[0]["cwd"]).resolve(), self.project.resolve())
         after = self.rows()
         self.assertEqual([(row["name"], row["cwd_source"]) for row in after], [(new_name, "tmux")])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "indexed listing qualification")
+    @unittest.skipIf(LEGACY_STATE, "fix introduced by the native lifecycle model")
+    def test_stale_rename_entry_and_unrelated_writer_cannot_publish_stale_listing(self):
+        old_name = self.start()
+        self.prepare_indexed_rename()
+        with sqlite3.connect(self.root / "state/listing-metadata/certified/index.sqlite3") as db:
+            epoch = db.execute("SELECT epoch FROM meta WHERE id=1").fetchone()[0]
+        armed, held, release, status = (
+            self.root / name for name in ("stale-writer-armed", "stale-writer-held",
+                                          "stale-writer-release", "stale-writer-status"))
+        renames = self.root / "state/renames"
+        renames.mkdir(exist_ok=True)
+        stale = renames / "11111111-1111-4111-8111-111111111111.json"
+        unrelated_record = self.binding(old_name)
+        unrelated_record.update(name="codex/example/unrelated", run_id="unrelated-run",
+                                conversation_id=str(uuid.uuid4()), session_id=str(uuid.uuid4()))
+        unrelated = self.root / "state" / (hashlib.sha256(unrelated_record["name"].encode()).hexdigest() + ".json")
+        unrelated_body = json.dumps(unrelated_record)
+        body = json.dumps({"version": 1, "old": "stale/old", "new": "stale/new", "listing_epoch": epoch})
+        lock = self.root / "state/.lock"
+        writer = '''import fcntl,pathlib,sys,time
+with open(sys.argv[1],"a+b") as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).write_text(sys.argv[6])
+    pathlib.Path(sys.argv[5]).write_text(sys.argv[7])
+    pathlib.Path(sys.argv[4]).touch()
+    deadline=time.monotonic()+15
+    while not pathlib.Path(sys.argv[3]).exists() and time.monotonic()<deadline:time.sleep(.01)
+'''
+        def q(path):
+            return shlex.quote(str(path))
+        tmux =f"{shlex.quote(TMUX)} -S {shlex.quote(self.socket)} -f /dev/null"
+        self.script("tmux", f'''#!/bin/sh
+if [ -n "$STALE_WRITER_PROBE" ]; then
+    case "$*" in *pane_current_path*)
+        if rm {q(armed)} 2>/dev/null; then
+            ({shlex.quote(sys.executable)} -c {q(writer)} {q(lock)} {q(stale)} {q(release)} {q(held)} {q(unrelated)} {q(body)} {q(unrelated_body)}
+             echo $? >{q(status)}) </dev/null >/dev/null 2>&1 &
+            tries=0
+            until [ -e {q(held)} ] || [ -e {q(status)} ] || [ $tries -ge 1000 ]; do
+                tries=$((tries + 1)); sleep 0.01
+            done
+        fi ;;
+    esac
+    exec {tmux} "$@"
+fi
+exec {tmux} "$@"
+''')
+        armed.touch()
+        try:
+            listing = subprocess.run([str(HGS), "ls", "--local", "--json"],
+                                     env=dict(self.env, STALE_WRITER_PROBE="1"),
+                                     capture_output=True, text=True, timeout=20)
+        finally:
+            release.touch()
+            if not armed.exists():
+                self.wait(status.exists)
+        self.assertTrue(held.exists())
+        self.assertEqual(status.read_text().strip(), "0")
+        self.assertEqual(listing.stdout, "")
+        self.assertNotEqual(listing.returncode, 0)
+        self.assertIn("Session listing is waiting for the canonical writer", listing.stderr)
+        stale.unlink()
+        unrelated.unlink()
+        self.assertTrue(self.binding(old_name))
 
     @unittest.skipIf(LEGACY_STATE, "fix introduced by the native lifecycle model")
     def test_rename_before_an_inspection_reads_pane_folders_keeps_the_live_folder(self):
@@ -5060,8 +5280,11 @@ class Migration(Harness):
         name = self.start("codex")
         data = json.loads(settings.read_text())
         self.assertEqual(data["custom"], {"keep": True})
-        self.assertEqual(data["hooks"]["SessionStart"], [trusted_group])
-        self.assertEqual(data["hooks"]["Stop"], [custom_group, trusted_group])
+        # Refresh only the owned hook timeout; preserve its command and the
+        # personal hook group, as the maintained installer does on every OS.
+        refreshed_group = {"hooks": [dict(trusted_group["hooks"][0], timeout=15)]}
+        self.assertEqual(data["hooks"]["SessionStart"], [refreshed_group])
+        self.assertEqual(data["hooks"]["Stop"], [custom_group, refreshed_group])
         self.hgs("pause", name)
         self.resume(name)
         launches = [json.loads(line)["argv"] for line in (self.root / "argv.jsonl").read_text().splitlines()]

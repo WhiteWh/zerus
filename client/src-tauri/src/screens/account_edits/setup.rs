@@ -198,6 +198,7 @@ impl Screens {
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|row| row["provider"] != "agy" && row["id"] != "native-agy")
                 .take(256)
                 .collect();
             shown.push(SetupHost {
@@ -229,6 +230,7 @@ impl Screens {
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(|r| r["provider"] != "agy" && r["id"] != "native-agy")
                     .filter_map(|r| r["id"].as_str().map(str::to_owned))
                     .take(256)
                     .collect(),

@@ -29,10 +29,12 @@ pub(super) fn deliver(n: &Native<'_>, store: &Store, ring: &Ring) -> Rung {
     let Some(db) = store.db.as_ref() else {
         return Rung::NotStarted("The team store is unavailable".into());
     };
-    let input = serde_json::json!({"request_id":ring.id,"expected_run_id":ring.run,
-        "expected_conversation_id":ring.conversation,"text":ring.text})
-    .to_string()
-    .into_bytes();
+    let mut input = serde_json::json!({"request_id":ring.id,"expected_run_id":ring.run,
+        "expected_conversation_id":ring.conversation,"text":ring.text});
+    if ring.only_when_idle {
+        input["only_when_idle"] = serde_json::json!(true);
+    }
+    let input = input.to_string().into_bytes();
     let root = if ring.agent == "dsh" { n.config.state.join("dsh") } else { n.config.state.clone() };
     let folder = if ring.agent == "dsh" { "receipts" } else { "input_receipts" };
     let Ok(roots) = Roots::open(&root, folder) else {
@@ -90,7 +92,16 @@ fn receipt(roots: &Roots, ring: &Ring, input: &[u8], code: i32, stderr: &[u8]) -
         Ok(bytes) if ring.agent == "dsh" => hosted_receipt(ring, input, &bytes),
         Ok(bytes) => match send::Outcome::from_receipt(&plan, &bytes) {
             Ok(_) => Rung::Submitted,
-            Err(why) => Rung::Uncertain(why.into()),
+            Err(why) => {
+                // The public CLI can retain exact negative evidence even
+                // though its output is an ordinary refusal on stderr.
+                if code == 1 && RECEIPTED.contains(&ring.agent.as_str()) {
+                    if let Ok(refusal) = send::Refusal::from_receipt(&plan, &bytes) {
+                        return Rung::Refused(refusal.reason);
+                    }
+                }
+                Rung::Uncertain(why.into())
+            }
         },
         Err(Failure::Missing) if code != 0 && RECEIPTED.contains(&ring.agent.as_str()) => {
             Rung::Refused(refusal(stderr))

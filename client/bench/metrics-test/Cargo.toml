@@ -1,10 +1,10 @@
 # Tests client/src-tauri/src/metrics.rs on its own, without building Tauri:
-#   cargo +1.99.1 test --manifest-path client/bench/metrics-test/Cargo.toml
+#   cargo +1.100.1 test --manifest-path client/bench/metrics-test/Cargo.toml
 [package]
 name = "zerus-client-metrics-test"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = false
 
 [lib]

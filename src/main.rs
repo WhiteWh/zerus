@@ -3,6 +3,7 @@ mod agent_guide;
 mod analytics;
 mod approval_log;
 mod claude_app;
+mod caller;
 mod cli;
 mod config;
 mod external_workstreams;
@@ -187,7 +188,7 @@ fn main() {
     #[cfg(windows)]
     let result = cli::dispatch_at(argv, entered);
     #[cfg(not(windows))]
-    let result = cli::dispatch(argv);
+    let result = cli::dispatch_process(argv);
     let code = match result {
         Ok(code) => code,
         Err(err) => {

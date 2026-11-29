@@ -277,6 +277,36 @@ HGS path variables, never HGS session/run identity. `self` never routes to a pee
 and refuses `--dry-run`. Claimed identity never enters send/graph attribution,
 task ownership or permission proof.
 
+`person_request` in the JSON reply shows whether the person's own message lets
+this session act for the person now (zerus-46l1q): `request_id`, `origin`
+(`desktop`), `age_seconds` and `expires_in_seconds`, or `null`. A desktop
+composer message the window admits through its deferred send writes a person
+mark in the desktop store, in the same transaction as its original row, naming
+the exact session, run, conversation and `hgs send` stdin digest. Question
+routes, `hgs send`, launches, team hand-outs, task dispatch, timers, recovery
+and keep-warm never write one; a first message to a conversation not yet known,
+a full ledger (4096 marks) and macOS, which refuses every deferred send
+original, write none. The Claude, Codex or Kimi prompt hook that reports exactly
+that receipt's text, after it was sent and outside any running tool call, starts
+the person turn; one message starts at most one, within twelve hours of its
+admission. Any later prompt of the main agent, any input receipt, any answer
+delivered into the session, a run or conversation change, or twelve hours end
+it. The hook records the native identity of the input it reports (Claude's
+`prompt_id`, Codex's `turn_id`, Kimi's user `turn_id`). The turn grants nothing
+until the send itself witnessed exactly that input: Claude's send writer records
+the typed user row that proved its submission in its receipt (`native_input`,
+the row's `promptId` and `uuid`), and the hook's `prompt_id` must be that
+`promptId`. A queue entry witnesses nothing, and neither do Codex and Kimi
+sends, whose senders record no native input: they send as before and grant
+nothing. Only Linux writes marks; on macOS and Windows the person's own message
+lets no agent act yet.
+Each command proves it again from the live record, the mark and the receipt;
+the mark is read only from the store of its own configuration, so a copied or
+redirected state folder carries none. Nothing is exported to an environment
+variable, flag, file, child or team member, and a process outside the agent's
+ancestry has none. This guards against accidental use; a process of the same
+user that writes Zerus state files directly is outside it.
+
 `hgs [@host] guide [send|wait|launch|stop]` prints compact instructions for
 agents that read, message, wait for, launch or stop other sessions. The text is
 compiled into hgs and stays small because agents read it into their context;
@@ -307,6 +337,11 @@ hides the Clear session icon and offers
 **Start fresh…** in the menu; an archived session shows **Restore session** in its
 place. **Restore session** follows the computer's restore decision, as batch
 Restore does; a computer that reports no actions keeps the earlier rule.
+
+Google Antigravity integration has been retired. Existing Zerus sessions and
+archives remain available for reading their saved Activity and identifiers.
+Zerus leaves existing account files and running programs in place, and retained
+session and archive records still protect their working folders.
 
 A Claude or Codex session that exited before its first message reported a
 conversation ID but wrote no transcript. Its archive therefore does not offer
@@ -501,6 +536,14 @@ suspended until it is killed, so shutdown handlers cannot fork new jobs after
 verification. An incomplete check keeps the terminal; failed teardown restores
 only processes suspended by this operation. A failed or unconfirmed stop does not
 start worktree cleanup. Pause and native Stop keep their existing behavior.
+
+On Linux and macOS, **Stop session…** ends a running Claude Code, Codex or
+Kimi session with a confirmed resumable conversation and keeps it in **Saved**.
+The CLI equivalent is `hgs terminate SESSION --keep-saved`. The controller sends
+SIGTERM to the verified original agent and its pinned descendants, then waits
+for their exit. The working folder and Zerus drafts are kept. Resume starts a
+new run of the same conversation. If exit is unconfirmed, check the original
+session before another action. Windows does not currently offer this operation.
 
 Process names, shared process groups and the working folder never authorize
 termination of other programs. Already orphaned processes whose session ownership
@@ -766,7 +809,10 @@ With `@host` the flag reaches a peer only once its `hgs --help` lists
 `session-id-selector-v1` and every marker the call needs already, including a
 guarded `--expect-machine` call that wraps the command and `native-ui`, whose
 peer resolves the ID itself; an older peer is refused with "update the
-selected computer". Names stay unique for now. When several sessions later
+selected computer". A write addressed only by ID also requires the peer's
+`retired-provider-selector-v1` capability. On an older peer, the current
+session name and its ID can still identify a supported session for a write.
+Names stay unique for now. When several sessions later
 share a name, commands exit with status 5 and list the candidates; see
 `docs/superpowers/specs/2026-11-04-session-names-as-labels.md`. Because an
 older hgs can change a session's ID once, a client whose `--session-id` is no
@@ -1190,8 +1236,9 @@ parents. New DeepSeek and OpenCode bindings record the proven launcher directly,
 before native creation; they never trust an inherited `HGS_PARENT` value.
 DeepSeek and OpenCode agents cannot prove process ownership from their shared
 host. They can explicitly claim a parent identity: `adopt` may also name
-`parent` with an exact `session_id`, `run_id` and `conversation_id` (optional
-name hint). The parent must freshly match a live session on this computer;
+`parent` with an exact `session_id`, `run_id` and `conversation_id`. The
+optional name is a label and may be stale after Rename. The parent must
+freshly match a live session on this computer;
 the recorded source is `claimed`, distinct from process-proven `adopt`.
 The same choice is accepted by new `hgs claude/codex/kimi/dsh/opencode` launches
 as `--parent JSON`, for example `--parent "$(hgs self --json | jq -c .parent_identity)"`.
@@ -1740,6 +1787,14 @@ Retirement requires the resident host to confirm the session is stopped. Restore
 resumes the archived conversation on that host. When the first restore result is
 unclear, Restore checks the original outcome without sending a second resume.
 Other sessions on the host stay available throughout.
+
+OpenCode offers **Archive** for a confirmed idle conversation with no pending
+input, queued messages or running native child. Closing the Terminal client
+leaves the saved conversation available. Archive moves its Zerus binding into
+a separate local store, and Restore rebinds the original native conversation
+and history in its original folder. Neither operation stops the shared
+OpenCode service. **Forget** removes the selected Zerus binding without
+creating an archive and preserves the native history.
 
 Desktop Restore keeps the opened conversation and its message draft when the
 resumed row confirms the archived conversation ID. Text, attachments and editor
@@ -5200,6 +5255,11 @@ Kimi replies and intermediate public messages come from the exact conversation's
 cards. Nested `codex exec` reviews register as separate children, including
 `--ephemeral` runs without a transcript. Detection uses the rollout's `source:
 exec` or the native caller's ancestry to the verified live parent process.
+An agent of the session's own kind that a tool started (`claude -p` from the
+session's Bash tool) is a child too: in the caller's ancestry another program,
+such as the tool's shell, separates it from a process of the same agent above
+it. An agent's own wrapper chain (`node codex.js` over `codex`) and a project
+launcher's shells below the session's process do not count.
 Child events preserve the parent's conversation, model and history; ephemeral
 children show their recorded request, tools and result. Unknown inherited
 SessionStart events cannot replace an established parent. `/new` and `/clear`
@@ -5225,6 +5285,20 @@ such a job runs, such as `hgs task` or `hgs self`, acts as that session while
 the job is on its conversation.
 
 ### Sending and attachments
+
+On Linux, `hgs send-verified SESSION --observe --json` checks whether a local,
+established single-conversation Codex session accepts ordinary terminal input.
+Use `hgs send-verified SESSION --json` to send the ordinary message request with
+its exact run and conversation. This route checks the selected private binding,
+both original kernel process identities and the matching tmux pane. It can
+qualify a launch whose saved wall-clock start no longer matches. Observation
+has no input or state effects. The ordinary terminal and receipt checks still
+apply, and uncertain deliveries still require the original receipt.
+
+Use a plain local Codex session name and the direct command. Forwarding,
+session selectors and the receipt-v2 option belong to the established
+`hgs send` routes. Desktop, Teams, mobile and tracked agents use those routes.
+The direct command declines hosted calls and calls with unverified host ancestry.
 
 Enter sends, Shift-Enter inserts a line and Escape releases focus while keeping
 the draft, unless a turn is working. Paste images, drag local files or use the
@@ -5605,7 +5679,83 @@ Delivery verifies the exact run, process, conversation and native input state.
 A busy Claude or Codex session can accept a message through its native queue
 when its empty composer is recognized. An unknown busy layout or a draft refuses
 with `agent busy` before submission; wait or inspect Terminal rather than typing
-through that refusal. Diagnostic screen samples keep only the latest private
+through that refusal.
+
+**Send** and Enter in Desktop Composer send to a ready agent immediately.
+When the owner host confirms a single live Codex conversation, an empty
+Desktop queue, and a working turn with no pending question or earlier input,
+a manual Send uses the ordinary native composer and Enter. Codex can read
+the follow-up when the current tool call completes. Hosts with ordered
+Codex Send also check this conversation's native queue under the input
+lock. A manual Send appends behind an already accepted native item even
+after that item has left the Desktop queue. If the queue cannot be
+verified, the message waits. The owning host checks the terminal before input. A native draft or dialog stays intact on refusal.
+For other busy live Codex, Claude, Kimi, supported OpenCode or supported DeepSeek
+conversation, or one with earlier Zerus messages
+waiting, Send saves the message and its attachments in the local queue and
+clears the editable draft. Main Activity shows each waiting message as an
+outgoing row with **Queued in Zerus**, its original local enqueue time, and
+its attachments. The agent receives no input during that save. The desktop
+checks the original run and sends messages in order. On a host with native
+Codex queue support, **Send** can hand a message to the exact working Codex
+conversation for its next turn. **Queued in Codex** confirms native acceptance.
+Activity retains the original text and files after this handoff, including
+after a restart. A native queue receipt confirms acceptance. Activity can
+match it to the native user message once the original queue item and the
+recorded turn share a verified client ID. Older accepted messages can be
+read in bounded pages from Activity. On older hosts the desktop waits for the existing guarded input
+route. After an interrupted turn, a live Codex session can receive input when
+the host confirms an empty, usable native prompt.
+For Codex, Claude and Kimi, the host checks readiness again under its native
+input lock before offering the message. A compatible terminal can accept an
+ordinary next message while Claude Code or Kimi works. The host checks the
+exact native composer, preserves earlier input and leaves the message waiting
+if the terminal holds an unsent draft.
+A compatible OpenCode service or
+DeepSeek bridge can accept an exact next-turn offer while the agent works.
+Desktop can send a new message or advance its original waiting entries and
+files as soon as that route is available. The existing native inbox keeps its
+order. Questions, approvals and active DeepSeek recovery keep their normal
+controls. Older helpers and resident bridges continue to use their previously
+supported route. A confirmed refusal before input keeps the original request
+ID in the local queue. A ready session on an older computer still uses
+ordinary Send.
+After restarting, Desktop checks saved queues in the background.
+Messages can leave the queue while another session is selected or the editor is closed. The queue holds up to 16 messages, 80 KiB of text and
+20 MiB of files per session. The queue saves its messages and files separately
+from the editable draft so an older desktop can edit that draft during rollback.
+
+The native queue shown in Activity has its own **Send now** action. It
+operates only on the native queue already shown there. A refused or unknown
+delivery pauses the Zerus queue at that message. When delivery of the first
+message is unconfirmed, later waiting rows in Activity identify that message,
+even when the agent is ready. For OpenCode, Zerus can check
+the original native message and settle the original receipt without another offer.
+For Claude, a final original receipt can settle a lost command response. Activity
+matches the original request and Claude's typed prompt ID to link the outgoing
+row and its files. A native queue hook can reuse the active prompt ID, so it
+keeps its own Activity row.
+For Kimi, the original terminal receipt proves delivery to its terminal. The
+next offer still waits for Kimi's native input acknowledgement, and Activity
+uses native history to identify the turn.
+For DeepSeek, the original request and native message ID bind the Activity row
+and files. Desktop can recover a lost acknowledgement after the same native
+host reconnects when its durable log proves the original queued or delivered
+message, including the ordered attachment hashes. If that proof is unavailable, the original remains
+unknown and later messages remain queued. A resident bridge that lacks this
+capability continues to use its existing Send route while ready.
+Check Activity or Terminal before deciding whether to remove an unknown message
+from the Zerus queue. A new run or a renamed session cannot inherit the earlier
+run's delivery.
+
+Activity shows the original outgoing message, its files, its delivery status,
+and any available recovery actions together. For a terminal route without a
+proven native request binding, **Submitted to terminal** confirms terminal
+submission, not native acceptance or a model read. Activity joins native
+history to the original only when it can verify the binding. An independently
+recorded prompt with the same text is not used to infer that binding.
+
+Diagnostic screen samples keep only the latest private
 `input_diagnostics/codex.json` or `claude.json` under the session state directory.
 Each sample is at most 16 KiB: cursor coordinates, bounded cursor-row text and
 structural metadata for at most eight nearby rows. Text from other rows and the
@@ -6568,6 +6718,51 @@ retain the `+` uncertainty marker. OpenCode child sessions are not shown in this
 version ([OpenCode controls](opencode.md#controls-and-limits)). Inspection reports native
 tracking evidence without changing reply/read identities or restarting agents.
 
+<a id="switch-session"></a>
+
+**Switch agent or account…** (the session's context menu and its header menu)
+continues a session's work in a new session with another agent or account. The
+window asks for the new session's name (the current one by default), the agent
+(Claude, Codex or Kimi, each with its mark), the account and **Archive original
+session** (checked by default). The account list is New session's: every
+account of the agent on the session's computer, read from its catalog and
+followed as their limits arrive. It includes the account the session already
+uses; while that one is chosen, Switch is unavailable, and the window starts on
+another signed-in account when there is one. An agent without listed accounts
+uses its default account. Only an account Zerus has read as signed out is marked
+and cannot be chosen. The CLI is `hgs [@host] switch SESSION
+--agent claude|codex|kimi [--account ID] [-n TAG] [--keep] [--expected-run-id
+RUN] [--expected-conversation-id ID]`. Unless `--keep`, the session is first
+stopped with the ordinary bounded pause (a busy agent refuses it and keeps running, and nothing changes) and
+archived. The new session then starts in the same folder through the ordinary
+launch, `hgs AGENT DIR -n TAG [--account ID] -d -- PROMPT`, so its account,
+permissions and model defaults apply as for any launch. Its first message names
+the previous session, agent, account and model and tells it to study what that
+agent did: its last messages with `hgs inspect SESSION [--archive ID] | jq
+'.message_events[] | {type, detail}'`, its native transcript file, and `git
+status` and `git log`, then summarise the state and continue. A name another
+live or saved session uses is refused before anything changes; a new session of
+the same agent may take the archived session's name. If the launch fails after
+archiving, the error names the archive to restore (`hgs resume SESSION
+--archive ID`).
+
+Another account of the same Claude or Codex session continues the conversation
+itself, with no first message. After the pause and archive, the conversation
+file is copied into that account's profile where its agent looks for it
+(Claude's project folder of the session's folder, Codex's dated `sessions`
+folder). The source is only read and checked unchanged; an identical copy there
+is reused and a different one refuses. A native fork then starts there with the
+session's own recipe (model, permissions and folder stay) and the other
+account, named as `hgs fork` names it, and its Activity shows the earlier
+history as for any fork. The CLI reports `hgs: switched SESSION to TARGET with
+its conversation`. A missing or unlocatable source conversation found during
+preflight falls back to the prompt launch above, and the CLI says why. Unsafe files, conflicting
+copies and changes after preflight refuse; after archiving the error names the
+original archive to restore. Validation and copying stream at most 256 MiB per
+file within a ten-second operation deadline, with no-follow regular-file checks.
+Publication never replaces a destination that appears meanwhile. Kimi accounts
+use the prompt. The session's own account is refused before anything changes.
+
 <a id="fork-session"></a>
 
 **Fork session…** creates an independent native conversation in the same folder,
@@ -7407,6 +7602,26 @@ erasing its retained result. Missing, replaced or unverifiable receipt storage
 still refuses a fence. A fence alone never proves that an earlier worker,
 checkout or native resource has settled.
 
+On APFS, Zerus binds the worktree receipt store to its volume UUID and its
+persistent filesystem object. The old device-and-inode anchor is preserved.
+Zerus enrolls an existing store only while that old anchor still matches.
+
+If an older receipt store can no longer be verified, a new creation can stop
+before it starts. Check any destination and branch from an earlier attempt
+separately. To open a separate store for future requests, run
+
+```sh
+hgs worktrees recover-receipts --start-fresh --json
+```
+
+from a terminal on that Mac. This does not adopt, move or rewrite the original
+receipt store. Earlier results stay unconfirmed. A new **Start session** gets
+a new request ID from the Mac. For a standalone CLI creation, obtain that ID
+with `hgs worktrees issue-request --json`, then pass it to `worktrees create`
+with `--request-id UUID --receipt --json`. Keep older IDs for their original
+result only. If the separate store or its identity files become unavailable,
+Zerus keeps both receipt lanes closed until the original files are available.
+
 **Check result** observes the original clone/worktree request, reads the original
 service launch receipt, or refreshes session evidence. An unknown outcome never
 permits another creation command. After a
@@ -7744,6 +7959,14 @@ commands accept only their current canonical native parent's original-child
 proof, never renderer, manual or background requests. If the selected route
 cannot support this pipeline, removal remains available through the existing
 separately guarded folder review rather than an alternate CLI selection.
+
+When the program stop is unconfirmed, **Check again** in **Remove working
+folders** reads the recorded stop result if its exact request is still
+available. It also checks which programs and sessions currently use the
+recorded checkout on its original computer. This inspection leaves the
+folder and its cleanup records in place. A recovered stop result remains
+informational. No stop, Force, removal, Restore or consent follows from
+this check.
 
 A checkout with uncommitted or untracked files can also have such access
 denials. Its review then offers both consents (`discardable_with_process_consent`
@@ -8337,7 +8560,8 @@ not queued feedback and is never delivered by itself, and only the receipt
 moves the task back to In progress. Feedback to a task In progress
 (`--mode send`) stays an ordinary message.
 
-When recovery cannot settle an unknown delivery, the person can use
+When recovery cannot settle an unknown delivery, the person, or an agent at
+the person's own request, can use
 `hgs task cancel-attempt REF --attempt UUID [--reason TEXT]`. This abandons
 only that exact unknown attempt, records a `Cancelled` fact and an
 `attempt_cancelled` audit entry, and releases its hold. Delivery remains
@@ -8348,6 +8572,30 @@ attempts refuse. Other unknown attempts still hold the task. A later send
 uses a new attempt, and an old request is never replayed.
 The reply contains one task row; read its audit through the bounded task
 history command.
+
+Person requests in task commands (zerus-46l1q). An agent whose own session
+holds the person's request (`person_request` in `hgs self --json`) may take the
+task actions otherwise reserved to the person: set or clear the cutover hold,
+abandon an attempt whose delivery is unknown, confirm `review-copy`, cancel a
+task it was sent, file a task for another session with `--target`, and take
+the actions an agent cannot take on a live team's task. The request is proven
+again for the command (`caller::person_request`), and each writer checks the
+same request a last time while it holds the state lock that every end of a
+person turn takes, before the command's first durable write, and holds that
+lock through its last: an answer or other input that ends the request lands
+before that check (nothing is written) or after the commit. The state lock is
+always the last lock taken, and its wait is bounded by the command's deadline:
+a busy lock is a refusal to retry, with nothing written. A send checks it under the input writer's own lock before
+anything is typed; once admitted, its outcome stands. `review-copy` checks it
+after the review and its hashing, right before its confirmation record and the
+move. Another agent, a child, a forwarded `--agent` command or a command
+outside the agent's ancestry has none. Every
+history entry the action writes keeps `actor` as that agent and adds
+`person_request` with the message's `machine`, `session`, `session_id`,
+`run_id`, `conversation_id`, `request_id` and `origin`; the cutover hold keeps
+the same field, a task filed for another session gets one `person_request`
+entry, and `review-copy`'s reply names it. Starting a plan or delivery (`start-plan`,
+`start-deliver`) stays the window's. Older readers ignore the field.
 
 The task inspector's **Saved execution** section shows the saved attempt,
 generation, requirement revisions, executor and recorded events. Submitted does
@@ -8421,7 +8669,7 @@ cannot search: no project-wide request is sent, results and counts stay empty,
 and the panel explains how to turn off the session filter explicitly.
 
 Pages come from a local index of task headers in the project's replica folder
-(`task-index-v3.sqlite3`): a disposable cache, never replicated, rebuilt
+(`task-index-v4.sqlite3`): a disposable cache, never replicated, rebuilt
 silently from the task documents when it is missing, damaged or of another
 version, and never a reason for a read to fail. An older hgs that shares the
 state folder keeps its own `task-index-v1.sqlite3` or `task-index-v2.sqlite3`,
@@ -8459,6 +8707,151 @@ legacy execution uses ordinary `hgs task report`. Cancel moves a task In
 progress to In review and pastes the cancel message without stopping the turn;
 its reason is kept as a comment and never pasted. A task this computer already
 shows In progress is not sent again.
+
+At assignment, `hgs task review-owner REF person|technical` records who is
+expected to review an ordinary project task. Put a one-line acceptance criterion
+on stdin. Set it in Backlog or To do, alongside the executor assignment.
+`person` is for a concrete decision or personal verification.
+`technical` is for the coordinator or reviewer. `review-owner REF unspecified`
+clears the assignment. The task details show the reviewer and criterion.
+
+An agent already working on an ordinary technical request can file and start
+it in one step. Give a specific, one-line criterion of at most 512 bytes
+and put the original request on stdin.
+
+```sh
+hgs task add-technical --project example --start \
+  --criterion 'The isolated CLI reopens the exact task once after restart.' <<'EOF'
+Fix and verify task reopen after an interrupted delivery.
+EOF
+```
+
+The creation records the criterion before starting the task in the calling
+agent's session. For a named card, reuse the same optional `--request-id`
+with the same title, request and criterion to check a lost reply. This takes
+the normal technical review route after the agent's report.
+
+The shared **In review** stage still includes all reports. The desktop board
+opens **Your decision**, **Technical review** and **Coordinator triage**
+directly. Counts cover the whole selected project, or the current session and
+search when those filters are on. Use **In review** for the combined queue.
+Team-routed tasks follow the team's own review policy. Older entries without
+an assignment and cancelled, conflicting or unconfirmed results remain in
+coordinator triage.
+
+For a settled ordinary report, open **Choose next reviewer** in the task
+inspector. Choose a person or technical review and enter the one-line
+criterion, or return it to coordinator triage. The corresponding CLI is
+`hgs task review-owner REF person|technical|unspecified --expect-revision R`;
+use the task's current `history_revision` from `hgs task get REF --json`.
+The change applies to that report. It leaves the task In review and does
+not change who can accept it. A concurrent edit requires a refreshed read.
+
+For automation, `hgs task list --stage review --limit N --review-lane LANE`
+reports bounded pages and counts. The lanes are `all`, `person`,
+`technical`, `triage` and `team`. The response includes scope-wide
+`review_counts` and echoes `review_lane`. Cursor scope includes the chosen
+lane, session and search.
+
+Quick review records one decision about a settled ordinary report. Read
+`review_report_id` and `history_revision` from the task. The report ID is the
+opaque ID shown on the exact report in a paged history with `--attachments
+metadata`. If the task has no exact settled report, quick review is unavailable.
+This includes ambiguous legacy results, unresolved delivery or execution, and
+competing quick review decisions. Team review continues through its own lane and
+uses its existing Team acceptance rules.
+
+`hgs task quick-review REF --json` takes one JSON object on stdin. For `op: "set"`,
+send the expected `history_revision`, `report_id`, and one `disposition`:
+
+| `kind` | Required fields |
+| --- | --- |
+| `ready` | `evidence` describing the existing verification |
+| `check` | `criterion` and one `assignee` with `machine` and `session_id` |
+| `rework` | `defect` describing the failure and expected result |
+| `parked` | `reopen_when` naming the evidence needed for reevaluation |
+
+Text fields must be nonblank and at most 1024 UTF-8 bytes. The assignee's
+identity is the computer UUID and exact `launch_id:…` or `run_id:…` session
+key, up to 200 bytes. Choose a named session verified on the computer handling
+the request. The pilot refuses peer assignees before writing. Displayed names
+are hints. The request is limited to 8192
+bytes and report IDs to 512 bytes. A decision records metadata and history; it
+does not send a task, change its stage or assign a new task executor. To
+reevaluate a parked report, explicitly set a new disposition against a fresh
+read. A later report or cycle leaves earlier decisions in history and requires
+a new decision.
+
+For `op: "accept"`, send only the same two guards and the operation. This
+accepts a current `ready` report using the existing ordinary Done transition
+when invoked by the person or the task's exact verified executor. A different
+report, stale revision, or non-ready disposition refuses. Replies echo `op`,
+`report_id`, `project_uuid`, `task_uuid` and the resulting `task`.
+
+### Verified technical completion
+
+Automatic completion is opt-in for one project on its owning computer. An
+enrolled local Codex reviewer must be independent of the exact reporter.
+A bare report, a technical review label or the ordinary Ready outcome grants
+no automatic acceptance. Person and Team reviews, historical or ambiguous
+reports, conflicting or unknown execution and parked or rework outcomes retain
+their existing routes.
+
+After an enrolled project's ordinary technical agent report settles, the
+desktop background worker places it in Review Check with an exact reviewer and
+the existing criterion. The worker sends one guarded idle-only notice to that
+reviewer. Review history shows assignment, unavailable reviewer, submitted
+notice, refusal or unknown outcome. A refusal or unknown leaves the assigned
+Check visible. Restart reads the original reservation and receipt and never
+repeats its native offer. The reviewer opens the original request and exact
+report, verifies the requested result using a retained test, installed witness
+or comparable evidence for the same scope, and records its observation and
+reproducible reference.
+
+The assigned reviewer uses the existing `hgs task quick-review REF --json`
+writer with `op: "verify"`, the current `history_revision`, exact
+`report_id`, `observation` and `evidence_reference`. The verified session
+must match the current assignment. The writer records the exact reviewed
+evidence and the automatic Done transition together. The ordinary `set` and
+`accept` requests retain their existing behavior.
+
+The person enrolls reviewers once through their own terminal or a verified
+person request addressed to an agent. In that context run
+`hgs task technical-review-policy --project PROJECT --json` with
+`{"op":"enable","reviewers":["launch_id:UUID"]}`. Use one to four exact
+local reviewer session IDs. The response records the local project, computer,
+reviewers, policy generation and authorization. Use `{"op":"status"}` for
+readback and `{"op":"disable"}` to revoke. An ordinary relayed or unrelated
+agent command cannot enroll a reviewer. A task never asks the person to run
+this command as part of ordinary completion.
+
+Enrollment may also give up to eight preexisting exact Ready decisions in
+`legacy`, with `task_uuid`, `history_revision`, `report_id`, `decision_id`
+and `reviewer_session_id` per entry. Copy IDs from ordinary paged task history
+and only include independently reviewed technical evidence produced by an
+enrolled reviewer. Enrollment validates the exact saved decision and actor.
+The admitted desktop worker rechecks the full guard at start and completes it
+with a separate legacy audit. If the report, decision or scope changed, the
+old enrollment entry cannot accept its replacement.
+
+To send a decided rework to its original executor, use `hgs task
+message-reviewed REF --mode reopen` with the usual message content,
+`--request-id`, `--expect-dispatch`, plus `--expect-history-revision` and
+`--expect-report-id`. Fresh admission checks the exact current report and its
+rework decision under the task lock. This uses the existing reopen reservation
+and delivery protocol. Check the same original request to recover a receipt.
+Its unknown outcome grants no second offer. The separate verb makes an older
+helper refuse before ordinary message dispatch.
+
+Paged Review lists support `--quick-review work|all|ready|check|rework|parked|unclassified|unresolved`.
+`work` includes checks, rework, and unclassified tasks with an exact settled
+report. `all` includes the ordinary ready, parked and unresolved groups as
+well. Team tasks remain in `--review-lane team`. Review list replies expose
+scope-wide `quick_review_counts` and echo a selected `quick_review_lane`.
+Cursors bind the selected queue, session and search. Rows show
+`quick_review_status` and, for a usable report, `review_report_id` and an
+optional current `quick_review` disposition. Legacy review-lane replies keep
+their existing fields and counts.
 
 Both report commands add the report to history. For a managed execution an
 agent uses `hgs task report-attempt REF --attempt UUID`, with the UUID supplied
@@ -8869,9 +9262,11 @@ unknown protocol. It grants nothing and dispatches
 nothing. `--hold on` sets the project's cutover hold, a replicated value that
 names who set it and when (concurrent changes: the last writer wins). While on,
 no task of the project takes a new floor or a first attempt (the attempt
-writer refuses them as cutting over); it never lowers anything, and a
-task that never cut over keeps the legacy Start. Only a person sets or clears it,
-and clearing it takes `--hold off --confirm`. A hold that cannot be read is
+writer refuses them as cutting over). It never lowers anything. A hold blocks
+the first Start and legacy fallback, not continuation of an already-managed
+attempt (reachable-writer cutover, `dd1fa782c`). Only a person sets or clears it,
+or an agent at the person's own request, which the hold records as
+`person_request`; clearing it takes `--hold off --confirm`. A hold that cannot be read is
 on. Times are in milliseconds.
 
 `task cutover --project P --task T --check` reads the task's writer universe
@@ -9749,11 +10144,18 @@ folder trust prompt of a Claude, Codex or Kimi member whose worktree Zerus
 created for that team, and resumes a member whose agent exited by itself, at
 most three times an hour, in its own conversation with a brief that points it
 at `hgs team current`. Each is checked against the exact run, conversation,
-prompt and hash, reserved in the approval journal under its own categories
-(`team_folder_trust`, `team_resume`) before delivery and finished from the
-receipt; an unknown delivery is never repeated. Ordinary automatic tool
-approvals never admit these categories. Anything the service cannot confirm
-opens a `standing_confirmation` card.
+prompt and hash. The service reserves each effect in the approval journal
+before delivery and settles it from the receipt. The service never repeats
+an unknown delivery. Ordinary automatic tool approvals never admit these
+categories. Anything the service cannot confirm opens a
+`standing_confirmation` card.
+
+The approval journal uses `team_folder_trust` for a folder grant,
+`team_resume` for the restart, `team_resume_brief` for the follow-up sent to
+the resumed run, and `team_launch_brief` for the lead's initial briefing. The
+three-per-hour budget counts restart reservations. Briefs have their own
+audit records and spend none of that budget. Existing records retain their
+saved categories and delivery identities.
 
 Folder trust applies on the member's account to the team's main Git checkout
 and its subfolders, as the permission checkbox states. A Codex repository
@@ -10013,27 +10415,30 @@ precedence; older authentication problems are labelled **Last reported** when
 their report is stale or offline. Viewing accounts never refreshes Claude's
 credentials on Zerus's behalf.
 
-Kimi Code's quota inspection calls the provider's endpoints with the native
-token. The Zerus test seam `HGS_TEST_KIMI_API_BASE` points a test build at a
-private stand-in only when the value is an `http` or `https` URL whose host is
-`127.0.0.1`, `::1` or `localhost` and whose port, when present, is a number in
-curl's range; the token is sent there exactly as to the provider, and curl runs
-without any config file or proxy (no `~/.curlrc`, `$CURL_HOME`, ambient proxy
-variable or `HTTP_PROXY`). A valid test value takes precedence over
-`KIMI_CODE_BASE_URL`. An empty test value is treated as unset. Any other test
-value is ignored; the `detail` names the variable, and the rule below then
-applies. The seam is read only by the
-inspection. Zerus removes it from the native children it starts for login and
-inspection, and sets it empty (which the inspection treats as unset) in account
-sessions; a launch without an account has no account environment, so it
-inherits whatever the launching environment holds. `KIMI_CODE_BASE_URL`
-keeps the Kimi CLI's own meaning: with a live token, any non-default value,
-including an empty one and a loopback address, makes the inspection send no
-request and no token, and names it in `detail`. An expiring token still runs
-the native CLI's refresh first, as before, so the person keeps that answer; the
-refresh no longer depends on the base. Unset, the value
-`https://api.kimi.com/coding/v1` and that value with a trailing slash use the
-provider as before.
+Kimi Code's account inspection reads the OAuth grant for the account's managed
+region. The official mainland pair uses `api.kimi.com` and `auth.kimi.com`. The
+official global pair uses `api.kimi.ai` and `auth.kimi.ai`, with its own credential
+file. An explicit official `KIMI_CODE_BASE_URL` selects that region when there is
+no managed provider in the account's configuration. When the provider is
+configured, endpoint overrides and its OAuth reference must agree with the
+configured region. When starting the native CLI with an explicit global API
+override, also set `KIMI_CODE_OAUTH_HOST=https://auth.kimi.ai` to select the same
+global grant. A missing regional credential means signed out for that region. Custom or conflicting endpoints, malformed managed OAuth references
+and unreadable or oversized configuration are reported without making a
+provider request. A near-expiry grant for a validated region is refreshed by
+Kimi's own native service using that region. If inspection cannot verify the
+account identity across an opaque grant rotation, a new inspection uses the
+freshly written credential.
+
+`HGS_TEST_KIMI_API_BASE` routes inspection traffic to a private stand-in only
+for an `http` or `https` URL on `127.0.0.1`, `::1` or `localhost`. An empty
+value is unset. Other invalid values are named in the inspection detail.
+Offline fixtures without a managed provider may set the native platform URL
+and the inspection URL to the same loopback origin while using a current
+synthetic credential. Inspection uses the explicit test URL for those calls.
+The test URL is cleared for account sessions and removed from native children
+started by inspection or login. Curl ignores local config files for all Kimi
+inspection calls. Loopback test calls also bypass proxies.
 
 Claude usage refreshes share a cache on the account's owning computer. Account
 views and the selected session footer normally request usage every five minutes;
@@ -10149,6 +10554,12 @@ hgs @mac account login work
 hgs @mac codex /path/to/project --new --account work
 hgs account copy native-codex --from @local --to mac --as codex-work --label Work
 ```
+
+`account ls --provider P` (P is `codex`, `claude`, `kimi`, `dsh` or `opencode`)
+lists only that provider's current and removed accounts, with the whole
+catalog's `revision`. It runs and asks no other provider: Teams' member model
+choices use it so that OpenCode's service is never contacted for them. An older
+`hgs` ignores the option and lists every account.
 
 `account ls` advertises `setup_revision: true` when terminal setup accepts an
 optional `--revision REV` on `account login`, `account install` and `account start`.
@@ -10873,9 +11284,8 @@ desktop or a plain terminal, gives its tool calls neither markers nor
 
 Under a recorded host, no other identity (zerus-ppd26.15). The process tree and
 the host records decide this, never a marker the caller sets. hgs reads the host
-records first. With no records it still looks for a live host by its own
-arguments, but does not adopt an unreadable or changing walk's refusals. With
-records, those refusals stand. hgs walks a command's ancestry
+records and looks for live hosts by their own arguments regardless of whether
+records exist. hgs walks a command's ancestry
 through processes of the same user, at most 64, up to the first process of
 another user. When that walk contains a DeepSeek host this
 computer records in `dsh/hosts`, matched by process ID and birth, the command is
@@ -10886,9 +11296,9 @@ local and forwarded with `--parent-link`, are left unattributed; `hgs task`,
 `hgs self`, `hgs parent adopt`, question routing (locally and before `@host`
 forwarding) and desktop mode registration refuse. An unmarked `hgs send` or
 `send-now` under a host found is refused too, locally, by reference and before
-`@host` forwarding, because its target would receive it without a sender; an
-unverifiable check refuses no send, so a sandboxed agent's sender-less send
-keeps working. A launch under a host keeps an empty parent. `HGS_AGENT=dsh` stays
+`@host` forwarding, because its target would receive it without a sender.
+An incomplete native ancestry check returns the reason before either send can
+route to a target. A launch under a host keeps an empty parent. `HGS_AGENT=dsh` stays
 an extra guard. The checks also refuse in both directions, the person's commands and
 task reads included, when:
 - a host record cannot be read or is malformed;
@@ -11319,10 +11729,15 @@ profile's own patch disables it:
 
 ```sh
 hgs schedules dsh/project/work            # tasks of this session as JSON
+hgs schedules --session-id ID             # follows the same session across Rename
 echo '{"request_id":"UUID","expected_run_id":"RUN","expected_conversation_id":"session-ID",
   "expected_generation":"GENERATION","action":"update","id":"schedule-ID",
   "expected":{...record from the list...},"title":"New name"}' | hgs schedules dsh/project/work --json
 ```
+
+Use `--session-id` for a saved target. When it is present, the durable ID
+selects the session on the addressed computer even if a supplied label has
+changed or been reused. A bare label selects its current holder.
 
 `action` is `delete`, `update` (the native compare-and-set; `title`, `prompt`
 and the native `change` timing object) or `history` (`limit` 1-100, optional
@@ -12382,9 +12797,9 @@ the live agents).
 after 0.42.2 and nightly releases carry the same tested zip. A portable
 installation starts on the stable channel; choose Nightly to hear about nightly
 builds too. Earlier portable builds saved Nightly as their default, and that saved
-choice is kept. A zip that winget installed as `ufna.Zerus` offers its
-`winget upgrade` command on the stable channel instead of the download link;
-winget carries stable releases only. Settings → Updates reports
+choice is kept. Existing `ufna.Zerus` installations are still recognized, but
+get the same GitHub release-page guidance as other portable installations.
+Settings → Updates reports
 a stable release or nightly with a newer product version than the running app and
 links to its release page; nightlies of the same product version cannot be told
 apart. Stable 0.42.2 and earlier have no Windows build and are never reported as
@@ -12570,19 +12985,40 @@ Ordinary listing automatically initializes its internal display cache on qualifi
 Linux computers with no existing policy. No cache switch is needed for normal
 use. `hgs listing-index disable --json` remains an explicit kill switch;
 `enable --json` and `status --json` remain available for diagnostics. Existing
-disabled, malformed or unreadable policy is preserved. Initialization/enable
-reports or temporarily refuses as `building`; a coalesced background worker establishes coverage
-independently of automatic recovery policy. Status distinguishes disabled,
+disabled, malformed or unreadable policy is preserved. A coalesced background
+worker establishes coverage independently of automatic recovery policy. Ordinary
+unpaged listing retries publication races for up to two seconds, including first
+use. Each attempt observes the terminal and index again. Opening the index allows
+up to 100 ms for SQLite contention. Status distinguishes disabled,
 building, ready and unavailable. macOS/Windows activation and desktop watch
 consumption are separate follow-ups; their existing paths remain in use.
+
+A filename-valid binding with completely read, stable malformed JSON is a
+display diagnostic, not an unknown census gap. Other session rows remain
+available. `ls --json` and watch `catalog.meta` include `session_issues`, at most
+16 `{file, code}` entries with a state-relative filename and `invalid_json` code;
+the CLI also names the file on stderr. The desktop shows this notice beside
+the healthy session list. These entries have no session identity or actions,
+never enter canonical admission or reconciliation, and do not repair the file.
+Shared state JSON is not a session binding. Unknown I/O, incomplete membership,
+pending publication and changed or replaced source objects still refuse a
+complete display cut. A damaged legacy key also requires proven absence of its
+matching name route; unresolved or unreadable routes remain a refusal, including
+for cached diagnostics. A stable namespace witness surrounds the entire final
+diagnostic validation, so a route arriving between two file checks refuses the
+whole cut. An ordinary listing with more than 16 diagnostics sets
+`session_issues_truncated`; a canonical watch census exceeding its 16-file
+diagnostic read bound refuses instead of claiming complete coverage.
 
 When explicitly disabled or policy is unavailable, ordinary Linux `ls` accepts only a completely preflighted
 small inventory: at most 256 directory entries and 16 MiB of canonical record
 bodies, with 250-ms preflight/verification checks. Larger, changing or unsupported
 input refuses with a nonzero exit and no partial JSON. With the cache active, an
-unready, stale or corrupt index also refuses; it never rescues a request by
-scanning full canonical records. Stable pages use the exact generation's native
-row versions and a separate read-only SQLite transaction. The legacy JSON body
+unready or stale index at the end of the wait refuses a body, as does a corrupt
+index. Stable pages use the exact generation's native row versions, a separate
+read-only SQLite transaction and a small coverage witness outside the replaceable
+cache. A mismatched witness sends the background worker through a new census.
+The legacy JSON body
 is complete or refused (64 MiB/10-second cooperative response bound).
 
 `hgs ls --json --local --paged --page-size 64` returns at most 128 rows and a
@@ -12702,8 +13138,19 @@ advance `reply_id`; a prompt queued into such a turn makes its reply the person'
 happens once no recurring job remains or while the count is unknown. DeepSeek
 sessions report the same `schedules` object from the active tasks of the native
 Schedule catalog while that optional bundle is loaded, with the earliest stored
-target as `next_at`; delivered reminders remain ordinary replies. Other
-providers report false and omit `schedules`.
+target as `next_at`; delivered reminders remain ordinary replies.
+
+A live Claude Code session with verified native loops reports
+`schedules: {count, next_at}`. `hgs inspect` also includes a bounded
+`claude_loops` list with the native job ID, `fixed` or `dynamic_wakeup` mode,
+and the native next-run time in Unix seconds when available. Zerus uses current
+Claude hooks and the owning process's durable `.claude/scheduled_tasks.json`
+entries. File-only jobs have an unknown next run until Claude reports one.
+The hook view reflects the latest native observation. An in-memory cancellation
+that emits no hook becomes visible at the next scheduler snapshot.
+The desktop lists loops in **Plan & agents**. **Stop in Terminal** opens the
+same session with the job ID and instructions to ask Claude to cancel it.
+Claude owns the scheduler and handles cancellation.
 
 ```sh
 printf '%s' '{"run_id":"…","conversation_id":"…","reply_id":"12:1787840176.5","attention_signature":null}' |
@@ -12870,6 +13317,18 @@ place attachments at their first marker; otherwise they append. IDs come from a
 fresh inspection. `status: submitted` confirms native input delivery, not a model
 reply. Saved receipts make identical requests idempotent. An uncertain result
 needs manual inspection before another request.
+
+DeepSeek sends supported raster images inline. A root conversation can also
+accept files when its resident adapter advertises native uploads. Zerus checks
+the route and converts those files to session-scoped upload receipts before
+recording a pending send. Continuable child conversations accept inline images,
+and other files are refused before a receipt or prompt is offered. DeepSeek
+send requests support up to eight attachments, 10 MiB each and 20 MiB total.
+If the upload reply is lost, a completed preparation error confirms the
+message was unsent. A lost reply after the pending send is written leaves
+delivery uncertain. The desktop's own 30-second local and 45-second remote
+deadlines can expire before it receives either result. On those timeouts it
+retains the draft as uncertain and waits for explicit review before retrying.
 
 Claude Code attaches a pasted line that is only an image path asynchronously:
 until it has read the image its composer is empty with a `Pasting…` footer, and
@@ -13529,6 +13988,14 @@ array when no launch has ended; its newest-first, 32-entry shape is the same as
 `ls --json`. This is additive watch-v1 data. A client treats a missing field on
 an older peer as a reason to retain its bounded `ls --json` binding poll, and an
 explicit empty array as supported with no results.
+
+On Linux, a tracked catalog row can report `process_state: "unverified"` when
+the original launch's kernel process identities still exist and the legacy
+wall-clock readiness check disagrees. The pane can still be `runtime_state:
+"live"`. An older indexed summary may also report `unverified` while the PID
+exists and the summary lacks the original process identity needed to settle the
+disagreement. Unverified rows do not establish session readiness, terminal input,
+or permission to send, stop or recover a session.
 
 ```json
 {"op":"subscribe","topic":"activity","session":{"name":"claude/sample-project/review","run_id":"RUN","conversation_id":"CONVERSATION"},"after":123,"tail":50}

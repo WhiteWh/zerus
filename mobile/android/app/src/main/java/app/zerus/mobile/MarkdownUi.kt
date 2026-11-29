@@ -150,7 +150,7 @@ private fun prepareMarkdownAnnotations(blocks: List<MarkdownBlock>, accent: Colo
                     val marker = when (item.checked) {
                         true -> "☑"
                         false -> "☐"
-                        null -> block.start?.let { "${it.toLong() + index}." } ?: "•"
+                        null -> item.number?.let { "$it." } ?: block.start?.let { "${it.toLong() + index}." } ?: "•"
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(marker, Modifier.widthIn(min = if (block.start == null) 16.dp else 22.dp, max = 94.dp), textAlign = TextAlign.End)

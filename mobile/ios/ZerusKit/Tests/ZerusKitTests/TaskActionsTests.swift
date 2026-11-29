@@ -293,18 +293,17 @@ final class TaskActionsTests: XCTestCase {
         XCTAssertEqual(computer.operations.filter { $0 == "task_send" }.count, 1)
     }
 
-    private nonisolated static func awaitPrivateOriginal(_ gate: DispatchSemaphore) -> Bool { gate.wait(timeout: .now() + 10) == .success }
     func testCancellingAfterOriginalPostKeepsUnknownHold() async throws {
         let (computer, _, sync) = try world(); let task = try computer.store.filed("Original requirement")
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         computer.update { $0.receipts["task_send"] = { _ in
             entered.signal()
-            guard Self.awaitPrivateOriginal(release) else { XCTFail("The private original-result gate did not settle"); return ("uncertain", .null, "Private gate timeout") }
+            guard release.wait(timeout: .now() + 10) == .success else { XCTFail("The private original-result gate did not settle"); return ("uncertain", .null, "Private gate timeout") }
             return ("completed", [:], .null)
         } }
         let connection = connection, key = key
         let original = Task { await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: task.uuid, session: "codex/api") }
-        let started = await Task.detached { Self.awaitPrivateOriginal(entered) }.value
+        let started = await waitForTestSignal(entered)
         XCTAssertTrue(started); original.cancel(); release.signal(); _ = await original.value
         let held = await sync.held(task.uuid); XCTAssertTrue(held)
         let repeated = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: task.uuid, session: "codex/api")

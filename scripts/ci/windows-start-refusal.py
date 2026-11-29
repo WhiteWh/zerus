@@ -30,7 +30,7 @@ def run(args, log, timeout):
 
 def build(label):
     log = OUT / (label + "-build.jsonl")
-    status = run(["cargo", "+1.99.1", "test", "--locked", "--no-run", "--bin", "hgs",
+    status = run(["cargo", "+1.100.1", "test", "--locked", "--no-run", "--bin", "hgs",
                   "-j", "4", "--message-format=json"], log, 1800)
     if status:
         raise RuntimeError(f"{label}: build failed ({status}); not a killed mutant")

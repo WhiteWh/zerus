@@ -11,7 +11,7 @@ capability. Inspect those source facts without building anything:
 python3 scripts/ci/check-teams-base-compatibility.py --inspect
 ```
 
-With Python 3.12+, Rust 1.99.1 and the two Git commits available locally, run:
+With Python 3.12+, Rust 1.100.1 and the two Git commits available locally, run:
 
 ```sh
 # Set ZERUS_HEAVY_WRAPPER to this computer's configured shared heavy wrapper.
@@ -61,7 +61,7 @@ they are not a native4 or legacy3 substitute for this command.
 The SQL refusal guards have separate, explicit in-process fault-seam controls:
 
 ```sh
-cargo +1.99.1 test --locked -j 4 --bin hgs -- \
+cargo +1.100.1 test --locked -j 4 --bin hgs -- \
   advance_base_cached_writer_cannot_settle_a_pre_advance_handout \
   advance_base_cached_writer_cannot_insert_a_report_before_any_later_guard \
   --test-threads=4

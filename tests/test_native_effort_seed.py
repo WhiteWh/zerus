@@ -123,6 +123,8 @@ class NativeEffortSeed(unittest.TestCase):
             commands.append(argv)
             if argv[0]=='cargo':
                 is_test=argv[1]=='test'
+                if is_test:
+                    self.assertEqual(options['env']['CARGO_PROFILE_TEST_DEBUG'],'0')
                 row=dict(reason='compiler-artifact',target=dict(name='hgs',kind=['bin']),profile=dict(test=is_test),
                          executable=str(origin if is_test else f.hgs))
                 options['stdout'].write((json.dumps(row)+'\n').encode())

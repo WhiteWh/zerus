@@ -493,6 +493,10 @@ fn dispatch(ctx: &mut Context<'_>, config: Option<&crate::config::Config>) -> Re
         Operation::RecordIntegration { .. } => decisions::integration(ctx),
         Operation::RecordIntegrationConflict { .. } => decisions::conflict(ctx),
         Operation::Ask { .. } => talk::ask(ctx),
+        Operation::AskLead { text } => person_contact::ask(ctx, text),
+        Operation::ReplyToPerson { item, text } => person_contact::reply(ctx, *item, text),
+        Operation::AcknowledgeLeadNote { card } => person_contact::acknowledge(ctx, *card),
+        Operation::ReadLeadNotice { card } => person_contact::read(ctx, *card),
         Operation::Reply { .. } => talk::reply(ctx),
         Operation::OpenCard { .. } => talk::open_card(ctx),
         Operation::CloseCard { .. } => talk::close_card(ctx),
@@ -512,6 +516,7 @@ fn dispatch(ctx: &mut Context<'_>, config: Option<&crate::config::Config>) -> Re
         Operation::UnbindMember { .. } => members::unbind(ctx),
         Operation::TellPausedStarted { .. } => members::tell_paused_started(ctx),
         Operation::ClosePausedStarted { .. } => members::close_paused_started(ctx),
+        Operation::NoteConfirmation { .. } => members::note_confirmation(ctx),
     }
 }
 

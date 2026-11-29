@@ -56,9 +56,17 @@ pub(super) fn row_digest(row: &Value) -> Digest32 {
     digest(&masked(row, &VOLATILE_ROW))
 }
 
-/// A row's key: its run, or its name for a row without one.
+/// A row's key: its run, or its durable session ID when there is no run.
+/// Only legacy records without either identity fall back to the display name.
 pub(super) fn key(row: &Value) -> String {
-    protocol::catalog_key(row).unwrap_or_else(|| format!("name:{}", row.get("name").and_then(Value::as_str).unwrap_or("")))
+    let key = protocol::catalog_key(row).unwrap_or_else(|| format!("name:{}", row.get("name").and_then(Value::as_str).unwrap_or("")));
+    if row.get("run_id").and_then(Value::as_str).is_some_and(|run| !run.is_empty()) {
+        return key;
+    }
+    row.get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| zerus_client_core::creation::canonical_uuid(id))
+        .map_or(key, |id| format!("id:{id}"))
 }
 
 /// The listing's rows with their keys, and its other fields. Two rows with the
@@ -273,6 +281,28 @@ mod tests {
         assert_eq!(removal_reason(&old, &none, |_| false, |_| true), reason::ENDED);
         let untracked = Sent { name: "sh/p".into(), run_id: String::new(), digest: [0; 32] };
         assert_eq!(removal_reason(&untracked, &none, |_| true, |_| false), reason::ENDED);
+    }
+
+    #[test]
+    fn a_no_run_row_uses_its_durable_id_across_rename_and_label_reuse() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let other = "22222222-2222-4222-8222-222222222222";
+        let original = json!({"name":"claude/p/original","session_id":id});
+        let renamed = json!({"name":"claude/p/renamed","session_id":id});
+        let (before, _) = split(json!({"sessions":[original]}));
+        let (after, _) = split(json!({"sessions":[renamed]}));
+        assert_eq!(before[0].0, format!("id:{id}"));
+        assert_eq!(after[0].0, before[0].0);
+        let change = diff(&sent_of(&before), &after, &after.iter().map(|(_, row)| row_digest(row)).collect::<Vec<_>>());
+        assert_eq!(change.upsert, [0]);
+        assert!(change.remove.is_empty(), "a rename keeps the row's existing state slot");
+
+        let (replacement, _) = split(json!({"sessions":[{"name":"claude/p/original","session_id":other}]}));
+        assert_eq!(replacement[0].0, format!("id:{other}"));
+        let change = diff(&sent_of(&after), &replacement, &replacement.iter().map(|(_, row)| row_digest(row)).collect::<Vec<_>>());
+        assert_eq!(change.remove, [format!("id:{id}")]);
+        let (legacy, _) = split(json!({"sessions":[{"name":"claude/p/original"}]}));
+        assert_eq!(legacy[0].0, "name:claude/p/original");
     }
 
     #[test]

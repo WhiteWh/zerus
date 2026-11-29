@@ -54,6 +54,23 @@ final class ConversationRelayTests: XCTestCase {
         } catch let error as ZerusError { XCTAssertEqual(error.message, "Computer returned a child conversation for the parent.") }
     }
 
+    func testBoundInspectRejectsSameLabelAndRunWithADifferentSessionID() async throws {
+        var bound = target
+        bound.sessionId = "11111111-1111-4111-8111-111111111111"
+        complete { _ in ["name": "codex/example/tag", "run_id": "run", "conversation_id": "conversation",
+                         "session_id": "22222222-2222-4222-8222-222222222222"] }
+        do {
+            _ = try await StubProtocol.client().inspect(connection, target: bound)
+            XCTFail("The replacement must not publish a verified inspection")
+        } catch let error as ZerusError {
+            XCTAssertEqual(error.message, "Computer returned a different session identity.")
+        }
+        complete { _ in ["name": "codex/example/tag", "run_id": "run", "conversation_id": "conversation",
+                         "session_id": "11111111-1111-4111-8111-111111111111"] }
+        let accepted = try await StubProtocol.client().inspect(connection, target: bound)
+        XCTAssertEqual(accepted.string("session_id"), bound.sessionId)
+    }
+
     func testArchivedInspectCarriesItsArchiveIdentity() async throws {
         var archived = target
         archived.archiveId = "11111111-1111-4111-8111-111111111111"

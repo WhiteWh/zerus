@@ -1,9 +1,12 @@
-import type { ParentLinkOut, Reply } from "../../types";
+import type { NativeReadiness, ParentLinkOut, Reply } from "../../types";
 // View models the session list and Activity render. A `Session` is the
 // catalog store's row: the Rust view row plus the presentation fields derived
 // from it once per upsert (store/catalog.ts `toSession`).
 
-export type AgentKind = "claude" | "codex" | "kimi" | "qwen" | "hermes" | "deepseek" | "opencode" | "ollama" | "sh";
+export type AgentKind = "claude" | "codex" | "kimi" | "qwen" | "hermes" | "deepseek" | "opencode" | "ollama" | "agy" | "sh";
+
+/** Legacy rows without a process observation retain their existing meaning. */
+export const processMayBeLive = (state: string): boolean => state !== "exited" && state !== "unverified";
 
 /** Presentation status, in the existing precedence order (design/webui). */
 export type Status =
@@ -65,6 +68,8 @@ export interface Session {
   /** The Qt caption for the status (SessionPresentation). */
   caption: string;
   phase?: string;
+  providerRefusal?: "current" | "earlier";
+  providerRefusalAt?: number;
   summary: string;
   unread: boolean;
   /** The reply before a reply in progress hides it; undefined for an older projection. */
@@ -112,6 +117,7 @@ export interface Session {
   launchId?: string;
   /** The listing's durable session ID, when canonical: it keys the drafts. */
   sessionId?: string;
+  nativeReadiness?: NativeReadiness;
   /** The session that launched or adopted this one; display and attention routing only. */
   parent?: ParentLinkOut;
   /** Supervised by a live parent and holding no request only the person can answer. */
@@ -133,6 +139,7 @@ export interface Session {
   state: string;
   tracked: boolean;
   resumable: boolean;
+  startupRetryAvailable?: boolean;
   /** The raw activity (`idle`, `busy`, ...). */
   activity: string;
   processState: string;
@@ -162,7 +169,7 @@ export interface Session {
   terminalReported: boolean;
   terminalAttachSupported: boolean;
   terminalAttachReported: boolean;
-  /** Pause all and Resume all include the row (false for OpenCode). */
+  /** Pause all and Resume all include the row (false for providers with individual or retired lifecycle). */
   bulkLifecycle: boolean;
   // The row as the host lists it, before this device's marks: store/marks.ts
   // derives status, caption, attention, unread, reviewLater, summary and muted
@@ -235,9 +242,17 @@ export interface LocalItem {
   /** Retry and Delete for a definite failure; Check and Delete for an uncertain one. */
   actions: ("retry" | "inspect" | "delete")[];
   inspectLabel: string;
+  /** Terminal-only local rows are actionable only on their original live target. */
+  terminalTarget?: { run: string; conversation: string };
   /** Per file: whether it can be opened (Qt's request_id or local_path rule). */
   available: boolean[];
 }
+
+/** The open composer that owns the exact queued request's actions. */
+export type OutboxItem = import("../../types").WaitingMessage & {
+  handle: number;
+  blockedBy?: { requestId: string; preview: string };
+};
 
 export interface InboxItem {
   state: "queued" | "not_delivered";
@@ -285,6 +300,8 @@ export interface ActivityItem {
   bodyTruncated?: boolean;
   /** The native prompt echo to restore if its attachment cannot be read. */
   echoBody?: string;
+  /** A separate Codex input shown alongside the original with no delivery attribution. */
+  codexBusyMatch?: { at: string; body?: string; bodyTruncated?: boolean };
   code?: string;
   lines?: string[];
   /** A tool row's events with their output (zerus-5wmh.13.8.1). */
@@ -293,12 +310,14 @@ export interface ActivityItem {
   sender?: string;
   /** Receipt line under a user message ("Sent", "Queued at this time"). */
   receipt?: string;
+  receiptUnconfirmed?: boolean;
   /** Operational group that contains an attention event (approval, failure). */
   warn?: boolean;
   /** A header other than "You" or "Agent" (recorded context, answers). */
   label?: string;
   /** A local message row (this app's send) and its buttons. */
   local?: LocalItem;
+  outbox?: OutboxItem;
   /** An OpenCode inbox message (ActivityView.cpp:1036-1087): its native id, the run and conversation it was shown under, and whether the session offers Remove for it. */
   inbox?: InboxItem;
   /** Codex question replies the message holds, shown as Question and Your answer blocks (ActivityView.cpp:347-363). */

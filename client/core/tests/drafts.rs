@@ -7,8 +7,9 @@ use std::time::Duration;
 use zerus_client_core::attachments::{Attachment, Draft};
 use zerus_client_core::drafts::{
     import_at_start, import_once, import_sources, read_draft, read_index, Cursor,
-    DraftStore, ImportConflict, ImportReport, ImportSource, IndexPage, Loaded, Page, StoredDraft,
-    Summary, ALREADY_EXISTS, IMPORT_MARKER, INTERRUPTED, NOT_RESTORED, UNCONFIRMED,
+    DraftStore, ImportConflict, ImportReport, ImportSource, IndexPage, Loaded, Page,
+    SessionOwnership, StoredDraft, Summary, ALREADY_EXISTS, IMPORT_MARKER, INTERRUPTED,
+    NOT_RESTORED, UNCONFIRMED,
 };
 
 struct Scratch(PathBuf);
@@ -1215,6 +1216,10 @@ fn an_import_never_replaces_a_held_identity() {
 
 const SESSION_ID: &str = "3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f";
 
+fn ownership() -> SessionOwnership {
+    SessionOwnership::new("studio", Some(SESSION_ID), "run-1", "conv-1").unwrap()
+}
+
 /// zerus-ucck P2c-2: a session's draft keyed by its name moves once to its
 /// session ID key, as stored, and never over a draft already there.
 #[test]
@@ -1224,18 +1229,25 @@ fn a_name_key_draft_moves_once_to_its_session_id_key() {
     let id_key = format!("studio\nid:{SESSION_ID}");
     let label = "claude/sample-project/review";
     assert!(
-        !wait(|done| store.adopt(KEY, &id_key, label, done)),
+        !wait(|done| store.adopt(KEY, &id_key, label, &ownership(), done)),
         "nothing to move"
     );
     let mut held = draft("typed before the upgrade", &[("a.txt", b"kept attachment")]);
+    held.session_ownership = Some(ownership());
     held.checkpoint = Some(Box::new(checkpoint(3)));
     save(&store, KEY, held.clone()).unwrap();
     assert!(
-        !wait(|done| store.adopt(KEY, KEY, label, done)),
+        !wait(|done| store.adopt(KEY, KEY, label, &ownership(), done)),
         "a key is not its own legacy"
     );
     save(&store, &id_key, draft("already here", &[])).unwrap();
-    assert!(!wait(|done| store.adopt(KEY, &id_key, label, done)));
+    assert!(!wait(|done| store.adopt(
+        KEY,
+        &id_key,
+        label,
+        &ownership(),
+        done
+    )));
     assert_eq!(
         load(&store, KEY).draft.draft.text,
         "typed before the upgrade"
@@ -1243,7 +1255,13 @@ fn a_name_key_draft_moves_once_to_its_session_id_key() {
     assert_eq!(load(&store, &id_key).draft.draft.text, "already here");
 
     save(&store, &id_key, StoredDraft::default()).unwrap();
-    assert!(wait(|done| store.adopt(KEY, &id_key, label, done)));
+    assert!(wait(|done| store.adopt(
+        KEY,
+        &id_key,
+        label,
+        &ownership(),
+        done
+    )));
     let moved = load(&store, &id_key).draft;
     assert_eq!(moved.draft, held.draft);
     assert_eq!(
@@ -1260,7 +1278,7 @@ fn a_name_key_draft_moves_once_to_its_session_id_key() {
     );
     assert_eq!(listed[&id_key].session_label, label);
     assert!(
-        !wait(|done| store.adopt(KEY, &id_key, "later", done)),
+        !wait(|done| store.adopt(KEY, &id_key, "later", &ownership(), done)),
         "only once"
     );
 }
@@ -1278,11 +1296,12 @@ fn a_failed_move_leaves_the_name_key_draft() {
     let store = DraftStore::open(root.clone());
     let id_key = format!("studio\nid:{SESSION_ID}");
     let mut held = draft("kept", &[("a.txt", b"kept attachment")]);
+    held.session_ownership = Some(ownership());
     held.checkpoint = Some(Box::new(checkpoint(3)));
     save(&store, KEY, held.clone()).unwrap();
     // The ID key's folder cannot be created; the name key's still can be written.
     fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
-    let moved = wait(|done| store.adopt(KEY, &id_key, "claude/p/a", done));
+    let moved = wait(|done| store.adopt(KEY, &id_key, "claude/p/a", &ownership(), done));
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!moved);
     let kept = load(&store, KEY).draft;
@@ -1299,6 +1318,7 @@ fn an_interrupted_move_finishes_only_for_the_same_draft() {
     let store = DraftStore::open(scratch.0.join("drafts"));
     let id_key = format!("studio\nid:{SESSION_ID}");
     let mut held = draft("typed before the crash", &[("a.txt", b"kept attachment")]);
+    held.session_ownership = Some(ownership());
     held.checkpoint = Some(Box::new(checkpoint(3)));
     save(&store, KEY, held.clone()).unwrap();
     // The crash: the ID key was written, with the label the move adds; the
@@ -1310,6 +1330,7 @@ fn an_interrupted_move_finishes_only_for_the_same_draft() {
         KEY,
         &id_key,
         "claude/sample-project/review",
+        &ownership(),
         done
     )));
     assert_eq!(load(&store, KEY).draft, StoredDraft::default());
@@ -1320,6 +1341,7 @@ fn an_interrupted_move_finishes_only_for_the_same_draft() {
         KEY,
         &id_key,
         "claude/sample-project/review",
+        &ownership(),
         done
     )));
     assert_eq!(
@@ -1335,6 +1357,7 @@ fn an_interrupted_move_finishes_only_for_the_same_draft() {
         KEY,
         &id_key,
         "claude/sample-project/review",
+        &ownership(),
         done
     )));
     assert_eq!(load(&store, KEY).draft.checkpoint, other.checkpoint);
@@ -1354,7 +1377,13 @@ fn a_damaged_name_key_draft_stays_where_it_is() {
         }
     }
     let manifest = fs::read(dir.join("draft.json")).unwrap();
-    assert!(!wait(|done| store.adopt(KEY, &id_key, "claude/p/a", done)));
+    assert!(!wait(|done| store.adopt(
+        KEY,
+        &id_key,
+        "claude/p/a",
+        &ownership(),
+        done
+    )));
     assert_eq!(fs::read(dir.join("draft.json")).unwrap(), manifest);
     assert!(!folder(&root, &id_key).join("draft.json").exists());
 }
@@ -1385,7 +1414,10 @@ fn form_state_alone_moves_and_is_never_overwritten() {
     let scratch = Scratch::new("adopt-form");
     let store = DraftStore::open(scratch.0.join("drafts"));
     let id_key = format!("studio\nid:{SESSION_ID}");
-    let mut chosen = StoredDraft::default();
+    let mut chosen = StoredDraft {
+        session_ownership: Some(ownership()),
+        ..StoredDraft::default()
+    };
     chosen.form_state.insert(
         "answers".into(),
         json!([{"id": "q_0", "options": ["opt_0_0"]}]),
@@ -1398,10 +1430,22 @@ fn form_state_alone_moves_and_is_never_overwritten() {
         json!([{"id": "q_0", "options": ["opt_0_1"]}]),
     );
     save(&store, &id_key, other.clone()).unwrap();
-    assert!(!wait(|done| store.adopt(KEY, &id_key, "claude/p/a", done)));
+    assert!(!wait(|done| store.adopt(
+        KEY,
+        &id_key,
+        "claude/p/a",
+        &ownership(),
+        done
+    )));
     assert_eq!(load(&store, &id_key).draft.form_state, other.form_state);
     save(&store, &id_key, StoredDraft::default()).unwrap();
-    assert!(wait(|done| store.adopt(KEY, &id_key, "claude/p/a", done)));
+    assert!(wait(|done| store.adopt(
+        KEY,
+        &id_key,
+        "claude/p/a",
+        &ownership(),
+        done
+    )));
     assert_eq!(load(&store, &id_key).draft.form_state, chosen.form_state);
     assert!(load(&store, KEY).draft.form_state.is_empty());
 }

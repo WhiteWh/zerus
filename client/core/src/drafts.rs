@@ -70,6 +70,7 @@ fn bounded_reason(reason: &str) -> String {
 }
 /// Saved drafts skips larger manifests.
 pub(crate) const MAX_MANIFEST: u64 = 1024 * 1024;
+pub const RESTORE_TOO_LARGE: &str = "Draft not restored: the combined draft exceeds the 1 MiB storage limit. The original is still in the Zerus queue and the current draft is unchanged.";
 const PREVIEW_CHARS: usize = 200;
 /// The session part of a draft key for a session with a durable ID
 /// (`machine\nid:<session_id>`), zerus-ucck P2c-2. Session names never hold
@@ -84,6 +85,92 @@ pub fn session_part(name: &str, session_id: Option<&str>) -> String {
         None => name.to_owned(),
     }
 }
+
+/// The exact run and conversation whose ordinary input was refused. The
+/// manifest's draft key binds this to the selected computer and session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EarlierInputHold {
+    run_id: String,
+    conversation_id: String,
+}
+
+impl EarlierInputHold {
+    pub fn new(run_id: &str, conversation_id: &str) -> Option<Self> {
+        [run_id, conversation_id]
+            .iter()
+            .all(|id| !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+            .then(|| Self {
+                run_id: run_id.into(),
+                conversation_id: conversation_id.into(),
+            })
+    }
+
+    pub fn identity(&self) -> (&str, &str) {
+        (&self.run_id, &self.conversation_id)
+    }
+
+    pub fn matches(&self, run_id: &str, conversation_id: &str) -> bool {
+        self.identity() == (run_id, conversation_id)
+    }
+}
+
+/// Persisted proof that a legacy label-keyed draft belonged to a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionOwnership {
+    pub machine: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub conversation_id: String,
+}
+
+impl SessionOwnership {
+    pub fn new(
+        machine: &str,
+        session_id: Option<&str>,
+        run_id: &str,
+        conversation_id: &str,
+    ) -> Option<Self> {
+        let session_id = session_id.unwrap_or_default();
+        if !session_id.is_empty() && !crate::creation::canonical_uuid(session_id)
+            || [machine, session_id, run_id, conversation_id]
+                .iter()
+                .any(|value| value.len() > 512 || value.chars().any(char::is_control))
+            || session_id.is_empty() && (run_id.is_empty() || conversation_id.is_empty())
+        {
+            return None;
+        }
+        Some(Self {
+            machine: machine.into(),
+            session_id: session_id.into(),
+            run_id: run_id.into(),
+            conversation_id: conversation_id.into(),
+        })
+    }
+
+    pub fn matches(&self, current: &Self) -> bool {
+        if self.machine != current.machine
+            || !self.session_id.is_empty()
+                && !current.session_id.is_empty()
+                && self.session_id != current.session_id
+        {
+            return false;
+        }
+        if !self.session_id.is_empty() && self.session_id == current.session_id {
+            return true;
+        }
+        !self.run_id.is_empty()
+            && !self.conversation_id.is_empty()
+            && (self.run_id.as_str(), self.conversation_id.as_str())
+                == (current.run_id.as_str(), current.conversation_id.as_str())
+    }
+}
+
+pub mod outbox;
 
 /// One stored draft: the composer's text and attachments and what Qt keeps
 /// with them.
@@ -101,6 +188,8 @@ pub struct StoredDraft {
     /// Saved drafts names the draft by it while its session is not listed.
     /// Empty for every other key, whose manifest then keeps its exact bytes.
     pub session_label: String,
+    /// Identity retained for a guarded legacy-key adoption; old drafts have none.
+    pub session_ownership: Option<SessionOwnership>,
     /// Saved while the message was being sent.
     pub sending: bool,
     pub uncertain: bool,
@@ -116,6 +205,10 @@ pub struct StoredDraft {
     /// Data only: nothing sends from it, and an imported or recovered draft
     /// never carries one.
     pub checkpoint: Option<Box<Checkpoint>>,
+    pub earlier_input_hold: Option<EarlierInputHold>,
+    pub outbox: Vec<outbox::Entry>,
+    /// A malformed queue must survive every automatic or manual draft save.
+    pub outbox_damaged: bool,
 }
 
 /// Whether two stored drafts are the same in everything they store: text,
@@ -135,9 +228,13 @@ impl StoredDraft {
     }
 
     /// Something a rename, recover or import never overwrites: content, or
-    /// an unresolved deferred input even without content.
+    /// a deferred input or earlier-input hold even without content.
     fn occupied(&self) -> bool {
-        !self.is_empty() || self.checkpoint.is_some()
+        !self.is_empty()
+            || self.checkpoint.is_some()
+            || self.earlier_input_hold.is_some()
+            || !self.outbox.is_empty()
+            || self.outbox_damaged
     }
 
     /// Anything a one-time move carries or must never overwrite: content, a
@@ -350,28 +447,30 @@ fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
 /// Writes one draft (`saveDirect`): blobs first, then the manifest; blobs the
 /// manifest no longer names are removed after it.
 fn save_direct(root: &Path, key: &str, draft: &StoredDraft) -> Result<(), String> {
-    if key.is_empty() {
-        return Ok(());
+    if !draft.outbox.is_empty() {
+        outbox::preserve_inline(root, key, &draft.outbox)?;
     }
-    let path = folder(root, key);
-    if fs::create_dir_all(&path).is_err() || !private(root, 0o700) || !private(&path, 0o700) {
-        return Err("Draft not saved: cannot create private draft storage. Keep this window open until saving succeeds.".into());
-    }
-    let mut attachments = Vec::with_capacity(draft.draft.attachments.len());
-    let mut retained = HashSet::new();
-    for attachment in &draft.draft.attachments {
-        let digest = sha256_hex(&attachment.bytes);
-        let name = format!("{digest}.bin");
-        let blob = path.join(&name);
-        if !blob.exists() {
-            atomic_write(&blob, &attachment.bytes)?;
-        }
-        retained.insert(name);
-        attachments.push(json!({
-            "name": attachment.name, "mime": attachment.mime, "reference": attachment.reference,
-            "sha256": digest, "bytes": attachment.bytes.len(),
-        }));
-    }
+    save_editable(root, key, draft, None)
+}
+
+fn attachment_values(files: &[Attachment]) -> Vec<Value> {
+    files
+        .iter()
+        .map(|attachment| {
+            json!({
+                "name": attachment.name, "mime": attachment.mime, "reference": attachment.reference,
+                "sha256": sha256_hex(&attachment.bytes), "bytes": attachment.bytes.len(),
+            })
+        })
+        .collect()
+}
+
+fn editable_manifest(
+    key: &str,
+    draft: &StoredDraft,
+    queue_claim: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let attachments = attachment_values(&draft.draft.attachments);
     let mut manifest = json!({
         "version": 1, "key": key, "text": draft.draft.text,
         "position": draft.position, "anchor": draft.anchor, "label": draft.label,
@@ -388,8 +487,10 @@ fn save_direct(root: &Path, key: &str, draft: &StoredDraft) -> Result<(), String
     if draft.uncertain && !draft.sending && !draft.uncertain_reason.is_empty() {
         manifest[UNCERTAIN_REASON] = json!(bounded_reason(&draft.uncertain_reason));
     }
-    // Only a reserved deferred input adds its field: every other manifest
-    // keeps its exact earlier bytes.
+    if let Some(ownership) = &draft.session_ownership {
+        manifest["session_ownership"] = json!(ownership);
+    }
+    // Write delivery metadata only for drafts that carry it.
     if let Some(checkpoint) = &draft.checkpoint {
         if !checkpoint.valid() {
             return Err(NOT_SAVED_CHECKPOINT.into());
@@ -397,10 +498,46 @@ fn save_direct(root: &Path, key: &str, draft: &StoredDraft) -> Result<(), String
         manifest[CHECKPOINT] =
             serde_json::to_value(checkpoint).map_err(|_| NOT_SAVED_CHECKPOINT.to_owned())?;
     }
-    atomic_write(&path.join("draft.json"), manifest.to_string().as_bytes())?;
+    if let Some(hold) = &draft.earlier_input_hold {
+        manifest["earlier_input_hold"] = json!(hold);
+    }
+    if let Some(claim) = queue_claim {
+        manifest["queue_claim"] = json!(claim);
+    }
+    Ok(manifest.to_string().into_bytes())
+}
+
+fn save_editable(
+    root: &Path,
+    key: &str,
+    draft: &StoredDraft,
+    queue_claim: Option<&str>,
+) -> Result<(), String> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    if draft.outbox_damaged {
+        return Err(not_saved("the local message queue is unreadable"));
+    }
+    let manifest = editable_manifest(key, draft, queue_claim)?;
+    if manifest.len() as u64 > MAX_MANIFEST {
+        return Err(not_saved("the serialized draft exceeds 1 MiB"));
+    }
+    let path = folder(root, key);
+    if fs::create_dir_all(&path).is_err() || !private(root, 0o700) || !private(&path, 0o700) {
+        return Err("Draft not saved: cannot create private draft storage. Keep this window open until saving succeeds.".into());
+    }
+    let mut retained = HashSet::new();
+    write_attachments(&path, &draft.draft.attachments, &mut retained)?;
+    atomic_write(&path.join("draft.json"), &manifest)?;
+    prune_blobs(&path, &retained);
+    Ok(())
+}
+
+fn prune_blobs(path: &Path, retained: &HashSet<String>) {
     // The committed manifest is authoritative: a crash during this cleanup
     // cannot bring sent attachments back.
-    if let Ok(entries) = fs::read_dir(&path) {
+    if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".bin") && !retained.contains(&name) {
@@ -408,7 +545,6 @@ fn save_direct(root: &Path, key: &str, draft: &StoredDraft) -> Result<(), String
             }
         }
     }
-    Ok(())
 }
 
 /// Pure original manifest header decoding, shared with read-only migration.
@@ -431,17 +567,40 @@ pub(crate) fn decode_manifest(key: &str, bytes: &[u8]) -> Option<Map<String, Val
 /// One read of a draft (`loadDirect`): what could be restored, and whether
 /// the manifest and every attachment were valid.
 fn load_once(root: &Path, key: &str) -> (StoredDraft, bool) {
+    let (mut draft, valid, claim) = load_editable(root, key);
+    match outbox::load(root, key) {
+        Ok(Some(queue)) => {
+            if claim.is_some() && claim == queue.consumed_draft {
+                // Enqueue committed, but the process exited before clearing
+                // its exact editor snapshot. A later ordinary edit removes
+                // the claim even when it has identical text.
+                draft.draft = Draft::default();
+                draft.position = 0;
+                draft.anchor = 0;
+            }
+            draft.outbox = queue.entries;
+        }
+        Ok(None) => {}
+        Err(()) => {
+            draft.outbox_damaged = true;
+            return (draft, false);
+        }
+    }
+    (draft, valid)
+}
+
+fn load_editable(root: &Path, key: &str) -> (StoredDraft, bool, Option<String>) {
     let path = folder(root, key);
     let manifest = path.join("draft.json");
     if !manifest.exists() {
-        return (StoredDraft::default(), true);
+        return (StoredDraft::default(), true, None);
     }
     let object = match read_bounded(&manifest, MAX_MANIFEST)
         .ok()
         .and_then(|bytes| decode_manifest(key, &bytes))
     {
         Some(object) => object,
-        _ => return (StoredDraft::default(), false),
+        _ => return (StoredDraft::default(), false, None),
     };
     let text = |name: &str| {
         object
@@ -467,12 +626,39 @@ fn load_once(root: &Path, key: &str) -> (StoredDraft, bool) {
             .cloned()
             .unwrap_or_default(),
         session_label: text("session_label"),
+        session_ownership: None,
         sending: flag("sending"),
         uncertain: flag("uncertain"),
         uncertain_reason: bounded_reason(&text(UNCERTAIN_REASON)),
         checkpoint: None,
+        earlier_input_hold: None,
+        outbox: Vec::new(),
+        outbox_damaged: false,
     };
     let mut valid = true;
+    if let Some(value) = object.get("session_ownership") {
+        match serde_json::from_value::<SessionOwnership>(value.clone()) {
+            Ok(ownership)
+                if SessionOwnership::new(
+                    &ownership.machine,
+                    Some(&ownership.session_id),
+                    &ownership.run_id,
+                    &ownership.conversation_id,
+                ) == Some(ownership.clone()) =>
+            {
+                draft.session_ownership = Some(ownership);
+            }
+            _ => valid = false,
+        }
+    }
+    if let Some(value) = object.get("earlier_input_hold") {
+        match serde_json::from_value::<EarlierInputHold>(value.clone()) {
+            Ok(hold) if EarlierInputHold::new(&hold.run_id, &hold.conversation_id).is_some() => {
+                draft.earlier_input_hold = Some(hold);
+            }
+            _ => valid = false,
+        }
+    }
     // Only an absent field is a draft without a deferred input. A present
     // one that does not parse or is inconsistent is never dropped as absent:
     // the draft is not restored, and its files stay.
@@ -482,19 +668,54 @@ fn load_once(root: &Path, key: &str) -> (StoredDraft, bool) {
             _ => valid = false,
         }
     }
+    if let Some(value) = object.get("outbox") {
+        match outbox::decode(&path, value) {
+            Some(entries) => draft.outbox = entries,
+            None => {
+                draft.outbox_damaged = true;
+                valid = false;
+            }
+        }
+    }
+    let (attachments, attachments_valid) =
+        read_attachments(&path, object.get("attachments").and_then(Value::as_array));
+    draft.draft.attachments = attachments;
+    let claim = object
+        .get("queue_claim")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (draft, valid && attachments_valid, claim)
+}
+
+fn write_attachments(
+    path: &Path,
+    files: &[Attachment],
+    retained: &mut HashSet<String>,
+) -> Result<Vec<Value>, String> {
+    let attachments = attachment_values(files);
+    for (attachment, value) in files.iter().zip(&attachments) {
+        let digest = value["sha256"].as_str().expect("attachment digest");
+        let name = format!("{digest}.bin");
+        let blob = path.join(&name);
+        if !blob.exists() {
+            atomic_write(&blob, &attachment.bytes)?;
+        }
+        retained.insert(name);
+    }
+    Ok(attachments)
+}
+
+fn read_attachments(path: &Path, listed: Option<&Vec<Value>>) -> (Vec<Attachment>, bool) {
     let mut total = 0;
-    let listed = object
-        .get("attachments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for attachment in listed {
+    let mut attachments = Vec::new();
+    let mut valid = true;
+    for attachment in listed.into_iter().flatten() {
         let digest = attachment["sha256"].as_str().unwrap_or("");
         if digest.len() != 64
             || !digest
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            || draft.draft.attachments.len() >= MAX_ATTACHMENTS
+            || attachments.len() >= MAX_ATTACHMENTS
         {
             valid = false;
             break;
@@ -515,14 +736,14 @@ fn load_once(root: &Path, key: &str) -> (StoredDraft, bool) {
             valid = false;
             continue;
         }
-        draft.draft.attachments.push(Attachment {
+        attachments.push(Attachment {
             name: attachment["name"].as_str().unwrap_or("").into(),
             mime: attachment["mime"].as_str().unwrap_or("").into(),
             bytes: bytes.into(),
             reference: attachment["reference"].as_str().unwrap_or("").into(),
         });
     }
-    (draft, valid)
+    (attachments, valid)
 }
 
 fn loaded((mut draft, valid): (StoredDraft, bool)) -> Loaded {
@@ -836,6 +1057,106 @@ impl DraftStore {
         );
     }
 
+    /// Commits a queue entry while preserving a separate editable draft.
+    /// The first write marks the exact draft to clear. After the independent
+    /// queue commit the claim makes a lost clear harmless on recovery.
+    pub fn enqueue_outbox(
+        &self,
+        key: &str,
+        before: StoredDraft,
+        after: StoredDraft,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        let (root, owned) = (self.root.clone(), key.to_owned());
+        self.writer.enqueue(
+            key,
+            false,
+            Box::new(move || {
+                let key = owned;
+                let write = || {
+                    let claim = after
+                        .outbox
+                        .last()
+                        .ok_or_else(|| not_saved("missing queued message"))?;
+                    if !before.outbox.is_empty() {
+                        outbox::preserve_inline(&root, &key, &before.outbox)?;
+                    }
+                    save_editable(&root, &key, &before, Some(&claim.request_id))?;
+                    outbox::save(&root, &key, &after.outbox, Some(&claim.request_id))?;
+                    // The queue owns the message already. A failed clear leaves
+                    // only the matching draft claim for the next load to retire.
+                    let _ = save_editable(&root, &key, &after, None);
+                    Ok(())
+                };
+                done(write());
+            }),
+        );
+    }
+
+    /// Saves a reservation, receipt settlement or explicit queue removal.
+    /// No snapshot of the independent editor participates in it.
+    pub fn save_outbox(
+        &self,
+        key: &str,
+        entries: Vec<outbox::Entry>,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        let (root, owned) = (self.root.clone(), key.to_owned());
+        self.writer.enqueue(
+            key,
+            false,
+            Box::new(move || {
+                done(outbox::save(&root, &owned, &entries, None));
+            }),
+        );
+    }
+
+    /// Restores an explicitly skipped original as an editable draft, then
+    /// removes its queue entry. An oversized combined draft or a failed queue
+    /// write cannot lose the original.
+    pub fn restore_outbox(
+        &self,
+        key: &str,
+        draft: StoredDraft,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        let (root, owned) = (self.root.clone(), key.to_owned());
+        self.writer.enqueue(
+            key,
+            false,
+            Box::new(move || {
+                let manifest = match editable_manifest(&owned, &draft, None) {
+                    Ok(manifest) => manifest,
+                    Err(error) => return done(Err(error)),
+                };
+                if manifest.len() as u64 > MAX_MANIFEST {
+                    return done(Err(RESTORE_TOO_LARGE.into()));
+                }
+                if let Err(error) = save_editable(&root, &owned, &draft, None) {
+                    return done(Err(error));
+                }
+                done(outbox::save(&root, &owned, &draft.outbox, None));
+            }),
+        );
+    }
+
+    /// Visits one bounded portion of this store's saved queues on its writer.
+    pub fn scan_outboxes(
+        &self,
+        scan: outbox::Scan,
+        done: impl FnOnce(Option<outbox::Scan>, Option<String>) + Send + 'static,
+    ) {
+        let root = self.root.clone();
+        self.writer.enqueue(
+            "",
+            false,
+            Box::new(move || {
+                let (next, key) = scan.page(&root);
+                done(next, key);
+            }),
+        );
+    }
+
     /// Loads after every save queued before it.
     pub fn load(&self, key: &str, done: impl FnOnce(Loaded) + Send + 'static) {
         let (root, owned) = (self.root.clone(), key.to_owned());
@@ -961,8 +1282,9 @@ impl DraftStore {
 
     /// The one-time move of a session's draft from its name key to its
     /// session ID key (zerus-ucck P2c-2), on the writer like a rename: only
-    /// when `key` holds nothing and `legacy` holds a valid draft. The draft
-    /// moves as stored, with its delivery state and reserved input, and is
+    /// when `key` holds nothing and `legacy` holds a valid draft whose retained
+    /// ownership matches `ownership`; an old draft without that proof stays put.
+    /// The draft moves as stored, with its delivery state and reserved input, and is
     /// labelled `session_label` when it has no label of its own. The old key
     /// is emptied only after the new one is durable, so a failure leaves both
     /// recoverable and nothing is overwritten: a draft with content, a
@@ -975,10 +1297,12 @@ impl DraftStore {
         legacy: &str,
         key: &str,
         session_label: &str,
+        ownership: &SessionOwnership,
         done: impl FnOnce(bool) + Send + 'static,
     ) {
         let root = self.root.clone();
         let (legacy, owned, label) = (legacy.to_owned(), key.to_owned(), session_label.to_owned());
+        let ownership = ownership.clone();
         self.writer.enqueue(
             key,
             false,
@@ -992,6 +1316,13 @@ impl DraftStore {
                 }
                 let (mut draft, valid) = load_once(&root, &legacy);
                 if !valid || !draft.held() {
+                    return done(false);
+                }
+                if draft
+                    .session_ownership
+                    .as_ref()
+                    .is_none_or(|proof| !proof.matches(&ownership))
+                {
                     return done(false);
                 }
                 if here.held() {
@@ -1040,6 +1371,7 @@ impl DraftStore {
                 }
                 // A recovered draft never carries a deferred input either.
                 copy.draft.checkpoint = None;
+                copy.draft.outbox.clear();
                 done(save_direct(&root, &owned, &copy.draft).map(|()| copy))
             }),
         );
@@ -1361,6 +1693,7 @@ pub fn import_once(root: &Path, sources: &[ImportSource]) -> ImportReport {
                     key,
                     &StoredDraft {
                         checkpoint: None,
+                        outbox: Vec::new(),
                         ..found.draft.clone()
                     },
                 ) {
@@ -1411,6 +1744,34 @@ pub fn import_once(root: &Path, sources: &[ImportSource]) -> ImportReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_ownership_requires_matching_persistent_identity() {
+        let legacy = SessionOwnership::new("studio", None, "run-1", "conv-1").unwrap();
+        let upgraded = SessionOwnership::new(
+            "studio",
+            Some("3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f"),
+            "run-1",
+            "conv-1",
+        )
+        .unwrap();
+        assert!(legacy.matches(&upgraded));
+        assert!(upgraded.matches(&legacy));
+        assert!(upgraded.matches(&upgraded));
+        let replacement = SessionOwnership::new(
+            "studio",
+            Some("11111111-2222-4333-8444-555555555555"),
+            "run-2",
+            "conv-2",
+        )
+        .unwrap();
+        assert!(!legacy.matches(&replacement));
+        assert!(!upgraded.matches(&replacement));
+        let other_machine = SessionOwnership::new("other", None, "run-1", "conv-1").unwrap();
+        assert!(!legacy.matches(&other_machine));
+        assert!(SessionOwnership::new("studio", None, "", "conv-1").is_none());
+        assert!(SessionOwnership::new("studio", Some("not-a-uuid"), "run-1", "conv-1").is_none());
+    }
 
     #[test]
     fn owners_follow_qt_key_kinds() {

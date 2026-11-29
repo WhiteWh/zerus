@@ -170,6 +170,22 @@ class WatchStream(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 3)
         self.assertEqual(stream.process.stderr.read(), '')
 
+    def test_a_damaged_binding_is_named_in_meta_without_hiding_the_healthy_catalog(self):
+        damaged = self.state / (hashlib.sha256(b'claude/example/damaged').hexdigest() + '.json')
+        damaged.touch(mode=0o600)
+        damaged.write_bytes(b'{"damaged":')
+        shared = self.state / 'read-marks.json'
+        shared.write_text(json.dumps({'sessions': {}}))
+        originals = {path: path.read_bytes() for path in (damaged, shared)}
+        stream, _, snapshot, meta = self.start()
+        rows = {item['key']: item['row'] for item in snapshot['items']}
+        self.assertEqual(set(rows), {self.key()})
+        self.assertEqual(rows[self.key()]['name'], self.name)
+        self.assertEqual(meta['value']['session_issues'], [{'file': damaged.name, 'code': 'invalid_json'}])
+        self.assertEqual(stream.close(), 0)
+        self.assertIn(damaged.name, stream.process.stderr.read())
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
     def test_launch_identity_is_additive_and_empty_results_advertise_support(self):
         launch = str(uuid.uuid4())
         self.record['launch_id'] = launch

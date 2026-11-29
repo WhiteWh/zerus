@@ -4,7 +4,7 @@
 # stops at the first crate without one). Notices of crates that publish none live
 # in packaging/rust-licenses. Shipped desktop builds enable the video feature, so
 # the gate resolves it too. Needs the crates in Cargo's cache:
-#   cargo +1.99.1 fetch --locked --manifest-path client/src-tauri/Cargo.toml
+#   cargo +1.100.1 fetch --locked --manifest-path client/src-tauri/Cargo.toml
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 out="$(mktemp -d)"

@@ -214,6 +214,14 @@ struct CatchUp {
 #[cfg(test)]
 thread_local! {
     static FAIL_CATCHUP_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COUNT_ONLY_SLICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn slice_live(deadline: Instant) -> bool {
+    #[cfg(test)]
+    if COUNT_ONLY_SLICE.with(std::cell::Cell::get) {
+        return true;
+    }
+    Instant::now() < deadline
 }
 /// One source's outcome: stamp and completeness, the walk's bookkeeping
 /// errors, a witness error this complete walk may clear, and the time.
@@ -385,7 +393,7 @@ impl Migration {
         let deadline = Instant::now() + SLICE;
         let mut examined = 0;
         let mut light = 0;
-        while examined < BATCH && Instant::now() < deadline {
+        while examined < BATCH && slice_live(deadline) {
             if self.walk.is_none() {
                 let Some(source) = self.sources.get(self.next_source).copied() else {
                     if self.background {
@@ -527,7 +535,7 @@ impl Migration {
                             true
                         } else {
                             examined += 1;
-                            match read_original(&path) {
+                            match read_indexable_original(&path, walk.source) {
                                 Ok(value) => {
                                     if self.catalog.remember(walk.source, &path, &value).is_err() {
                                         self.catalog.error(walk.source, filename, "corrupt")?;
@@ -633,7 +641,7 @@ impl Migration {
                             if self.incremental {
                                 examined += 1;
                             }
-                            let loaded = read_original(&entry.path());
+                            let loaded = read_indexable_original(&entry.path(), walk.source);
                             match loaded {
                                 Ok(value) => {
                                     if self
@@ -711,7 +719,7 @@ impl Migration {
                 if self.incremental {
                     examined += 1;
                 }
-                match read_original(&path) {
+                match read_indexable_original(&path, walk.source) {
                     Ok(value) => {
                         if self.catalog.remember(walk.source, &path, &value).is_err() {
                             self.catalog.error(walk.source, &filename, "corrupt")?;

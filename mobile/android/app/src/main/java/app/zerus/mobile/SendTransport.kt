@@ -15,9 +15,13 @@ enum class TransportStage { Local, Enqueued }
  */
 class SendAttempt {
     private val enqueued = AtomicBoolean(false)
+    private val verifiedReceipt = AtomicBoolean(false)
     val stage: TransportStage
         get() = if (enqueued.get()) TransportStage.Enqueued else TransportStage.Local
     internal fun enqueued() { enqueued.set(true) }
+    /** Set only after verifying the encrypted result of this POST. */
+    internal val hasVerifiedPostReceipt: Boolean get() = verifiedReceipt.get()
+    internal fun verifiedPostReceipt() { verifiedReceipt.set(true) }
 }
 
 /** Settlement of one failed send, decided only by transport evidence. */

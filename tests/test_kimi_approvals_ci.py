@@ -272,7 +272,7 @@ class ApprovalGateControls(unittest.TestCase):
         self.assertNotIn('contents: write', source)
         self.assertIn('cache-mode: none', source)
         self.assertIn("env:\n  PYTHONUTF8: '1'\n", source)
-        self.assertIn('cargo +1.99.1 build --locked --bin hgs -j 2', source)
+        self.assertIn('cargo +1.100.1 build --locked --bin hgs -j 2', source)
 
 
 class WindowsWrapperControls(unittest.TestCase):

@@ -16,7 +16,7 @@ use crate::ComputerId;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The largest reply of an ordinary read (`swarm get` is about 120 KB).
@@ -521,7 +521,7 @@ pub fn decode(read: &Read, exit: Exit) -> Result<Value, ReadError> {
             .ok_or_else(|| invalid("not an hgs version"));
     }
     // One parse; the archive reads word a reply they cannot use as Qt does.
-    let value = match (read, serde_json::from_slice::<Value>(&stdout)) {
+    let mut value = match (read, serde_json::from_slice::<Value>(&stdout)) {
         (Read::ArchivedActivity { .. }, Ok(value @ Value::Object(_))) => value,
         (Read::ArchivedActivity { .. }, _) => return Err(archive_invalid(ACTIVITY_INVALID)),
         (Read::ArchivePage { .. }, Err(_)) => return Err(archive_invalid(ARCHIVE_PAGE_INVALID)),
@@ -569,6 +569,17 @@ pub fn decode(read: &Read, exit: Exit) -> Result<Value, ReadError> {
     }
     if matches!(read, Read::Analytics { .. }) && object.get("schema") != Some(&json!(1)) {
         return Err(invalid("unknown analytics schema"));
+    }
+    if *read == Read::Accounts {
+        // An older computer can still advertise a native Antigravity account.
+        for key in ["profiles", "removed_profiles"] {
+            if let Some(rows) = value.get_mut(key).and_then(Value::as_array_mut) {
+                rows.retain(|row| row["provider"] != "agy" && row["id"] != "native-agy");
+            }
+        }
+        if let Some(defaults) = value.get_mut("defaults").and_then(Value::as_object_mut) {
+            defaults.remove("agy");
+        }
     }
     Ok(value)
 }
@@ -734,7 +745,7 @@ pub fn archive_page_cancellable(
         until,
         cursor: cursor.to_owned(),
         query: query.to_owned(),
-        bounded: local_bounded_pages(hgs),
+        bounded: local_bounded_pages(hgs, cancel)?,
     };
     let invocation = invocation(computer, &request)?;
     let exit =
@@ -754,25 +765,42 @@ pub fn archive_page_cancellable(
     Ok(page)
 }
 
-/// Whether the local CLI lists [`BOUNDED_PAGES`]: probed once per executable
-/// path for this process. A CLI updated meanwhile is used exactly until the
-/// next start; a peer it forwards to falls back by itself.
-fn local_bounded_pages(hgs: &Path) -> bool {
+/// Whether the local CLI lists [`BOUNDED_PAGES`]. A completed probe is cached
+/// per executable path until this process exits. A forwarded peer can fall
+/// back on its own.
+fn local_bounded_pages(hgs: &Path, cancel: &AtomicBool) -> Result<bool, ReadError> {
     static PROBED: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
     > = std::sync::OnceLock::new();
     let probed = PROBED.get_or_init(Default::default);
-    if let Some(known) = probed.lock().ok().and_then(|map| map.get(hgs).copied()) {
-        return known;
+    let known = probed.lock().ok().and_then(|map| map.get(hgs).copied());
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ReadError::Superseded);
     }
-    let listed = crate::run::run_limited(hgs, &crate::actions::help_invocation(), &[], 256 * 1024)
-        .is_ok_and(
-            |exit| matches!(exit, Exit::Code { code: 0, stdout, .. } if bounded_pages(&stdout)),
-        );
-    if let Ok(mut map) = probed.lock() {
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let listed = match run_cancellable(
+        hgs,
+        &crate::actions::help_invocation(),
+        &[],
+        256 * 1024,
+        cancel,
+    ) {
+        Ok(Exit::Code {
+            code: 0, stdout, ..
+        }) => bounded_pages(&stdout),
+        Err(Stopped::Cancelled) => return Err(ReadError::Superseded),
+        _ => false,
+    };
+    let cache = probed.lock();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ReadError::Superseded);
+    }
+    if let Ok(mut map) = cache {
         map.insert(hgs.to_path_buf(), listed);
     }
-    listed
+    Ok(listed)
 }
 
 /// Standard error an archive page failure shows, at most (Qt's `left(4000)`).
@@ -930,6 +958,57 @@ pub fn read(hgs: &Path, computer: &ComputerId, read: &Read) -> Result<Value, Rea
         }
     }
     decode(read, limited(hgs, &invocation, read.limit())?)
+}
+
+/// Read an older page for one exact live Codex conversation. Peers must
+/// advertise the projection before receiving its command.
+pub fn codex_receipt_page(
+    hgs: &Path,
+    computer: &ComputerId,
+    name: &str,
+    run: &str,
+    conversation: &str,
+    cursor: &str,
+) -> Result<Value, ReadError> {
+    if computer.alias().is_some_and(|alias| !valid_alias(alias))
+        || !valid_id(name)
+        || !valid_id(run)
+        || !valid_id(conversation)
+        || cursor.is_empty()
+        || cursor.len() > 2048
+    {
+        return Err(bad("Invalid message history target"));
+    }
+    let mut call = Invocation {
+        args: arguments(computer, &["--help"]),
+        stdin: None,
+        timeout: timeout(10, 20, computer),
+        request_id: None,
+    };
+    let help = output(limited(hgs, &call, HELP_LIMIT)?)?;
+    if !String::from_utf8_lossy(&help).contains("receipt-index-codex-queue-page-v1") {
+        return Err(ReadError::Unsupported);
+    }
+    call.args = arguments(computer, &["__state", "receipt-index-page", name, "--json"]);
+    call.stdin = Some(
+        json!({"projection":"codex_queue", "expected_run_id":run,
+        "expected_conversation_id":conversation,"cursor":cursor,"limit":25})
+        .to_string()
+        .into_bytes(),
+    );
+    let bytes = output(limited(hgs, &call, READ_LIMIT)?)?;
+    let page: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid message history"))?;
+    if page["run_id"] != run
+        || page["conversation_id"] != conversation
+        || !page["codex_queued_messages"]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= 25)
+        || !page["codex_queue_projection"].is_object()
+    {
+        return Err(invalid("unexpected message history target or page"));
+    }
+    Ok(page)
 }
 
 /// The largest attachment reply: 10 MiB as base64 plus its metadata.
@@ -1188,6 +1267,25 @@ pub fn path_info(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_old_peer_catalog_hides_only_the_retired_account() {
+        let catalog = json!({
+            "revision":"original",
+            "profiles":[{"id":"native-agy","provider":"agy"},
+                        {"id":"native-opencode","provider":"opencode","providers":[{"id":"google"}]}],
+            "removed_profiles":[{"id":"native-agy","provider":"agy"},{"id":"other","provider":"codex"}],
+            "defaults":{"agy":"native-agy","codex":"native-codex"}
+        });
+        let clean = decode(&Read::Accounts, code(&catalog.to_string())).unwrap();
+        assert_eq!(clean["revision"], "original");
+        assert_eq!(clean["profiles"], json!([catalog["profiles"][1].clone()]));
+        assert_eq!(
+            clean["removed_profiles"],
+            json!([catalog["removed_profiles"][1].clone()])
+        );
+        assert_eq!(clean["defaults"], json!({"codex":"native-codex"}));
+    }
+
     #[test]
     fn path_info_reads_only_schema_one_replies() {
         let decode = |text: &str| decode_path_info(text.as_bytes());

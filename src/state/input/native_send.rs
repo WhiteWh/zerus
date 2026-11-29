@@ -31,6 +31,8 @@ struct Guard<'a> {
     expected_compaction_id: Cow<'a, str>,
     #[serde(default, borrow)]
     attachments: Vec<AttachmentSize<'a>>,
+    #[serde(default)]
+    only_when_idle: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,7 +487,7 @@ fn snapshot(name: &str, raw: &[u8]) -> Option<Candidate> {
     let guard: Guard<'_> = serde_json::from_slice(raw).ok()?;
     // This coarse pure gate avoids decoding requests that cannot fit. Exact
     // decoded sizes are checked on the validated Payload before selection.
-    if guard.attachments.len() > PENDING_ATTACHMENTS
+    if guard.only_when_idle || guard.attachments.len() > PENDING_ATTACHMENTS
         || guard.attachments.iter().any(|attachment| {
             attachment.data_base64.len() > PENDING_ATTACHMENT_BYTES.div_ceil(3) * 4
         })
@@ -667,6 +669,202 @@ mod tests {
         // any gate also fails this guard. before_input owns the common
         // post-publication refusal persistence for both kinds of gate.
         let mut original = format!("fn submit_core({body}");
+        // Restore the two original exhaustive arms before the earlier
+        // technical-review projection checks them by their exact spelling.
+        let local_origin = "Origin::Person | Origin::NamespaceLocal | Origin::Answer";
+        assert_eq!(original.matches(local_origin).count(), 2);
+        original = original.replace(local_origin, "Origin::Person | Origin::Answer");
+        // The opt-in route and the passive Codex Activity witness contribute
+        // only these additions. The ordinary delivery body retains its seal.
+        for addition in [
+            "        native_accept: mode == SendMode::DesktopNativeAccept,\n",
+            r#"    if prior_refusal && matches!(mode, SendMode::DesktopNativeAccept | SendMode::DesktopOutbox)
+        && matches!(agent, "claude" | "kimi")
+    {
+        receipt["terminal_native_after_refusal"] = json!(true);
+    }
+"#,
+            "        let native_wait = mode == SendMode::DesktopNativeAccept\n            && (waiting || matches!(gate, Gate::PendingInput(_)));\n",
+            "        witness.idle_refusal |= native_wait;\n",
+            r#"    let kimi_turn_floor = if agent == "kimi" && mode == SendMode::DesktopNativeAccept {
+        match acceptance::kimi_outbox_floor(&record) {
+            Some(floor) => Some(floor),
+            None => {
+                cleanup();
+                return Err(gated(typed, Gate::Waiting {
+                    reason: "Kimi's earlier native turn could not be confirmed".into(),
+                    dialog: None,
+                }));
+            }
+        }
+    } else {
+        None
+    };
+"#,
+            "    if let Some(floor) = kimi_turn_floor {\n        receipt[\"kimi_outbox\"] = json!(true);\n        receipt[\"kimi_activity_binding\"] = json!(true);\n        receipt[\"kimi_turn_floor\"] = json!(floor);\n    }\n",
+            "    if receipt[\"kimi_outbox\"] == true {\n        record[\"input_pending_kimi_outbox\"] = json!(request_id);\n    }\n",
+            "        if string(&record, \"agent\") == \"kimi\" && mode == SendMode::DesktopNativeAccept {\n            mode.check_send_gate(&record).map_err(Gate::reason)?;\n        }\n",
+            r#"        let codex_activity = matches!(origin, Origin::Person)
+            .then(|| acceptance::codex_terminal::BeforeEnter::capture(&record))
+            .flatten();
+        let enter_clock = std::time::Instant::now();
+        let enter_at = now();
+"#,
+            "    let mut codex_append = None;\n",
+            r#"            if let Some(mut witness) = codex_activity {
+                if let Some(turn) = witness.turn_after(enter_at, enter_clock) {
+                    receipt["codex_terminal_turn_id"] = turn;
+                } else if let Some(turn) = witness.active_turn().cloned() {
+                    codex_append = Some((witness, turn, enter_at, enter_clock));
+                }
+            }
+"#,
+            r#"    if let Some((witness, turn, enter_at, enter_clock)) = codex_append {
+        // Codex's prompt hook takes Root before the in-turn user row appears.
+        // The submitted receipt is durable. The match only groups Activity.
+        drop(guard.take());
+        if let Some(append_at) = witness.append_after(&text, enter_at, enter_clock) {
+            let _ = journal::codex_busy::record_match(&record, &receipt, &turn, enter_at, append_at);
+        }
+    }
+"#,
+        ] {
+            assert_eq!(original.matches(addition).count(), 1, "native terminal route changed");
+            original = original.replacen(addition, "", 1);
+        }
+        // Check the exact later admissions before projecting back to the
+        // original body. The pending-settings refusal stays before any key,
+        // and the ordered decision stays immediately before queue preparation.
+        for (current, previous) in [
+            (
+                r#"    if matches!(origin, Origin::TechnicalReview) && effort::pending_applies(&record) {
+        return Err(refused(typed, "Review notice withheld while settings are pending.".into()));
+    }
+    if matches!(origin, Origin::Answer) && effort::pending_applies(&record) {
+"#,
+                "    if matches!(origin, Origin::Answer) && effort::pending_applies(&record) {\n",
+            ),
+            (
+                "        Origin::Person | Origin::Answer | Origin::TechnicalReview => {}\n",
+                "        Origin::Person | Origin::Answer => {}\n",
+            ),
+            (
+                "        Origin::Person | Origin::Answer | Origin::TechnicalReview => Ok(()),\n",
+                "        Origin::Person | Origin::Answer => Ok(()),\n",
+            ),
+            (
+                r#"    let terminal = backend::current();
+    // The original input lock still protects this decision from another
+    // Desktop Send. A matching duplicate returned its receipt before here.
+    let mode = if mode == SendMode::CodexOrderedTurn {
+        if codex_tasks::multiple(&record) {
+            return Err(refused(typed, "Codex task bindings changed before the ordered Send".into()));
+        }
+        match codex_queue::has_earlier(&record) {
+            Ok(true) => SendMode::CodexQueue,
+            Ok(false) => SendMode::CodexOrderedTurn,
+            Err(_) => return Err(gated(typed, Gate::NotIdle)),
+        }
+    } else { mode };
+    let mut queue = if mode == SendMode::CodexQueue || codex_tasks::multiple(&record) {
+"#,
+                r#"    let terminal = backend::current();
+    let mut queue = if mode == SendMode::CodexQueue || codex_tasks::multiple(&record) {
+"#,
+            ),
+        ] {
+            assert_eq!(original.matches(current).count(), 1, "{current}");
+            original = original.replacen(current, previous, 1);
+        }
+        let retained_admission = r#"    let (existing, prior_refusal) =
+        refusal::admit(&receipt_path, &digest, name, &request_id, &request, retain_refusal);
+    match existing {"#;
+        assert_eq!(original.matches(retained_admission).count(), 1);
+        original = original.replacen(retained_admission,
+            "    match refusal::admit(&receipt_path, &digest, name, &request_id, &request, retain_refusal) {", 1);
+        assert_eq!(original.matches("mode.check_send_gate(").count(), 3);
+        original = original.replace("mode.check_send_gate(", "checked_send_gate(");
+        for (new, prior) in [
+            (r#"Some(codex_queue::Queue::prepare(&record, &text, mode == SendMode::CodexQueue)
+            .map_err(|e| if mode == SendMode::CodexQueue { gated(typed, Gate::NotIdle) } else { refused(typed, e) })?)"#,
+             "Some(codex_queue::Queue::prepare(&record, &text).map_err(|e| refused(typed, e))?)"),
+            ("mode == SendMode::CodexQueue || codex_tasks::multiple(&record)", "codex_tasks::multiple(&record)"),
+            ("    if mode == SendMode::CodexQueue { receipt[\"codex_outbox\"] = json!(true); }\n", ""),
+        ] {
+            assert_eq!(original.matches(new).count(), 1);
+            original = original.replace(new, prior);
+        }
+        // Codex queue receipts now also retain their exact native client ID.
+        let client_id = r#"            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if mode == SendMode::CodexQueue {
+                if let Some(client_id) = queue.client_id(&id) { receipt["codex_client_id"] = json!(client_id); }
+            }
+"#;
+        assert_eq!(original.matches(client_id).count(), 1);
+        original = original.replacen(client_id, "", 1);
+        // Desktop's outbox can verify an empty interrupted Codex prompt. The
+        // ordinary and Team entry points continue to use their own idle guard.
+        for (new, prior, count) in [
+            ("    mode: SendMode,\n", "    terminal_outcome: bool,\n", 1),
+            ("    let terminal_outcome = mode == SendMode::TerminalOutcome;\n", "", 1),
+            ("checked_record_gate(name, &request, &mut process, mode)", "checked_record_gate(name, &request, &mut process)", 2),
+            ("checked_record_gate(name,&request,&mut process,mode)", "checked_record_gate(name,&request,&mut process)", 1),
+            ("!mode.idle_input_ready(&read(name)?)", "!idle_reminder_ready(&read(name)?)", 2),
+        ] {
+            assert_eq!(original.matches(new).count(), count, "interrupted outbox guard changed");
+            original = original.replace(new, prior);
+        }
+        // Namespace checks also scope acknowledgement replay under Root.
+        let namespace_guard =
+            "    check_namespace_request(name, &request, &mut process).map_err(unknown)?;\n";
+        assert_eq!(original.matches(namespace_guard).count(), 1);
+        original = original.replacen(namespace_guard, "", 1);
+        let namespace_recheck = "        recheck_namespace_target(name, &request, &process)?;\n";
+        assert_eq!(original.matches(namespace_recheck).count(), 2);
+        original = original.replace(namespace_recheck, "");
+        // Project away only the ordinary Linux launch proof and its extra
+        // checks. The pre-existing composer, receipt and Enter seal remains.
+        for (new, prior) in [
+            ("    mut process: ProcessCheck,\n", ""),
+            (r#"    #[cfg(target_os = "linux")]
+    if matches!(process, ProcessCheck::Verify)
+        && (request.only_when_idle || !request.expected_compaction_id.is_empty())
+    {
+        return Err(refused(typed, "Verified send accepts only an ordinary message".into()));
+    }
+"#, ""),
+            ("    let record = checked_record_gate(name, &request, &mut process)", "    let record = checked_record_gate(name, &request)"),
+            ("    if let Err(gate) = checked_record_gate(name, &request, &mut process)", "    if let Err(gate) = checked_record_gate(name, &request)"),
+            ("        record = checked_record_gate(name,&request,&mut process)", "        record = checked_record_gate(name,&request)"),
+            (r#"        if process.pinned() {
+            checked_terminal(&record, true)?;
+            if !process.recheck(&record) {
+                return Err("agent changed before paste".into());
+            }
+        }
+"#, ""),
+            ("        if !process.recheck(&record) || !matches(&record, panes_of(&live()?, &record)) {", "        if !process_alive(&record) || !matches(&record, panes_of(&live()?, &record)) {"),
+            (r#"        if process.pinned() && !process.recheck(&record) {
+            return Err("agent changed after paste".into());
+        }
+"#, ""),
+        ] {
+            assert_eq!(original.matches(new).count(), 1, "native readiness projection changed");
+            original = original.replacen(new, prior, 1);
+        }
+        // Desktop's guarded wait distinguishes a known busy refusal from
+        // other pre-input refusals. Keep the original submission seal.
+        for (guarded, prior) in [
+            ("        idle_refusal: false,\n", ""),
+            ("        let idle_refusal = matches!(gate, Gate::NotIdle);\n", ""),
+            (r#"        let mut witness = witness(gate.reason(), waiting, dialog);
+        witness.idle_refusal = idle_refusal;
+        remember_send_refusal(typed, witness, retain_refusal, terminal_outcome)
+"#, "        remember_send_refusal(typed, witness(gate.reason(), waiting, dialog), retain_refusal, terminal_outcome)\n"),
+        ] {
+            assert_eq!(original.matches(guarded).count(), 1, "guarded wait projection changed");
+            original = original.replacen(guarded, prior, 1);
+        }
         // The public send's durable negative adds only a retention parameter
         // and routes the same two live witnesses through its publisher. Exact
         // negative retries re-enter the guards and retire before settings input. Keep
@@ -791,6 +989,32 @@ mod tests {
             assert_eq!(original.matches(teams).count(), 1, "Teams gate projection changed");
             original = original.replacen(teams, main, 1);
         }
+        // Teams inbox reminders skip compaction and recheck idleness before
+        // paste and Enter. Require each exact opt-in change before checking
+        // the original ordinary-send body against its retained seal.
+        for (reminder, ordinary) in [
+            (
+                "    let decision = (!request.only_when_idle && matches!(origin, Origin::Person) && request.expected_compaction_id.is_empty())\n",
+                "    let decision = (matches!(origin, Origin::Person) && request.expected_compaction_id.is_empty())\n",
+            ),
+            (
+                r#"        if request.only_when_idle && !idle_reminder_ready(&read(name)?) {
+            return Err("The agent began work before the team reminder could be pasted.".into());
+        }
+"#,
+                "",
+            ),
+            (
+                r#"        if request.only_when_idle && !idle_reminder_ready(&read(name)?) {
+            return Err("The agent began work before the team reminder could be submitted.".into());
+        }
+"#,
+                "",
+            ),
+        ] {
+            assert_eq!(original.matches(reminder).count(), 1, "{reminder}");
+            original = original.replacen(reminder, ordinary, 1);
+        }
         // wvzyk adds original receipt/text fences and a request-bound native
         // ordering snapshot. Project only those metadata additions away;
         // the original body seal, admission and native keys stay unchanged.
@@ -802,6 +1026,48 @@ mod tests {
 "###;
         assert_eq!(original.matches(acceptance_fences).count(), 1);
         original = original.replacen(acceptance_fences, "", 1);
+        // zerus-46l1q ends the person turn at every receipt: project that one
+        // metadata addition away; the original body seal stays unchanged.
+        let person_turn = "    // Any input from anyone ends the person turn; the person's own next\n    // message starts a new one at its own prompt (zerus-46l1q).\n    super::person_turn::end(&mut record);\n";
+        assert_eq!(original.matches(person_turn).count(), 1);
+        original = original.replacen(person_turn, "", 1);
+        // zerus-46l1q review R3-1: Claude's proof also records the exact row
+        // it saw; project that addition back to the reviewed lines.
+        for (witnessed, reviewed) in [
+            ("settle::confirm_witnessed(terminal", "settle::confirm(terminal"),
+            (
+                "matches!(proof, Ok((proof, _)) if proof.recorded())",
+                "matches!(proof, Ok(proof) if proof.recorded())",
+            ),
+            ("            Ok((proof, witnessed)) => {\n", "            Ok(proof) => {\n"),
+            (
+                "                // The exact native input this send saw (zerus-46l1q, R3-1).\n                if !witnessed.is_null() {\n                    receipt[\"native_input\"] = witnessed;\n                }\n",
+                "",
+            ),
+        ] {
+            assert_eq!(original.matches(witnessed).count(), 1, "{witnessed}");
+            original = original.replacen(witnessed, reviewed, 1);
+        }
+        let claude_outbox = r#"    if agent == "claude" && request.only_when_idle {
+        receipt["claude_outbox"] = json!(true);
+    }
+"#;
+        assert_eq!(original.matches(claude_outbox).count(), 1);
+        original = original.replacen(claude_outbox, "", 1);
+        // zerus-46l1q review D2: a writer at the person's request checks it
+        // under Root before anything is typed; project that addition away.
+        let admit = "    admit: Option<&dyn Fn() -> std::result::Result<(), String>>,\n";
+        assert_eq!(original.matches(admit).count(), 1);
+        original = original.replacen(admit, "", 1);
+        let admitted = "    // A writer acting at the person's request checks it here, under Root and\n    // before anything is typed (zerus-46l1q, review D2): every revocation\n    // comes before this send's admission (nothing is sent) or after it.\n    if let Some(Err(why)) = admit.map(|admit| admit()) {\n        return Err(refused(typed, why));\n    }\n";
+        assert_eq!(original.matches(admitted).count(), 1);
+        original = original.replacen(admitted, "", 1);
+        // zerus-46l1q review R3-2: a debug-only pause under Root, for the
+        // lock-order test; project it away.
+        let pause =
+            "    #[cfg(any(test, debug_assertions))]\n    session_graph::receipt_pause();\n";
+        assert_eq!(original.matches(pause).count(), 1);
+        original = original.replacen(pause, "", 1);
         assert_eq!(
             format!("{:x}", Sha256::digest(original.as_bytes())),
             "59613e90dd2487deb1c88ce9820f0194714dcbab6ea0f7b580cf9f50598f36bd"
@@ -818,6 +1084,7 @@ mod tests {
             expected_run_id: Cow::Borrowed("run"),
             expected_conversation_id: Cow::Borrowed("cid"),
             expected_compaction_id: Cow::Borrowed(""),
+            only_when_idle: false,
             attachments: Vec::new(),
         };
         (record, receipt, guard)

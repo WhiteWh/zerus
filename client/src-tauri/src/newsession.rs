@@ -1112,6 +1112,17 @@ mod tests {
         assert_eq!(suggested.destination, "C:/work/app");
     }
 
+    #[test]
+    fn an_old_antigravity_form_cannot_start_a_session_or_create_a_worktree() {
+        let form = Form {
+            online: true, agent: "agy".into(), account_selected: true, account_count: 1,
+            name: "fixture".into(), path: "/srv/example".into(), folder_online: true,
+            ..Form::default()
+        };
+        assert_eq!(launch::start(&form, true, false), launch::Start::Nothing);
+        assert_eq!(launch::shown(&form).notice.unwrap().english(), launch::ANTIGRAVITY_RETIRED);
+    }
+
     fn catalog() -> Value {
         json!({"state": "ok", "common_dir": "/srv/repo/.git", "selected_root": "/srv/repo", "path": "/srv/repo",
                "worktrees": [{"path": "/srv/repo", "kind": "main", "available": true},

@@ -55,12 +55,14 @@ use serde_json::Value;
 use tauri::State;
 use zerus_client_core::attachments::{self, Attachment, StoredFile};
 use zerus_client_core::cache::{self, Chip, ColdAction, ColdPrompt};
+use zerus_client_core::desktop::deferred_send::refusal;
+use zerus_client_core::drafts::EarlierInputHold;
 use zerus_client_core::local_messages::{self, Inspect, LocalMessage, LocalMessages, Status};
 use zerus_client_core::operation_recovery::deferred_input::{
     message_sha256, Checkpoint, Intent, Kind, Start,
 };
 use zerus_client_core::send::{
-    self as rules, block_reason, BlockFacts, CompactSend, DraftMark, Session, StartChoice,
+    self as rules, BlockFacts, CompactSend, DraftMark, Session, StartChoice,
     StartQuestion, StartSend, Step,
 };
 use zerus_client_core::session_usage;
@@ -82,13 +84,15 @@ const TICK: Duration = Duration::from_secs(1);
 const POLL: f64 = 2.5;
 /// The composer's availability while Send can start a stopped session
 /// (`SessionsWindow.cpp:3987-3988`).
-const STOPPED: &str = "Session stopped. Send asks whether to resume it or start fresh.";
+const CONTINUE: &str = zerus_client_core::source!("Send asks how to continue this session.");
 
 /// The session's state for the composer view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SessionView {
     pub(crate) subagent: Option<SubagentView>,
     pub(crate) available: bool,
+    pub(crate) previous_message_pending: Option<bool>,
+    pub(crate) earlier_input_held: bool,
     pub(crate) unavailable_reason: String,
     pub(crate) block_reason: Option<String>,
     pub(crate) attachments_available: bool,
@@ -315,7 +319,17 @@ pub(crate) struct Context {
     pub(crate) row: ViewRow,
     pub(crate) online: bool,
     pub(crate) details: Option<Arc<Value>>,
+    pub(super) awaiting_outbox_details: bool,
     pub(crate) facts: BlockFacts,
+    verified_send: Option<VerifiedTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedTarget {
+    pub(crate) session_id: String,
+    run_id: String,
+    conversation_id: String,
+    pub(crate) source: (String, u64, u64),
 }
 
 fn native_run<'a>(row: &'a ViewRow, details: Option<&'a Value>) -> &'a str {
@@ -330,7 +344,77 @@ fn native_run<'a>(row: &'a ViewRow, details: Option<&'a Value>) -> &'a str {
         .unwrap_or("")
 }
 
+pub(super) fn previous_message_pending(row: &ViewRow, target: (&str, &str), details: &Value) -> Option<bool> {
+    previous_message_pending_with_readiness(row, target, details, false)
+}
+
+fn previous_message_pending_with_readiness(
+    row: &ViewRow,
+    target: (&str, &str),
+    details: &Value,
+    verified: bool,
+) -> Option<bool> {
+    if !exact_input_identity(row, target, details) {
+        return None;
+    }
+    if details["process_state"] == "running" {
+        details["previous_message_pending"].as_bool()
+    } else if verified {
+        details["verified_previous_message_pending"].as_bool()
+    } else {
+        None
+    }
+}
+
+pub(super) fn exact_input_details(row: &ViewRow, target: (&str, &str), details: &Value) -> bool {
+    exact_input_identity(row, target, details) && text(details, "process_state") == "running"
+}
+
+fn exact_input_identity(row: &ViewRow, target: (&str, &str), details: &Value) -> bool {
+    !target.1.is_empty() && matches_input_target(row, target, details)
+}
+
+/// The native first message creates its own conversation on this exact run.
+pub(super) fn first_input_details(row: &ViewRow, details: &Value) -> bool {
+    row.agent == "codex"
+        && row.conversation_id.as_deref().unwrap_or_default().is_empty()
+        && row.session_id.as_deref().filter(|id| !id.is_empty())
+            .is_none_or(|id| text(details, "session_id") == id)
+        && text(details, "expected_id").is_empty()
+        && details["first_message_can_send"] == true
+        && details["process_state"] == "running"
+        && matches_input_target(row, (row.run_id.as_deref().unwrap_or_default(), ""), details)
+}
+
+fn matches_input_target(row: &ViewRow, target: (&str, &str), details: &Value) -> bool {
+    text(details, "runtime_state") == "live" && matches_session_target(row, target, details)
+}
+
+fn matches_session_target(row: &ViewRow, target: (&str, &str), details: &Value) -> bool {
+    let (run, conversation) = target;
+    !run.is_empty()
+        && text(details, "run_id") == run
+        && text(details, "conversation_id") == conversation
+        && text(details, "name") == row.name
+        && (text(details, "agent") == row.agent
+            || (row.agent == "deepseek" && text(details, "agent") == "dsh"))
+        && (!row.account_binding_reported
+            || (text(details, "account_id") == row.account_id
+                && text(details, "account_home") == row.account_home))
+}
+
 impl Context {
+    fn verified_details(&self, details: &Value) -> bool {
+        self.verified_send.as_ref().is_some_and(|target| {
+            text(details, "session_id") == target.session_id
+                && text(details, "name") == self.row.name
+                && text(details, "agent") == "codex"
+                && text(details, "run_id") == target.run_id
+                && text(details, "conversation_id") == target.conversation_id
+                && text(details, "runtime_state") == "live"
+        })
+    }
+
     /// Only the open child's own inspection, never its parent's state or another child's.
     pub(crate) fn child_details(&self) -> Option<&Value> {
         let child = self
@@ -345,7 +429,11 @@ impl Context {
     }
 
     pub(crate) fn reason(&self) -> Option<String> {
-        if let Some(reason) = block_reason(&self.facts, self.details.as_deref()) {
+        let verified = self.details.as_deref().is_some_and(|details| self.verified_details(details));
+        if self.row.process_state == zerus_client_core::view::PROCESS_UNVERIFIED && !verified {
+            return Some("Session availability unverified".into());
+        }
+        if let Some(reason) = rules::block_reason_with_readiness(&self.facts, self.details.as_deref(), verified) {
             return Some(reason);
         }
         self.session.subagent.as_ref()?;
@@ -359,16 +447,70 @@ impl Context {
         }
     }
 
+    /// The earlier-input guard on this exact main conversation. It says
+    /// nothing about the delivery of the current draft.
+    pub(crate) fn previous_message_pending(&self) -> Option<bool> {
+        let details = self.details.as_deref()?;
+        let verified = self.verified_details(details);
+        if self.facts.inspect_error || (!verified && self.recorded()) || self.session.subagent.is_some() {
+            return None;
+        }
+        previous_message_pending_with_readiness(&self.row, self.action_identity(), details, verified)
+    }
+
+    fn earlier_input_hold<'a>(&self, hub: &'a Hub) -> Option<&'a EarlierInputHold> {
+        if self.session.archived() || self.session.subagent.is_some() {
+            return None;
+        }
+        let hold = hub.composers.get(&self.key)?.earlier_input_hold.as_ref()?;
+        // Activity supplies the action's identity. The catalog can lag it.
+        // Missing Activity cannot establish an independent target.
+        let (run, conversation) = self.action_identity();
+        (run.is_empty() || conversation.is_empty() || hold.matches(run, conversation))
+            .then_some(hold)
+    }
+
+    pub(super) fn ordinary_input_held(&self, hub: &Hub) -> bool {
+        self.exact_earlier_input_hold(hub) || self.previous_message_pending() == Some(true)
+    }
+
+    pub(super) fn exact_earlier_input_hold(&self, hub: &Hub) -> bool {
+        self.earlier_input_hold(hub).is_some()
+    }
+
+    fn live_row(&self) -> bool {
+        self.online
+            && !matches!(self.row.state.as_str(), "archived" | "paused")
+            && zerus_client_core::view::process_may_be_live(&self.row.process_state)
+    }
+
     /// Qt's `recorded`: session data that is not live (`SessionsWindow.cpp:3783`).
     pub(crate) fn recorded(&self) -> bool {
-        !self.online
-            || matches!(self.row.state.as_str(), "archived" | "paused")
-            || self.row.process_state == "exited"
-            || self.facts.inspect_error
+        !self.live_row() || self.facts.inspect_error
     }
 }
 
 impl Composers {
+    fn verified_target(&self, session: &SessionRef, row: &ViewRow, online: bool) -> Option<VerifiedTarget> {
+        if !online || !session.computer.is_empty() || session.archived() || session.subagent.is_some()
+            || !row.tracked || row.state != "running" || row.agent != "codex"
+            || row.process_state != zerus_client_core::view::PROCESS_UNVERIFIED
+        {
+            return None;
+        }
+        let source = row.catalog_source.as_ref()?;
+        let proof = row.native_readiness.as_ref()?;
+        let id = row.session_id.as_deref()?;
+        let run = row.run_id.as_deref()?;
+        let conversation = row.conversation_id.as_deref()?;
+        (proof.send && proof.matches(id, run, conversation)
+            && (self.verified_route()?.current)(source))
+            .then(|| VerifiedTarget {
+                session_id: id.into(), run_id: run.into(), conversation_id: conversation.into(),
+                source: source.clone(),
+            })
+    }
+
     pub(crate) fn now(&self) -> f64 {
         (self.0.deps.clock)()
     }
@@ -420,14 +562,92 @@ impl Composers {
             cmd: cmd(&row),
             inspect_error: followed && hub.followed.inspect_error.is_some(),
         };
+        let verified_send = self.verified_target(&session, &row, online);
         Some(Context {
             session,
             key,
             row,
             online,
             details,
+            awaiting_outbox_details: followed && hub.followed.awaiting_outbox_details,
             facts,
+            verified_send,
         })
+    }
+
+    /// Called only after a definite, identity-bound send result.
+    pub(super) fn retain_earlier_input(
+        hub: &mut Hub,
+        key: &str,
+        run: &str,
+        conversation: &str,
+        outcome: &Outcome,
+    ) {
+        if !matches!(outcome, Outcome::Failed { detail } if refusal::awaiting_earlier_input(detail))
+        {
+            return;
+        }
+        if let (Some(hold), Some(composer)) = (
+            EarlierInputHold::new(run, conversation),
+            hub.composers.get_mut(key),
+        ) {
+            composer.earlier_input_hold = Some(hold);
+            composer.hold_after_inspect = hub.next_inspect;
+        }
+    }
+
+    /// Accept a fresh inspection of the requested held target. A delayed
+    /// read for a different Activity target must not replace the current view.
+    fn verify_earlier_input(
+        &self,
+        hub: &mut Hub,
+        inspection: u64,
+        target: &Target,
+        details: &Value,
+    ) -> bool {
+        let pair = (target.run_id.as_str(), target.conversation_id.as_str());
+        let Some(ctx) = self.context(hub).filter(|ctx| {
+            (ctx.live_row() || ctx.verified_details(details))
+                && ctx.session.computer == target.computer
+                && ctx.session.name == target.name
+                && ctx
+                    .earlier_input_hold(hub)
+                    .is_some_and(|hold| hold.identity() == pair)
+        }) else {
+            return false;
+        };
+        let Some(pending) = previous_message_pending_with_readiness(
+            &ctx.row, pair, details, ctx.verified_details(details),
+        ) else {
+            return false;
+        };
+        let Some(composer) = hub.composers.get_mut(&ctx.key) else {
+            return false;
+        };
+        if inspection <= composer.hold_after_inspect {
+            return false;
+        }
+        if !pending {
+            composer.earlier_input_hold = None;
+            self.save(composer);
+        }
+        true
+    }
+
+    fn delivery_input_held(&self, hub: &Hub, delivery: &Delivery) -> bool {
+        if delivery.session.subagent.is_some() {
+            return false;
+        }
+        hub.composers
+            .get(&delivery.key)
+            .and_then(|composer| composer.earlier_input_hold.as_ref())
+            .is_some_and(|hold| hold.matches(&delivery.run, &delivery.conversation))
+            || self.context(hub).is_some_and(|ctx| {
+                ctx.key == delivery.key
+                    && ctx.action_identity()
+                        == (delivery.run.as_str(), delivery.conversation.as_str())
+                    && ctx.previous_message_pending() == Some(true)
+            })
     }
 
     /// One `inspect` of the open session, off the UI thread; its value
@@ -446,15 +666,20 @@ impl Composers {
         // Task 117: a failed read is retried also while a stream follows: a
         // stream that brings no state frame would leave its error standing.
         let retrying = hub.followed.inspect_error.is_some();
-        if hub.closed
-            || hub.followed.inspecting.is_some()
-            || (hub.followed.streamed && !waiting_send && !retrying)
-        {
+        if hub.closed || hub.followed.inspecting.is_some() {
             return;
         }
         let Some(ctx) = self.context(&hub) else {
             return;
         };
+        let held_identity = ctx.earlier_input_hold(&hub).map(|hold| {
+            let (run, conversation) = hold.identity();
+            (run.to_owned(), conversation.to_owned())
+        });
+        let verify_hold = held_identity.is_some();
+        if hub.followed.streamed && !waiting_send && !verify_hold && !retrying {
+            return;
+        }
         let followed =
             hub.followed.computer == ctx.session.computer && hub.followed.key == ctx.session.key;
         if !followed || !ctx.online || ctx.session.archived() {
@@ -467,11 +692,17 @@ impl Composers {
         hub.followed.inspected_at = self.now();
         let observed = hub.followed.details.clone();
         drop(hub);
+        let (run_id, conversation_id) = held_identity.unwrap_or_else(|| {
+            (
+                ctx.row.run_id.clone().unwrap_or_default(),
+                ctx.row.conversation_id.clone().unwrap_or_default(),
+            )
+        });
         let target = Target {
             computer: ctx.session.computer.clone(),
             name: ctx.session.name.clone(),
-            run_id: ctx.row.run_id.clone().unwrap_or_default(),
-            conversation_id: ctx.row.conversation_id.clone().unwrap_or_default(),
+            run_id,
+            conversation_id,
         };
         let parent_run = target.run_id.clone();
         let parent = target.conversation_id.clone();
@@ -522,21 +753,30 @@ impl Composers {
                 (None, None) => true,
                 _ => false,
             };
-            if !hub.followed.streamed || ((waiting_send || retrying) && unchanged) {
+            if !hub.followed.streamed || ((waiting_send || verify_hold || retrying) && unchanged) {
+                // An extra hold verification is separate from Activity. A
+                // failed or downlevel read must not discard the followed
+                // queue, hide questions, or lock the local draft editor.
+                let verification_only = verify_hold && !waiting_send;
                 match read {
                     Ok((details, expiry, events)) => {
-                        accepted_details = true;
-                        hub.followed.inspect_error = None;
-                        hub.followed.failures = 0;
-                        hub.followed.refreshed_at = Some(me.now());
-                        hub.followed.details = Some(details);
-                        hub.followed.expiry = expiry;
-                        let (replace, events) = events;
-                        merge_events(&mut hub.followed.events, replace, events);
+                        let verified = verify_hold
+                            && me.verify_earlier_input(&mut hub, number, &target, &details);
+                        if !verification_only || verified {
+                            me.observe_outbox_details(&mut hub, &details);
+                            accepted_details = true;
+                            hub.followed.inspect_error = None;
+                            hub.followed.failures = 0;
+                            hub.followed.refreshed_at = Some(me.now());
+                            hub.followed.details = Some(details);
+                            hub.followed.expiry = expiry;
+                            let (replace, events) = events;
+                            merge_events(&mut hub.followed.events, replace, events);
+                        }
                     }
                     // Task 117: the last good details stay; the notice says
                     // since when, and the tick reads again with back-off.
-                    Err(detail) => {
+                    Err(detail) if !verification_only => {
                         hub.followed.failures = hub.followed.failures.saturating_add(1);
                         hub.followed.inspect_error = Some(match (&hub.followed.details, since) {
                             (Some(_), Some(since)) => {
@@ -545,6 +785,7 @@ impl Composers {
                             _ => format!("Could not refresh activity: {detail}"),
                         });
                     }
+                    _ => {}
                 }
             } else if retrying && read.is_ok() {
                 // A state frame came meanwhile and is newer: only the notice goes.
@@ -598,10 +839,17 @@ impl Composers {
     /// run, conversation or state changed.
     fn wants_details(&self, hub: &Hub, now: f64) -> bool {
         let followed = &hub.followed;
-        if hub.open.as_ref().is_none_or(SessionRef::archived)
-            || followed.inspecting.is_some()
-            || (followed.streamed && followed.inspect_error.is_none())
+        if hub.open.as_ref().is_none_or(SessionRef::archived) || followed.inspecting.is_some() {
+            return false;
+        }
+        if self
+            .context(hub)
+            .is_some_and(|ctx| ctx.online && ctx.earlier_input_hold(hub).is_some())
         {
+            return followed.inspected.is_none()
+                || now - followed.inspected_at >= hub.poll.unwrap_or(RETRY_WAIT).max(RETRY_WAIT);
+        }
+        if followed.streamed && followed.inspect_error.is_none() {
             return false;
         }
         let retry = retry_after(hub.poll.unwrap_or(RETRY_WAIT), followed.failures);
@@ -642,12 +890,16 @@ impl Composers {
         self.retry_answer_saves();
         self.push_check();
         self.tick_handed(now);
+        self.tick_outbox(now);
         self.tick_handed_answers(now);
         self.tick_late(now);
     }
 
-    /// Ticks once a second while a composer is open, until the app quits.
-    pub fn start_ticker(&self) {
+    /// Resume this writable app's queues, then tick while a session or queue needs attention.
+    pub fn start_ticker(&self, actions_allowed: bool) {
+        if actions_allowed {
+            self.restore_saved_outboxes();
+        }
         self.start_ticker_every(TICK);
     }
 
@@ -676,6 +928,7 @@ impl Composers {
                 let waiting = hub.open.is_none()
                     && hub.start.is_none()
                     && hub.compacts.is_empty()
+                    && !Self::outbox_waiting(hub)
                     && !hub.closed;
                 #[cfg(test)]
                 self.0
@@ -730,14 +983,9 @@ pub(crate) fn session_view(composers: &Composers, hub: &Hub, composer: &Composer
         }
     });
     // A stopped main session that Send can start stays available; a child never starts its parent.
-    let can_start = subagent.is_none()
-        && reason.is_some()
-        && rules::can_start_stopped(
-            &Composers::rules_session(&ctx),
-            Composers::start_busy(hub, &ctx),
-        );
+    let can_start = Composers::can_offer_start(hub, &ctx);
     let (available, unavailable_reason) = match &reason {
-        Some(_) if can_start => (true, STOPPED.to_owned()),
+        Some(_) if can_start => (true, CONTINUE.to_owned()),
         Some(reason) => (false, reason.clone()),
         None => (true, String::new()),
     };
@@ -760,11 +1008,9 @@ pub(crate) fn session_view(composers: &Composers, hub: &Hub, composer: &Composer
         },
         reason.is_some(),
     );
-    let attachments_available = ctx.facts.cmd != "opencode"
-        && details
-            .get("attachments_supported")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+    let attachments_available = details["attachments_supported"]
+        .as_bool()
+        .unwrap_or(ctx.facts.cmd != "opencode");
     let attachments_reason = details
         .get("attachments_reason")
         .and_then(Value::as_str)
@@ -780,9 +1026,20 @@ pub(crate) fn session_view(composers: &Composers, hub: &Hub, composer: &Composer
         Some((at, text)) if *at == seconds => text.clone(),
         _ => local_time(seconds),
     };
+    // A previous, dead run's input does not prohibit asking how to resume.
+    // The hold remains stored and must still gate any live send.
+    let earlier_input_held = !can_start && ctx.earlier_input_hold(hub).is_some();
+    let previous_message_pending = if can_start {
+        None
+    } else {
+        ctx.previous_message_pending()
+            .filter(|pending| *pending || !earlier_input_held)
+    };
     SessionView {
         subagent,
         available,
+        previous_message_pending,
+        earlier_input_held,
         unavailable_reason,
         clear: clear_control(hub, &ctx, details),
         block_reason: reason,
@@ -856,6 +1113,11 @@ const PROMPTS: u64 = 8;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendReply {
+    /// The draft was saved in the outbox, with its original identity.
+    Accepted {
+        view: Box<super::ComposerView>,
+        waiting: bool,
+    },
     /// The delivery started; its end arrives with the composer view.
     Sending,
     /// Nothing happened: another send or question runs, the draft is not
@@ -1014,6 +1276,26 @@ pub(crate) enum Call {
 /// the identity until the user allows a retry (zerus-5wmh.66.4.4).
 pub(crate) const ORPHANS: usize = 32;
 
+const COMPACTION_RESULT_UNKNOWN: &str = "The compaction result is still unknown. Check Terminal.";
+
+fn compaction_timeout(detail: &str, uncertain: bool) -> bool {
+    detail == rules::NOT_COMPACTED
+        || uncertain && detail == local_messages::uncertain_detail(rules::NOT_COMPACTED)
+}
+
+impl Composer {
+    pub(super) fn compaction_notice_id(&self) -> Option<&str> {
+        let request_id = self.timed_out_compaction.as_deref()?;
+        let shown = self.loaded
+            && self.error
+            && self.waiting.is_none()
+            && self.recording_owner.is_none()
+            && self.storage_error.is_none()
+            && compaction_timeout(&self.notice, self.uncertain);
+        shown.then_some(request_id)
+    }
+}
+
 /// A start or compaction call whose continuation ended while it was still
 /// in flight: its late answer decides the identity its draft holds.
 #[derive(Clone, Debug)]
@@ -1021,7 +1303,7 @@ pub(crate) struct Orphan {
     pub(crate) request: String,
     pub(crate) key: String,
     /// The notice its end showed, shown again if a definite answer resolves it.
-    pub(crate) notice: String,
+    pub(crate) notice: Option<String>,
 }
 
 /// Tracks `orphan`, the oldest going past [`ORPHANS`].
@@ -1059,6 +1341,7 @@ pub(crate) struct Delivery {
     /// Its one request id, reserved by `deliver` with the checkpoint saved
     /// in that "sending" save (zerus-5wmh.66.4.4); the dispatch uses it.
     pub(crate) request_id: String,
+    pub(super) verified_send: Option<VerifiedTarget>,
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -1075,25 +1358,26 @@ fn matches_draft(composer: &Composer, text: &str, attachments: &[Attachment]) ->
 }
 
 impl Context {
+    fn action_identity(&self) -> (&str, &str) {
+        let Some(details) = self.details.as_deref() else {
+            return ("", "");
+        };
+        // A child send names the parent conversation and separately routes
+        // by agent_id. The main pair also binds ordinary input holds.
+        let conversation = if self.session.subagent.is_some() {
+            "parent_conversation_id"
+        } else {
+            "conversation_id"
+        };
+        (text(details, "run_id"), text(details, conversation))
+    }
+
     pub(crate) fn run(&self) -> String {
-        self.details
-            .as_deref()
-            .map(|d| text(d, "run_id").to_owned())
-            .unwrap_or_default()
+        self.action_identity().0.to_owned()
     }
 
     pub(crate) fn conversation(&self) -> String {
-        self.details
-            .as_deref()
-            .map(|details| {
-                if self.session.subagent.is_some() {
-                    // hgs send names the parent conversation and routes with agent_id.
-                    text(details, "parent_conversation_id").to_owned()
-                } else {
-                    text(details, "conversation_id").to_owned()
-                }
-            })
-            .unwrap_or_default()
+        self.action_identity().1.to_owned()
     }
 }
 
@@ -1160,7 +1444,18 @@ impl Composers {
     ) -> SendReply {
         self.edit(handle, rev, epoch, text.clone(), position, anchor);
         let mut hub = self.lock();
-        let reply = self.send_held(&mut hub, handle, epoch, &text);
+        match self.offer_manual_send(&mut hub, handle, rev, epoch, &text) {
+            Ok(Some(accepted)) => {
+                drop(hub);
+                return accepted.blocking_recv().unwrap_or(SendReply::Busy);
+            }
+            Err(reply) => {
+                self.hand_back(hub, handle);
+                return reply;
+            }
+            Ok(None) => {}
+        }
+        let reply = self.send_held_from(&mut hub, handle, epoch, &text, true);
         // A Send that did nothing says why when its composer knows: the
         // previous message is unconfirmed or still on its way.
         if reply == SendReply::Busy {
@@ -1181,9 +1476,16 @@ impl Composers {
         epoch: u64,
         text: &str,
     ) -> SendReply {
+        self.send_held_from(hub, handle, epoch, text, false)
+    }
+
+    fn send_held_from(&self, hub: &mut Hub, handle: u64, epoch: u64, text: &str, explicit_send: bool) -> SendReply {
         let Some(ctx) = self.context(hub) else {
             return SendReply::Busy;
         };
+        if !explicit_send && ctx.verified_send.is_some() {
+            return SendReply::Blocked { reason: "Session availability unverified".into() };
+        }
         let Some(composer) = hub.composers.get(&ctx.key).filter(|c| c.handle == handle) else {
             return SendReply::Busy;
         };
@@ -1191,6 +1493,8 @@ impl Composers {
             || !composer.loaded
             || composer.busy()
             || composer.uncertain
+            || composer.outbox_blocks_send()
+            || (ctx.ordinary_input_held(hub) && !Self::can_offer_start(hub, &ctx))
             || composer.text_epoch != epoch
             || composer.draft.text != text
         {
@@ -1204,10 +1508,8 @@ impl Composers {
         // A stopped session asks how to start before its block reason
         // (`sendMessage` 4809, `startToSend` 4707), while Qt's Send is
         // enabled (`updateControls`, `MessageComposer.cpp:1185`).
-        let session = Self::rules_session(&ctx);
-        if ctx.session.subagent.is_none()
-            && rules::can_start_stopped(&session, Self::start_busy(hub, &ctx))
-        {
+        if Self::can_offer_start(hub, &ctx) {
+            let session = Self::rules_session(&ctx);
             if !self
                 .view_of(hub, &ctx.key)
                 .is_some_and(|view| view.can_send)
@@ -1268,7 +1570,10 @@ impl Composers {
             let token = self.ask(hub, ctx, retry);
             return SendReply::Cold { token, prompt };
         }
-        let delivery = self.delivery(hub, ctx, text, attachments, retry, None, false);
+        let mut delivery = self.delivery(hub, ctx, text, attachments, retry, None, false);
+        if delivery.retry_id.is_none() {
+            delivery.verified_send = ctx.verified_send.clone();
+        }
         if self.deliver(hub, delivery) {
             SendReply::Sending
         } else {
@@ -1315,6 +1620,7 @@ impl Composers {
             preserve,
             revision: 0,
             request_id: String::new(),
+            verified_send: None,
         }
     }
 
@@ -1361,6 +1667,7 @@ impl Composers {
         if hub.closed
             || !composer.loaded
             || composer.busy()
+            || composer.outbox_blocks_send()
             || (prompt.retry.is_none() && composer.uncertain)
             || (prompt.retry.is_some() && composer.checkpoint.is_some())
         {
@@ -1371,6 +1678,10 @@ impl Composers {
             (None, Answer::Cold { action }) => *action,
             _ => return SendReply::Busy,
         };
+        if matches!(action, ColdAction::Send | ColdAction::Compact) && ctx.ordinary_input_held(&hub)
+        {
+            return SendReply::Busy;
+        }
         match action {
             ColdAction::Send => {
                 if let Some(reason) = ctx.reason() {
@@ -1415,7 +1726,7 @@ impl Composers {
     /// drops the open questions of its key and clears Undo, so no older
     /// question resends and Undo never brings a sent file back.
     pub(crate) fn deliver(&self, hub: &mut Hub, mut delivery: Delivery) -> bool {
-        if hub.closed {
+        if hub.closed || self.delivery_input_held(hub, &delivery) {
             return false;
         }
         // `deliverMessage`: a Retry's row must still be a definite failure.
@@ -1436,6 +1747,7 @@ impl Composers {
             || composer.sending
             || composer.attaching
             || composer.renaming
+            || composer.outbox_blocks_send()
             || (composer.uncertain && !delivery.preserve)
             // A Retry never replaces the draft's unresolved identity.
             || (delivery.preserve && composer.checkpoint.is_some())
@@ -1566,10 +1878,11 @@ impl Composers {
             }
             // Qt (`deliverMessage`, 4905): the delivery ended meanwhile, or a
             // newer one took its place; either way this one calls nothing.
-            if !hub
-                .composers
-                .get(&key)
-                .is_some_and(|c| c.sending && c.delivering == Some(delivery.revision))
+            if self.delivery_input_held(&hub, &delivery)
+                || !hub
+                    .composers
+                    .get(&key)
+                    .is_some_and(|c| c.sending && c.delivering == Some(delivery.revision))
             {
                 drop(hub);
                 return self.ended(&delivery, false, CHANGED, false);
@@ -1583,6 +1896,13 @@ impl Composers {
                 &delivery.run,
                 &delivery.conversation,
                 now,
+                if delivery.session.name.starts_with("opencode/") {
+                    Some(local_messages::OPENCODE_SOURCE)
+                } else if delivery.session.subagent.is_none() && delivery.session.name.starts_with("codex/") {
+                    Some(local_messages::TERMINAL_STATUS_SOURCE)
+                } else {
+                    None
+                },
             );
             hub.queue.pusher.dispatched(
                 &delivery.key,
@@ -1593,6 +1913,13 @@ impl Composers {
             );
         }
         self.changed();
+        if let Some(verified) = &delivery.verified_send {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.offer_verified_send(&delivery, verified)
+            })).unwrap_or_else(|_| Outcome::Uncertain { detail: "The send ended abnormally.".into() });
+            self.delivered(&delivery, &outcome, false);
+            return;
+        }
         let target = Target {
             computer: delivery.session.computer.clone(),
             name: delivery.session.name.clone(),
@@ -1680,10 +2007,27 @@ impl Composers {
                 Outcome::Uncertain { .. } => service,
                 Outcome::Done { .. } => false,
             };
-        let detail = if service {
-            self.lock().local.finished_as_is(key, request_id, outcome)
-        } else {
-            self.lock().local.finished(key, request_id, outcome)
+        let detail = {
+            let mut hub = self.lock();
+            if delivery.session.subagent.is_none()
+                && hub
+                    .composers
+                    .get(key)
+                    .is_some_and(|c| c.delivering == Some(delivery.revision))
+            {
+                Self::retain_earlier_input(
+                    &mut hub,
+                    key,
+                    &delivery.run,
+                    &delivery.conversation,
+                    outcome,
+                );
+            }
+            if service {
+                hub.local.finished_as_is(key, request_id, outcome)
+            } else {
+                hub.local.finished(key, request_id, outcome)
+            }
         };
         let ok = matches!(outcome, Outcome::Done { .. });
         let uncertain = matches!(outcome, Outcome::Uncertain { .. });
@@ -1710,6 +2054,9 @@ impl Composers {
             return false;
         }
         let hub = self.lock();
+        if self.delivery_input_held(&hub, delivery) {
+            return false;
+        }
         let Some((row, online)) = (self.0.deps.rows)(
             &delivery.session.computer,
             &delivery.session.key,
@@ -1732,6 +2079,14 @@ impl Composers {
             || !online
         {
             return false;
+        }
+        let verified = self.verified_target(&delivery.session, &row, online);
+        if let Some(target) = &delivery.verified_send {
+            if verified.as_ref() != Some(target) || target.run_id != delivery.run
+                || target.conversation_id != delivery.conversation
+            {
+                return false;
+            }
         }
         // A termination, or any session update or rename (Qt's `m_pending`).
         if (self.0.deps.facts)(
@@ -1776,7 +2131,11 @@ impl Composers {
             if text(details, "run_id") != delivery.run
                 || !identity
                 || text(details, "runtime_state") != "live"
-                || text(details, "process_state") != "running"
+                || (text(details, "process_state") != "running"
+                    && !delivery.verified_send.as_ref().is_some_and(|target| {
+                        text(details, "session_id") == target.session_id
+                            && text(details, "name") == row.name && text(details, "agent") == "codex"
+                    }))
                 || (delivery.session.subagent.is_none()
                     && !delivery.consent
                     && expired(Some(details)))
@@ -1810,6 +2169,11 @@ impl Composers {
     /// still the delivery under way.
     fn ended(&self, delivery: &Delivery, ok: bool, detail: &str, uncertain: bool) {
         let revision = Some(delivery.revision);
+        let detail = if ok && delivery.session.name.starts_with("opencode/") {
+            zerus_client_core::source!("Submitted to OpenCode")
+        } else {
+            detail
+        };
         self.finish(
             &delivery.key,
             revision,
@@ -1858,6 +2222,15 @@ impl Composers {
             composer.sending = false;
             composer.waiting = None;
             composer.gave_up = None;
+            // A local continuation or its admitted service delivery still
+            // owns the same checkpoint here, before a definite end clears it.
+            composer.timed_out_compaction = composer
+                .checkpoint
+                .as_ref()
+                .filter(|saved| {
+                    saved.kind == Kind::CompactToSend && compaction_timeout(detail, uncertain)
+                })
+                .map(|saved| saved.request_id.clone());
             // A definite end sent nothing more; an uncertain one keeps the
             // original identity for its receipt.
             if !uncertain {
@@ -1885,11 +2258,7 @@ impl Composers {
                 } else {
                     String::new()
                 };
-                composer.notice = if ok {
-                    "Submitted to terminal".into()
-                } else {
-                    detail.to_owned()
-                };
+                composer.notice = detail.to_owned();
                 if ok {
                     composer.draft = attachments::Draft::default();
                     composer.position = 0;
@@ -1923,11 +2292,10 @@ impl Composers {
             .collect()
     }
 
-    /// Drops the open session's local rows its history now shows
-    /// (`reconcileMessages`); a failed row delivered after all clears a
-    /// draft that still holds it. True when a row went.
+    /// Drops the open session's local rows its history identifies. A draft is
+    /// settled by its own delivery checkpoint, even when the text is equal.
     pub(crate) fn reconcile(&self) -> bool {
-        let (removed, cleared) = {
+        let removed = {
             let mut guard = self.lock();
             let Some(key) = guard.open_key.clone() else {
                 return false;
@@ -1950,29 +2318,7 @@ impl Composers {
                 details.as_deref().unwrap_or(&Value::Null),
                 hub.followed.events.make_contiguous(),
             );
-            let clear = hub.composers.get(&key).is_some_and(|c| {
-                !c.sending
-                    && c.draft.attachments.is_empty()
-                    && reconciled.delivered.contains(&c.draft.text)
-                    // History carries only text, never a request id: it
-                    // never settles a held identity, which stays until
-                    // evidence carrying its id, or the user's Allow retry
-                    // (zerus-5wmh.66.4.4). A draft holding none keeps the
-                    // text match.
-                    && c.checkpoint.is_none()
-            });
-            // Applied under the lock that decided it, so a send admitted
-            // after this check is never cleared by it (zerus-5wmh.66.4.4).
-            if clear {
-                let end = End {
-                    ok: true,
-                    detail: "",
-                    uncertain: false,
-                    preserve: false,
-                };
-                self.finish_in(hub, &key, None, end);
-            }
-            (reconciled.removed > 0, clear)
+            reconciled.removed > 0
         };
         #[cfg(test)]
         AFTER_RECONCILE.with(|hook| {
@@ -1980,10 +2326,6 @@ impl Composers {
                 hook();
             }
         });
-        if cleared {
-            self.reconcile();
-            self.changed();
-        }
         removed
     }
 
@@ -2009,12 +2351,13 @@ impl Composers {
             return Err(SendReply::Busy);
         };
         if hub.closed
+            || ctx.ordinary_input_held(&hub)
             || !hub
                 .composers
                 .get(&ctx.key)
                 // A draft holding an unresolved identity takes no Retry
                 // until the user allows a retry (zerus-5wmh.66.4.4).
-                .is_some_and(|c| c.handle == handle && !c.busy() && c.checkpoint.is_none())
+                .is_some_and(|c| c.handle == handle && !c.busy() && !c.outbox_blocks_send() && c.checkpoint.is_none())
         {
             return Err(SendReply::Busy);
         }
@@ -2098,6 +2441,10 @@ impl Composers {
             && observed
             && online
             && (self.0.deps.facts)(&ctx.session.computer, &ctx.session.name, &row.run_id).is_none()
+            && (ctx.session.subagent.is_some()
+                || previous_message_pending(&now_row, (&row.run_id, &row.conversation_id), evidence)
+                    != Some(true))
+            && !open.as_ref().is_some_and(|ctx| ctx.ordinary_input_held(&hub))
             && text(evidence, "run_id") == row.run_id
             && text(evidence, "conversation_id") == row.conversation_id
             && text(evidence, "runtime_state") == "live"
@@ -2170,10 +2517,23 @@ impl Composers {
         let hub = self.lock();
         let ctx = self.context(&hub)?;
         hub.composers.get(&ctx.key).filter(|c| c.handle == handle)?;
-        hub.local
+        let row = hub
+            .local
             .rows(&ctx.key)
             .iter()
             .find(|row| row.id == id && row.status == Status::Error)?;
+        if ctx.facts.cmd == "agy" {
+            let (run, conversation) = ctx.action_identity();
+            return (ctx.online
+                && !run.is_empty()
+                && !conversation.is_empty()
+                && row.run_id == run
+                && row.conversation_id == conversation)
+                .then(|| Inspect::Activity {
+                    run_id: row.run_id.clone(),
+                    conversation_id: row.conversation_id.clone(),
+                });
+        }
         let facts = TerminalFacts {
             cmd: ctx.facts.cmd.clone(),
             terminal_supported: ctx.row.terminal_supported,
@@ -2304,7 +2664,24 @@ fn rules_of_row(
     row: &ViewRow,
     online: bool,
     terminating: bool,
+    details: Option<&Value>,
 ) -> Session {
+    let native_resume = matches!(row.agent.as_str(), "dsh" | "deepseek")
+        && row.process_state == "exited"
+        && details.is_some_and(|details| {
+            let target = (
+                row.run_id.as_deref().unwrap_or(""),
+                row.conversation_id.as_deref().unwrap_or(""),
+            );
+            matches_session_target(row, target, details)
+                && row.session_id.as_deref().is_none_or(|id| text(details, "session_id") == id)
+                && details["process_state"] == "exited"
+                && details["runtime_state"] == "stopped"
+                && details["auth_required"] != true
+                && details["allowed_actions"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|action| action == "resume"))
+        });
     Session {
         key: key.to_owned(),
         host: session.computer.clone(),
@@ -2318,6 +2695,8 @@ fn rules_of_row(
         tracked: row.tracked,
         cmd: cmd(row),
         resumable: row.resumable,
+        process_state: row.process_state.clone(),
+        native_resume,
     }
 }
 
@@ -2465,7 +2844,9 @@ impl Composers {
             row,
             online,
             details: Some(Arc::new(details)),
+            awaiting_outbox_details: false,
             facts,
+            verified_send: None,
         };
         Some(clear_control(
             &hub,
@@ -2482,12 +2863,13 @@ impl Composers {
             &ctx.row,
             ctx.online,
             ctx.facts.terminating,
+            (!ctx.facts.inspect_error).then_some(ctx.details.as_deref()).flatten(),
         )
     }
 
     /// A continuation's session as the catalog shows it now, open or not
     /// (Qt finds it in `m_entries` by key).
-    fn rules_of(&self, key: &str, session: &SessionRef) -> Option<Session> {
+    fn rules_of(&self, key: &str, session: &SessionRef, details: Option<&Value>) -> Option<Session> {
         let (row, online) = (self.0.deps.rows)(&session.computer, &session.key, &session.name)?;
         let write = (self.0.deps.facts)(
             &session.computer,
@@ -2500,7 +2882,13 @@ impl Composers {
             &row,
             online,
             write == Some(WriteKind::Terminate),
+            details,
         ))
+    }
+
+    pub(super) fn can_offer_start(hub: &Hub, ctx: &Context) -> bool {
+        ctx.session.subagent.is_none()
+            && rules::can_start_stopped(&Self::rules_session(ctx), Self::start_busy(hub, ctx))
     }
 
     /// `canStartStopped`'s busy part (4677-4679): an update runs, another
@@ -2538,6 +2926,9 @@ impl Composers {
         let Some(original) = prompt.rules else {
             return SendReply::Busy;
         };
+        if !Self::can_offer_start(hub, ctx) {
+            return SendReply::Notice { text: CHANGED.into(), error: true };
+        }
         let current = Self::rules_session(ctx);
         let now_mark = Self::draft_mark(hub, &prompt.key);
         let begun = StartSend::begin(
@@ -2789,7 +3180,6 @@ impl Composers {
         let step = match pending {
             None => Step::Idle,
             Some(pending) => {
-                let current = self.rules_of(key, &pending.session);
                 let open = Self::open_details(&hub, key);
                 let evidence = if hub.open_key.as_deref() == Some(key) {
                     open.clone()
@@ -2804,6 +3194,7 @@ impl Composers {
                         .map(|details| text(details, "run_id"))
                         .unwrap_or(""),
                 );
+                let current = self.rules_of(key, &pending.session, evidence.as_deref());
                 // Qt's `m_pending` (and its rename).
                 let busy = matches!(write, Some(WriteKind::Update | WriteKind::Settings));
                 if start {
@@ -2837,16 +3228,6 @@ impl Composers {
     /// `read` is the reading the answer came from (`inspected`): the
     /// compaction after a start and the send at the end name its identity.
     fn step(&self, key: &str, start: bool, revision: u64, step: Step, read: Option<&Arc<Value>>) {
-        if start {
-            let ready = match &step {
-                Step::Send { run_id, .. } => Some(run_id.as_str()),
-                Step::Compact(..) => read.map(|read| text(read, "run_id")),
-                _ => None,
-            };
-            if ready.is_some_and(|run| self.listing_behind(key, revision, run)) {
-                return;
-            }
-        }
         match step {
             Step::Idle => {}
             Step::Cancelled(text) => self.cancel(key, start, revision, &text),
@@ -2870,24 +3251,36 @@ impl Composers {
         }
     }
 
-    /// zerus-77ljy: a started run can read ready (an inspect, or the
-    /// followed details) before the listing replaces the stopped row. Judged
-    /// against that stale row, which still asks to resume, the waiting
-    /// message would end with CHANGED. Until the listed row shows the ready
-    /// run the start keeps waiting: its next reading or the poll decides
-    /// again, within its limit. A missing row is not waited for, and the
-    /// send's own checks (`still_valid`) stay as they are.
-    fn listing_behind(&self, key: &str, revision: u64, run: &str) -> bool {
-        let hub = self.lock();
-        let session = match (&hub.open, hub.open_key.as_deref()) {
-            (Some(open), Some(open_key)) if open_key == key => open.clone(),
-            _ => match pending_of(&hub, key, revision) {
-                Some(pending) => pending.session.clone(),
-                None => return false,
-            },
+    /// The readiness read must still agree with the listing and, for an
+    /// open composer, still be its current Activity state. A poll can start
+    /// while the composer is closed and finish after it reopens on the old
+    /// state. Keep the continuation until a current read can advance it.
+    fn start_read_is_current(
+        &self,
+        hub: &Hub,
+        key: &str,
+        revision: u64,
+        run: &str,
+        read: Option<&Arc<Value>>,
+    ) -> bool {
+        let Some(pending) = pending_of(hub, key, revision) else {
+            return false;
         };
-        (self.0.deps.rows)(&session.computer, &session.key, &session.name)
-            .is_some_and(|(row, _)| row.run_id.as_deref().unwrap_or("") != run)
+        let open = hub.open.as_ref().filter(|_| hub.open_key.as_deref() == Some(key));
+        let session = open.unwrap_or(&pending.session);
+        if (self.0.deps.rows)(&session.computer, &session.key, &session.name)
+            .is_some_and(|(row, online)| {
+                !online
+                    || row.run_id.as_deref() != Some(run)
+                    || row.state != "running"
+                    || !zerus_client_core::view::process_may_be_live(&row.process_state)
+            })
+        {
+            return false;
+        }
+        open.is_none() || read.is_some_and(|read| {
+            Self::open_details(hub, key).is_some_and(|current| Arc::ptr_eq(&current, read))
+        })
     }
 
     /// The start or compaction call (Qt's `resumeSession`,
@@ -3020,6 +3413,9 @@ impl Composers {
         read: &Arc<Value>,
     ) {
         let mut hub = self.lock();
+        if !self.start_read_is_current(&hub, key, revision, text(read, "run_id"), Some(read)) {
+            return;
+        }
         let Some(mut pending) = take_pending(&mut hub, key, true, revision) else {
             return;
         };
@@ -3056,6 +3452,9 @@ impl Composers {
         read: Option<&Arc<Value>>,
     ) {
         let mut hub = self.lock();
+        if start && !self.start_read_is_current(&hub, key, revision, &run, read) {
+            return;
+        }
         let Some(pending) = take_pending(&mut hub, key, start, revision) else {
             return;
         };
@@ -3110,6 +3509,7 @@ impl Composers {
             preserve,
             revision: 0,
             request_id: String::new(),
+            verified_send: None,
         };
         if !self.deliver(&mut hub, delivery) {
             drop(hub);
@@ -3140,8 +3540,13 @@ impl Composers {
         if let Some(composer) = hub.composers.get_mut(&key).filter(held) {
             composer.checkpoint = None;
             composer.uncertain = false;
-            composer.error = true;
-            composer.notice = notice;
+            if let Some(notice) = notice {
+                composer.error = true;
+                composer.notice = notice;
+            } else if composer.notice == COMPACTION_RESULT_UNKNOWN {
+                composer.error = false;
+                composer.notice.clear();
+            }
             self.save(composer);
         }
     }
@@ -3169,7 +3574,7 @@ impl Composers {
                     let orphan = Orphan {
                         request: pending.request_id.clone(),
                         key: key.to_owned(),
-                        notice: text.to_owned(),
+                        notice: Some(text.to_owned()),
                     };
                     track_orphan(&mut hub.orphans, orphan);
                 }
@@ -3214,6 +3619,42 @@ impl Composers {
                 }
             }
         }
+    }
+
+    /// Dismiss the displayed timeout for this exact composer. The original
+    /// checkpoint, uncertainty and all operation state hold their values.
+    pub(super) fn dismiss_compaction_notice(&self, handle: u64, request_id: &str) {
+        let mut hub = self.lock();
+        if hub.closed {
+            return;
+        }
+        let Some(key) = hub.open_key.clone() else {
+            return;
+        };
+        let Some(composer) = hub.composers.get_mut(&key) else {
+            return;
+        };
+        if composer.handle != handle || composer.compaction_notice_id() != Some(request_id) {
+            return;
+        }
+        composer.timed_out_compaction = None;
+        composer.gave_up = None;
+        if composer.uncertain {
+            composer.notice = COMPACTION_RESULT_UNKNOWN.into();
+        } else {
+            composer.notice.clear();
+            composer.error = false;
+        }
+        // A late answer may settle the call, without showing this timeout again.
+        if let Some(orphan) = hub
+            .orphans
+            .iter_mut()
+            .find(|o| o.key == key && o.request == request_id)
+        {
+            orphan.notice = None;
+        }
+        drop(hub);
+        self.changed();
     }
 
     /// A given-up waiting send's notice goes once the open session shows it
@@ -3951,6 +4392,361 @@ pub(crate) mod tests {
                "phase": "idle", "activity": "idle", "compact_context_supported": true, "clear_context_supported": true})
     }
 
+    #[test]
+    fn exact_earlier_input_observation_blocks_draft_without_locking_the_editor() {
+        let root = dir("earlier-input-observation");
+        let store = drafts(&root);
+        let (c, _) = send_hub_on(&store);
+        let mut details = ready();
+        details["name"] = json!(session().name);
+        details["agent"] = json!("claude");
+        details["previous_message_pending"] = json!(true);
+        let view = opened(&c, details.clone());
+        c.edit(
+            view.handle,
+            1,
+            view.text_epoch,
+            "person draft".into(),
+            12,
+            12,
+        );
+        let blocked = until(&c, |v| v.text == "person draft");
+        assert_eq!(blocked.previous_message_pending, Some(true));
+        assert!(!blocked.session_blocks_input);
+        assert!(!blocked.can_send);
+
+        let mut other = details.clone();
+        other["name"] = json!("claude/sample-project/other");
+        c.observe(&state(other));
+        assert_eq!(
+            until(&c, |v| v.previous_message_pending.is_none()).text,
+            "person draft"
+        );
+        details["previous_message_pending"] = json!(false);
+        c.observe(&state(details));
+        let released = until(&c, |v| v.previous_message_pending == Some(false));
+        assert!(released.can_send);
+        assert_eq!(released.text, "person draft");
+    }
+
+    fn prior_input_refusal() -> Outcome {
+        Outcome::Failed {
+            detail: "Message was not sent. hgs refused before typing: previous input has not been confirmed by the agent; a busy agent may keep it queued until it accepts it. Send again once it does, or inspect Terminal".into(),
+        }
+    }
+
+    fn input_inspection(pending: Option<bool>) -> Value {
+        let mut details = ready();
+        details["name"] = json!(session().name);
+        details["agent"] = json!("claude");
+        if let Some(pending) = pending {
+            details["previous_message_pending"] = json!(pending);
+        }
+        details
+    }
+
+    fn complete_input_inspection(c: &Composers, fake: &Fake, details: Value) {
+        let before = fake.inspects.load(Ordering::SeqCst);
+        *lock(&fake.inspected) = Some(details);
+        c.refresh_details();
+        eventually(|| {
+            fake.inspects.load(Ordering::SeqCst) > before && c.lock().followed.inspecting.is_none()
+        });
+    }
+
+    #[test]
+    fn earlier_input_hold_requires_a_fresh_matching_inspection_and_survives_reopen() {
+        let root = dir("earlier-input-hold");
+        let store = drafts(&root);
+        let (c, fake) = send_hub_on(&store);
+        let view = opened(&c, input_inspection(Some(false)));
+        *lock(&fake.outcome) = Box::new(|_, _| prior_input_refusal());
+        assert_eq!(
+            c.send_message(
+                view.handle,
+                1,
+                view.text_epoch,
+                "person draft".into(),
+                12,
+                12
+            ),
+            SendReply::Sending
+        );
+        let held = until(&c, |v| v.earlier_input_held && !v.sending);
+        let failed_id = held.local[0].id.clone();
+        eventually(|| c.lock().followed.inspecting.is_none());
+        assert_eq!(held.text, "person draft");
+        assert!(!held.session_blocks_input);
+        assert!(!held.can_send);
+
+        let old_peer = input_inspection(None);
+        complete_input_inspection(&c, &fake, old_peer.clone());
+        let held = c.current().unwrap();
+        assert_eq!(held.previous_message_pending, None);
+        assert_eq!(c.retry(held.handle, &failed_id), SendReply::Busy);
+        assert_eq!(
+            c.send_message(
+                held.handle,
+                2,
+                held.text_epoch,
+                "edited draft".into(),
+                12,
+                12
+            ),
+            SendReply::Busy
+        );
+        assert_eq!(sent(&fake).len(), 1);
+        assert_eq!(c.current().unwrap().text, "edited draft");
+
+        let released = input_inspection(Some(false));
+        let mut wrong = released.clone();
+        wrong["conversation_id"] = json!("other-conversation");
+        complete_input_inspection(&c, &fake, wrong);
+        c.observe(&state(released.clone()));
+        let held = c.current().unwrap();
+        assert!(held.earlier_input_held && !held.can_send);
+        assert_eq!(
+            held.previous_message_pending, None,
+            "a streamed false could predate the refusal"
+        );
+        c.open(Some(other_session()));
+        assert!(!until(&c, |v| v.loaded && v.key.ends_with("/other")).earlier_input_held);
+        let again = opened(&c, old_peer.clone());
+        assert!(again.earlier_input_held && !again.can_send);
+        store.flush();
+        drop(c);
+
+        let (reopened, fake) = send_hub_on(&store);
+        let same = opened(&reopened, old_peer);
+        assert!(same.earlier_input_held && !same.can_send);
+        assert_eq!(same.text, "edited draft");
+        complete_input_inspection(&reopened, &fake, released);
+        let view = until(&reopened, |v| !v.earlier_input_held && v.can_send);
+        assert_eq!(view.previous_message_pending, Some(false));
+        assert!(sent(&fake).is_empty(), "release does not replay");
+        assert_eq!(
+            reopened.send_message(view.handle, 1, view.text_epoch, view.text, 12, 12),
+            SendReply::Sending
+        );
+        until(&reopened, |v| !v.sending);
+        assert_eq!(sent(&fake).len(), 1);
+    }
+
+    fn next_conversation(pending: Option<bool>) -> Value {
+        let mut details = input_inspection(pending);
+        details["conversation_id"] = json!("conv-2");
+        details
+    }
+
+    #[test]
+    fn earlier_input_hold_tracks_activity_while_the_same_slot_catalog_lags() {
+        let root = dir("earlier-input-lagging-catalog");
+        let (c, fake) = send_hub(&root);
+        let draft = "person draft";
+        let view = opened(&c, next_conversation(None));
+        *lock(&fake.outcome) = Box::new(|_, _| prior_input_refusal());
+        assert_eq!(
+            c.send_message(view.handle, 1, view.text_epoch, draft.into(), 12, 12),
+            SendReply::Sending
+        );
+        let held = until(&c, |v| !v.local.is_empty() && !v.sending);
+        assert_eq!(sent(&fake)[0].0.conversation_id, "conv-2");
+        assert!(held.earlier_input_held && !held.can_send);
+        let failed = held.local[0].id.clone();
+        eventually(|| c.lock().followed.inspecting.is_none());
+
+        let mut cold = next_conversation(None);
+        cold["cache_hint"] = json!({"status": "cold", "tokens": 120000});
+        c.observe(&state(cold));
+        let held = c.current().unwrap();
+        assert!(held.earlier_input_held && !held.can_send && !held.session_blocks_input);
+        assert_eq!(
+            c.send_message(held.handle, 2, held.text_epoch, draft.into(), 12, 12),
+            SendReply::Busy
+        );
+        assert!(matches!(
+            c.retry_begin(held.handle, &failed),
+            Err(SendReply::Busy)
+        ));
+        assert!(
+            c.lock().prompts.is_empty(),
+            "no cold preparation for held input"
+        );
+        assert_eq!(sent(&fake).len(), 1);
+
+        complete_input_inspection(&c, &fake, input_inspection(Some(false)));
+        assert_eq!(
+            lock(&fake.inspected_targets)
+                .last()
+                .unwrap()
+                .conversation_id,
+            "conv-2"
+        );
+        complete_input_inspection(&c, &fake, next_conversation(None));
+        assert!(
+            c.current().unwrap().earlier_input_held,
+            "catalog and old peer cannot release"
+        );
+        let mut missing = next_conversation(None);
+        missing.as_object_mut().unwrap().remove("conversation_id");
+        c.observe(&state(missing));
+        assert!(
+            c.current().unwrap().earlier_input_held,
+            "missing Activity identity is held"
+        );
+
+        // Reverse which source is ahead within the same draft slot. Activity
+        // now addresses A. B's hold still exists, but does not govern A.
+        lock(&fake.row).conversation_id = Some("conv-2".into());
+        c.observe(&state(input_inspection(None)));
+        let separate = c.current().unwrap();
+        assert_eq!(separate.handle, view.handle);
+        assert!(!separate.earlier_input_held && separate.can_send);
+        assert_eq!(separate.text, draft);
+        assert_eq!(sent(&fake).len(), 1);
+
+        lock(&fake.row).conversation_id = Some("conv-1".into());
+        c.observe(&state(next_conversation(Some(false))));
+        assert!(
+            c.current().unwrap().earlier_input_held,
+            "a streamed false may be stale"
+        );
+        complete_input_inspection(&c, &fake, next_conversation(Some(false)));
+        let released = until(&c, |v| !v.earlier_input_held && v.can_send);
+        assert_eq!(released.previous_message_pending, Some(false));
+        assert_eq!(sent(&fake).len(), 1, "release does not start a send");
+        *lock(&fake.outcome) = Box::new(receipt);
+        assert_eq!(
+            c.send_message(
+                released.handle,
+                3,
+                released.text_epoch,
+                draft.into(),
+                12,
+                12
+            ),
+            SendReply::Sending
+        );
+        until(&c, |v| !v.sending);
+        let sends = sent(&fake);
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1].0.conversation_id, "conv-2");
+        assert_ne!(sends[0].2, sends[1].2);
+    }
+
+    #[test]
+    fn earlier_input_hold_covers_open_cold_send_and_retry_answers() {
+        for retry in [false, true] {
+            let root = dir("cold-earlier-input");
+            let (c, fake) = send_hub(&root);
+            let mut view = opened(&c, next_conversation(Some(false)));
+            let row = if retry {
+                *lock(&fake.outcome) = Box::new(|_, _| Outcome::Failed {
+                    detail: "fixture refusal".into(),
+                });
+                assert_eq!(
+                    c.send_message(
+                        view.handle,
+                        1,
+                        view.text_epoch,
+                        "person draft".into(),
+                        12,
+                        12
+                    ),
+                    SendReply::Sending
+                );
+                view = until(&c, |v| !v.sending && !v.local.is_empty());
+                Some(view.local[0].id.clone())
+            } else {
+                None
+            };
+            let mut details = next_conversation(Some(false));
+            details["cache_hint"] = json!({"status": "cold", "tokens": 120000});
+            c.observe(&state(details));
+            let reply = match row {
+                Some(id) => c.retry(view.handle, &id),
+                None => c.send_message(
+                    view.handle,
+                    2,
+                    view.text_epoch,
+                    "person draft".into(),
+                    12,
+                    12,
+                ),
+            };
+            let SendReply::Cold { token, .. } = reply else {
+                panic!("{reply:?}")
+            };
+            Composers::retain_earlier_input(
+                &mut c.lock(),
+                KEY,
+                "run-1",
+                "conv-2",
+                &prior_input_refusal(),
+            );
+            c.observe(&state(next_conversation(None)));
+            let before = sent(&fake).len();
+            assert_eq!(
+                c.answer(
+                    token,
+                    Answer::Cold {
+                        action: if retry {
+                            ColdAction::Compact
+                        } else {
+                            ColdAction::Send
+                        }
+                    }
+                ),
+                SendReply::Busy
+            );
+            assert!(c.lock().compacts.is_empty(), "no compaction was prepared");
+            assert!(c.lock().composers[KEY].checkpoint.is_none());
+            assert_eq!(sent(&fake).len(), before);
+            assert_eq!(c.current().unwrap().text, "person draft");
+        }
+    }
+
+    #[test]
+    fn earlier_input_hold_stops_the_final_dispatch_after_a_send_was_prepared() {
+        let root = dir("dispatch-earlier-input");
+        let store = drafts(&root);
+        let (spawn, jobs) = held_spawn();
+        let (c, fake) = send_hub_with(&store, spawn);
+        let view = opened(&c, next_conversation(Some(false)));
+        assert_eq!(
+            c.send_message(
+                view.handle,
+                1,
+                view.text_epoch,
+                "person draft".into(),
+                12,
+                12
+            ),
+            SendReply::Sending
+        );
+        let dispatch = next_job(&jobs);
+        let frozen = c.delivery_for_test(view.handle, "person draft");
+        Composers::retain_earlier_input(
+            &mut c.lock(),
+            KEY,
+            "run-1",
+            "conv-2",
+            &prior_input_refusal(),
+        );
+        c.observe(&state(input_inspection(None)));
+        assert!(!c.current().unwrap().earlier_input_held);
+        assert!(c.delivery_input_held(&c.lock(), &frozen));
+        c.observe(&state(next_conversation(None)));
+        // B is still a valid warm action despite catalog lag. Only the
+        // persisted hold should stop this prepared worker from dispatching.
+        dispatch();
+        let held = until(&c, |v| !v.sending);
+        assert_eq!(held.text, "person draft");
+        assert!(held.earlier_input_held);
+        assert!(!held.can_send);
+        assert!(sent(&fake).is_empty());
+    }
+
     fn child_session() -> SessionRef {
         SessionRef {
             subagent: Some(SubagentRef {
@@ -4024,6 +4820,133 @@ pub(crate) mod tests {
         assert!(settings_check(&json!({}), true, false).is_none());
         assert!(settings_check(&details, false, false).is_none());
         assert!(settings_check(&details, true, true).is_none());
+    }
+
+    #[test]
+    fn scoped_verified_send_is_explicit_and_an_unknown_delivery_is_held() {
+        use crate::composer::handed::VerifiedRoute;
+        use zerus_client_core::desktop::verified_send::Readiness;
+
+        let root = dir("scoped-verified-send");
+        let (c, fake) = send_hub(&root);
+        let id = "11111111-1111-4111-8111-111111111111";
+        let name = "codex/sample-project/review";
+        let source = ("trusted-service-epoch".to_owned(), 7, 3);
+        *lock(&fake.row) = ViewRow {
+            agent: "codex".into(),
+            session_id: Some(id.into()),
+            process_state: "unverified".into(),
+            catalog_source: Some(source.clone()),
+            native_readiness: Some(Readiness {
+                version: 1,
+                session_id: id.into(),
+                run_id: "run-1".into(),
+                conversation_id: "conv-1".into(),
+                send: true,
+                pause: false,
+                terminate: false,
+                stop: false,
+            }),
+            ..row(name)
+        };
+        let mut details = ready();
+        details["name"] = json!(name);
+        details["agent"] = json!("codex");
+        details["session_id"] = json!(id);
+        details["process_state"] = json!("exited");
+        details["verified_previous_message_pending"] = json!(false);
+        *lock(&fake.inspected) = Some(details.clone());
+        c.open(Some(SessionRef {
+            computer: String::new(),
+            session_id: Some(id.into()),
+            name: name.into(),
+            ..session()
+        }));
+        let mut batch = state(details.clone());
+        batch.activity[0].computer = ComputerId::from("");
+        c.observe(&batch);
+        let view = until(&c, |v| v.loaded);
+        let message = "One private Desktop message".to_owned();
+        c.edit(view.handle, 1, view.text_epoch, message.clone(), 1, 1);
+        assert!(!c.current().unwrap().can_send, "old peer capability");
+
+        let current = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let offers = Arc::new(AtomicUsize::new(0));
+        let enabled = current.clone();
+        let count = offers.clone();
+        c.set_verified_send(VerifiedRoute {
+            current: Arc::new(move |scope| *scope == source && enabled.load(Ordering::SeqCst)),
+            send: Arc::new(move |target, session, checkpoint, stdin| {
+                let attempt = count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!((target.session_id.as_str(), session), (id, name));
+                let value: Value = serde_json::from_slice(stdin).unwrap();
+                assert_eq!(value["request_id"], checkpoint.request_id);
+                assert_eq!(value["expected_run_id"], "run-1");
+                assert_eq!(value["expected_conversation_id"], "conv-1");
+                if attempt == 0 {
+                    Outcome::Failed {
+                        detail: refusal::MESSAGE.replace("%1",
+                            "previous input has not been confirmed by the agent; a busy agent may keep it queued until it accepts it. Send again once it does, or inspect Terminal"),
+                    }
+                } else {
+                    Outcome::Uncertain { detail: "Private uncertain original".into() }
+                }
+            }),
+        });
+        let mut mismatched = details.clone();
+        mismatched["run_id"] = json!("other-run");
+        mismatched["conversation_id"] = json!("other-conversation");
+        mismatched["process_state"] = json!("running");
+        batch.activity[0].payload = json!({"value": mismatched, "rev": 2});
+        c.observe(&batch);
+        assert!(!c.current().unwrap().can_send, "unpaired Activity run");
+        let mut pending = details.clone();
+        pending["verified_previous_message_pending"] = json!(true);
+        batch.activity[0].payload = json!({"value": pending.clone(), "rev": 3});
+        c.observe(&batch);
+        assert!(!c.current().unwrap().can_send, "earlier submission pending");
+        batch.activity[0].payload = json!({"value": details.clone(), "rev": 4});
+        c.observe(&batch);
+        {
+            let mut row = lock(&fake.row);
+            row.native_readiness.as_mut().unwrap().run_id = "replaced-run".into();
+        }
+        assert!(!c.current().unwrap().can_send, "stale row proof");
+        lock(&fake.row).native_readiness.as_mut().unwrap().run_id = "run-1".into();
+        let view = until(&c, |v| v.can_send);
+        assert!(matches!(
+            c.send_held(&mut c.lock(), view.handle, view.text_epoch, &message),
+            SendReply::Blocked { .. }
+        ));
+        assert_eq!(offers.load(Ordering::SeqCst), 0);
+        current.store(false, Ordering::SeqCst);
+        assert!(!c.current().unwrap().can_send, "replaced service source");
+        current.store(true, Ordering::SeqCst);
+
+        *lock(&fake.inspected) = Some(pending);
+        assert!(matches!(
+            c.send_message(view.handle, 2, view.text_epoch, message.clone(), 1, 1),
+            SendReply::Sending
+        ));
+        let refused = until(&c, |v| v.earlier_input_held && v.previous_message_pending == Some(true));
+        assert_eq!(refused.text, message);
+        assert!(!refused.can_send);
+        *lock(&fake.inspected) = Some(details);
+        c.refresh_details();
+        let released = until(&c, |v| v.can_send && !v.earlier_input_held);
+        assert!(matches!(
+            c.send_message(released.handle, 3, released.text_epoch, message.clone(), 1, 1),
+            SendReply::Sending
+        ));
+        let held = until(&c, |v| v.uncertain);
+        assert_eq!(held.text, message);
+        assert!(!held.can_send);
+        assert!(matches!(
+            c.send_message(held.handle, 4, held.text_epoch, message, 1, 1),
+            SendReply::Busy
+        ));
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
+        assert!(lock(&fake.calls).is_empty(), "no generic or queued fallback");
     }
 
     fn archive_session() -> SessionRef {
@@ -5654,6 +6577,8 @@ pub(crate) mod tests {
         lock(&fake.calls).clone()
     }
 
+
+
     #[test]
     fn send_runs_the_held_draft_once_and_clears_it() {
         let root = dir("send-once");
@@ -6063,11 +6988,13 @@ pub(crate) mod tests {
             0,
             0,
         );
-        until(&c, |v| !v.sending && v.local.len() == 1);
+        let original = until(&c, |v| !v.sending && v.local.len() == 1).local[0].id.clone();
         let mut batch = state(ready());
         batch.activity.push(ActivityOut {
             computer: ComputerId::from("studio"), key: "run:run-1".into(), kind: "events".into(),
-            payload: json!({"events": [{"seq": 9, "type": "UserPromptSubmit", "detail": "shown in history", "at": 1_793_000_100.0}], "cursor": 9}),
+            payload: json!({"events": [{"seq":9,"type":"UserPromptSubmit","source":"hgs_delivery",
+                "message_id":original,"run_id":"run-1","conversation_id":ready()["conversation_id"],
+                "detail":"shown in history","at":1_793_000_100.0}], "cursor":9}),
         });
         c.observe(&batch);
         until(&c, |v| v.local.is_empty());
@@ -6779,10 +7706,7 @@ pub(crate) mod tests {
     fn inspected_events_reconcile_rows_too() {
         let root = dir("send-inspected");
         let (c, fake) = send_hub(&root);
-        let mut details = ready();
-        // Seen by the inspect that the send's end starts (3.5 s on).
-        details["events"] = json!([{"seq": 3, "type": "UserPromptSubmit", "detail": "seen by inspect", "at": 1_793_000_103.5}]);
-        *lock(&fake.inspected) = Some(details);
+        *lock(&fake.inspected) = Some(ready());
         c.open(Some(session()));
         until(&c, |v| v.loaded);
         *lock(&fake.now) += 3.5;
@@ -6806,6 +7730,13 @@ pub(crate) mod tests {
             0,
             0,
         );
+        let original = until(&c, |v| !v.sending && v.local.len() == 1).local[0].id.clone();
+        let mut details = ready();
+        details["events"] = json!([{"seq":3,"type":"UserPromptSubmit","source":"hgs_delivery",
+            "message_id":original,"run_id":"run-1","conversation_id":ready()["conversation_id"],
+            "detail":"seen by inspect","at":1_793_000_103.5}]);
+        *lock(&fake.inspected) = Some(details);
+        c.refresh_details();
         until(&c, |v| !v.sending && v.local.is_empty());
         assert_eq!(sent(&fake).len(), 1);
     }
@@ -7860,7 +8791,7 @@ mod continuations {
             let orphan = Orphan {
                 request: format!("call-{n}"),
                 key: KEY.into(),
-                notice: String::new(),
+                notice: None,
             };
             track_orphan(&mut orphans, orphan);
         }
@@ -8110,23 +9041,21 @@ mod continuations {
         assert_eq!(view.local[0].id, held.request_id, "its row carries its id");
         let now = *lock(&fake.now);
         c.observe(&shown("maybe sent", now));
-        let view = until(&c, |v| v.local.is_empty());
+        let view = until(&c, |v| v.history_text_match);
         store.flush();
         assert!(
             view.uncertain && view.text == "maybe sent",
             "the draft stays"
         );
-        assert!(
-            view.history_text_match,
-            "advisory only, despite the removed local row"
-        );
+        assert_eq!(view.local[0].id, held.request_id, "advisory text keeps the exact original");
+        assert!(view.local[0].uncertain);
         assert_eq!(on_disk(&root).as_ref(), Some(&held), "its identity stays");
         // Only the user's Allow retry ends it.
         c.allow_retry(view.handle);
         eventually(|| on_disk(&root).is_none());
         let view = c.current().unwrap();
         assert!(!view.history_text_match, "Allow retry hides the advisory");
-        // A definite failure holds no identity: its text alone clears it.
+        // Equal history cannot clear a different draft or its definite refusal.
         *lock(&fake.outcome) = Box::new(|_, _| Outcome::Failed {
             detail: "refused".into(),
         });
@@ -8141,11 +9070,12 @@ mod continuations {
             ),
             SendReply::Sending
         );
-        until(&c, |v| !v.sending && v.status_error && v.local.len() == 1);
+        let refused = until(&c, |v| !v.sending && v.status_error).local.last().unwrap().id.clone();
         assert!(c.lock().composers[KEY].checkpoint.is_none());
         c.observe(&shown("plain", now));
-        let view = until(&c, |v| v.local.is_empty());
-        assert!(view.text.is_empty());
+        let view = c.current().unwrap();
+        assert_eq!(view.text, "plain");
+        assert!(view.local.iter().any(|row| row.id == refused && !row.uncertain));
     }
 
     /// review-n's #1316 R3 probe (zerus-5wmh.66.4.4).
@@ -8180,8 +9110,8 @@ mod continuations {
         store.flush();
         let newer = on_disk(&root).unwrap();
         assert_ne!(older.request_id, newer.request_id);
-        assert_eq!(view.local.len(), 1);
-        assert_eq!(view.local[0].id, newer.request_id);
+        assert_eq!(view.local.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            [older.request_id.as_str(), newer.request_id.as_str()]);
         let mut late = state(ready());
         late.activity.push(ActivityOut { computer: ComputerId::from("studio"), key: "run:run-1".into(), kind: "events".into(),
             payload: json!({"events":[{"type":"UserPromptSubmit","detail":"same draft","at":*lock(&fake.now)}]}) });
@@ -8201,6 +9131,8 @@ mod continuations {
             "a text match cannot manufacture proof of the second send's request ID"
         );
         assert!(view.uncertain && view.text == "same draft");
+        assert_eq!(view.local.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            [older.request_id.as_str(), newer.request_id.as_str()]);
     }
 
     /// review-n's #1316 R3 probe (zerus-5wmh.66.4.4).
@@ -8272,7 +9204,7 @@ mod continuations {
                         Orphan {
                             request: uuid::Uuid::new_v4().to_string(),
                             key: format!("other-{n}"),
-                            notice: format!("notice-{n}"),
+                            notice: Some(format!("notice-{n}")),
                         },
                     );
                 }
@@ -8422,20 +9354,27 @@ mod continuations {
         let root = dir("start");
         let (c, fake) = send_hub(&root);
         stopped(&fake);
+        {
+            let mut row = lock(&fake.row);
+            row.state = "stopped".into();
+            row.process_state = "exited".into();
+        }
         let mut details = ready();
         details["runtime_state"] = json!("stopped");
         details["process_state"] = json!("exited");
-        details["session_usage"] = json!({"context": {"used": 85_300, "limit": 200_000}});
-        let view = opened(&c, details);
+        details["activity"] = json!("busy");
+        details["input_queue"] = json!({"id": "earlier-native", "text": "an older queued item"});
+        details["session_usage"] = json!({"context": {"used": 130_000, "limit": 200_000}});
+        let view = opened(&c, details.clone());
         assert!(view.available, "Send stays enabled to ask");
-        assert_eq!(
-            view.unavailable_reason,
-            "Session stopped. Send asks whether to resume it or start fresh."
-        );
+        assert_eq!(view.unavailable_reason, CONTINUE);
         assert_eq!(
             view.block_reason.as_deref(),
             Some("Resume the session to send a message.")
         );
+        c.edit(view.handle, 1, view.text_epoch, "after start".into(), 11, 11);
+        let view = c.current().unwrap();
+        assert!(view.ordinary_send_block.is_none(), "retained queue is not a live send blocker: {view:?}");
         let SendReply::Start { token, question } = c.send_message(
             view.handle,
             1,
@@ -8449,7 +9388,7 @@ mod continuations {
         assert_eq!(question.title.english(), "Start the session to send?");
         let informative = question.informative.english();
         assert!(
-            informative.contains("full context (43% (85.3k/200k)).\n\n"),
+            informative.contains("full context (65% (130k/200k)).\n\n"),
             "{informative}"
         );
         assert_eq!(
@@ -8473,10 +9412,17 @@ mod continuations {
         {
             let mut row = lock(&fake.row);
             row.state = "running".into();
+            row.process_state = "running".into();
             row.run_id = Some("run-2".into());
         }
         let mut after = ready();
         after["run_id"] = json!("run-2");
+        let mut earlier = after.clone();
+        earlier["previous_message_pending"] = json!(true);
+        earlier["input_queue"] = details["input_queue"].clone();
+        c.observe(&state(earlier));
+        assert!(c.current().unwrap().waiting.is_some());
+        assert!(sends(&fake).is_empty());
         c.observe(&state(after.clone()));
         c.observe(&state(after));
         until(&c, |v| v.waiting.is_none() && !v.sending);
@@ -8485,6 +9431,40 @@ mod continuations {
         assert_eq!(sends[0].0.run_id, "run-2");
         let view = c.current().unwrap();
         assert!(view.text.is_empty() && !view.cancel_send);
+    }
+
+    #[test]
+    fn a_recovery_prompt_cancel_and_refusal_keep_the_draft_and_attachment() {
+        let root = dir("stopped-send-keep");
+        let file = root.join("recovery.txt");
+        std::fs::write(&file, "private fixture bytes").unwrap();
+        let (c, fake) = send_hub(&root);
+        stopped(&fake);
+        let view = opened(&c, ready());
+        c.edit(view.handle, 1, view.text_epoch, "saved draft".into(), 11, 11);
+        c.attach_paths(view.handle, vec![file], super::super::Selection { start: 11, end: 11 });
+        let view = until(&c, |v| v.can_send && v.attachments.len() == 1);
+        let ask = |view: crate::composer::ComposerView| {
+            let SendReply::Start { token, .. } = c.send_message(
+                view.handle, view.rev + 1, view.text_epoch, view.text, view.position, view.anchor,
+            ) else { panic!("expected a recovery chooser") };
+            token
+        };
+        let first = ask(view.clone());
+        assert!(lock(&fake.calls).is_empty());
+        c.answer(first, Answer::Cancel);
+        let kept = c.current().unwrap();
+        assert_eq!(kept.text, view.text);
+        assert_eq!(kept.attachments[0].name, "recovery.txt");
+        assert!(lock(&fake.calls).is_empty());
+
+        *lock(&fake.outcome) = Box::new(|_, _| Outcome::Failed { detail: "native resume refused".into() });
+        c.answer(ask(kept), Answer::Start { choice: StartChoice::Resume });
+        let refused = until(&c, |v| v.status == "native resume refused");
+        assert_eq!(refused.text, view.text);
+        assert_eq!(refused.attachments[0].name, "recovery.txt");
+        assert_eq!(lock(&fake.calls).len(), 1);
+        assert!(sends(&fake).is_empty());
     }
 
     /// zerus-77ljy: the resumed run can read ready (an inspect, or the
@@ -8547,6 +9527,65 @@ mod continuations {
         assert_eq!(sends[0].0.run_id, "run-2");
         let view = c.current().unwrap();
         assert!(view.text.is_empty() && view.status != CHANGED);
+    }
+
+    #[test]
+    fn reopened_composer_waits_for_current_activity_before_consuming_resume() {
+        let root = dir("resume-activity-behind");
+        let (c, fake) = send_hub(&root);
+        stopped(&fake);
+        let mut old = ready();
+        old["runtime_state"] = json!("stopped");
+        old["process_state"] = json!("exited");
+        let view = opened(&c, old);
+        let draft = "keep until current Activity";
+        let SendReply::Start { token, .. } =
+            c.send_message(view.handle, 1, view.text_epoch, draft.into(), 0, 0)
+        else {
+            panic!("expected recovery chooser");
+        };
+        c.answer(token, Answer::Start { choice: StartChoice::Resume });
+        until(&c, |_| {
+            c.lock().start.as_ref().is_some_and(|(pending, _)| pending.call == Call::Settled)
+        });
+
+        let mut after = ready();
+        after["run_id"] = json!("run-2");
+        let outside_read = Arc::new(after.clone());
+        {
+            let mut row = lock(&fake.row);
+            row.run_id = Some("run-2".into());
+            row.process_state = "running".into();
+            row.state = "running".into();
+        }
+        // The answer of a continuation's background read overlaps reopening
+        // the composer. The Activity read still represents the stopped run.
+        c.continue_with(KEY, &outside_read);
+        let waiting = c.current().unwrap();
+        assert_eq!(waiting.waiting.as_deref(), Some(WAITING_START));
+        assert_eq!(waiting.text, draft);
+        assert!(sends(&fake).is_empty());
+
+        // A ready Activity frame may also arrive while the catalog shows the
+        // correct run ID but has not acknowledged its running state yet.
+        lock(&fake.row).state = "stopped".into();
+        c.observe(&state(after.clone()));
+        assert!(c.current().unwrap().waiting.is_some());
+        assert!(sends(&fake).is_empty());
+        lock(&fake.row).state = "running".into();
+
+        // Even the right run's current native question must hold the send.
+        let mut input = after.clone();
+        input["pending_questions"] = json!([{"source":"codex_goal_resume","optional":false}]);
+        c.observe(&state(input));
+        assert!(c.current().unwrap().waiting.is_some());
+        assert!(sends(&fake).is_empty());
+        c.observe(&state(after.clone()));
+        c.observe(&state(after));
+        until(&c, |view| view.waiting.is_none() && !view.sending);
+        assert_eq!(sends(&fake).len(), 1);
+        assert_eq!(sends(&fake)[0].0.run_id, "run-2");
+        assert!(c.current().unwrap().text.is_empty());
     }
 
     /// zerus-dhnd: Start fresh opens Codex without a conversation, and Codex
@@ -9021,6 +10060,123 @@ mod continuations {
             "Compaction was not confirmed. Check Terminal; your draft was kept without sending."
         );
         assert_eq!(view.text, "slow");
+        assert!(sends(&fake).is_empty());
+    }
+
+    #[test]
+    fn dismiss_compaction_timeout_keeps_the_draft_and_exact_unknown_checkpoint() {
+        let root = dir("dismiss-compaction-timeout");
+        let file = root.join("fixture.txt");
+        std::fs::write(&file, "fixture bytes").unwrap();
+        let store = drafts(&root);
+        let (c, fake) = send_hub_on(&store);
+        lock(&fake.row).agent = "kimi".into();
+        let (entered, accept) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *lock(&fake.outcome) = Box::new(move |action, id| {
+            if matches!(action, Action::CompactContext) {
+                entered.send(id.to_owned()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            receipt(action, id)
+        });
+        let opened = opened(&c, cold());
+        c.attach_paths(opened.handle, vec![file], Default::default());
+        let view = until(&c, |v| !v.attaching && v.attachments.len() == 1);
+        let text = format!("kept {}", view.text);
+        let files = view.attachments.clone();
+        let start_compaction = |view: crate::composer::ComposerView| {
+            let answer = c.send_message(
+                view.handle,
+                view.rev + 1,
+                view.text_epoch,
+                text.clone(),
+                4,
+                0,
+            );
+            let SendReply::Cold { token, .. } = answer else {
+                panic!("expected the normal compact-and-send choice, got {answer:?}")
+            };
+            assert_eq!(
+                c.answer(
+                    token,
+                    Answer::Cold {
+                        action: ColdAction::Compact
+                    }
+                ),
+                SendReply::Sending
+            );
+        };
+        start_compaction(view);
+        let first = accept.recv_timeout(Duration::from_secs(10)).unwrap();
+        let checkpoint = on_disk(&root).unwrap();
+        assert_eq!(checkpoint.request_id, first);
+
+        *lock(&fake.now) += rules::COMPACT_LIMIT + 1.0;
+        c.tick();
+        let timed_out = until(&c, |v| v.compaction_notice_id.is_some());
+        assert_eq!(
+            timed_out.compaction_notice_id.as_deref(),
+            Some(first.as_str())
+        );
+        assert!(timed_out.uncertain && !timed_out.can_send);
+        c.dismiss_compaction_notice(timed_out.handle, "another-attempt");
+        assert_eq!(
+            c.current().unwrap().compaction_notice_id,
+            Some(first.clone())
+        );
+
+        c.dismiss_compaction_notice(timed_out.handle, &first);
+        let dismissed = c.current().unwrap();
+        assert_eq!(dismissed.status, COMPACTION_RESULT_UNKNOWN);
+        assert_eq!(dismissed.text, text);
+        assert_eq!(dismissed.attachments, files);
+        assert_eq!(
+            (dismissed.rev, dismissed.text_epoch),
+            (timed_out.rev, timed_out.text_epoch)
+        );
+        assert!(
+            dismissed.uncertain && !dismissed.can_send && dismissed.compaction_notice_id.is_none()
+        );
+        store.flush();
+        assert_eq!(on_disk(&root), Some(checkpoint));
+        c.open(None);
+        c.open(Some(session()));
+        let reopened = until(&c, |v| v.loaded);
+        assert_eq!(reopened.status, COMPACTION_RESULT_UNKNOWN);
+        assert_eq!(reopened.text, text);
+        assert_eq!(reopened.attachments, files);
+        assert!(
+            reopened.uncertain && !reopened.can_send && reopened.compaction_notice_id.is_none()
+        );
+
+        release.send(()).unwrap();
+        let resolved = until(&c, |v| !v.uncertain);
+        assert_ne!(resolved.status, rules::NOT_COMPACTED);
+        assert!(resolved.compaction_notice_id.is_none());
+        assert_eq!(resolved.text, text);
+        assert_eq!(resolved.attachments, files);
+        assert!(sends(&fake).is_empty());
+
+        compacts_as(&fake, "later-native-compaction");
+        c.observe(&state(cold()));
+        start_compaction(c.current().unwrap());
+        settled(&c, false);
+        *lock(&fake.now) += rules::COMPACT_LIMIT + 1.0;
+        c.tick();
+        let later = until(&c, |v| v.compaction_notice_id.is_some());
+        assert_ne!(later.compaction_notice_id.as_deref(), Some(first.as_str()));
+        c.dismiss_compaction_notice(later.handle, &first);
+        assert_eq!(
+            c.current().unwrap().compaction_notice_id,
+            later.compaction_notice_id
+        );
+        c.dismiss_compaction_notice(later.handle, later.compaction_notice_id.as_deref().unwrap());
+        let final_view = c.current().unwrap();
+        assert_ne!(final_view.status, rules::NOT_COMPACTED);
+        assert!(final_view.compaction_notice_id.is_none());
+        assert_eq!(final_view.text, text);
+        assert_eq!(final_view.attachments, files);
         assert!(sends(&fake).is_empty());
     }
 

@@ -19,6 +19,9 @@ fn team_intake_component_fixture() {
         Some(("11111111-1111-4111-8111-111111111111", "fixture")),
     )
     .unwrap();
+    // The current view includes the report's immutable Loro identity. Give
+    // subsequent fixture writes a fixed peer instead of normalizing that ID.
+    task.doc.set_peer_id(9).unwrap();
     let mut rows = vec![task.view().unwrap()];
     task.set_stage(Stage::Todo, &Actor::Person, 1_790_000_001_000)
         .unwrap();
@@ -32,7 +35,22 @@ fn team_intake_component_fixture() {
     rows.push(task.view().unwrap());
     task.record_report("Ready for review", &agent, 1_790_000_003_000)
         .unwrap();
-    rows.push(task.view().unwrap());
+    let (reviewed, history_ids) = task.view_with_history_ids().unwrap();
+    let reports: Vec<_> = reviewed
+        .log
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind == "report")
+        .collect();
+    assert_eq!(reports.len(), 1);
+    let (report_index, report) = reports[0];
+    assert_eq!(report.actor, agent);
+    assert_eq!(report.text, "Ready for review");
+    assert_eq!(
+        reviewed.review_report_id.as_deref(),
+        Some(history_ids[report_index].as_str())
+    );
+    rows.push(reviewed);
     task.set_stage(Stage::Done, &Actor::Person, 1_790_000_004_000)
         .unwrap();
     rows.push(task.view().unwrap());

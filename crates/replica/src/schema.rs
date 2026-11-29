@@ -95,6 +95,22 @@ pub enum Actor {
     Agent(SessionKey),
 }
 
+/// The person's own message whose request an agent carried out
+/// (zerus-46l1q): the asking session's exact identity and the message's
+/// request. It records evidence only; the writer that admitted the action
+/// proved the request itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonRequestRef {
+    pub machine: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    pub run_id: String,
+    pub conversation_id: String,
+    pub request_id: String,
+    pub origin: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub kind: String,
@@ -129,6 +145,13 @@ pub struct LogEntry {
     /// of that exact attempt record (`Attempt::fingerprint`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
+    /// The person's message an agent's entry carried out (zerus-46l1q).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_request: Option<PersonRequestRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_review: Option<crate::quick_review::Decision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical_review: Option<crate::technical_review::Audit>,
 }
 
 /// A task message's durable outbox reservation. Submission is not consumption.
@@ -166,6 +189,50 @@ pub struct TaskWorker {
     pub request_id: String,
 }
 
+/// The expected review participant. This is assignment metadata, not authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOwner {
+    Person,
+    Technical,
+}
+
+impl ReviewOwner {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Technical => "technical",
+        }
+    }
+}
+
+/// The review assignment and the criterion agreed before work starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewAssignment {
+    pub owner: ReviewOwner,
+    pub criterion: String,
+}
+
+impl ReviewAssignment {
+    pub fn new(owner: ReviewOwner, criterion: String) -> Result<Self> {
+        let assignment = Self { owner, criterion };
+        assignment.check()?;
+        Ok(assignment)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.criterion.trim().is_empty()
+            || self.criterion.len() > 512
+            || crate::forbidden_char(&self.criterion).is_some()
+        {
+            return Err(Error::new(
+                "the review criterion must be one line of at most 512 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A task as callers read it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TaskView {
@@ -192,6 +259,16 @@ pub struct TaskView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker: Option<TaskWorker>,
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_assignment: Option<ReviewAssignment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_report_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_review_status: Option<crate::quick_review::Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_review: Option<crate::quick_review::Disposition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quick_review_assignee_name: Option<String>,
     pub cancelled_at: Option<i64>,
     pub cancel_reason: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -208,6 +285,90 @@ pub struct TaskView {
 }
 
 impl TaskView {
+    /// The report that put this ordinary task in Review. Two matching
+    /// reports, an unsettled execution or a historical result prove no owner.
+    pub(crate) fn review_report(&self) -> Option<usize> {
+        use crate::execution::Phase;
+
+        #[cfg(not(feature = "test-without-team"))]
+        if self.team.is_some() || self.team_invalid {
+            return None;
+        }
+        if self.stage != Stage::Review
+            || !self.writable
+            || self.cancelled_at.is_some()
+            || self.summary.trim().is_empty()
+        {
+            return None;
+        }
+        let mut attempt = None;
+        if let Some(execution) = &self.execution {
+            let current = execution.current.as_ref()?;
+            if execution.conflict
+                || !execution.unknown.is_empty()
+                || !execution.unexplained.is_empty()
+                || current.phase != Phase::Ready
+            {
+                return None;
+            }
+            if !current.legacy {
+                attempt = Some(current.id.as_str());
+            }
+        }
+        // Legacy writers have no attempt ID. Two current reports merged
+        // from different replicas still provide no single settled result.
+        let opened = self
+            .log
+            .iter()
+            .rposition(|entry| {
+                entry.kind == "resumed"
+                    || entry.kind == "stage" && matches!(entry.text.as_str(), "todo" | "backlog")
+            })
+            .map_or(0, |position| position + 1);
+        let mut reports = self
+            .log
+            .iter()
+            .enumerate()
+            .skip(opened)
+            .filter(|(_, entry)| {
+                entry.kind == "report"
+                    && entry.stale.is_none()
+                    && (entry.reported_attempt.as_deref() == attempt
+                        || (entry.reported_attempt.is_none() && entry.actor == Actor::Person))
+            });
+        let (index, report) = reports.next()?;
+        let reporter_matches = match &report.actor {
+            Actor::Person => true,
+            Actor::Agent(session) => self.session.as_ref() == Some(session),
+        };
+        (reports.next().is_none()
+            && reporter_matches
+            && report.at == self.stage_at
+            && report.text == self.summary)
+            .then_some(index)
+    }
+
+    pub fn review_editable(&self) -> bool {
+        self.review_report().is_some()
+    }
+
+    pub fn review_lane(&self) -> Option<&'static str> {
+        if self.stage != Stage::Review {
+            return None;
+        }
+        #[cfg(not(feature = "test-without-team"))]
+        if self.team.is_some() && !self.team_invalid {
+            return Some("team");
+        }
+        Some(if self.review_editable() {
+            self.review_assignment
+                .as_ref()
+                .map_or("triage", |assignment| assignment.owner.as_str())
+        } else {
+            "triage"
+        })
+    }
+
     /// Dispatch receipt, or an explicit direct-work acknowledgement. Names do
     /// not identify an execution. This anchor is not a distributed claim.
     pub fn execution_id(&self) -> Option<String> {

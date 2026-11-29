@@ -12,7 +12,7 @@ import { ResizeHandle } from "../sessions/SessionList";
 import type { Account, LocalUsage, ModelUsage, Spend } from "../../types";
 import { agentKind, catalog } from "../../store/catalog";
 import { machineCards } from "../../store/machines";
-import { accountMachine, accountsPage, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
+import { accountMachine, accountsPage, activeAccounts, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
 import { connectionOf, osOf } from "../../store/overview";
 import { useNow } from "../../store/latest";
 import { sessionsWidth, setPage } from "../../store/ui";
@@ -431,7 +431,7 @@ export function AccountsScreen() {
   const [provider, setProvider] = createSignal("*");
   const [sort, setSort] = createSignal<AccountSort>("agent");
   const providerOptions = createMemo(() => {
-    const values = new Set(view().accounts.map((a) => a.provider));
+    const values = new Set(activeAccounts(view().accounts).map((a) => a.provider));
     if (provider() !== "*") values.add(provider());
     return [...values].sort((a, b) => providerName(a).localeCompare(providerName(b)));
   });
@@ -446,7 +446,7 @@ export function AccountsScreen() {
   // An Overview card asks for a profile: select its account once it is listed.
   createEffect(() => {
     const key = requestedProfile();
-    const account = key ? view().accounts.find((a) => a.members.some((m) => m.key === key)) : undefined;
+    const account = key ? activeAccounts(view().accounts).find((a) => a.members.some((m) => m.key === key)) : undefined;
     if (!account) return;
     // Explicit account navigation must not be hidden by this pane's text/agent filters.
     setQuery(""); setProvider("*");

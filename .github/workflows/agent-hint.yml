@@ -122,7 +122,7 @@ jobs:
         run: brew install tmux python
       - name: Private reviewed Rust toolchain
         timeout-minutes: 10
-        run: rustup toolchain install 1.99.1 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Pinned ConPTY pair
         if: runner.os == 'Windows'
         timeout-minutes: 5
@@ -132,8 +132,8 @@ jobs:
       - name: Public fetch and exact-source build receipts
         timeout-minutes: 45
         run: |
-          cargo_bin=$(rustup which --toolchain 1.99.1 cargo)
-          rustc_bin=$(rustup which --toolchain 1.99.1 rustc)
+          cargo_bin=$(rustup which --toolchain 1.100.1 cargo)
+          rustc_bin=$(rustup which --toolchain 1.100.1 rustc)
           if [ "$RUNNER_OS" = Windows ]; then
             python scripts/ci/msvc-env.py python scripts/ci/prepare-agent-hint.py \
               --source "$HINT_SOURCE" --pre-feature ../pre-feature --cargo "$cargo_bin" --rustc "$rustc_bin" \

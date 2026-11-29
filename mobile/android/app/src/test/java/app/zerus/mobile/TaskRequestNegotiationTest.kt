@@ -30,7 +30,11 @@ class TaskRequestNegotiationTest {
     private data class World(val connection: Connection, val project: ProjectKey, val sync: TaskSync, val task: String,
                              val calls: MutableList<JSONObject>, val computer: TaskStore, val replicas: TaskReplicas,
                              @Volatile var outcome: String = "completed", @Volatile var beforeSend: () -> Unit = {},
-                             @Volatile var modifyExchange: (JSONObject) -> Unit = {})
+                             @Volatile var modifyExchange: (JSONObject) -> Unit = {},
+                             @Volatile var omitSendResult: Boolean = false,
+                             @Volatile var nativeReceiptState: String? = null) {
+        val receiptReads: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    }
     private fun world(features: Map<MachineKey, Set<String>> = mapOf(hostKey to setOf("task_session_identity_v2")),
                       protocol: Int = 2, block: suspend (World) -> Unit) = runBlocking {
         MockWebServer().use { server ->
@@ -48,9 +52,30 @@ class TaskRequestNegotiationTest {
                 val world = World(connection, key, TaskSync({ RelayApi(workspace = journal) }, replicas, capabilities = { features }),
                     task.uuid, Collections.synchronizedList(mutableListOf()), computer, replicas)
                 server.dispatcher = object : Dispatcher() {
+                    @Volatile private var sendHeader: WorkspaceHeader? = null
+
+                    private fun encryptedResult(request: WorkspaceHeader, state: String, reply: JSONObject): MockResponse {
+                        val header = request.copy(senderDeviceId = host.device.deviceId, recipientDeviceId = phone.device.deviceId,
+                            senderKeyGeneration = host.device.keyGeneration, recipientKeyGeneration = phone.device.keyGeneration, kind = "result")
+                        return MockResponse().setBody(JSONObject().put("request_id", request.requestId).put("state", state)
+                            .put("envelope", WorkspaceEnvelope.seal(host, phone.device, header, reply.toString().toByteArray()).json()).toString())
+                    }
+
+                    private fun outerCompletion(id: String) = MockResponse().setBody(
+                        JSONObject().put("request_id", id).put("state", "completed").put("envelope", JSONObject.NULL).toString())
+
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         if (request.path!!.startsWith("/v2/membership")) return MockResponse().setBody(JSONObject().put("changes", JSONArray())
                             .put("membership_revision", roster.revision).put("membership_head", roster.head).put("next_after", JSONObject.NULL).toString())
+                        if (request.method == "GET" && request.path!!.startsWith("/v2/requests/")) {
+                            val id = request.path!!.removePrefix("/v2/requests/")
+                            world.receiptReads += id
+                            val header = sendHeader?.takeIf { it.requestId == id }
+                                ?: return MockResponse().setResponseCode(404).setBody("{}")
+                            val state = world.nativeReceiptState ?: return outerCompletion(id)
+                            return encryptedResult(header, state, JSONObject().put("request_id", id).put("state", state)
+                                .put("error", "Signed computer outcome"))
+                        }
                         if (request.method != "POST") return MockResponse().setResponseCode(404).setBody("{}")
                         val outer = JSONObject(request.body.readUtf8())
                         val encrypted = if (protocol == 2) WorkspaceEnvelope.parse(outer.getJSONObject("envelope")) else null
@@ -73,10 +98,11 @@ class TaskRequestNegotiationTest {
                         val reply = JSONObject().put("request_id", id).put("state", state).put("result", result)
                             .put("error", if (state == "completed") JSONObject.NULL else "Private action outcome")
                         if (encrypted == null) return MockResponse().setBody(reply.toString())
-                        val header = encrypted.header.copy(senderDeviceId = host.device.deviceId, recipientDeviceId = phone.device.deviceId,
-                            senderKeyGeneration = host.device.keyGeneration, recipientKeyGeneration = phone.device.keyGeneration, kind = "result")
-                        return MockResponse().setBody(JSONObject().put("request_id", id).put("state", state)
-                            .put("envelope", WorkspaceEnvelope.seal(host, phone.device, header, reply.toString().toByteArray()).json()).toString())
+                        if (operation == "task_send") {
+                            sendHeader = encrypted.header
+                            if (world.omitSendResult) return outerCompletion(id)
+                        }
+                        return encryptedResult(encrypted.header, state, reply)
                     }
                 }
                 block(world)
@@ -112,6 +138,29 @@ class TaskRequestNegotiationTest {
         w.outcome = "uncertain"; assertTrue(send(w) is TaskOutcome.Uncertain); assertTrue(send(w) is TaskOutcome.Refused)
         val requests = w.calls.filter { it.getString("operation") == "task_send" }
         assertEquals(1, requests.size); assertEquals(2, requests.single().getJSONObject("payload").getInt("schema"))
+        w.sync.settleSends(w.connection) { "Fixture" }
+        assertFalse(w.sync.held(w.task))
+        assertTrue(w.receiptReads.isEmpty())
+    }
+    @Test fun encryptedOuterCompletionNeedsTheOriginalSignedReceipt() = world { w ->
+        w.omitSendResult = true
+        assertTrue(send(w) is TaskOutcome.Uncertain)
+        val sends = { w.calls.filter { it.getString("operation") == "task_send" }.map { it.getString("request_id") } }
+        val original = sends().single()
+        w.sync.exchangeNow(w.connection, w.project, "Fixture", "computer-1", listOf(w.task))
+        val callsBeforeCheck = w.calls.size
+        w.sync.settleSends(w.connection) { "Fixture" }
+        assertTrue("An outer completion and a clean exchange cannot settle this Send", w.sync.held(w.task))
+        assertTrue(send(w) is TaskOutcome.Uncertain)
+        assertEquals(listOf(original), w.receiptReads)
+        assertEquals(listOf(original), sends())
+        assertEquals(callsBeforeCheck, w.calls.size)
+
+        w.nativeReceiptState = "uncertain"
+        w.sync.settleSends(w.connection) { "Fixture" }
+        assertFalse("An original signed computer outcome can settle with a clean exchange", w.sync.held(w.task))
+        assertEquals(listOf(original, original), w.receiptReads)
+        assertEquals(listOf(original), sends())
     }
     @Test fun anIdentityBoundDoneFilterUsesTheSameAdvertisedSchema() = world { w ->
         w.sync.donePage(w.connection, w.project, "computer-1", null, session = SessionRef("computer-1", "codex/old-label", "launch_id:original"))

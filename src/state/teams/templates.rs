@@ -2389,7 +2389,7 @@ mod tests {
             ("cargo-build", json!({"package":"../elsewhere"})),
             ("cargo-test", json!({"filter":42})),
             ("cargo-test", json!({"bin":"a b"})),
-            ("cargo-clippy", json!({"toolchain":"1.99.1 --offline"})),
+            ("cargo-clippy", json!({"toolchain":"1.100.1 --offline"})),
             ("cmake-build", json!({"targets":["zerus","a b"]})),
             ("git-commit", json!({"message":"ok","paths":["../outside.txt"]})),
         ] {
@@ -2434,12 +2434,12 @@ mod tests {
             ["test", "--locked", "--bin=hgs", "teams"]
         );
         assert_eq!(
-            plan("cargo-clippy", &json!({"toolchain":"1.99.1"}), dir.path()).unwrap().argv,
-            ["+1.99.1", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
+            plan("cargo-clippy", &json!({"toolchain":"1.100.1"}), dir.path()).unwrap().argv,
+            ["+1.100.1", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
         );
         assert_eq!(
-            plan("cargo-test", &json!({"toolchain":"1.99.1","bin":"hgs","filter":"teams"}), dir.path()).unwrap().argv,
-            ["+1.99.1", "test", "--locked", "--bin=hgs", "teams"]
+            plan("cargo-test", &json!({"toolchain":"1.100.1","bin":"hgs","filter":"teams"}), dir.path()).unwrap().argv,
+            ["+1.100.1", "test", "--locked", "--bin=hgs", "teams"]
         );
         // A package still narrows the run when the workspace has several.
         assert_eq!(

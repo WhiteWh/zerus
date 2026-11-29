@@ -14,14 +14,41 @@ CONFIRMATION_ORDER_PATCH = ROOT / "tests/fixtures/android-confirmation-observati
 CONFIRMATION_ORDER_PATCH_SHA = "f0176b24763d88bce6cd6c0b8f334278e29974705c9a059a985c12228f2feaef"
 SCROLL_IDLE_PATCH = ROOT / "tests/fixtures/android-disclosure-scroll-idle.patch"
 SCROLL_IDLE_PATCH_SHA = "5cbcf83a20a2d5388436402b4ecf47841fa21b34381ff0d7ef132e8212e03992"
+LABEL_WAIT_PATCH = ROOT / "tests/fixtures/android-early-send-label-wait.patch"
+LABEL_WAIT_PATCH_SHA = "b31c8adb266cc6587527a5b05b812de3b5c63ff7a1e3a6889435250405fb5047"
 BASELINES = {
     FIXTURE: "73cee450f08e33c007ad6f3188a6a69135674e2503f80ea48582ba8aa394a9f7",
     PROBE: "beb6a3caf6ae07ca3a062f4f30286aad3b19b71427eed7c9e8d662f7d5ae85be",
 }
 
 
+def reverse_label_wait(source):
+    """Reverse only the reviewed label retry; keep every historical UI oracle."""
+    raw = LABEL_WAIT_PATCH.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != LABEL_WAIT_PATCH_SHA:
+        raise AssertionError("reviewed label-wait patch changed")
+    sections = raw.decode().split("diff --git ")
+    if sections[0] or len(sections) != 2:
+        raise AssertionError("unexpected label-wait patch sections")
+    header, body = sections[1].split("\n", 1)
+    if header != "a/" + FIXTURE + " b/" + FIXTURE:
+        raise AssertionError("unexpected label-wait patch path")
+    hunks = re.split(r"(?m)^@@[^\n]*\n", body)[1:]
+    if len(hunks) != 1:
+        raise AssertionError("unexpected label-wait patch hunks")
+    lines = hunks[0].splitlines(keepends=True)
+    if not lines or any(line[:1] not in (" ", "+", "-") for line in lines):
+        raise AssertionError("unsupported label-wait patch hunk")
+    old = "".join(line[1:] for line in lines if line[0] in " -")
+    new = "".join(line[1:] for line in lines if line[0] in " +")
+    if not old or not new or old == new or source.count(new) != 1:
+        raise AssertionError("label-wait postimage missing, changed or duplicated")
+    return source.replace(new, old, 1)
+
+
 def reverse_scroll_idle(source):
-    """Reverse only the bounded pre-tap idle observation; retain every physical tap and oracle."""
+    """Reverse later label retry, then pre-tap idle; retain every physical tap and oracle."""
+    source = reverse_label_wait(source)
     raw = SCROLL_IDLE_PATCH.read_bytes()
     if hashlib.sha256(raw).hexdigest() != SCROLL_IDLE_PATCH_SHA:
         raise AssertionError("reviewed scroll-idle patch changed")
@@ -143,3 +170,10 @@ def reverse_focus_wait(path, source):
 
 def original_review_fixture():
     return reverse_focus_wait(FIXTURE, (ROOT / FIXTURE).read_text())
+
+
+def current_review_fixture():
+    """Validate the historical projection, then return the actual current source."""
+    source = (ROOT / FIXTURE).read_text()
+    reverse_focus_wait(FIXTURE, source)
+    return source

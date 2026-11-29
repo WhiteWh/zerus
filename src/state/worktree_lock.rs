@@ -844,8 +844,16 @@ mod tests {
                 }
                 if case == "move_invalid_files" {
                     let before = fs::read(&binding).unwrap();
+                    // A temporary root can inherit a group the caller does not
+                    // belong to; chmod then silently drops the setgid bit.
+                    // Change only this owned negative fixture to our own group.
+                    // SAFETY: getegid only reads this private child's effective group.
+                    let group = unsafe { libc::getegid() };
+                    std::os::unix::fs::chown(&lock, None, Some(group)).unwrap();
+                    assert_eq!(fs::metadata(&lock).unwrap().gid(), group);
                     for mode in [0o664,0o646,0o4644,0o2644,0o1644] {
                         fs::set_permissions(&lock, fs::Permissions::from_mode(mode)).unwrap();
+                        assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o7777, mode);
                         assert!(Protection::for_legacy_move(&mut legacy).is_err(), "mode{mode:o}");
                         assert_eq!(fs::read(&binding).unwrap(), before);
                     }

@@ -1,6 +1,6 @@
 import type { Details } from "../../types";
 import type { BatchConfirmation } from "./selection";
-import type { Session } from "./types";
+import { processMayBeLive, type Session } from "./types";
 import { tr, trNoop } from "../../i18n";
 
 // Which session actions are offered and with which words, after the Qt
@@ -13,7 +13,7 @@ import { tr, trNoop } from "../../i18n";
 export type ActionRow = Pick<Session,
   | "key" | "computer" | "name" | "machine" | "cmd" | "state" | "tracked" | "resumable" | "activity" | "processState"
   | "archiveId" | "attention" | "unread" | "sharedRead" | "allowed" | "archiveReason" | "terminateReason" | "forgetReason" | "restoreReason" | "phase"
-  | "restorePending"
+  | "restorePending" | "startupRetryAvailable" | "nativeReadiness"
   | "runId" | "conversationId" | "replyId" | "attentionSignature" | "created" | "fingerprint" | "sessionId"
   | "cwdPath" | "terminalSupported" | "terminalReported" | "terminalAttachSupported" | "terminalAttachReported"
   | "muted" | "sharedNotifications" | "notificationRevision" | "notificationConflict" | "gitWorktree">;
@@ -24,7 +24,8 @@ export function snapshotOf(s: ActionRow): ActionRow {
     key: s.key, computer: s.computer, name: s.name, machine: s.machine, cmd: s.cmd, state: s.state, tracked: s.tracked,
     resumable: s.resumable, activity: s.activity, processState: s.processState, archiveId: s.archiveId, attention: s.attention,
     unread: s.unread, sharedRead: s.sharedRead, allowed: s.allowed, archiveReason: s.archiveReason, terminateReason: s.terminateReason, forgetReason: s.forgetReason,
-    restoreReason: s.restoreReason, restorePending: s.restorePending,
+    restoreReason: s.restoreReason, restorePending: s.restorePending, startupRetryAvailable: s.startupRetryAvailable,
+    nativeReadiness: s.nativeReadiness && { ...s.nativeReadiness },
     phase: s.phase, runId: s.runId, conversationId: s.conversationId, replyId: s.replyId, attentionSignature: s.attentionSignature,
     created: s.created, fingerprint: s.fingerprint, sessionId: s.sessionId,
     cwdPath: s.cwdPath, terminalSupported: s.terminalSupported, terminalReported: s.terminalReported,
@@ -92,13 +93,19 @@ export interface MenuState {
   change: { label: "Pause session" | "Resume session" | "Restore session" | "Updating…"; enabled: boolean; reason?: string };
   rename: boolean;
   archive: { visible: boolean; enabled: boolean; reason?: string };
-  end: { label: "Terminate session…" | "Forget saved session…" | "Forget archived session…"; enabled: boolean; reason?: string };
+  end: {
+    label: "Stop and archive…" | "Terminate session…" | "Forget saved session…" | "Forget archived session…";
+    icon: "archive" | "circle-stop" | "trash";
+    enabled: boolean;
+    reason?: string;
+  };
   /** Qt's composer Stop: shown while the turn works, enabled when the host can interrupt it. */
   stop: { visible: boolean; enabled: boolean; reason?: string };
+  stopSaved: { visible: boolean; enabled: boolean; reason?: string };
 }
 
 export interface MenuOptions {
-  /** The row's context menu: Move to archive needs the machine online there (not in the header). */
+  /** Archive requires an online machine in the row's context menu. */
   context?: boolean;
   /** The write in flight is this session's interrupt. */
   interrupting?: boolean;
@@ -114,15 +121,30 @@ export interface MenuOptions {
 const NO_REASON = trNoop("This native adapter does not support this action in the current session state.");
 const WORKING = ["working", "tool", "compacting"];
 
-/** NativeSessionCapabilities::action: details win, then reported actions, then the agent. */
-export function allowedOp(s: Pick<ActionRow, "allowed" | "cmd">, op: string, details?: Details): boolean {
+type LifecycleRow = Pick<ActionRow, "cmd"> & Partial<Pick<ActionRow,
+  "computer" | "tracked" | "nativeReadiness" | "sessionId" | "runId" | "conversationId">>;
+
+export function lifecycleReady(s: LifecycleRow, op: "stop" | "pause" | "terminate"): boolean {
+  const proof = s.nativeReadiness;
+  return s.computer === "" && s.tracked === true && s.cmd === "codex" && proof?.version === 1
+    && proof[op] === true && proof.session_id === s.sessionId
+    && proof.run_id === s.runId && proof.conversation_id === s.conversationId;
+}
+
+/** Exact native lifecycle capabilities supplement the reported actions for the verified operation. */
+export function allowedOp(s: LifecycleRow & Pick<ActionRow, "allowed"> & Partial<Pick<ActionRow, "processState">>, op: string, details?: Details): boolean {
+  if (s.cmd === "agy") return false;
+  if ((op === "pause" || op === "terminate") && lifecycleReady(s, op)) return true;
+  if (op === "terminate" && s.processState === "unverified") return false;
   if (details?.allowed_actions) return details.allowed_actions.includes(op);
   if (s.allowed !== undefined) return s.allowed.split(" ").includes(op);
   return s.cmd !== "opencode" || op === "rename" || op === "forget";
 }
 
 const reasonFor = (s: ActionRow, op: "archive" | "terminate" | "forget" | "restore", details?: Details) =>
-  details?.action_reasons?.[op]
+  (s.cmd === "agy" ? trNoop("Antigravity integration has been retired from Zerus.") : undefined)
+  || (op === "terminate" && s.processState === "unverified" ? trNoop("Session availability unverified") : undefined)
+  || details?.action_reasons?.[op]
   || (op === "archive" ? s.archiveReason : op === "terminate" ? s.terminateReason : op === "restore" ? s.restoreReason : s.forgetReason)
   || NO_REASON;
 
@@ -134,6 +156,10 @@ export const forgetsBindingOnly = (s: Pick<ActionRow, "allowed" | "cmd">, detail
 export const terminates = (s: Pick<ActionRow, "state" | "allowed" | "cmd">, details?: Details) =>
   s.state === "running" && !forgetsBindingOnly(s, details);
 
+/** The same session types stop into Archive from the termination confirmation. */
+const archivesOnTerminate = (s: Pick<ActionRow, "tracked" | "cmd">) =>
+  s.tracked && ["codex", "claude", "kimi", "qwen", "hermes"].includes(s.cmd);
+
 export function menuState(s: ActionRow, online: boolean, updating: boolean, details?: Details, options: MenuOptions = {}): MenuState {
   const available = online && !updating && !options.batchRunning;
   const archived = s.state === "archived";
@@ -143,8 +169,8 @@ export function menuState(s: ActionRow, online: boolean, updating: boolean, deta
   // native Pause capability may offer its existing exact-process stop path.
   const firstTurnPause = !s.conversationId && !details?.conversation_id
     && (details?.allowed_actions != null ? details.allowed_actions.includes("pause") : s.allowed?.split(" ").includes("pause") === true);
-  const canPause = running && s.processState !== "exited" && (firstTurnPause
-    || (s.resumable && idle && (!details || details.expected_id === "" || details.resume_message_can_send)));
+  const canPause = running && (lifecycleReady(s, "pause") || (processMayBeLive(s.processState)
+    && (firstTurnPause || (s.resumable && idle && (!details || details.expected_id === "" || details.resume_message_can_send)))));
   // Restore (Qt canChange 5302-5304). The client's right-click selects the row
   // first, so its context menu is Qt's selected-row case, which reuses the
   // header's m_changeAction (5360). It also follows the computer's restore
@@ -153,18 +179,29 @@ export function menuState(s: ActionRow, online: boolean, updating: boolean, deta
   const restorable = allowedOp(s, "restore", details);
   const change = archived
     ? available && s.resumable && !!s.archiveId && (!options.occupied || !!s.restorePending) && restorable
-    : available && ((canPause && allowedOp(s, "pause", details)) || (!running && s.resumable && allowedOp(s, "resume", details)));
+    : available && ((canPause && allowedOp(s, "pause", details))
+      || (!running && s.resumable && allowedOp(s, "resume", details)));
   const [agent, project] = s.name.split("/", 2);
 
+  const archives = archivesOnTerminate(s);
+  const currentDetails = details?.run_id === s.runId && details?.conversation_id === s.conversationId;
+  const stopSavedSupported = (currentDetails ? details?.allowed_actions : undefined)?.includes("stop_saved")
+    ?? s.allowed?.split(" ").includes("stop_saved") ?? false;
+  const stopSavedVisible = running && archives && !!s.runId && !!s.conversationId && s.resumable;
   const end: MenuState["end"] = terminates(s, details)
-    ? { label: trNoop("Terminate session…"), enabled: available && allowedOp(s, "terminate", details), reason: allowedOp(s, "terminate", details) ? undefined : reasonFor(s, "terminate", details) }
+    ? {
+      label: archives ? trNoop("Stop and archive…") : trNoop("Terminate session…"),
+      icon: archives ? "archive" : "circle-stop",
+      enabled: available && allowedOp(s, "terminate", details),
+      reason: allowedOp(s, "terminate", details) ? undefined : reasonFor(s, "terminate", details),
+    }
     : archived
-      ? { label: trNoop("Forget archived session…"), enabled: available && allowedOp(s, "forget", details) && !!s.archiveId, reason: allowedOp(s, "forget", details) ? undefined : reasonFor(s, "forget", details) }
-      : { label: trNoop("Forget saved session…"), enabled: available && allowedOp(s, "forget", details), reason: allowedOp(s, "forget", details) ? undefined : reasonFor(s, "forget", details) };
+      ? { label: trNoop("Forget archived session…"), icon: "trash", enabled: available && allowedOp(s, "forget", details) && !!s.archiveId, reason: allowedOp(s, "forget", details) ? undefined : reasonFor(s, "forget", details) }
+      : { label: trNoop("Forget saved session…"), icon: "trash", enabled: available && allowedOp(s, "forget", details), reason: allowedOp(s, "forget", details) ? undefined : reasonFor(s, "forget", details) };
 
   // Stop follows the inspected turn (Qt's m_details); without details it stays off.
   const phase = details?.phase || s.phase || "";
-  const working = WORKING.includes(phase) && running;
+  const working = s.cmd !== "agy" && WORKING.includes(phase) && running && (s.processState !== "unverified" || lifecycleReady(s, "stop"));
   const interruptible = !!details?.interrupt_supported;
   const stop: MenuState["stop"] = {
     visible: working,
@@ -181,12 +218,20 @@ export function menuState(s: ActionRow, online: boolean, updating: boolean, deta
     },
     rename: allowedOp(s, "rename", details) && available && !!agent && !!project && (!archived || !!s.archiveId),
     archive: {
-      visible: s.cmd !== "deepseek" && (s.state === "paused" || s.state === "stopped"),
+      visible: s.cmd === "opencode"
+        ? !archived && (allowedOp(s, "archive", details)
+          || reasonFor(s, "archive", details) === trNoop("OpenCode still has a running child session. End its work in OpenCode before archiving."))
+        : s.cmd !== "deepseek" && s.cmd !== "agy" && (s.state === "paused" || s.state === "stopped"),
       enabled: (!options.context || online) && !updating && !options.batchRunning && allowedOp(s, "archive", details),
       reason: reasonFor(s, "archive", details),
     },
     end,
     stop,
+    stopSaved: {
+      visible: stopSavedVisible,
+      enabled: stopSavedVisible && available && stopSavedSupported && processMayBeLive(s.processState),
+      reason: stopSavedSupported ? undefined : trNoop("This computer cannot stop this session into Saved."),
+    },
   };
 }
 
@@ -196,7 +241,7 @@ export function menuState(s: ActionRow, online: boolean, updating: boolean, deta
  * other live session is killed (`kill`).
  */
 export function terminateCopy(s: Pick<ActionRow, "tracked" | "cmd" | "name" | "machine">): { title: string; text: string; detail: string; confirm: string; action: "terminate" | "kill" } {
-  const archives = s.tracked && ["codex", "claude", "kimi", "qwen", "hermes"].includes(s.cmd);
+  const archives = archivesOnTerminate(s);
   return {
     title: tr("Terminate session?"),
     text: archives
@@ -307,10 +352,13 @@ export function detailsFromInspection(value: unknown): Details | undefined {
     run_id: text(v.run_id),
     conversation_id: text(v.conversation_id),
     auth_required: v.auth_required === true,
+    startup_retry_available: typeof v.startup_retry_available === "boolean" ? v.startup_retry_available : undefined,
     expected_id: text(v.expected_id),
     resume_message_can_send: v.resume_message_can_send === true,
     fork_supported: v.fork_supported === true,
     fork_reason: text(v.fork_reason),
+    ...(typeof v.compact_context_supported === "boolean" ? { compact_context_supported: v.compact_context_supported } : {}),
+    ...(typeof v.compact_context_reason === "string" ? { compact_context_reason: v.compact_context_reason } : {}),
     ...("fork_parent_id" in v ? { fork_parent_id: typeof v.fork_parent_id === "string" ? v.fork_parent_id : null } : {}),
     allowed_actions: Array.isArray(v.allowed_actions) ? v.allowed_actions.filter((a): a is string => typeof a === "string") : null,
     action_reasons: reasons,
@@ -325,6 +373,7 @@ export function detailsFromInspection(value: unknown): Details | undefined {
 
 /** NativeSessionCapabilities::terminal: whether the session has a terminal to attach to. */
 export function terminal(s: Pick<ActionRow, "cmd" | "terminalSupported" | "terminalReported" | "terminalAttachSupported" | "terminalAttachReported">, details?: Details): boolean {
+  if (s.cmd === "agy") return false;
   if (s.cmd === "dsh" || s.cmd === "deepseek") return false;
   if (s.cmd === "opencode") {
     if (typeof details?.terminal_attach_supported === "boolean") return details.terminal_attach_supported;
@@ -338,11 +387,12 @@ export function terminal(s: Pick<ActionRow, "cmd" | "terminalSupported" | "termi
 /**
  * Whether a saved session's agent gives a terminal once it runs again: the
  * CLI reports `terminal_supported` only for a live pane, never for a paused
- * or stopped row (zerus-5o1ns). The native DeepSeek adapters have none,
- * OpenCode attaches by its own capability, and every other agent does; the
- * resumed row's own `terminal` check runs before anything opens.
+ * or stopped row (zerus-5o1ns). DeepSeek and retired Antigravity records have
+ * none, OpenCode attaches by its own capability, and every other agent does;
+ * the resumed row's own `terminal` check runs before anything opens.
  */
 export function terminalAfterResume(s: Pick<ActionRow, "cmd" | "terminalAttachSupported" | "terminalAttachReported">, details?: Details): boolean {
+  if (s.cmd === "agy") return false;
   if (s.cmd === "dsh" || s.cmd === "deepseek") return false;
   if (s.cmd === "opencode") {
     if (typeof details?.terminal_attach_supported === "boolean") return details.terminal_attach_supported;
@@ -376,7 +426,7 @@ export function copyState(s: ActionRow, online: boolean, details?: Details): Cop
   const archived = s.state === "archived";
   const path = details?.cwd ?? s.cwdPath;
   return {
-    command: { label: archived ? trNoop("Copy restore command") : trNoop("Copy connect command"), enabled: (archived || terminal(s)) && (!archived || !!s.archiveId) },
+    command: { label: archived ? trNoop("Copy restore command") : trNoop("Copy connect command"), enabled: s.cmd !== "agy" && (archived ? !!s.archiveId : terminal(s)) },
     reference: online && !!s.runId,
     folder: { enabled: path !== "", path },
   };
@@ -439,12 +489,12 @@ export function forgetOpening(menuRow: ActionRow, live: ActionRow, details?: Det
   return { row, bound: { binding, run: details ? details.run_id : row.runId ?? "", conversation: details ? details.conversation_id : row.conversationId ?? "" } };
 }
 
-export type DialogKind = "rename" | "terminate" | "fresh" | "forget" | "batch" | "fork" | "resume_terminal";
+export type DialogKind = "rename" | "terminate" | "stop_saved" | "fresh" | "forget" | "batch" | "fork" | "switch" | "resume_terminal";
 /** What a forget dialog named: whether it forgets an OpenCode binding, and the run and conversation then in view. */
 export interface ForgetScope { binding: boolean; run: string; conversation: string }
 export type DialogOpen =
   | { kind: "fork"; row: ActionRow; details: Details }
-  | { kind: "rename" | "terminate" | "fresh" | "archive"; row: ActionRow }
+  | { kind: "rename" | "terminate" | "stop_saved" | "fresh" | "archive" | "switch"; row: ActionRow }
   | { kind: "forget"; row: ActionRow; bound: ForgetScope }
   /** A selection's Forget or Terminate: `answer` gets true for the confirm button, false otherwise. */
   | { kind: "batch"; copy: BatchConfirmation; answer: (confirmed: boolean) => void }

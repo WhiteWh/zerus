@@ -21,9 +21,20 @@ pub(crate) fn native(name: &str) -> bool {
     dsh::exists(name) || opencode::exists(name)
 }
 
+/// Activity synthesized by an owned native adapter replaces its current bounded window.
+pub(crate) fn replaces_history(name: &str) -> bool {
+    if retired_agy::named(name) {
+        return true;
+    }
+    native(name)
+}
+
 /// `hgs inspect NAME --after AFTER --skip-processes`.
 pub(crate) fn inspect(name: &str, after: i64) -> Result<Value> {
     local_sessions()?;
+    if retired_agy::named(name) {
+        return retired_agy::inspect(name);
+    }
     if opencode::exists(name) {
         return opencode::inspect(name, None);
     }
@@ -303,10 +314,14 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
     let keep_warm_settings = keep_warm::load();
     let question_routing = question_routing::load();
     let route_outcomes = question_route_outcomes::Reader::load();
-    let shared = Shared { marks: &marks, preferences: preferences.as_ref(), keep_warm: keep_warm_settings.as_ref(), question_routing: question_routing.as_ref(), route_outcomes: route_outcomes.as_ref(), budget: read_marks::question_budget() };
+    let shared = Shared { marks: &marks, preferences: preferences.as_ref(), keep_warm: keep_warm_settings.as_ref(), question_routing: question_routing.as_ref(), route_outcomes: route_outcomes.as_ref(), budget: read_marks::question_budget(), #[cfg(target_os = "linux")] readiness_until: native_launch::catalog_deadline() };
     let mut process_work = processes::WorkSample::default();
     let mut rows = Vec::with_capacity(records.len());
     for record in records {
+        if record["backend"] == "agy" {
+            rows.push(retired_agy::row(&record, None));
+            continue;
+        }
         // Its row is its own terminal's (P3b), listed under its label.
         let terminal = terminal_name(&record);
         let Some(session) = sessions.iter().find(|session| string(session, "name") == terminal) else {
@@ -377,6 +392,8 @@ pub(crate) fn probe(rows: &[&Value]) -> Result<Probe> {
     let (snapshot, names) = live_sessions()?;
     let mut sample = processes::WorkSample::default();
     let mut stale = Vec::new();
+    #[cfg(target_os = "linux")]
+    let readiness_until = native_launch::catalog_deadline();
     for row in rows {
         let name = string(row, "name");
         if row["tracked"] != true || native(name) {
@@ -395,10 +412,28 @@ pub(crate) fn probe(rows: &[&Value]) -> Result<Probe> {
         let quiet = string(&record, "conversation_id").is_empty()
             || record["last_event_at"].as_f64().unwrap_or(0.) == 0.;
         let idle = row["activity"] == "idle" && row["phase"] == "idle";
-        // As the summary decides `terminal_supported` of a live pane.
-        let terminal = string(&record, "archive_id").is_empty() && process_alive(&record);
+        let matched_pane = matches(&record, panes_of(&snapshot, &record));
+        let process_running = process_alive(&record);
+        // As live_display_row decides the catalog state. Child exit or PID
+        // replacement can settle it even when terminal support stays false.
+        let unverified = matched_pane && !process_running && catalog_process_unverified(&record);
+        #[cfg(target_os = "linux")]
+        if unverified && std::time::Instant::now() < readiness_until
+            && row["native_readiness"] != json!(native_launch::catalog_readiness(&record, readiness_until))
+        {
+            stale.push(name.to_owned());
+            continue;
+        }
+        let terminal = string(&record, "archive_id").is_empty() && process_running;
+        // A provider can retire a wakeup or remove a durable job without a
+        // record write. Expired native times must also leave the catalog.
+        let claude_schedules_changed = record["agent"] == "claude"
+            && claude_loops::projection(&record, matched_pane && process_running, false)
+                .map_or(Value::Null, |(summary, _)| summary) != row["schedules"];
         if quiet
-            || !matches(&record, panes_of(&snapshot, &record))
+            || claude_schedules_changed
+            || !matched_pane
+            || (row["process_state"] == zerus_client_core::view::PROCESS_UNVERIFIED) != unverified
             || row["terminal_supported"] != json!(terminal)
             || work(row["process_work"].clone()) != work(sample.summary(&record, idle))
         {
@@ -422,6 +457,39 @@ pub(crate) fn binding_identity(path: &Path) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_exact_live_launch_births_can_dispute_the_catalog_exit() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut record = json!({"agent":"codex", "session_id":uuid::Uuid::new_v4().to_string(),
+            "run_id":"fixture-run", "pid":child.id(), "process_start":"previous wall clock",
+            "supervisor":{"pid":std::process::id(), "start":"previous supervisor wall clock"}});
+        let original = crate::platform::process_identity(child.id()).unwrap();
+        process_index_writer::capture_spawn(&mut record, &original);
+        let disputed = catalog_process_unverified(&record);
+        let legacy_live = process_alive(&record);
+        let mut replacement = record.clone();
+        replacement["process_index_pin"]["child"]["birth"]["Linux"] = json!(0);
+        let rejected_replacement = !catalog_process_unverified(&replacement);
+        let mut old_seed = record.clone();
+        old_seed.as_object_mut().unwrap().remove("process_index_pin");
+        let mut checked_seed = old_seed.clone();
+        checked_seed["_listing"]["process_pin_checked"] = json!(true);
+        let no_canonical_pin = !catalog_process_unverified(&old_seed);
+        let (old_unverified, new_unpinned) = {
+            let _budget = storage::listing_scope::Scope::enter(std::time::Instant::now() + Duration::from_secs(1));
+            let _public = storage::listing_scope::Public::enter(&old_seed);
+            (catalog_process_unverified(&old_seed), !catalog_process_unverified(&checked_seed))
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let settled = catalog_process_unverified(&record);
+        assert!(disputed && !legacy_live);
+        assert!(rejected_replacement);
+        assert!(no_canonical_pin && old_unverified && new_unpinned);
+        assert!(!settled, "the original child's actual exit still settles the observation");
+    }
 
     #[test]
     fn writing_names_carry_their_latest_file_changing_call() {

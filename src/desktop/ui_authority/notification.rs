@@ -30,11 +30,15 @@ impl FocusPeer {
             } => {
                 // The original relay is expected to exit after its response.
                 // Only the retained canonical frontend keeps this hint live.
-                if !frontend.current() {
-                    return false;
+                #[cfg(not(windows))]
+                {
+                    frontend.current()
                 }
                 #[cfg(windows)]
                 {
+                    if !frontend.current() {
+                        return false;
+                    }
                     let Some(proof) = windows else {
                         return false;
                     };
@@ -54,8 +58,8 @@ impl FocusPeer {
                         }
                         self.next_full.set(now + ACTIVATION_PROOF_INTERVAL);
                     }
+                    true
                 }
-                true
             }
             #[cfg(test)]
             Freshness::Fixture => true,

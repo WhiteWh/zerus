@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import threading
 import unittest
@@ -27,10 +28,16 @@ class ReadMarks(unittest.TestCase):
     write_record = fixtures.InputTransport.write_record
 
     def listing(self):
-        result = subprocess.run([str(HGS), 'ls', '--json', '--local'], env=self.env,
-                                text=True, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return next(row for row in json.loads(result.stdout)['sessions'] if row['name'] == self.name)
+        until = time.monotonic() + 2
+        while True:
+            result = subprocess.run([str(HGS), 'ls', '--json', '--local'], env=self.env,
+                                    text=True, capture_output=True, timeout=10)
+            if result.returncode == 0:
+                return next(row for row in json.loads(result.stdout)['sessions'] if row['name'] == self.name)
+            self.assertEqual(result.stdout, '')
+            self.assertEqual(result.stderr.strip(), 'hgs: Session listing membership changed before publication')
+            self.assertLess(time.monotonic(), until, result.stderr)
+            time.sleep(.02)
 
     def reply(self, at):
         db = sqlite3.connect(self.state / 'events.sqlite3')
@@ -345,10 +352,35 @@ class ReadMarks(unittest.TestCase):
             self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns),
                              (before.st_ino, before.st_mtime_ns))
 
-    def test_read_does_not_reconcile_an_unrelated_completed_binding(self):
+    def warm_archive_metadata(self):
+        result = subprocess.run([str(HGS), '__state', 'archive-catalog-worker'], env=self.env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        def ready():
+            page = subprocess.run([str(HGS), 'archives', '--json', '--bounded'], env=self.env,
+                                  input='{"limit":1}', text=True, capture_output=True, timeout=10)
+            if page.returncode:
+                self.assertEqual(page.stdout, '')
+                self.assertEqual(page.stderr.strip(),
+                                 'hgs: Archive catalog coverage is incomplete; metadata is updating; retry the archive')
+                return False
+            body = json.loads(page.stdout)
+            self.assertLessEqual(len(body['sessions']), 1)
+            self.assertFalse(body.get('partial', False))
+            return True
+        self.wait_for(ready)
+
+    def listing_index_control(self, operation):
+        result = subprocess.run([str(HGS), 'listing-index', operation, '--json'], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def completed_legacy_binding_after_read(self):
+        # Isolate the read-only boundary from an independently running worker.
+        self.record_path.chmod(0o600)
+        self.listing_index_control('disable')
         reply = self.reply(100.5)
-        # This complete stopped legacy Claude binding is eligible for the normal
-        # global archive sweep, but not for this selected-session read command.
         other = dict(version=1, name='claude/other/finished', agent='claude',
                      run_id=str(uuid.uuid4()), conversation_id=str(uuid.uuid4()),
                      conversation_state='ended', pid=0, process_start='',
@@ -356,14 +388,49 @@ class ReadMarks(unittest.TestCase):
         other['session_end'] = dict(run_id=other['run_id'],
                                    conversation_id=other['conversation_id'], reason='prompt_input_exit')
         path = self.state / (hashlib.sha256(other['name'].encode()).hexdigest() + '.json')
+        path.touch(mode=0o600)
         path.write_text(json.dumps(other))
         before = path.read_bytes()
         self.mark(reply_id=reply)
+        marks = (self.state / 'read-marks.json').read_bytes()
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse((self.state / 'archives').exists())
-        self.listing()  # Ordinary lifecycle/listing reconciliation still runs.
-        self.assertFalse(path.exists())
-        self.assertTrue(list((self.state / 'archives').glob('*.json')))
+        self.listing()
+        self.assertEqual(path.read_bytes(), before, 'listing must not perform canonical reconciliation')
+        self.assertFalse((self.state / 'archives').exists())
+        return other, path, marks
+
+    def test_read_does_not_reconcile_an_unrelated_completed_binding(self):
+        self.completed_legacy_binding_after_read()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Certified background listing activation is Linux-only')
+    def test_background_reconciles_legacy_idle_completion_after_the_read_only_boundary(self):
+        from test_listing_index import worker_leased
+        other, path, marks = self.completed_legacy_binding_after_read()
+        rejected = dict(other, name='claude/other/wrong-end-0', run_id=str(uuid.uuid4()))
+        rejected_path = self.state / (hashlib.sha256(rejected['name'].encode()).hexdigest() + '.json')
+        self.assertLess(rejected_path.name, path.name, 'the worker must visit the refusal before the completion')
+        rejected_path.touch(mode=0o600)
+        rejected_path.write_text(json.dumps(rejected))
+        rejected_bytes = rejected_path.read_bytes()
+        self.warm_archive_metadata()
+        try:
+            self.listing_index_control('enable')
+            self.wait_for(lambda: self.listing_index_control('status')['state'] == 'ready')
+            self.wait_for(lambda: not path.exists())
+            self.assertEqual(rejected_path.read_bytes(), rejected_bytes, 'a mismatched SessionEnd is not completion')
+            archives = list((self.state / 'archives').glob('*.json'))
+            self.assertEqual(len(archives), 1)
+            archived = json.loads(archives[0].read_text())
+            for key in ('run_id', 'conversation_id', 'session_end'):
+                self.assertEqual(archived[key], other[key])
+            self.assertEqual((self.state / 'read-marks.json').read_bytes(), marks)
+        finally:
+            self.listing_index_control('disable')
+            def released():
+                try: return not worker_leased(self.state)
+                except FileNotFoundError: return True
+            self.wait_for(released)
 
     def test_selected_archived_identity_is_refused_even_with_a_live_pane(self):
         reply = self.reply(100.5)
@@ -373,8 +440,20 @@ class ReadMarks(unittest.TestCase):
         archives.mkdir()
         archive_id = str(uuid.uuid4())
         archived = dict(self.record, archive_id=archive_id, archived_at=1.0, state='archived')
-        (archives / (archive_id + '.json')).write_text(json.dumps(archived))
-        # No intervening listing primes the archive metadata index.
+        archive = archives / (archive_id + '.json')
+        archive.write_text(json.dumps(archived))
+        original, saved = self.record_path.read_bytes(), archive.read_bytes()
+        # No intervening listing primes the archive metadata index. The cold
+        # refusal changes neither the mark nor either canonical identity.
+        result = self.read(reply_id=reply)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr.strip(),
+                         'hgs: Archive catalog coverage is incomplete; metadata is updating; retry the archive')
+        self.assertEqual((self.state / 'read-marks.json').read_bytes(), marks)
+        self.assertEqual(self.record_path.read_bytes(), original)
+        self.assertEqual(archive.read_bytes(), saved)
+        self.warm_archive_metadata()
         result = self.read(reply_id=reply)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout), {'ok': False, 'error': 'not_found'})

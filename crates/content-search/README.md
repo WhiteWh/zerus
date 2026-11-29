@@ -103,5 +103,5 @@ contracts, cancellation-independent retirement, bounded purge, secure deletion,
 coverage counters and physical file-cap/eviction behavior. Run with:
 
 ```sh
-RUSTUP_TOOLCHAIN=1.99.1 CARGO_BUILD_JOBS=8 cargo test --manifest-path crates/content-search/Cargo.toml -- --nocapture
+RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=8 cargo test --manifest-path crates/content-search/Cargo.toml -- --nocapture
 ```

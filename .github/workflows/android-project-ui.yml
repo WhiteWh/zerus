@@ -62,7 +62,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ] && [ "$ImageVersion" = 20261111.370.1 ]; then
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ] && { [ "$ImageVersion" = 20261111.370.1 ] || [ "$ImageVersion" = 20261122.23.1 ]; }; then
             echo 'provision=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Provide the reviewed Java build on the new hosted image
@@ -82,7 +82,7 @@ jobs:
           python3 -I -B - <<'PY'
           import hashlib, json, os, re
           from pathlib import Path
-          HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1"})
+          HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1"})
           os.umask(0o077)
           folder = Path(os.environ['RUNNER_TEMP']) / 'android-project-ui-admission'
           folder.mkdir(mode=0o700)
@@ -161,6 +161,7 @@ jobs:
         run: |
           python3 -I -B tests/test_android_project_ui.py
           python3 -I -B tests/test_android_emulator_pin.py
+          python3 -I -B tests/test_android_platform_tools_pin.py
           python3 -I -B tests/test_android_emulator_runtime.py
       - name: Provision the reviewed emulator runtime libraries
         timeout-minutes: 5
@@ -170,11 +171,12 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           export LC_ALL=C
           sudo apt-get update -qq
-          runtime_pins=(libpulse0=1:16.1+dfsg1-2ubuntu10.1 libnss3=2:3.98-1ubuntu0.3 libnspr4=2:4.35-1.1build1 libpng16-16t64=1.6.43-5ubuntu0.7 libexpat1=2.6.1-2ubuntu0.6 'libdrm2=2.4.125-1ubuntu0.1~24.04.2' libxi6=2:1.8.1-1build1 libxext6=2:1.3.4-1build2 libxkbfile1=1:1.1.0-1build4)
+          runtime_pins=(libpulse0=1:16.1+dfsg1-2ubuntu10.1 libnss3=2:3.98-1ubuntu0.3 libnspr4=2:4.35-1.1build1 libpng16-16t64=1.6.43-5ubuntu0.7 libexpat1=2.6.1-2ubuntu0.7 'libdrm2=2.4.125-1ubuntu0.1~24.04.2' libxi6=2:1.8.1-1ubuntu0.1 libxext6=2:1.3.4-1build2 libxkbfile1=1:1.1.0-1build4)
           for runtime_pin in "${runtime_pins[@]}"; do
             runtime_package="${runtime_pin%%=*}"
             runtime_version="${runtime_pin#*=}"
             runtime_candidate="$(apt-cache policy "$runtime_package" | awk '/Candidate:/ {print $2}')"
+            printf '%s expected=%s actual=%s\n' "$runtime_package" "$runtime_version" "$runtime_candidate"
             test "$runtime_candidate" = "$runtime_version"
           done
           sudo apt-get install --yes --no-install-recommends "${runtime_pins[@]}"
@@ -209,8 +211,8 @@ jobs:
           export PATH="$JAVA_HOME/bin:$CARGO_HOME/bin:/usr/bin:/bin"
           export CARGO_BUILD_JOBS=2
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
-          rustup toolchain install 1.99.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-          cargo +1.99.1 install cargo-ndk --version 4.1.2 --locked
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          cargo +1.100.1 install cargo-ndk --version 4.1.2 --locked
           sha256sum "$hosted_rustup" "$CARGO_HOME/bin/rustup" "$CARGO_HOME/bin/cargo-ndk" > "$RUNNER_TEMP/android-project-ui-admission/native-tools.sha256"
           # Prepare JNI and host/bindgen outputs before the unchanged finite UI fixture.
           mobile/android/gradlew -p mobile/android --no-daemon --max-workers=2 \

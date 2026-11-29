@@ -320,10 +320,7 @@ pub(in crate::state) fn legacy_key_available(name: &str) -> bool {
         reservations.verify()?;
         inputs.verify()?;
         state.verify()?;
-        if crate::platform::canonical(root()).map_err(|e| e.to_string())? != state.path {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(crate::platform::canonical(root()).map_err(|e| e.to_string())? == state.path)
     }
     available(name).unwrap_or(false)
 }

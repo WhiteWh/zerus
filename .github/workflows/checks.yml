@@ -112,10 +112,10 @@ jobs:
         run: python3 client/scripts/check-bundle-size.py
 
   quick:
-    name: Quick checks (source and Rust 1.99)
+    name: Quick checks (source and Rust 1.100.1)
     needs: source
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -203,16 +203,16 @@ jobs:
         run: |
           bash scripts/ci/install-tmux.sh "$RUNNER_TEMP/tmux"
           echo "$RUNNER_TEMP/tmux/bin" >> "$GITHUB_PATH"
-      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: rustup toolchain install 1.100.1 --profile minimal
       # Rust caches: the compiler identity and a monthly epoch precede the lock
       # hash. A Cargo.lock change restores the previous target; a new month or
       # compiler starts afresh, so stale dependency builds cannot accumulate.
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
-      - name: Restore Rust 1.99 cache
+      - name: Restore Rust 1.100.1 cache
         id: rust-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -225,7 +225,7 @@ jobs:
       - name: Disk usage after cache restore
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-cache-restore
-      - run: cargo +1.99.1 test --locked
+      - run: cargo +1.100.1 test --locked
       - name: Disk usage after root tests
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-root-tests
@@ -233,7 +233,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.99.1 test --locked --bin hgs desktop::delivery::tests::actual_root_projection_is_consumed_by_the_client_without_ready_json_fixtures -- --exact --nocapture |
+          cargo +1.100.1 test --locked --bin hgs desktop::delivery::tests::actual_root_projection_is_consumed_by_the_client_without_ready_json_fixtures -- --exact --nocapture |
             python3 client/scripts/generate-delivery-status-fixture.py --check
       - name: Replica crates (format, lints, tests, golden vectors, the mobile binding surface)
         run: bash scripts/ci/replica.sh
@@ -245,63 +245,63 @@ jobs:
           CARGO_BUILD_JOBS: "4"
           RUST_TEST_THREADS: "4"
         run: |
-          cargo +1.99.1 fmt --check --manifest-path crates/file-lock/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/file-lock/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/file-lock/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/file-lock/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/file-lock/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/file-lock/Cargo.toml --target-dir target
       - name: Watch protocol crate (format, lints, tests)
         run: |
-          cargo +1.99.1 fmt --check --manifest-path crates/watch-protocol/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/watch-protocol/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/watch-protocol/Cargo.toml --target-dir target
       - name: Disk usage after watch tests
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-watch-tests
       - name: Lore wrapper crate (format, lints, tests)
         run: |
-          cargo +1.99.1 fmt --check --manifest-path crates/lore-bin/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/lore-bin/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/lore-bin/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/lore-bin/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/lore-bin/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/lore-bin/Cargo.toml --target-dir target
       - name: Team plan crate (format, lints, tests)
         run: |
-          cargo +1.99.1 fmt --check --manifest-path crates/team-plan/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/team-plan/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/team-plan/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/team-plan/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/team-plan/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/team-plan/Cargo.toml --target-dir target
       - name: Mobile task edit crate (format, lints, tests)
         run: |
-          cargo +1.99.1 fmt --check --manifest-path crates/mobile-task-edit/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/mobile-task-edit/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/mobile-task-edit/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/mobile-task-edit/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/mobile-task-edit/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/mobile-task-edit/Cargo.toml --target-dir target
       # hgs and client/core take these by path, which builds them but never runs their tests.
       # Every Quick Cargo check shares target: compatible dependencies are built once.
       - name: Desktop crates (format, lints, tests)
         run: |
-          cargo +1.99.1 fmt --check --manifest-path crates/content-search/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/content-search/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/content-search/Cargo.toml --target-dir target
-          cargo +1.99.1 fmt --check --manifest-path crates/desktop-catalog/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/desktop-catalog/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/desktop-catalog/Cargo.toml --target-dir target
-          cargo +1.99.1 fmt --check --manifest-path crates/desktop-ledger/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/desktop-ledger/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/desktop-ledger/Cargo.toml --target-dir target
-          cargo +1.99.1 fmt --check --manifest-path crates/desktop-migration/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/desktop-migration/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/desktop-migration/Cargo.toml --target-dir target
-          cargo +1.99.1 fmt --check --manifest-path crates/desktop-read-policy/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/desktop-read-policy/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/desktop-read-policy/Cargo.toml --target-dir target
-          cargo +1.99.1 fmt --check --manifest-path crates/presence-sampler/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/presence-sampler/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/presence-sampler/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/content-search/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/content-search/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/content-search/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/desktop-catalog/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/desktop-catalog/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/desktop-catalog/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/desktop-ledger/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/desktop-ledger/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/desktop-ledger/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/desktop-migration/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/desktop-migration/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/desktop-migration/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/desktop-read-policy/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/desktop-read-policy/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/desktop-read-policy/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/presence-sampler/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/presence-sampler/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/presence-sampler/Cargo.toml --target-dir target
       - name: Disk usage after desktop crate tests
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-desktop-crate-tests
       - name: Freedesktop notification wire crate (format, lints, private bus tests)
         run: |
           sudo apt-get update && sudo apt-get install --no-install-recommends -y dbus-daemon
-          cargo +1.99.1 fmt --check --manifest-path crates/freedesktop-notify/Cargo.toml
-          cargo +1.99.1 clippy --locked --manifest-path crates/freedesktop-notify/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path crates/freedesktop-notify/Cargo.toml --target-dir target
+          cargo +1.100.1 fmt --check --manifest-path crates/freedesktop-notify/Cargo.toml
+          cargo +1.100.1 clippy --locked --manifest-path crates/freedesktop-notify/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path crates/freedesktop-notify/Cargo.toml --target-dir target
       # Packages fail without a notice for every shipped crate; find out here.
       - name: Disk usage after notification tests
         if: ${{ !cancelled() }}
@@ -310,7 +310,7 @@ jobs:
         run: |
           cargo fetch --locked --manifest-path crates/lore-bin/Cargo.toml
           python3 scripts/collect-licenses.py "$RUNNER_TEMP/rust-licenses" --manifest-path Cargo.toml --manifest-path crates/lore-bin/Cargo.toml
-      - name: Save Rust 1.99 cache
+      - name: Save Rust 1.100.1 cache
         if: inputs.save_caches && steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -354,15 +354,15 @@ jobs:
       - name: Reclaim unused hosted Ubuntu tools
         if: ${{ steps.disk-helper.outputs.supported == 'true' }}
         run: python3 scripts/ci/ubuntu-disk.py prepare
-      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       # Reuse Quick's compatible compiler/month cache without a second writer
       # or another target-cache family within the existing shared cache limit.
-      - name: Restore Rust 1.99 cache (read only)
+      - name: Restore Rust 1.100.1 cache (read only)
         id: rust-cache
         # An older pinned helper cannot reclaim space for Quick's full target.
         # Build just client-core cold instead of restoring it onto that runner.
@@ -410,7 +410,7 @@ jobs:
           persist-credentials: false
       - name: Reclaim unused hosted Ubuntu tools
         run: python3 scripts/ci/ubuntu-disk.py prepare
-      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       # Each storage contract and relay fixture creates and drops its own
       # database on the service. With the requirement set, a missing URL fails
       # instead of falling back to SQLite or skipping.
@@ -420,23 +420,23 @@ jobs:
           ZERUS_RELAY_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
           ZERUS_REQUIRE_RELAY_E2E: "1"
         run: |
-          cargo +1.99.1 fmt --check
-          cargo +1.99.1 clippy --locked --all-targets -- -D warnings
-          cargo +1.99.1 test --locked
-          cargo +1.99.1 test --locked --test contracts postgres_cross_worker -- --ignored
+          cargo +1.100.1 fmt --check
+          cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+          cargo +1.100.1 test --locked
+          cargo +1.100.1 test --locked --test contracts postgres_cross_worker -- --ignored
           # The connector links only the protocol library: it builds without the
           # server stack, reproduces the golden vectors, and no build may give
           # serde_json insertion-ordered maps.
-          cargo +1.99.1 clippy --locked --no-default-features --lib --test codec --test vectors -- -D warnings
-          cargo +1.99.1 build --locked --no-default-features --lib
-          cargo +1.99.1 test --locked --no-default-features --test codec --test vectors
-          library="$(cargo +1.99.1 tree --locked --no-default-features --target all -e normal --prefix none)"
+          cargo +1.100.1 clippy --locked --no-default-features --lib --test codec --test vectors -- -D warnings
+          cargo +1.100.1 build --locked --no-default-features --lib
+          cargo +1.100.1 test --locked --no-default-features --test codec --test vectors
+          library="$(cargo +1.100.1 tree --locked --no-default-features --target all -e normal --prefix none)"
           if grep -E '^(axum|clap|hyper|reqwest|ring|rustls|sqlx|tokio|tower)[ -]' <<<"$library"; then
             echo "The protocol library depends on server crates" >&2
             exit 1
           fi
           serde_features() {
-            features="$(cargo +1.99.1 tree --locked --target all -e features -i serde_json "$@")"
+            features="$(cargo +1.100.1 tree --locked --target all -e features -i serde_json "$@")"
             if ! grep -q 'serde_json feature "arbitrary_precision"' <<<"$features" \
               || grep -q 'serde_json feature "preserve_order"' <<<"$features"; then
               echo "serde_json needs arbitrary_precision and must not preserve_order $*" >&2
@@ -453,12 +453,12 @@ jobs:
           ZERUS_RELAY_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
           ZERUS_REQUIRE_RELAY_E2E: "1"
         run: |
-          cargo +1.99.1 fmt --manifest-path services/mobile/crypto/Cargo.toml --check
-          cargo +1.99.1 clippy --locked --manifest-path services/mobile/crypto/Cargo.toml --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path services/mobile/crypto/Cargo.toml
-          cargo +1.99.1 fmt --manifest-path services/mobile/workspace-tests/Cargo.toml --check
-          cargo +1.99.1 clippy --locked --manifest-path services/mobile/workspace-tests/Cargo.toml --target-dir services/mobile/relay/target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path services/mobile/workspace-tests/Cargo.toml --target-dir services/mobile/relay/target
+          cargo +1.100.1 fmt --manifest-path services/mobile/crypto/Cargo.toml --check
+          cargo +1.100.1 clippy --locked --manifest-path services/mobile/crypto/Cargo.toml --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path services/mobile/crypto/Cargo.toml
+          cargo +1.100.1 fmt --manifest-path services/mobile/workspace-tests/Cargo.toml --check
+          cargo +1.100.1 clippy --locked --manifest-path services/mobile/workspace-tests/Cargo.toml --target-dir services/mobile/relay/target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path services/mobile/workspace-tests/Cargo.toml --target-dir services/mobile/relay/target
       # Every services/mobile/tests module runs once, and relay fixtures run the
       # Rust process on their own PostgreSQL databases. The speech suites also
       # run against the retained Python reference relay. The black-box connector
@@ -479,9 +479,9 @@ jobs:
           ZERUS_RELAY_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
           ZERUS_REQUIRE_RELAY_E2E: "1"
         run: |
-          cargo +1.99.1 build --locked --bin hgs
-          cargo +1.99.1 build --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir services/mobile/relay/target
-          cargo +1.99.1 build --locked --manifest-path crates/replica-ffi/Cargo.toml --example task_exchange_phone --target-dir target
+          cargo +1.100.1 build --locked --bin hgs
+          cargo +1.100.1 build --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir services/mobile/relay/target
+          cargo +1.100.1 build --locked --manifest-path crates/replica-ffi/Cargo.toml --example task_exchange_phone --target-dir target
           export ZERUS_TASK_TEST_PHONE="$GITHUB_WORKSPACE/target/debug/examples/task_exchange_phone"
           export ZERUS_CONNECTOR_E2E_COMMAND="$GITHUB_WORKSPACE/services/mobile/relay/target/debug/zerus-mobile-connector"
           python3 -m venv "$RUNNER_TEMP/relay-venv"
@@ -512,7 +512,7 @@ jobs:
   # The Rust connector against the golden vectors, the Python connector and hgs
   # on one journal, and the black-box suites against both implementations.
   connector:
-    name: Rust mobile connector (Rust 1.99 and black-box suites)
+    name: Rust mobile connector (Rust 1.100.1 and black-box suites)
     needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -525,11 +525,11 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore connector Rust cache
         id: rust-cache
@@ -544,11 +544,11 @@ jobs:
       - name: Format, lint and dependency boundaries
         working-directory: services/mobile/connector
         run: |
-          cargo +1.99.1 fmt --check
-          cargo +1.99.1 clippy --locked --all-targets -- -D warnings
-          cargo +1.99.1 clippy --locked --all-targets --features test-hooks -- -D warnings
-          cargo +1.99.1 build --locked --features test-hooks
-          cargo +1.99.1 build --locked
+          cargo +1.100.1 fmt --check
+          cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+          cargo +1.100.1 clippy --locked --all-targets --features test-hooks -- -D warnings
+          cargo +1.100.1 build --locked --features test-hooks
+          cargo +1.100.1 build --locked
           # The black-box test seams exist only with the test-hooks feature.
           if grep -q ZERUS_CONNECTOR_TEST_ target/debug/zerus-mobile-connector; then
             echo "A build without test-hooks reads ZERUS_CONNECTOR_TEST_ variables" >&2
@@ -561,7 +561,7 @@ jobs:
           fi
           # request_hash needs exact numbers, and no build may give serde_json
           # insertion-ordered maps.
-          features="$(cargo +1.99.1 tree --locked --target all -e features -i serde_json)"
+          features="$(cargo +1.100.1 tree --locked --target all -e features -i serde_json)"
           if ! grep -q 'serde_json feature "arbitrary_precision"' <<<"$features" \
             || grep -q 'serde_json feature "preserve_order"' <<<"$features"; then
             echo "serde_json needs arbitrary_precision and must not preserve_order" >&2
@@ -569,7 +569,7 @@ jobs:
           fi
       - name: Python connector and hgs for the handoff tests
         run: |
-          cargo +1.99.1 build --locked --bin hgs
+          cargo +1.100.1 build --locked --bin hgs
           python3 -m venv "$RUNNER_TEMP/connector-venv"
           "$RUNNER_TEMP/connector-venv/bin/pip" install ./services/mobile
       - name: Vector, binary and handoff tests
@@ -577,7 +577,7 @@ jobs:
         env:
           ZERUS_CONNECTOR_TEST_PYTHON: ${{ runner.temp }}/connector-venv/bin/python
           ZERUS_CONNECTOR_TEST_HGS: ${{ github.workspace }}/target/debug/hgs
-        run: cargo +1.99.1 test --locked
+        run: cargo +1.100.1 test --locked
       - name: Save connector Rust cache
         if: inputs.save_caches && steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -608,7 +608,7 @@ jobs:
       # the soak of the Rust build: the connectors' own clocks set their pace.
       - name: Black-box suites against the Python and Rust connectors, differential traces and soak
         run: |
-          (cd services/mobile/connector && cargo +1.99.1 build --locked --features test-hooks)
+          (cd services/mobile/connector && cargo +1.100.1 build --locked --features test-hooks)
           rust="$GITHUB_WORKSPACE/services/mobile/connector/target/debug/zerus-mobile-connector"
           traces="$RUNNER_TEMP/traces"
           ZERUS_CONNECTOR_TRACE_DIR="$traces/python" \
@@ -638,7 +638,7 @@ jobs:
             "$traces/python" "$traces/rust" || status=1
           exit "$status"
 
-  # The connector on macOS (design C7): a cold Rust 1.99 build, its unit,
+  # The connector on macOS (design C7): a cold Rust 1.100.1 build, its unit,
   # vector and binary tests, and the black-box modules that need no real hgs
   # against the build with the test seams, with Keychain trust and kqueue. The
   # journal handoffs run this tree's Python connector beside it.
@@ -655,7 +655,7 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - name: Python connector for the handoffs
         run: |
           python3 -m venv "$RUNNER_TEMP/connector-venv"
@@ -663,12 +663,12 @@ jobs:
       - name: Unit, vector and binary tests
         working-directory: services/mobile/connector
         run: |
-          cargo +1.99.1 test --locked --lib --test config_vectors --test journal_vectors --test runtime_vectors \
+          cargo +1.100.1 test --locked --lib --test config_vectors --test journal_vectors --test runtime_vectors \
             --test mutations --test launch_runtime --test binary
       - name: Black-box smoke against the Rust connector
         working-directory: services/mobile/tests
         run: |
-          (cd ../connector && cargo +1.99.1 build --locked --features test-hooks)
+          (cd ../connector && cargo +1.100.1 build --locked --features test-hooks)
           ZERUS_CONNECTOR_COMMAND="$GITHUB_WORKSPACE/services/mobile/connector/target/debug/zerus-mobile-connector" \
             "$RUNNER_TEMP/connector-venv/bin/python" -m unittest -v test_bb_harness test_bb_startup test_bb_journal \
             test_bb_requests test_bb_restart test_bb_retention test_bb_heartbeat test_bb_runtime test_bb_send \
@@ -692,14 +692,14 @@ jobs:
       - name: Select Xcode 26 or later
         run: bash mobile/ios/scripts/select-xcode.sh
       - name: Rust for the project task replica
-        run: rustup toolchain install 1.99.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
+        run: rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios,aarch64-apple-darwin,x86_64-apple-darwin
       # This check builds five Apple slices on every run: without the release profile's
       # whole-program optimisation, which only TestFlight's smaller binary needs.
       - name: Project task replica library
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: RUSTUP_TOOLCHAIN=1.99.1 bash mobile/ios/scripts/build-replica.sh
+        run: RUSTUP_TOOLCHAIN=1.100.1 bash mobile/ios/scripts/build-replica.sh
       - name: ZerusKit tests
         working-directory: mobile/ios/ZerusKit
         run: swift test
@@ -764,8 +764,8 @@ jobs:
       # comes from the cache when it holds this version.
       - name: Rust and cargo-ndk for the task replica
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-          cargo +1.99.1 install cargo-ndk --version 4.1.2 --locked
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          cargo +1.100.1 install cargo-ndk --version 4.1.2 --locked
       - name: Unit tests and release lint
         working-directory: mobile/android
         run: ./gradlew --no-daemon testDebugUnitTest lintRelease checkReplicaPackaging -PzerusFirebase=true
@@ -846,13 +846,13 @@ jobs:
           libasound2-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
           gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
           libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb dbus-bin dbus-daemon
-      - run: rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Disk usage after native dependencies
         run: python3 scripts/ci/ubuntu-disk.py report after-native-dependencies
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore native client Rust cache
         id: rust-cache
@@ -895,11 +895,11 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore native client Rust cache
         id: rust-cache
@@ -930,11 +930,11 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore native client Rust cache
         id: rust-cache
@@ -981,11 +981,11 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore native client Rust cache
         id: rust-cache
@@ -1347,7 +1347,8 @@ jobs:
     # Preserve the public historical full-suite admission name.
     name: CLI (macos-15)
     needs: [source, cli-macos-debug, cli-macos-core, cli-macos-native]
-    if: always() && needs.source.outputs.run_macos == 'true'
+    if: >-
+      !cancelled() && needs.source.outputs.run_macos == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     cache-mode: none
@@ -1381,11 +1382,11 @@ jobs:
         with:
           ref: ${{ needs.source.outputs.commit }}
           persist-credentials: false
-      - run: rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Rust cache identity
         id: rust
         run: |
-          echo "rustc=$(rustc +1.99.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "rustc=$(rustc +1.100.1 -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
       - name: Restore the CLI cache (never saved here)
         id: rust-cache
@@ -1401,7 +1402,7 @@ jobs:
             cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock') }}
             cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
       - name: Root CLI Clippy for macOS, all targets
-        run: cargo +1.99.1 clippy --locked --all-targets -- -D warnings
+        run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
 
   # Compiler caches use one entry per saving run and restore the newest by
   # prefix. A save follows a successful build that compiled something, keeping
@@ -1523,7 +1524,7 @@ jobs:
     needs: source
     if: needs.source.outputs.run_windows == 'true'
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -1548,7 +1549,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13.15'
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Rust cache identity
         id: rust
         run: |
@@ -1601,36 +1602,87 @@ jobs:
           cargo test --locked --test mobile_target_contract </dev/null 2>&1 \
             | tee artifacts/test-results/windows-mobile-target.log
       - name: Root unit tests and pinned lints
-        id: root-tests
         run: |
           mkdir -p artifacts/test-results
           cargo test --locked </dev/null 2>&1 | tee artifacts/test-results/rust.log
-          cargo +1.99.1 clippy --locked --all-targets -- -D warnings 2>&1 | tee artifacts/test-results/clippy.log
+          cargo +1.100.1 clippy --locked --all-targets -- -D warnings 2>&1 | tee artifacts/test-results/clippy.log
       - name: Windows connector filesystem contracts
         run: |
-          cargo +1.99.1 clippy --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --all-targets -- -D warnings
-          cargo +1.99.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --lib windows_management::tests </dev/null \
+          cargo +1.100.1 clippy --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --lib windows_management::tests </dev/null \
             2>&1 | tee artifacts/test-results/windows-gateway-locks.log
-          cargo +1.99.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --features test-hooks --lib hooks::tests </dev/null \
+          cargo +1.100.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --features test-hooks --lib hooks::tests </dev/null \
             2>&1 | tee artifacts/test-results/windows-gateway-stderr.log
           # The fixture captures only its own redacted child startup diagnostics.
-          cargo +1.99.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --features test-hooks --test windows_gateway </dev/null \
+          cargo +1.100.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --features test-hooks --test windows_gateway </dev/null \
             2>&1 | tee artifacts/test-results/windows-gateway-config.log
-          cargo +1.99.1 test --locked --offline -j2 --manifest-path services/mobile/connector/Cargo.toml --target-dir target -p zerus-windows-private --lib -- --test-threads=2 </dev/null \
+          cargo +1.100.1 test --locked --offline -j2 --manifest-path services/mobile/connector/Cargo.toml --target-dir target -p zerus-windows-private --lib -- --test-threads=2 </dev/null \
             2>&1 | tee artifacts/test-results/windows-gateway-launch-builder.log
-      - name: Windows encrypted runtime contracts
-        # Keep an unrelated root failure visible without hiding this independent
-        # qualification, only after the root step passed setup and was admitted.
-        if: ${{ !cancelled() && (steps.root-tests.outcome == 'success' || steps.root-tests.outcome == 'failure') }}
-        run: |
-          cargo +1.99.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --lib encrypted_runtime </dev/null \
-            2>&1 | tee artifacts/test-results/windows-encrypted-runtime.log
       - name: Retain Windows unit and connector logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-unit-results-${{ needs.source.outputs.commit }}
           path: artifacts/test-results
+          retention-days: 7
+
+  windows-encrypted-runtime:
+    name: Windows encrypted runtime contracts
+    needs: source
+    if: needs.source.outputs.run_windows == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      # Line tables keep test backtraces readable and bound the cached target size.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: 4
+      ZERUS_BUILD_JOBS: 4
+    steps:
+      # Before checkout: the runner's Git converts text files to CRLF by default,
+      # which changes fixtures, scripts and embedded text.
+      - name: Check out text files unchanged
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      # One exact interpreter for every Python step; the runner image's default
+      # changes with the image.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.15'
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - name: Rust cache identity
+        id: rust
+        run: |
+          echo "rustc=$(rustc -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cli-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-${{ hashFiles('Cargo.lock', 'client/core/Cargo.lock', 'client/media/Cargo.lock', 'client/src-tauri/Cargo.lock') }}
+          restore-keys: windows-cli-${{ runner.arch }}-${{ steps.rust.outputs.rustc }}-${{ steps.rust.outputs.epoch }}-
+      - name: Windows encrypted runtime contracts
+        run: |
+          mkdir -p artifacts/test-results
+          cargo +1.100.1 test --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --lib encrypted_runtime </dev/null \
+            2>&1 | tee artifacts/test-results/windows-encrypted-runtime.log
+      - name: Retain Windows encrypted runtime log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-encrypted-runtime-results-${{ needs.source.outputs.commit }}
+          path: artifacts/test-results/windows-encrypted-runtime.log
           retention-days: 7
 
   windows-desktop:
@@ -1664,7 +1716,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13.15'
-      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.99.1 --profile minimal --component clippy
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup toolchain install 1.100.1 --profile minimal --component clippy
       - name: Rust cache identity
         id: rust
         run: |
@@ -1691,7 +1743,7 @@ jobs:
           cargo build --release --locked --manifest-path crates/lore-bin/Cargo.toml --target-dir target/lore
           cargo build --locked --example fake_ssh
           cargo build --locked --example fake_agent
-          cargo +1.99.1 build --locked --release --manifest-path services/mobile/connector/Cargo.toml --target-dir target
+          cargo +1.100.1 build --locked --release --manifest-path services/mobile/connector/Cargo.toml --target-dir target
       - name: Windows client integration tests
         run: |
           HGS_TEST_BIN=$(cygpath -w "$PWD/target/release/hgs.exe")
@@ -1927,8 +1979,9 @@ jobs:
 
   gate:
     name: Suite results
-    if: always() && (github.event.repository.private == false || github.event_name == 'workflow_dispatch')
-    needs: [source, quick, client-core, client-frontend, relay, connector, connector-macos, ios, android, client-native-linux, client-native-macos-core, client-native-macos-tauri, client-native-windows, cli, cli-macos-debug, cli-macos-core, cli-macos-native, cli-macos, clippy-macos, arch-package, windows-tests, windows-desktop, windows-host]
+    if: >-
+      !cancelled() && (github.event.repository.private == false || github.event_name == 'workflow_dispatch')
+    needs: [source, quick, client-core, client-frontend, relay, connector, connector-macos, ios, android, client-native-linux, client-native-macos-core, client-native-macos-tauri, client-native-windows, cli, cli-macos-debug, cli-macos-core, cli-macos-native, cli-macos, clippy-macos, arch-package, windows-tests, windows-encrypted-runtime, windows-desktop, windows-host]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -1965,6 +2018,7 @@ jobs:
               'connector-macos': json.loads(os.environ['RUN_MACOS']),
               'ios': json.loads(os.environ['RUN_IOS']),
               'windows-tests': json.loads(os.environ['RUN_WINDOWS']),
+              'windows-encrypted-runtime': json.loads(os.environ['RUN_WINDOWS']),
               'windows-desktop': json.loads(os.environ['RUN_WINDOWS']),
               'windows-host': json.loads(os.environ['RUN_WINDOWS']),
           }

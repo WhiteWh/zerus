@@ -2,7 +2,7 @@
 name = "zerus-windows-private"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Private Windows filesystem adapter for the Zerus mobile connector"
 

@@ -260,6 +260,25 @@ fn panel_top(rows: &[String]) -> bool {
                 || tab.starts_with("☒ "))
     })
 }
+/// Claude 2.1.332 ends a review at these controls without the older Ready
+/// prompt. Both controls must be the final nonempty rows, with one focus.
+fn review_controls<T: AsRef<str>>(rows: &[T]) -> Option<(usize, usize)> {
+    let mut tail = rows
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, row)| !row.as_ref().is_empty());
+    let (_, cancel) = tail.next()?;
+    let (start, submit) = tail.next()?;
+    let (cancel_number, cancel_selected, cancel_text) = numbered(cancel.as_ref())?;
+    let (submit_number, submit_selected, submit_text) = numbered(submit.as_ref())?;
+    (submit_number == 0
+        && submit_text == "Submit answers"
+        && cancel_number == 1
+        && cancel_text == "Cancel"
+        && submit_selected != cancel_selected)
+        .then_some((start, usize::from(cancel_selected)))
+}
 /// The bottom of a question panel: its key hints, which a narrow terminal may
 /// wrap anywhere, or the review's final prompt.
 fn panel_bottom(rows: &[String]) -> bool {
@@ -272,6 +291,7 @@ fn panel_bottom(rows: &[String]) -> bool {
         .iter()
         .all(|hint| hints.contains(hint))
         || rows.iter().any(|row| row == "Ready to submit your answers?")
+        || review_controls(rows).is_some()
 }
 /// A question panel taller than its pane: Claude keeps no scrollback for it, so
 /// its bottom shows while its top does not.
@@ -322,10 +342,17 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
         .position(|r| !r.is_empty())
         .ok_or("Empty Claude question panel")?;
     if rows[title] == "Review your answers" {
+        let (controls, focused) =
+            review_controls(rows).ok_or("Unrecognized Claude review controls")?;
         let end = rows
             .iter()
             .position(|r| *r == "Ready to submit your answers?")
-            .ok_or("Claude's answer review is incomplete")?;
+            .unwrap_or(controls);
+        if end > controls
+            || (end < controls && rows[end + 1..controls].iter().any(|row| !row.is_empty()))
+        {
+            return Err("Unrecognized Claude review controls".into());
+        }
         // Keep Claude's wrapped rows: each boundary may be a space or a split
         // word, so only the request's exact text can match them.
         let mut seen: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
@@ -363,18 +390,6 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
         {
             return Err("Claude's review does not match this question request".into());
         }
-        let options: Vec<_> = rows[end + 1..].iter().filter(|r| !r.is_empty()).collect();
-        if options.len() != 2 {
-            return Err("Unrecognized Claude review controls".into());
-        }
-        let mut focus = None;
-        for (index, label) in ["Submit answers", "Cancel"].iter().enumerate() {
-            let (number, selected, text) =
-                numbered(options[index]).ok_or("Unknown review choice")?;
-            if number != index || text != *label || (selected && focus.replace(index).is_some()) {
-                return Err("Unknown review choice".into());
-            }
-        }
         return Ok(Panel::Review {
             answers: seen
                 .into_iter()
@@ -385,7 +400,7 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
                         .join("\n")
                 })
                 .collect(),
-            focused: focus.ok_or("Missing review selection")?,
+            focused,
         });
     }
     // Ink wraps the key hints like any other text: they are the last block of
@@ -1229,6 +1244,71 @@ mod tests {
             "│ Which release should we prepare?",
         );
         assert!(parse(&screen, &literal).is_ok());
+    }
+    fn windows_review_card() -> Value {
+        let items = json!([{
+            "question":"Which release should we prepare?", "header":"Провайдер", "multiSelect":true,
+            "options":[{"label":"API-ключи"},{"label":"Вход через браузер"},
+                       {"label":"Свои адреса"},{"label":"Копировать на другую машину"}]
+        }]);
+        json!({"questions":questions::normalize(&items).unwrap(),"tool_call_id":"toolu_native_fixture"})
+    }
+    #[test]
+    fn recognizes_windows_2_1_332_review_with_exact_final_controls() {
+        let card = windows_review_card();
+        let screen = include_str!("../../tests/fixtures/claude-question-review-windows-2.1.332.txt");
+        for actual in [screen.to_owned(), screen.replace('\n', "\r\n"), rewrap(screen, 40)] {
+            assert!(complete(&actual));
+            assert!(!clipped(&actual));
+            assert!(matches!(parse(&actual, &card).unwrap(), Panel::Review { focused:0, answers }
+                if review_shows(&answers, &["API-ключи, Свои адреса".into()])));
+        }
+        let tail = screen.split("Review your answers").nth(1).unwrap();
+        assert!(clipped(tail));
+    }
+    #[test]
+    fn current_review_refuses_missing_changed_duplicate_or_unfocused_controls() {
+        let card = windows_review_card();
+        let screen = include_str!("../../tests/fixtures/claude-question-review-windows-2.1.332.txt");
+        for changed in [
+            screen.replace("  2. Cancel\n", ""),
+            screen.replace("❯ 1. Submit answers\n", ""),
+            screen.replace("Submit answers", "Send message"),
+            screen.replace("  2. Cancel", "  3. Cancel"),
+            screen.replace("  2. Cancel", "❯ 2. Cancel"),
+            screen.replace("❯ 1. Submit answers", "  1. Submit answers"),
+            format!("{screen}  2. Cancel\n"),
+            screen.replace("Which release should we prepare?", "Which release should we publish?"),
+            screen.replace(" ● Which release should we prepare?\n   → API-ключи, Свои адреса\n", ""),
+        ] {
+            assert!(parse(&changed, &card).is_err(), "{changed}");
+        }
+    }
+    #[test]
+    fn current_review_checks_the_fresh_frame_before_enter() {
+        let card = windows_review_card();
+        let screen = include_str!("../../tests/fixtures/claude-question-review-windows-2.1.332.txt");
+        let wanted = ["API-ключи, Свои адреса".to_owned()];
+        let mut unchanged = ClearingFixture::new(screen.into(), vec![]);
+        submit_review(&mut unchanged, &card, &wanted).unwrap();
+        assert_eq!(unchanged.keys, ["Enter"]);
+        assert!(unchanged.pastes.is_empty());
+        for changed in [
+            screen.replace("API-ключи, Свои адреса", "Вход через браузер"),
+            screen.replace("Which release should we prepare?", "A changed question?"),
+            screen.replace("  2. Cancel\n", ""),
+            screen.replace("Submit answers", "Send message"),
+        ] {
+            // Two original reads pass, then the final native key preparation
+            // sees a changed frame. Never send Enter on that fresh mismatch.
+            let mut io = DelayedRedraw {
+                card: card.clone(), delay: 0, visible: screen.into(),
+                pending: std::collections::VecDeque::from([(changed, 3)]),
+                last: None, after_keys: vec![], keys: vec![],
+            };
+            assert!(submit_review(&mut io, &card, &wanted).is_err());
+            assert!(io.keys.is_empty());
+        }
     }
     #[test]
     fn recognizes_gutter_review_and_preserves_literal_answer_text() {

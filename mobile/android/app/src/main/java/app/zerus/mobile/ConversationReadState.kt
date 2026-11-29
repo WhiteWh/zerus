@@ -60,7 +60,7 @@ data class ConversationReadState(val records:List<ConversationReadRecord> = empt
     }
 }
 object ConversationReadPolicies {
-    fun key(target:Target)=JSONArray(listOf(target.connectionId,target.computerId,target.session,target.conversation,target.archiveId,target.agentId,target.parentConversation)).toString()
+    fun key(target:Target)=JSONArray(listOf(target.connectionId,target.computerId,target.sessionId.ifBlank { target.session },target.conversation,target.archiveId,target.agentId,target.parentConversation)).toString()
     /** A fork's inherited reply is its source's: never incoming, so never unread here. */
     fun incoming(event:Event)=event.nativeType in setOf("AgentMessage","Stop") && event.role != "You" && event.role != "You (answer)" && event.outgoingId.isBlank() &&
         event.inheritedFrom.isBlank()

@@ -1,5 +1,17 @@
 use super::*;
 
+struct CountOnlySlice(bool);
+impl CountOnlySlice {
+    fn new() -> Self {
+        Self(COUNT_ONLY_SLICE.with(|clock| clock.replace(true)))
+    }
+}
+impl Drop for CountOnlySlice {
+    fn drop(&mut self) {
+        COUNT_ONLY_SLICE.with(|clock| clock.set(self.0));
+    }
+}
+
 fn seeded(count: u128) -> (tempfile::TempDir, Migration) {
     let temp = tempfile::tempdir().unwrap();
     let migration = Migration::new(temp.path()).unwrap();
@@ -291,6 +303,12 @@ fn an_explicit_question_step_waits_before_reading_while_another_writer_is_active
 // the detached worker keeps one migration and still completes.
 #[cfg_attr(windows, ignore)]
 fn bounded_advances_resume_discovery_instead_of_restarting_the_same_prefix() {
+    // Check durable continuation under the count bound. A descheduled test
+    // can exhaust a real 25 ms slice before its full count budget is spent;
+    // forty such slices do not promise forty full batches of progress.
+    // Only this thread's slice clock is held; BATCH and the outer zero-time
+    // advance bound remain real, as do original stamps and witness checks.
+    let _clock = CountOnlySlice::new();
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("input_receipts");
     fs::create_dir(&directory).unwrap();

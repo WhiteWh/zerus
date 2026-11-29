@@ -24,7 +24,8 @@
 //! shows only its last rows, under a `─── ↑ N more ───` bar, and its prompt
 //! row is out of view (zerus-33caz). Such a composer settles only when its
 //! shown rows, the rows the bar counts and the cursor are exactly Claude's
-//! own layout of this paste at the pane's width.
+//! own layout of this paste at the pane's width. A fully visible inline paste
+//! has the same check with every row in view (zerus-yst23).
 //!
 //! The rows out of view above that bar cannot be read, so text typed before
 //! the paste must not be there: the send gate reads the composer empty under
@@ -111,7 +112,12 @@ fn more_bar(plain: &str) -> Option<(bool, usize)> {
 enum View {
     /// From its `❯` prompt row; `below` rows are out of view under it, and
     /// None when no closing rule or bar shows whether any are (zerus-7cq23).
-    Whole { text: String, below: Option<usize> },
+    Whole {
+        rows: Vec<String>,
+        first: usize,
+        width: usize,
+        below: Option<usize>,
+    },
     /// A composer taller than its view, under its `↑ N more` bar.
     Scrolled(Scrolled),
 }
@@ -146,13 +152,9 @@ impl Scrolled {
         let Some(layout) = claude_rows(pasted, self.width - GUTTER * 2) else {
             return false;
         };
-        let Some(last) = layout.last() else {
-            return false;
-        };
-        layout.len() == self.above + self.rows.len()
-            && layout[self.above..].iter().zip(&self.rows).all(|(row, shown)| row.text.trim_end() == shown)
-            && cursor_y == self.first + self.rows.len() - 1
-            && cursor_x == GUTTER + last.cells
+        layout
+            .get(self.above..)
+            .is_some_and(|layout| exact_rows(layout, &self.rows, self.first, cursor_x, cursor_y))
     }
 }
 
@@ -194,21 +196,25 @@ fn claude_view(rows: &[String], cursor_y: usize) -> Option<View> {
                 .find(|index| rows[*index].trim().is_empty() || !rows[*index].starts_with("  "))
                 .unwrap_or(rows.len())
         });
-        let text = rows[start..end]
+        let shown = rows[start..end]
             .iter()
             .enumerate()
             .map(|(n, row)| {
                 let row: String = if n == 0 { row.chars().skip(2).collect() } else { row.strip_prefix("  ").unwrap_or(row).to_owned() };
                 row.trim_end().to_owned()
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
         // An `↑` bar under the prompt row is no layout of Claude's composer.
         let below = closing.and_then(|end| match more_bar(&rows[end]) {
             Some((true, _)) => None,
             _ => Some(below(end)),
         });
-        return Some(View::Whole { text: text.trim().to_owned(), below });
+        return Some(View::Whole {
+            rows: shown,
+            first: start,
+            width: closing.map_or(0, |end| rows[end].chars().count()),
+            below,
+        });
     };
     // Every row up to Claude's closing rule or bar is a composer row.
     let end = (start + 1..rows.len()).find(closes)?;
@@ -233,6 +239,112 @@ fn claude_view(rows: &[String], cursor_y: usize) -> Option<View> {
 struct Row {
     text: String,
     cells: usize,
+}
+
+fn exact_rows(
+    layout: &[Row],
+    shown: &[String],
+    first: usize,
+    cursor_x: usize,
+    cursor_y: usize,
+) -> bool {
+    layout.len() == shown.len()
+        && cursor_y + 1 == first + shown.len()
+        && layout
+            .last()
+            .is_some_and(|last| cursor_x == GUTTER + last.cells)
+        && layout
+            .iter()
+            .zip(shown)
+            .all(|(row, shown)| row.text.trim_end() == shown)
+}
+
+fn inline_paste(
+    pasted: &str,
+    shown: &[String],
+    first: usize,
+    width: usize,
+    cursor: (usize, usize),
+) -> bool {
+    // Claude renders a pasted tab as four spaces.
+    let expanded;
+    let pasted = if pasted.contains('\t') {
+        expanded = pasted.replace('\t', "    ");
+        &expanded
+    } else {
+        pasted
+    };
+    let (x, y) = cursor;
+    if let Some(layout) = claude_rows(pasted, width.saturating_sub(GUTTER * 2)) {
+        return exact_rows(&layout, shown, first, x, y);
+    }
+    // A full, unwrapped view can still match the exact text of a line with
+    // a combining character, whose wrapping claude_rows cannot predict.
+    use unicode_width::UnicodeWidthStr;
+    y + 1 == first + shown.len()
+        && shown.last().is_some_and(|last| x == GUTTER + last.width())
+        && pasted.split('\n').eq(shown.iter().map(String::as_str))
+}
+
+/// Claude moves standalone image paths to the front as numbered placeholders.
+/// A collapsed text marker is opaque. Any visible caption comes from the
+/// staged paste, with the image paths and empty lines removed as Claude does.
+fn rendered_paste(pasted: &str, rows: &[String], height: usize) -> Option<String> {
+    fn number(text: &str) -> bool {
+        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    let shown = rows.join(" ");
+    let mut rest = shown.as_str();
+    let image_count = pasted.lines().filter(|line| image_path(line)).count();
+    for index in 0..image_count {
+        if index != 0 {
+            rest = rest.strip_prefix(' ')?;
+        }
+        let (id, tail) = rest.strip_prefix("[Image #")?.split_once(']')?;
+        if !number(id) {
+            return None;
+        }
+        rest = tail;
+    }
+    let caption = if image_count == 0 {
+        std::borrow::Cow::Borrowed(pasted)
+    } else {
+        std::borrow::Cow::Owned(
+            pasted
+                .lines()
+                .filter(|line| !line.trim().is_empty() && !image_path(line))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    // Claude Code 2.1.332 counts logical lines and UTF-16 units in the
+    // remaining text. Captured panes of 8–10 rows allow one inline line, 11
+    // allows two, and taller panes allow three. Hard wrapping alone does not
+    // collapse a paste. A final newline counts as an extra logical line.
+    let lines = caption.split('\n').count();
+    let can_collapse =
+        lines > height.saturating_sub(9).clamp(1, 3) || caption.encode_utf16().nth(800).is_some();
+    let collapsed = rest
+        .strip_prefix("[Pasted text #")
+        .and_then(|marker| marker.strip_suffix(']'))
+        .is_some_and(|marker| {
+            marker.split_once(" +").map_or_else(
+                || number(marker) && lines == 1,
+                |(id, count)| {
+                    number(id)
+                        && lines > 1
+                        && count
+                            .strip_suffix(" lines")
+                            .and_then(|count| count.parse().ok())
+                            == Some(lines - 1)
+                },
+            )
+        });
+    if can_collapse && collapsed {
+        return Some(shown);
+    }
+    (image_count != 0).then(|| format!("{}{caption}", &shown[..shown.len() - rest.len()]))
 }
 
 /// Claude Code's composer rows for `text`, `columns` cells wide (2.1.326, its
@@ -329,10 +441,19 @@ fn composer_full(agent: &str, screen: &str, cursor_y: usize) -> Option<String> {
     let rows: Vec<String> = screen.lines().map(plain).collect();
     let text = match agent {
         "claude" => match claude_view(&rows, cursor_y)? {
-            View::Whole { text, below: Some(0) | None } => text,
-            View::Whole { text, below: Some(below) } => format!("{text}\n↓ {below} more"),
+            View::Whole { rows, below, .. } => {
+                let text = rows.join("\n");
+                match below {
+                    Some(0) | None => text,
+                    Some(below) => format!("{}\n↓ {below} more", text.trim()),
+                }
+            }
             View::Scrolled(view) => {
-                let below = if view.below > 0 { format!("\n↓ {} more", view.below) } else { String::new() };
+                let below = if view.below > 0 {
+                    format!("\n↓ {} more", view.below)
+                } else {
+                    String::new()
+                };
                 format!("↑ {} more\n{}{below}", view.above, view.rows.join("\n"))
             }
         },
@@ -470,17 +591,40 @@ pub(in crate::state) fn hold_still(terminal: &dyn backend::TerminalBackend, clai
 
 /// One frame of the composer: its text when it shows a settled paste
 /// (recognized, not empty, no `Pasting…`), and its text at all. None when
-/// the cursor moved during the read. A composer taller than its view settles
-/// only when its rows prove it holds exactly `pasted` (zerus-33caz); one with
-/// rows out of view below the cursor never does.
-fn settled(terminal: &dyn backend::TerminalBackend, claim: &backend::InputClaim, pasted: &str, complete: bool) -> Option<(Option<String>, Option<String>)> {
+/// the cursor moved during the read. Inline text settles only when the visible
+/// rows agree with `pasted`; rows out of view below the cursor never settle.
+fn settled(
+    terminal: &dyn backend::TerminalBackend,
+    claim: &backend::InputClaim,
+    pasted: &str,
+    complete: bool,
+) -> Option<(Option<String>, Option<String>)> {
     let (screen, x, y) = frame(terminal, claim)?;
-    let text = if complete { composer_full(claim.agent, &screen, y) } else { composer_text(claim.agent, &screen, y) };
+    let text = if complete {
+        composer_full(claim.agent, &screen, y)
+    } else {
+        composer_text(claim.agent, &screen, y)
+    };
     let text = text.filter(|text| !text.is_empty());
     let rows: Vec<String> = screen.lines().map(plain).collect();
-    let holds = match (claim.agent == "claude").then(|| claude_view(&rows, y)).flatten() {
+    let holds = match (claim.agent == "claude")
+        .then(|| claude_view(&rows, y))
+        .flatten()
+    {
         Some(View::Scrolled(view)) => view.holds(pasted, x, y),
-        Some(View::Whole { below, .. }) => below == Some(0) && !composer_empty_for_model(claim.agent, &screen, x, y, None),
+        Some(View::Whole {
+            rows: shown,
+            first,
+            width,
+            below,
+        }) => {
+            below == Some(0)
+                && !composer_empty_for_model(claim.agent, &screen, x, y, None)
+                && (inline_paste(pasted, &shown, first, width, (x, y))
+                    || rendered_paste(pasted, &shown, rows.len()).is_some_and(|rendered| {
+                        inline_paste(&rendered, &shown, first, width, (x, y))
+                    }))
+        }
         None => !composer_empty_for_model(claim.agent, &screen, x, y, None),
     };
     let shown = text.clone().filter(|_| !pasting(&screen) && holds);
@@ -696,11 +840,12 @@ impl Transcript {
         )
     }
 
-    /// The first new row that records `message` as submitted or queued.
-    fn proof(&mut self, message: &str, pasted_at: f64) -> Option<Proof> {
-        self.rows()?
-            .iter()
-            .find_map(|row| row_proof(row, message, pasted_at))
+    /// The first new row that records `message` as submitted or queued, and
+    /// the native identity of that exact row ([`witness`]).
+    fn proof(&mut self, message: &str, pasted_at: f64) -> Option<(Proof, Value)> {
+        self.rows()?.iter().find_map(|row| {
+            row_proof(row, message, pasted_at).map(|proof| (proof, witness(proof, row)))
+        })
     }
 }
 
@@ -734,15 +879,19 @@ impl Proof {
 
 /// Waits for Claude's own record of the submission until `deadline`. Err
 /// holds the composer's text then, as evidence. `pasted_at` is the wall clock
-/// just before the paste: no proving row may be older.
-pub(in crate::state) fn confirm(
+/// just before the paste: no proving row may be older. With the proof comes
+/// the native identity of the exact row that proved it ([`witness`]): the
+/// sender records what it witnessed, so the person turn's hook can be joined
+/// to exactly that input (zerus-46l1q, review R3-1); null when the proof
+/// names no such row.
+pub(in crate::state) fn confirm_witnessed(
     terminal: &dyn backend::TerminalBackend,
     claim: &backend::InputClaim,
     mut transcript: Option<&mut Transcript>,
     message: &str,
     pasted_at: f64,
     deadline: Instant,
-) -> std::result::Result<Proof, Option<String>> {
+) -> std::result::Result<(Proof, Value), Option<String>> {
     loop {
         match transcript.as_deref_mut() {
             Some(transcript) => {
@@ -752,8 +901,10 @@ pub(in crate::state) fn confirm(
             }
             None => {
                 if let Some((screen, x, y)) = frame(terminal, claim) {
-                    if !pasting(&screen) && composer_empty_for_model(claim.agent, &screen, x, y, None) {
-                        return Ok(Proof::Composer);
+                    if !pasting(&screen)
+                        && composer_empty_for_model(claim.agent, &screen, x, y, None)
+                    {
+                        return Ok((Proof::Composer, Value::Null));
                     }
                 }
             }
@@ -824,29 +975,67 @@ fn late_needle(message: &str) -> String {
 /// `remove`/`dequeue` operation, and this send's own enqueue would come first.
 fn row_proof(row: &Value, message: &str, pasted_at: f64) -> Option<Proof> {
     let (proof, text) = match row["type"].as_str()? {
-        "user" if row["isMeta"] != true && row.get("promptSource").is_none_or(|source| source == "typed") => {
-            let text = match &row["message"]["content"] {
-                Value::String(text) => text.clone(),
-                Value::Array(blocks) => blocks
-                    .iter()
-                    .filter(|block| block["type"] == "text")
-                    .filter_map(|block| block["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => return None,
-            };
-            (Proof::Transcript, text)
+        "user"
+            if row["isMeta"] != true
+                && row
+                    .get("promptSource")
+                    .is_none_or(|source| source == "typed") =>
+        {
+            (Proof::Transcript, user_text(row)?)
         }
-        "queue-operation" if row["operation"] == "enqueue" => (Proof::Queued, row["content"].as_str()?.to_owned()),
+        "queue-operation" if row["operation"] == "enqueue" => {
+            (Proof::Queued, row["content"].as_str()?.to_owned())
+        }
         _ => return None,
     };
-    let stamped = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
-    let stamped = stamped.timestamp_millis() as f64 / 1000.0;
+    let stamped = stamped(row)?;
     // Claude may write a row well after it made it (an earlier enqueue lands
     // after this send's start offset), so the stamp, not the position, shows
     // the row is newer than the paste. This send's own row is made at its
     // Enter, after at least the settle's stable time, on the same clock.
     (stamped >= pasted_at && same(message, &text)).then_some(proof)
+}
+
+/// The native identity of the row that proved a submission: for Claude's own
+/// typed user row of the message, its `promptId` (which its UserPromptSubmit
+/// hook reports as `prompt_id`) and its row `uuid`. A queue entry, which no
+/// recorded consumer joins to a turn, and a row without both canonical IDs
+/// witness nothing (zerus-46l1q, review R3-1).
+fn witness(proof: Proof, row: &Value) -> Value {
+    let canonical = |key: &str| {
+        row[key].as_str().filter(|id| {
+            uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == *id)
+        })
+    };
+    match (proof, canonical("promptId"), canonical("uuid")) {
+        (Proof::Transcript, Some(prompt), Some(uuid)) => {
+            serde_json::json!({"prompt_id": prompt, "uuid": uuid})
+        }
+        _ => Value::Null,
+    }
+}
+
+/// The text of a Claude transcript user row: its string content, or its text
+/// blocks joined by line breaks.
+pub(in crate::state) fn user_text(row: &Value) -> Option<String> {
+    match &row["message"]["content"] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => Some(
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
+/// A Claude transcript row's own time stamp, in Unix seconds.
+pub(in crate::state) fn stamped(row: &Value) -> Option<f64> {
+    let stamped = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
+    Some(stamped.timestamp_millis() as f64 / 1000.0)
 }
 
 /// A line Claude may turn into an image attachment: only a path (quoted or
@@ -913,6 +1102,51 @@ pub(in crate::state) fn same(message: &str, recorded: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The proof kind of `message` in the rows `transcript` reads next.
+    fn kind(transcript: &mut Transcript, message: &str) -> Option<Proof> {
+        transcript.proof(message, pasted()).map(|(proof, _)| proof)
+    }
+    /// The proof kind [`confirm_witnessed`] waits for.
+    fn confirm(
+        terminal: &dyn backend::TerminalBackend,
+        claim: &backend::InputClaim,
+        transcript: Option<&mut Transcript>,
+        message: &str,
+        pasted_at: f64,
+        deadline: Instant,
+    ) -> std::result::Result<Proof, Option<String>> {
+        confirm_witnessed(terminal, claim, transcript, message, pasted_at, deadline)
+            .map(|(proof, _)| proof)
+    }
+
+    #[test]
+    fn only_claudes_typed_row_with_its_own_prompt_and_row_ids_is_witnessed() {
+        // zerus-46l1q review R3-1: the sender records the exact native input
+        // it saw; a queue entry or a row without both IDs witnesses nothing.
+        let prompt = uuid::Uuid::new_v4().to_string();
+        let row_id = uuid::Uuid::new_v4().to_string();
+        let typed = json!({"type":"user","promptSource":"typed","timestamp":"2026-11-19T00:00:10Z",
+            "promptId":prompt,"uuid":row_id,"message":{"role":"user","content":"words"}});
+        assert_eq!(
+            row_proof(&typed, "words", 0.0).map(|proof| witness(proof, &typed)),
+            Some(json!({"prompt_id": prompt, "uuid": row_id}))
+        );
+        let queued = json!({"type":"queue-operation","operation":"enqueue",
+            "timestamp":"2026-11-19T00:00:10Z","content":"words","promptId":prompt,"uuid":row_id});
+        assert_eq!(row_proof(&queued, "words", 0.0), Some(Proof::Queued));
+        assert_eq!(witness(Proof::Queued, &queued), Value::Null);
+        for (key, value) in [
+            ("promptId", Value::Null),
+            ("uuid", Value::Null),
+            ("promptId", json!("not-a-uuid")),
+            ("uuid", json!(uuid::Uuid::nil().to_string())),
+        ] {
+            let mut row = typed.clone();
+            row[key] = value;
+            assert_eq!(witness(Proof::Transcript, &row), Value::Null, "{row}");
+        }
+        assert_eq!(witness(Proof::Composer, &typed), Value::Null);
+    }
     use std::sync::Mutex;
 
     fn rule() -> String {
@@ -929,10 +1163,18 @@ mod tests {
         let prefix = "x".repeat(RESIDUE_CHARS);
         let before = format!("{prefix} original");
         let after = format!("{prefix} changed");
-        let terminal = Frames::new(vec![(screen(&after, ""), 2, 2)]);
+        let rule = "─".repeat(before.len().max(after.len()) + GUTTER * 2);
+        let frame = |text: &str| {
+            (
+                format!("{rule}\n❯ {text}\n{rule}\n"),
+                GUTTER + text.len(),
+                1,
+            )
+        };
+        let terminal = Frames::new(vec![frame(&after)]);
         assert!(!still_complete(&terminal, &claim(), &before, &before));
         // The displayed composer, not its evidence preview, is the fence.
-        let terminal = Frames::new(vec![(screen(&before, ""), 2, 2)]);
+        let terminal = Frames::new(vec![frame(&before)]);
         assert!(still_complete(&terminal, &claim(), &before, &before));
         assert_eq!(composer_text("claude", &screen(&before, ""), 2).unwrap().chars().count(), RESIDUE_CHARS);
     }
@@ -1022,17 +1264,43 @@ mod tests {
     #[test]
     fn enter_waits_until_the_pasted_images_settle_in_the_composer() {
         // zerus-iitw8: empty with Pasting… first, then the placeholders.
+        let pasted = format!(
+            "/tmp/first.png\n/tmp/second.png\nmessage{}",
+            "\nmore".repeat(35)
+        );
         let pasting_frame = (screen("", "Pasting…"), 2, 2);
-        let settled = (screen(SETTLED, "paste again to expand"), 50, 2);
-        let frames = Frames::new(vec![pasting_frame.clone(), pasting_frame.clone(), pasting_frame, settled]);
+        let settled = (
+            screen(SETTLED, "paste again to expand").replace(&rule(), &"─".repeat(80)),
+            GUTTER + SETTLED.len(),
+            2,
+        );
+        let frames = Frames::new(vec![
+            pasting_frame.clone(),
+            pasting_frame.clone(),
+            pasting_frame,
+            settled.clone(),
+        ]);
         let start = Instant::now();
-        assert_eq!(settle(&frames, &claim(), "message", soon(3_000)), Ok(SETTLED.into()));
-        assert!(start.elapsed() >= STABLE, "the settled text must hold for {STABLE:?}");
+        assert_eq!(
+            settle(&frames, &claim(), &pasted, soon(3_000)),
+            Ok(SETTLED.into())
+        );
+        assert!(
+            start.elapsed() >= STABLE,
+            "the settled text must hold for {STABLE:?}"
+        );
         // Even a composer settled from the first read holds for the whole window.
-        let frames = Frames::new(vec![(screen(SETTLED, "paste again to expand"), 50, 2)]);
+        let frames = Frames::new(vec![settled]);
         let start = Instant::now();
-        assert_eq!(settle(&frames, &claim(), "message", soon(3_000)), Ok(SETTLED.into()));
-        assert!(start.elapsed() >= STABLE, "entered after {:?}", start.elapsed());
+        assert_eq!(
+            settle(&frames, &claim(), &pasted, soon(3_000)),
+            Ok(SETTLED.into())
+        );
+        assert!(
+            start.elapsed() >= STABLE,
+            "entered after {:?}",
+            start.elapsed()
+        );
     }
 
     // zerus-33caz: Claude Code 2.1.326 screens captured from the private real
@@ -1151,6 +1419,52 @@ mod tests {
         // The row after the blank one is part of the Enter fence.
         let changed = BLANK_SHORT.replace("Short third line", "Short other line");
         assert!(!still_tall(&Frames::new(vec![(changed, 34, 21)]), message, message));
+    }
+
+    #[test]
+    fn a_stable_inline_edit_never_becomes_the_enter_witness() {
+        let original = "Send the original.";
+        let edited = "Send the original. Extra draft.";
+        let frame = |text: &str| (screen(text, ""), GUTTER + text.len(), 2);
+        let clean = Frames::new(vec![frame(original)]);
+        assert_eq!(
+            settle(&clean, &claim(), original, soon(1_000)),
+            Ok(original.into())
+        );
+        assert!(still(&clean, &claim(), original, original));
+
+        let changed = Frames::new(vec![frame(edited)]);
+        assert_eq!(
+            settle(&changed, &claim(), original, soon(500)),
+            Err(Some(edited.into()))
+        );
+        assert!(!still(&changed, &claim(), original, original));
+        assert!(!still(&changed, &claim(), original, edited));
+    }
+
+    #[test]
+    fn a_stable_collapsed_marker_cannot_replace_an_inline_paste() {
+        let long_caption = format!("/tmp/fixture.png\n{}", "x".repeat(801));
+        for (original, shown) in [
+            ("Send the original.", "[Pasted text #1]"),
+            (
+                "/tmp/fixture.png\nLook at this.",
+                "[Image #1][Pasted text #2]",
+            ),
+            (long_caption.as_str(), "[Pasted text #1]"),
+        ] {
+            let captured = format!(
+                "{}{}",
+                "\n".repeat(19),
+                screen(shown, "paste again to expand")
+            );
+            let frames = Frames::new(vec![(captured, GUTTER + shown.len(), 21)]);
+            assert_eq!(
+                settle(&frames, &claim(), original, soon(300)),
+                Err(Some(shown.into()))
+            );
+            assert!(!still(&frames, &claim(), original, shown));
+        }
     }
 
     #[test]
@@ -1459,7 +1773,7 @@ mod tests {
         json!({"type":"user","promptSource":"typed","timestamp":at,"message":{"role":"user","content":content}})
     }
     fn proof(path: &Path, offset: u64, message: &str) -> Option<Proof> {
-        Transcript::at(path.to_owned(), offset).proof(message, pasted())
+        kind(&mut Transcript::at(path.to_owned(), offset), message)
     }
 
     #[test]
@@ -1563,19 +1877,19 @@ mod tests {
         let row = typed(json!("continue"), PASTED).to_string();
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(file, "{other}").unwrap();
-        assert_eq!(transcript.proof("continue", pasted()), None);
+        assert_eq!(kind(&mut transcript, "continue"), None);
         assert_eq!(transcript.next, other.len() as u64 + 1, "the complete line was consumed");
         // A row written in two parts is read whole once its newline lands,
         // also when the read that found its first part ended a complete row.
         let (head, tail) = row.split_at(row.len() / 2);
         write!(file, "{other}\n{head}").unwrap();
-        assert_eq!(transcript.proof("continue", pasted()), None);
+        assert_eq!(kind(&mut transcript, "continue"), None);
         assert_eq!(transcript.partial, head.as_bytes());
         writeln!(file, "{tail}").unwrap();
-        assert_eq!(transcript.proof("continue", pasted()), Some(Proof::Transcript));
+        assert_eq!(kind(&mut transcript, "continue"), Some(Proof::Transcript));
         assert_eq!(transcript.read, (2 * other.len() + row.len() + 3) as u64, "every byte read once");
         // Rows consumed once are not read again.
-        assert_eq!(transcript.proof("another prompt", pasted()), None);
+        assert_eq!(kind(&mut transcript, "another prompt"), None);
         // At most TRANSCRIPT_BYTES after the start, in all the reads together.
         let mut spent = Transcript::at(path.clone(), 0);
         spent.read = TRANSCRIPT_BYTES;

@@ -710,6 +710,67 @@ fn a_cancelled_archive_page_ends_its_child_promptly() {
 }
 
 #[test]
+fn cancelling_the_first_archive_help_probe_leaves_it_uncached() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    use zerus_client_core::reads::{
+        archive_page, archive_page_cancellable, ReadError, BOUNDED_PAGES,
+    };
+    use zerus_client_core::ComputerId;
+
+    let fake = Fake::new(
+        &serde_json::json!({"reply": {"exit": 1},
+            "replies": [{"match": ["--help"], "exit": 0, "sleep": 30, "stdout_text": BOUNDED_PAGES}]})
+        .to_string(),
+    );
+    let computer = ComputerId::from("studio");
+    let cancel = AtomicBool::new(false);
+    let (result, elapsed) = std::thread::scope(|scope| {
+        let job = scope
+            .spawn(|| archive_page_cancellable(&fake.hgs, &computer, 1.0, 2.0, "", "", &cancel));
+        // Wait for the held helper itself, not for a guess at its startup time.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !std::fs::read_to_string(fake.dir.join("log.ndjson"))
+            .is_ok_and(|log| log.ends_with('\n'))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the initial help probe did not start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fake.log()[0]["argv"], serde_json::json!(["--help"]));
+        let started = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        (job.join().unwrap(), started.elapsed())
+    });
+    assert_eq!(result, Err(ReadError::Superseded));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "help cancellation took {elapsed:?}"
+    );
+    assert_eq!(fake.log().len(), 1, "the abandoned archive page started");
+
+    let config = serde_json::json!({"reply": {"exit": 1}, "replies": [
+        {"match": ["--help"], "exit": 0, "stdout_text": BOUNDED_PAGES},
+        {"match": ["archives", "--json", "--bounded"], "exit": 0,
+            "stdout": {"version": 1, "from": 1, "until": 2, "query": "",
+                "next_cursor": "", "total": 0, "previous_cursor": "", "position": 0,
+                "sessions": [], "partial": false, "searched": 0}}
+    ]});
+    std::fs::write(fake.dir.join("config.json"), config.to_string()).unwrap();
+    let page = archive_page(&fake.hgs, &computer, 1.0, 2.0, "", "").unwrap();
+    assert!(page.bounded);
+    let log = fake.log();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[1]["argv"], serde_json::json!(["--help"]));
+    assert_eq!(
+        log[2]["argv"],
+        serde_json::json!(["@studio", "archives", "--json", "--bounded"])
+    );
+}
+
+#[test]
 fn restore_and_forget_archive_run_their_hgs_arguments_and_report_outcomes() {
     let restore = Action::Restore {
         archive_id: "a1".into(),

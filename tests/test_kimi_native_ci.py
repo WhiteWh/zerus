@@ -32,6 +32,7 @@ def current_metadata(version):
     """Synthetic agreeing current pointers for independent artifact controls."""
     return [(version.encode(), {}),
             (json.dumps(dict(name='@moonshot-ai/kimi-code', version=version)).encode(), {}),
+            (json.dumps([dict(ref='refs/tags/@moonshot-ai/kimi-code@' + version)]).encode(), {}),
             (json.dumps(dict(tag_name='@moonshot-ai/kimi-code@' + version, draft=False, prerelease=False,
                              html_url='https://github.com/MoonshotAI/kimi-code/releases/tag/%40moonshot-ai/kimi-code%40' + version)).encode(), {})]
 
@@ -80,7 +81,10 @@ class KimiNativeCI(unittest.TestCase):
         self.assertEqual(observed, raw)
         self.assertEqual(get.call_args_list, [mock.call('https://code.kimi.com/kimi-code/latest', 64),
             mock.call('https://registry.npmjs.org/@moonshot-ai/kimi-code/latest', 65536, policy='no-redirect'),
-            mock.call('https://api.github.com/repos/MoonshotAI/kimi-code/releases/latest', 262144, policy='no-redirect'),
+            mock.call('https://api.github.com/repos/MoonshotAI/kimi-code/git/matching-refs/tags/%40moonshot-ai%2Fkimi-code%40',
+                      ci.discovery.MAX_METADATA, policy='no-redirect', deadline=mock.ANY),
+            mock.call('https://api.github.com/repos/MoonshotAI/kimi-code/releases/tags/%40moonshot-ai%2Fkimi-code%402.3.1',
+                      262144, policy='no-redirect', deadline=mock.ANY),
             mock.call('https://code.kimi.com/kimi-code/binaries/2.3.1/manifest.json', 65536),
             mock.call('https://code.kimi.com/kimi-code/binaries/2.3.1/kimi-code-linux-x64', ci.IMAGE_LIMIT, method='HEAD')])
         for body in (b'', b'latest', b'2.3.1-beta', b'2.3.1/../2.2.0', b'2.3.1\n2.2.0'):
@@ -93,7 +97,7 @@ class KimiNativeCI(unittest.TestCase):
             with mock.patch.object(ci, 'metadata', side_effect=current_metadata('2.3.1') + [(changed, {})]) as get:
                 with self.assertRaises(ValueError):
                     ci.resolve_latest('linux-x64')
-                self.assertEqual(get.call_count, 4)
+                self.assertEqual(get.call_count, 5)
 
     def test_latest_metadata_refuses_bad_lengths_encoding_and_redirects(self):
         for body, declared in ((b'2.3.1', 5), (b'2.3.1', 4), (b'2.3', 5)):
@@ -150,7 +154,7 @@ class KimiNativeCI(unittest.TestCase):
             with mock.patch.object(ci, 'metadata', side_effect=current_metadata('2.3.1') + [(raw, {})]) as get:
                 with self.assertRaises(ValueError):
                     ci.resolve_latest('linux-x64')
-                self.assertEqual(get.call_count, 4)
+                self.assertEqual(get.call_count, 5)
 
     def test_one_release_is_staged_nonexecutable_before_its_record_is_admitted(self):
         root = self.root(); images, evidence = root / 'images', root / 'evidence'
@@ -266,7 +270,7 @@ class KimiNativeCI(unittest.TestCase):
                 ci.target(*pair)
         self.assertEqual(ci.checked_methods(), ci.METHODS)
         self.assertEqual(len(ci.METHODS), len(set(ci.METHODS)))
-        self.assertEqual(len(ci.METHODS), 30)
+        self.assertEqual(len(ci.METHODS), 36)
         self.assertIn('test_kimi_native.NativeKimi.test_exact_native_wire_repairs_a_lost_acceptance_write_without_replay', ci.METHODS)
         self.assertIn('test_kimi_native.NativeKimi.test_native_refusal_has_an_opted_in_terminal_outcome', ci.METHODS)
         for method in ('test_short_question_exact_identity_and_receipt_prevent_replay',
@@ -300,9 +304,11 @@ class KimiNativeCI(unittest.TestCase):
                    RUNNER_TEMP=str(temporary), GITHUB_WORKSPACE=str(ci.ROOT))
 
         def args(teams):
-            # The original mode carries its seed; --teams carries none.
+            # The original mode carries its seed; --teams carries none, and the unit-test
+            # executable for its person steps (zerus-63rru.182).
             return SimpleNamespace(hgs=temporary / 'hgs', tmux=temporary / 'tmux', teams=teams,
                                    effort_seed_receipt=None if teams else temporary / 'hgs-effort-seed.json',
+                                   person_bin=temporary / 'hgs-unit-tests' if teams else None,
                                    output=ci.ROOT / 'artifacts/test-results/kimi-teams')
         ci.hosted_paths(args(True), env)
         ci.hosted_paths(args(False), env)
@@ -325,6 +331,13 @@ class KimiNativeCI(unittest.TestCase):
         original.effort_seed_receipt = None
         with self.assertRaisesRegex(ValueError, 'seed receipt'):
             ci.hosted_paths(original, env)
+        # The person executable belongs to the Teams class only, as a private build.
+        for teams, person, refusal in ((True, None, 'needs it'), (False, temporary / 'hgs-unit-tests', 'needs it'),
+                                       (True, Path('/usr/bin/hgs-unit-tests'), 'private runner-temporary')):
+            values = args(teams)
+            values.person_bin = person
+            with self.subTest(teams=teams, person=person), self.assertRaisesRegex(ValueError, refusal):
+                ci.hosted_paths(values, env)
         with mock.patch.object(sys, 'argv', [str(ci.__file__), '--teams', '--source-sha', 'a' * 40, '--hgs', 'hgs',
                                              '--tmux', 'tmux', '--effort-seed-receipt', 'seed.json', '--output', 'out']), \
                 mock.patch.object(ci, 'hosted_paths'), mock.patch.object(ci, 'stage_latest') as staged:

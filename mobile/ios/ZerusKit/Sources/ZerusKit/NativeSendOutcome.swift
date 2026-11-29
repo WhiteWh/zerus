@@ -20,6 +20,7 @@ public struct NativeSendIntent: Codable, Hashable, Sendable, CustomStringConvert
         guard let v = value() else { return false }
         return row.target.agentId.isEmpty && row.target.archiveId.isEmpty && rowSha256 == OutboxRetention.binding(row) &&
             v.string("message_request_id") == row.requestId && v.string("computer_id") == row.target.computerId &&
+            (row.target.sessionId == nil || row.target.durableSessionID == v.string("session_id")) &&
             SendReceiptRecovery.exact(v.string("session"), row.target.session) && v.string("run_id") == row.target.run &&
             SendReceiptRecovery.exact(v.string("conversation_id"), row.target.conversation)
     }

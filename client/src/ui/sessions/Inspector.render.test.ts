@@ -46,6 +46,9 @@ const STUBS: Record<string, string> = {
   "src/ui/lib/icons": `export const Icon = () => null;`,
   "src/store/teams": `export const selectedTeam = () => globalThis.__inspector.team?.summary; export const teams = { team: () => globalThis.__inspector.team?.view };`,
   "src/ui/screens/Tasks": `export const TasksPanel = () => "Project task board";`,
+  "src/ui/sessions/InspectorQueue": `export const InspectorQueue = () => null; export const inspectorQueueRows = () => [];`,
+  "src/store/session": `export const activity = { target: () => undefined, currentSummary: () => undefined };`,
+  "src/store/terminal": `export const terminal = { opened() {} };`,
 };
 const stubId = (key: string) => `\0inspector-stub:${key}`;
 let server: ViteDevServer | undefined;

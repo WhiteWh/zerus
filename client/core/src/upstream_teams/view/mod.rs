@@ -19,6 +19,7 @@ pub mod phases;
 pub mod planning;
 
 pub use board::team;
+pub(super) use list::card_item;
 pub use list::{list, waiting};
 
 use serde::Serialize;
@@ -303,6 +304,8 @@ pub struct TeamSummary {
     /// Bounded list projection; absent from an older CLI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<TeamProgress>,
+    #[serde(skip_serializing_if = "lead_notices_empty")]
+    pub lead_notices: u64,
 }
 
 /// The list's capped counts. A `*_more` flag denotes a lower bound.
@@ -461,6 +464,12 @@ pub struct TeamCounts {
     pub inbox: u64,
     /// The person's open cards.
     pub cards: u64,
+    #[serde(skip_serializing_if = "lead_notices_empty")]
+    pub lead_notices: u64,
+}
+
+fn lead_notices_empty(count: &u64) -> bool {
+    *count == 0
 }
 
 /// One stage of a card: the review or test node its pipeline created.
@@ -540,6 +549,14 @@ pub struct QueueCard {
     /// omitted, for any other card and for older replies.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub earlier_implementers: Vec<String>,
+    /// Files or folders the task may change, as the store keeps them; empty,
+    /// and omitted, when it names none (zerus-63rru.199 B3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
+    /// The row's dependencies or write paths could not all be read, so the
+    /// window never sends a placement that would replace them (B3).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fields_incomplete: bool,
     /// The task's board rank: the queue's order.
     pub rank: String,
     pub round: u64,
@@ -566,6 +583,8 @@ pub struct QueueCard {
     /// operation's own predicate); false when nothing is pending, and when an
     /// older hgs does not say.
     pub pending_replaceable: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub provider_policy_stopped: bool,
     /// What a stopped or archived team's stop did to this node, as a
     /// stable code plus the store's refusal reason as data (zerus-63rru.52
     /// round 2); absent for a live team's rows.
@@ -600,6 +619,10 @@ pub struct TeamBar {
     pub base_commit: String,
     pub revision: u64,
     pub counts: TeamCounts,
+    /// The computer the team lives on, from its status; omitted when the
+    /// reply names none (zerus-63rru.199 C10).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub home: String,
 }
 
 /// A role and pipeline from this team's pinned bundle.
@@ -608,6 +631,13 @@ pub struct RoutingPipeline {
     pub id: String,
     pub name: String,
     pub role: String,
+}
+
+/// One bounded display identity for a first page recovered after a refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QueueRecovery {
+    pub after: String,
+    pub id: String,
 }
 
 /// `hgs team status` and `hgs team queue` for the Team tab.
@@ -630,6 +660,17 @@ pub struct TeamView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_goal: Option<String>,
     pub groups: Vec<BoardGroup>,
+    /// Status can arrive before the first queue page. Display-only; omitted
+    /// once a queue reply exists, including a genuinely empty page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_pending: Option<bool>,
+    /// The first page recovered from this refused cursor. The notice can be
+    /// coalesced away; keep this display-only identity with the recovered page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_recovery: Option<QueueRecovery>,
+    /// Read-only page selection that produced these queue rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_request: Option<String>,
     /// Cards or stages over a bound were left out.
     pub truncated: bool,
     /// The cursor of the queue's next page, when the reply names one.
@@ -648,6 +689,8 @@ pub struct TeamView {
 /// here: the desktop's session attention data already carries it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WaitingItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
     /// Team and card sequence, for the decision that answers it.
     pub id: String,
     pub team: String,

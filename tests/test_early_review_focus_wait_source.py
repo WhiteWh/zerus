@@ -200,18 +200,21 @@ class EarlyReviewFocusWaitSource(unittest.TestCase):
         helper = lambda source: source.split('    @Synchronized fun earlyReviewCurrent(', 1)[1].split('    private fun fingerprint(', 1)[0]
         self.assertEqual(helper(self.probe), helper(reverse_focus_wait(PROBE, self.probe)))
         old = reverse_focus_wait(FIXTURE, self.fixture)
+        fixture_before_label_retry = _focus_projection.reverse_label_wait(self.fixture)
         for begin, end in [('    private fun prepareEarlySendAnchor(', '    private fun tap('),
                            ('        fun earlyReview(', '        var primaryFailure:'),
                            ('            boundary("begin", "feedback_keyboard")', '            boundary("begin", "lifecycle_no_submit")')]:
-            self.assertEqual(self.fixture.split(begin, 1)[1].split(end, 1)[0], old.split(begin, 1)[1].split(end, 1)[0])
+            self.assertEqual(fixture_before_label_retry.split(begin, 1)[1].split(end, 1)[0],
+                             old.split(begin, 1)[1].split(end, 1)[0])
 
     def test_projector_refuses_changed_added_code_and_still_protects_original_guards(self):
         for path, old, new in [(FIXTURE, 'minOf(30L, remaining)', '30L'),
                                (PROBE, 'elapsedNow >= originalEnd', 'false')]:
             text = (ROOT / path).read_text(); self.assertIn(old, text)
             with self.assertRaises(AssertionError): reverse_focus_wait(path, text.replace(old, new, 1))
-        changed = self.fixture.replace('check(fresh.refresh())', 'check(true)', 1)
-        with self.assertRaisesRegex(AssertionError, 'original focus-wait baseline changed'):
+        changed = self.fixture.replace('check(live.refresh())', 'check(true)', 1)
+        self.assertNotEqual(changed, self.fixture)
+        with self.assertRaisesRegex(AssertionError, 'label-wait postimage missing, changed or duplicated'):
             reverse_focus_wait(FIXTURE, changed)
 
     def test_projector_refuses_missing_or_duplicated_sealed_additions(self):

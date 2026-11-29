@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { toSession } from "../../store/catalog";
 import {
-  canStartStopped, headerClearSlot, sessionIdentity, copyState, detailsFromInspection, freshCopy, freshEntry, freshStillValid, identityOk, notificationsState, notificationsStillAllowed, dialogReducer, menuItemActivates, menuState, renameParts, renameProblem, snapshotOf, tagProblem, terminal, terminateCopy, forgetCopy, forgetsBindingOnly, forgetOpening, forgetArchivedCopy, archiveNameOccupied, liveNameIndex, nameKey,
+  canStartStopped, headerClearSlot, sessionIdentity, copyState, detailsFromInspection, freshCopy, freshEntry, freshStillValid, identityOk, notificationsState, notificationsStillAllowed, dialogReducer, menuItemActivates, menuState, renameParts, renameProblem, snapshotOf, tagProblem, terminal, terminalAfterResume, terminateCopy, forgetCopy, forgetsBindingOnly, forgetOpening, forgetArchivedCopy, archiveNameOccupied, liveNameIndex, nameKey,
 } from "./actions-ui";
 import fixture from "../../../core/tests/fixtures/action-rows.json";
 import type { Details, ViewRow } from "../../types";
@@ -29,7 +29,69 @@ describe("menuState change", () => {
     expect(menuState(row(), true, false).change).toMatchObject({ label: "Pause session", enabled: true });
   });
   it("does not pause a working one", () => expect(menuState(row({ activity: "busy" }), true, false).change.enabled).toBe(false));
+  it("offers the separate Saved Stop for busy and idle sessions only with the owning host capability", () => {
+    const live = row({ tracked: true, activity: "busy", allowed_actions: ["terminate", "stop_saved"] });
+    const menu = menuState(live, true, false);
+    expect(menu.change.enabled).toBe(false);
+    expect(menu.stopSaved).toMatchObject({ visible: true, enabled: true });
+    expect(menu.end.label).toBe("Stop and archive…");
+    expect(menuState({ ...live, activity: "idle" }, true, false).stopSaved.enabled).toBe(true);
+    expect(menuState(live, false, false).stopSaved.enabled).toBe(false);
+    expect(menuState(live, true, false, details({ allowed_actions: ["terminate"] })).stopSaved.enabled).toBe(false);
+    const downlevel = { ...live, allowed: "terminate" };
+    expect(menuState(downlevel, true, false, details({ run_id: "previous", allowed_actions: ["stop_saved"] })).stopSaved.enabled).toBe(false);
+    expect(menuState({ ...live, state: "stopped" }, true, false).stopSaved.visible).toBe(false);
+  });
   it("does not pause an exited process", () => expect(menuState(row({ process_state: "exited" }), true, false).change.enabled).toBe(false));
+  it("withholds Pause, Stop and Terminate for an unverified process even with old action details", () => {
+    const unverified = row({ process_state: "unverified", allowed_actions: ["pause", "terminate"] });
+    const menu = menuState(unverified, true, false, details({ phase: "working", interrupt_supported: true, allowed_actions: ["pause", "terminate"] }));
+    expect(menu.change.enabled).toBe(false);
+    expect(menu.stop.enabled).toBe(false);
+    expect(menu.end).toMatchObject({ enabled: false, reason: "Session availability unverified" });
+  });
+  it("enables only the exact native lifecycle capability of the current run", () => {
+    const sessionId = "00000000-0000-4000-8000-000000000101";
+    const proof = { version: 1 as const, session_id: sessionId, run_id: "r1", conversation_id: "c1" };
+    const drifted = (capability: Partial<Record<"pause" | "stop" | "terminate", true>>, run = "r1") =>
+      row({
+        name: "codex/proj/a", agent: "codex", tracked: true, session_id: sessionId,
+        run_id: run, process_state: "unverified", activity: "busy", allowed_actions: [],
+        native_readiness: { ...proof, ...capability },
+      });
+    const inspected = details({ phase: "working", interrupt_supported: true, turn_started: 20, allowed_actions: [] });
+    const pause = menuState(snapshotOf(drifted({ pause: true })), true, false, details({ allowed_actions: [] }));
+    expect(pause.change.enabled).toBe(true);
+    expect(pause.stop.enabled).toBe(false);
+    expect(pause.end.enabled).toBe(false);
+    const terminate = menuState(drifted({ terminate: true }), true, false, inspected);
+    expect(terminate.end.enabled).toBe(true);
+    expect(terminate.change.enabled).toBe(false);
+    expect(terminate.stop.enabled).toBe(false);
+    const stop = menuState(drifted({ stop: true }), true, false, inspected);
+    expect(stop.stop.enabled).toBe(true);
+    expect(stop.end.enabled).toBe(false);
+    expect(menuState(drifted({ stop: true }), false, false, inspected).stop.enabled).toBe(false);
+    const replaced = menuState(drifted({ pause: true, stop: true, terminate: true }, "r2"), true, false, inspected);
+    expect(replaced.change.enabled || replaced.stop.enabled || replaced.end.enabled).toBe(false);
+  });
+  it("keeps retired Antigravity records read-only", () => {
+    const native = { agent: "agy", name: "agy/project/example", terminal_supported: false, resumable: false, allowed_actions: [] };
+    const saved = menuState(row({ ...native, state: "stopped" }), true, false);
+    expect(saved.change.enabled).toBe(false);
+    expect(menuState(row({ ...native, state: "stopped", resumable: true, allowed_actions: undefined }), true, false).change.enabled).toBe(false);
+    expect(saved.archive.enabled).toBe(false);
+    expect(saved.end.enabled).toBe(false);
+    const archived = row({ ...native, state: "archived", archive_id: "a1", resumable: true });
+    const oldPeer = details({ allowed_actions: ["restore", "forget"], terminal_supported: true });
+    const archivedMenu = menuState(archived, true, false, oldPeer);
+    expect(archivedMenu.change.enabled).toBe(false);
+    expect(archivedMenu.end.enabled).toBe(false);
+    expect(copyState(archived, true, oldPeer)).toMatchObject({ command: { enabled: false }, reference: true });
+    const stale = row({ ...native, terminal_supported: true, terminal_attach_supported: true, terminal_attach_reported: true });
+    expect(terminal(stale)).toBe(false);
+    expect(terminalAfterResume(stale)).toBe(false);
+  });
   it("resumes a paused resumable session", () => {
     expect(menuState(row({ state: "paused" }), true, false).change).toMatchObject({ label: "Resume session", enabled: true });
     expect(menuState(row({ state: "paused", resumable: false }), true, false).change.enabled).toBe(false);
@@ -111,7 +173,7 @@ describe("menuState rename, archive, end, read", () => {
     // The core names DeepSeek's `dsh` sessions `deepseek`.
     expect(menuState(row({ state: "paused", agent: "deepseek" }), true, false).archive.visible).toBe(false);
   });
-  it("needs the machine online for Move to archive in the context menu only", () => {
+  it("needs the machine online for Archive in the context menu only", () => {
     expect(menuState(row({ state: "paused" }), false, false).archive.enabled).toBe(true);
     expect(menuState(row({ state: "paused" }), false, false, undefined, { context: true }).archive.enabled).toBe(false);
     expect(menuState(row({ state: "paused" }), true, false, undefined, { context: true }).archive.enabled).toBe(true);
@@ -122,9 +184,22 @@ describe("menuState rename, archive, end, read", () => {
     expect(m.archive.reason).toBe("detail");
   });
   it("terminates a running session", () => {
-    expect(menuState(row(), true, false).end).toMatchObject({ label: "Terminate session…", enabled: true });
+    expect(menuState(row(), true, false).end).toMatchObject({ label: "Terminate session…", icon: "circle-stop", enabled: true });
     expect(menuState(row(), false, false).end.enabled).toBe(false);
     expect(menuState(row({ allowed_actions: ["pause"], action_reasons: { terminate: "Not now" } }), true, false).end).toMatchObject({ enabled: false, reason: "Not now" });
+  });
+  it.each(["codex", "claude", "kimi"])("uses the termination confirmation contract for a tracked %s", (agent) => {
+    const live = row({ agent, tracked: true, allowed_actions: ["terminate"] });
+    expect(terminateCopy(live)).toMatchObject({ action: "terminate", confirm: "Stop and archive" });
+    expect(menuState(live, true, false).end).toMatchObject({ label: "Stop and archive…", icon: "archive", enabled: true });
+    const refused = details({ allowed_actions: ["archive"], action_reasons: { terminate: "Not now" } });
+    expect(menuState(live, true, false, refused).end).toMatchObject({ label: "Stop and archive…", enabled: false, reason: "Not now" });
+    expect(menuState(live, false, false).end.enabled).toBe(false);
+  });
+  it("keeps Terminate for a tracked live provider whose confirmation cannot archive", () => {
+    const live = row({ agent: "deepseek", tracked: true, allowed_actions: ["terminate"] });
+    expect(terminateCopy(live)).toMatchObject({ action: "kill", confirm: "Terminate session" });
+    expect(menuState(live, true, false).end).toMatchObject({ label: "Terminate session…", icon: "circle-stop", enabled: true });
   });
   it("enables the saved-session forget by allowed(forget) with Qt's reason otherwise", () => {
     expect(menuState(row({ agent: "opencode" }), true, false).end).toMatchObject({ label: "Forget saved session…", enabled: true });
@@ -138,7 +213,7 @@ describe("menuState rename, archive, end, read", () => {
   });
   it("forgets an archived row with allowed(forget) and its archive id (Qt 5378-5380)", () => {
     const archived = row({ state: "archived", archive_id: "a1" });
-    expect(menuState(archived, true, false).end).toEqual({ label: "Forget archived session…", enabled: true, reason: undefined });
+    expect(menuState(archived, true, false).end).toEqual({ label: "Forget archived session…", icon: "trash", enabled: true, reason: undefined });
     expect(menuState(archived, true, false, undefined, { context: true }).end.enabled).toBe(true);
     expect(menuState(row({ state: "archived" }), true, false).end).toMatchObject({ label: "Forget archived session…", enabled: false });
     expect(menuState(archived, false, false).end.enabled).toBe(false);
@@ -253,7 +328,11 @@ describe("details", () => {
 describe("dialog helpers", () => {
   it("opens one dialog at a time", () => {
     const a = snapshotOf(row());
-    let state = dialogReducer(undefined, { type: "open", kind: "rename", row: a });
+    let state = dialogReducer(undefined, { type: "open", kind: "switch", row: a });
+    expect(state).toEqual({ kind: "switch", row: a });
+    state = dialogReducer(state, { type: "open", kind: "stop_saved", row: a });
+    expect(state).toEqual({ kind: "stop_saved", row: a });
+    state = dialogReducer(state, { type: "open", kind: "rename", row: a });
     expect(state?.kind).toBe("rename");
     state = dialogReducer(state, { type: "open", kind: "terminate", row: a });
     expect(state).toEqual({ kind: "terminate", row: a });
@@ -299,7 +378,7 @@ describe("menus from hgs rows as the core projects them", () => {
     expect(m.stop).toEqual({ visible: true, enabled: true, reason: undefined });
     expect(menuState(s, true, false).stop.enabled).toBe(false);
     expect(m.change).toMatchObject({ label: "Pause session", enabled: false });
-    expect(m.end).toMatchObject({ label: "Terminate session…", enabled: true });
+    expect(m.end).toMatchObject({ label: "Stop and archive…", icon: "archive", enabled: true });
     expect(m.rename).toBe(true);
     expect(terminateCopy(s).action).toBe("terminate");
   });

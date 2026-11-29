@@ -1,8 +1,9 @@
 //! Strict, explicit caller binding reads. This admission path never repairs a
 //! cache, scans an inventory, refreshes telemetry or borrows the environment.
 #[cfg(unix)]
-use super::super::storage;
-use super::super::string;
+use super::super::repositories::directory::Directory;
+#[cfg(unix)]
+use super::super::{storage, string};
 use crate::platform;
 use serde_json::Value;
 #[cfg(unix)]
@@ -11,6 +12,8 @@ use sha2::{Digest, Sha256};
 const UNREADABLE: &str = "Cannot verify the calling session's saved binding.";
 #[cfg(unix)]
 const LIMIT: usize = 1 << 20;
+#[cfg(unix)]
+const MAX_RENAME_HOPS: usize = 8;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -51,24 +54,7 @@ pub(super) fn record(
     session: Option<&str>,
     ancestor: Option<(u32, &str)>,
 ) -> Result<Option<Value>> {
-    let Some(mut record) = exact(name, run, session)? else {
-        return Err(UNREADABLE);
-    };
-    if record["rename_shadow"] == true {
-        let target = string(&record, "rename_target");
-        let Some(current) = exact(target, run, None)? else {
-            return Err(UNREADABLE);
-        };
-        if current["rename_shadow"] == true
-            || current["pid"] != record["pid"]
-            || current["process_start"] != record["process_start"]
-            || current["session_id"] != record["session_id"]
-            || current["launch_id"] != record["launch_id"]
-        {
-            return Err(UNREADABLE);
-        }
-        record = current;
-    }
+    let record = binding(name, run, session)?;
     if record["state"] == "archived" {
         return Ok(None);
     }
@@ -128,57 +114,118 @@ fn descends_from(owner: u32) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn exact(name: &str, run: &str, session: Option<&str>) -> Result<Option<Value>> {
-    use super::super::repositories::directory::Directory;
-    if name.is_empty()
-        || name.len() > 2048
-        || name.chars().any(char::is_control)
-        || run.is_empty()
-        || run.len() > 2048
-    {
+fn binding(name: &str, run: &str, session: Option<&str>) -> Result<Value> {
+    if !valid_name(name) || run.is_empty() || run.len() > 2048 {
         return Err(UNREADABLE);
     }
     let state_root = std::fs::canonicalize(storage::root()).map_err(|_| UNREADABLE)?;
     let root = Directory::open(&state_root).map_err(|_| UNREADABLE)?;
+    let original = exact(&root, name, run, session)?;
+    if original["rename_shadow"] != true {
+        return Ok(original);
+    }
+    follow_rename(&root, name, run, &original)
+}
+
+#[cfg(unix)]
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 2048 && !name.chars().any(char::is_control)
+}
+
+#[cfg(unix)]
+fn exact(root: &Directory, name: &str, run: &str, session: Option<&str>) -> Result<Value> {
     let Some(id) = session else {
-        return legacy(&root, name, run);
+        return legacy(root, name, run)?.ok_or(UNREADABLE);
     };
     if !super::super::session_id::canonical(id) {
         return Err(UNREADABLE);
     }
-    if let Some(index) = optional_child(&root, "ids")? {
-        let key = format!("{id}.json");
-        if let Some(bytes) = bytes(&index, &key)? {
-            if bytes.len() > 4096 {
-                return Err(UNREADABLE);
-            }
-            let entry: Value = serde_json::from_slice(&bytes).map_err(|_| UNREADABLE)?;
-            let label = entry["name"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 2048)
-                .ok_or(UNREADABLE)?;
-            if entry["version"] != 1 {
-                return Err(UNREADABLE);
-            }
-            let record = match entry["kind"].as_str() {
-                Some("id") => by_id(&root, name, run, id)?,
-                Some("record") => legacy(&root, label, run)?,
-                _ => return Err(UNREADABLE),
-            }
-            .ok_or(UNREADABLE)?;
-            if record["name"] != label {
-                return Err(UNREADABLE);
-            }
-            return hinted(record, name, run, id).map(Some);
-        }
+    if let Some(record) = indexed(root, name, run, id)? {
+        return Ok(record);
     }
     // Both are probes, not compatibility fallbacks: disagreement refuses.
-    let by_id = by_id(&root, name, run, id)?;
-    let by_name = legacy(&root, name, run)?;
+    let by_id = by_id(root, name, run, id)?;
+    let by_name = legacy(root, name, run)?;
     match (by_id, by_name) {
-        (Some(record), None) | (None, Some(record)) => hinted(record, name, run, id).map(Some),
+        (Some(record), None) | (None, Some(record)) => hinted(record, name, run, id),
         _ => Err(UNREADABLE),
     }
+}
+
+/// The index supplies only the location. The record must independently
+/// prove the original run, session and launch label.
+#[cfg(unix)]
+fn indexed(root: &Directory, name: &str, run: &str, id: &str) -> Result<Option<Value>> {
+    let Some(index) = optional_child(root, "ids")? else {
+        return Ok(None);
+    };
+    let Some(bytes) = bytes(&index, &format!("{id}.json"))? else {
+        return Ok(None);
+    };
+    if bytes.len() > 4096 {
+        return Err(UNREADABLE);
+    }
+    let entry: Value = serde_json::from_slice(&bytes).map_err(|_| UNREADABLE)?;
+    let label = entry["name"]
+        .as_str()
+        .filter(|name| valid_name(name))
+        .ok_or(UNREADABLE)?;
+    if entry["version"] != 1 {
+        return Err(UNREADABLE);
+    }
+    let record = match entry["kind"].as_str() {
+        Some("id") => by_id(root, name, run, id)?,
+        Some("record") => legacy(root, label, run)?,
+        _ => return Err(UNREADABLE),
+    }
+    .ok_or(UNREADABLE)?;
+    if record["name"] != label || record["rename_shadow"] == true {
+        return Err(UNREADABLE);
+    }
+    hinted(record, name, run, id).map(Some)
+}
+
+#[cfg(unix)]
+fn follow_rename(root: &Directory, name: &str, run: &str, original: &Value) -> Result<Value> {
+    let id = original["session_id"]
+        .as_str()
+        .filter(|id| super::super::session_id::canonical(id));
+    let matches_original = |record: &Value| {
+        ["pid", "process_start", "session_id", "launch_id"]
+            .iter()
+            .all(|&field| original[field] == record[field])
+    };
+    if let Some(id) = id {
+        if let Some(current) = indexed(root, name, run, id)? {
+            return matches_original(&current)
+                .then_some(current)
+                .ok_or(UNREADABLE);
+        }
+    }
+
+    // An older writer may only have left exact legacy routes. Every hop
+    // must prove the same binding before its target can be read.
+    let mut visited = vec![name.to_owned()];
+    let mut target = string(original, "rename_target").to_owned();
+    for _ in 0..MAX_RENAME_HOPS {
+        if !valid_name(&target) || visited.contains(&target) {
+            return Err(UNREADABLE);
+        }
+        let current = legacy(root, &target, run)?.ok_or(UNREADABLE)?;
+        if !matches_original(&current) {
+            return Err(UNREADABLE);
+        }
+        if current["rename_shadow"] != true {
+            return Ok(current);
+        }
+        // ID-less legacy bindings retain only their original one-hop proof.
+        if id.is_none() {
+            return Err(UNREADABLE);
+        }
+        visited.push(target);
+        target = string(&current, "rename_target").to_owned();
+    }
+    Err(UNREADABLE)
 }
 
 #[cfg(unix)]
@@ -276,10 +323,7 @@ fn by_id(
         return Ok(None);
     };
     let record: Value = serde_json::from_slice(&bytes).map_err(|_| UNREADABLE)?;
-    let valid_name = record["name"].as_str().is_some_and(|name| {
-        !name.is_empty() && name.len() <= 2048 && !name.chars().any(char::is_control)
-    });
-    if !valid_name
+    if !record["name"].as_str().is_some_and(valid_name)
         || !storage::is_id_layout_record(&record, id)
         || record["version"] != 1
         || record["run_id"] != run
@@ -319,7 +363,7 @@ fn bytes(
 }
 
 #[cfg(not(unix))]
-fn exact(_name: &str, _run: &str, _session: Option<&str>) -> Result<Option<Value>> {
+fn binding(_name: &str, _run: &str, _session: Option<&str>) -> Result<Value> {
     Err(UNREADABLE)
 }
 

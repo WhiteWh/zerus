@@ -55,7 +55,7 @@ export interface CatalogState {
 }
 
 const KINDS = new Set<Status>(["attention", "working", "background", "scheduled", "ready", "error", "offline", "paused", "waiting", "starting", "ended"]);
-const AGENTS = new Set<AgentKind>(["claude", "codex", "kimi", "qwen", "hermes", "deepseek", "opencode", "ollama", "sh"]);
+const AGENTS = new Set<AgentKind>(["claude", "codex", "kimi", "qwen", "hermes", "deepseek", "opencode", "ollama", "agy", "sh"]);
 
 /** The presentation kind of a view row; Qt gives `sh` its own Shell badge. */
 export function agentKind(agent: string | undefined): AgentKind {
@@ -122,6 +122,12 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
   const caption = text(v.caption) || (known ? captionOf(status, v) : text(v.status));
   const attention: Session["attention"] = status === "attention" ? (reason === "approval" ? "approval" : reason === "question" ? "question" : "reply") : undefined;
   const quiet = quietTeamReply(computer, key, v);
+  const readiness = v.native_readiness;
+  const nativeReadiness = !computer && readiness?.version === 1 &&
+    readiness.session_id && readiness.session_id === v.session_id &&
+    readiness.run_id && readiness.run_id === v.run_id &&
+    readiness.conversation_id && readiness.conversation_id === v.conversation_id
+    ? readiness : undefined;
   const base: Session = {
     key: rowId(computer, key),
     catalogKey: key,
@@ -148,6 +154,9 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     unread: !!v.unread && !quiet,
     draft: false,
     muted: !!v.muted,
+    providerRefusal: v.provider_refusal === "current" || v.provider_refusal === "earlier" ? v.provider_refusal : undefined,
+    providerRefusalAt: typeof v.provider_refusal_at === "number" && v.provider_refusal_at > 0 && Number.isFinite(v.provider_refusal_at)
+      ? v.provider_refusal_at : undefined,
     attention,
     scheduleNext: undefined,
     backgroundJobs: typeof v.background === "number" ? v.background : undefined,
@@ -170,6 +179,7 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     runId: optional(v.run_id),
     launchId: optional(v.launch_id),
     sessionId: optional(v.session_id),
+    nativeReadiness,
     parent: v.parent ?? undefined,
     quiet: !!v.quiet,
     conversationId: optional(v.conversation_id),
@@ -184,6 +194,7 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     state: typeof v.state === "string" ? v.state : "running",
     tracked: !!v.tracked,
     resumable: !!v.resumable,
+    startupRetryAvailable: v.startup_retry_available === true || undefined,
     activity: text(v.activity),
     processState: text(v.process_state),
     conversationState: text(v.conversation_state),
@@ -200,11 +211,11 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     cwdPath: text(v.cwd),
     cwdCanonical: text(v.cwd_canonical),
     gitRoot: text(v.git_root),
-    terminalSupported: v.terminal_supported ?? !["deepseek", "dsh", "opencode"].includes(text(v.agent)),
+    terminalSupported: v.terminal_supported ?? !["deepseek", "dsh", "opencode", "agy"].includes(text(v.agent)),
     terminalReported: !!v.terminal_reported,
     terminalAttachSupported: !!v.terminal_attach_supported,
     terminalAttachReported: !!v.terminal_attach_reported,
-    bulkLifecycle: v.bulk_lifecycle_supported ?? text(v.agent) !== "opencode",
+    bulkLifecycle: v.bulk_lifecycle_supported ?? !["opencode", "agy"].includes(text(v.agent)),
     // The host's values the marks overlay reads.
     created: typeof v.created === "number" ? Math.trunc(v.created) : 0,
     fingerprint: text(v.attention_fingerprint),

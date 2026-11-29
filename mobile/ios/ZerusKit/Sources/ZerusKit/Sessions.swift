@@ -211,7 +211,8 @@ public enum NativeSessions {
             let phase = raw.string("phase")
             let status = ["input", "approval", "error"].contains(phase) ? phase : raw.string("activity", "phase", "state")
             return Session(target: Target(computerId: computerId, session: raw.string("name"), run: raw.string("run_id"),
-                                          conversation: raw.string("conversation_id"), connectionId: connection.id, archiveId: archive),
+                                          conversation: raw.string("conversation_id"), connectionId: connection.id, archiveId: archive,
+                                          sessionId: raw.string("session_id").nonEmpty),
                            title: raw.string("title", "label", "name"), agent: raw.string("agent", "cmd"), status: status,
                            project: raw.string("project", "cwd"), preview: SessionPreview.render(raw.string("last_message", "prompt")),
                            pendingCount: QuestionPolicies.blockingRequests(raw), raw: raw)

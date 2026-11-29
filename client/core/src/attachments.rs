@@ -186,6 +186,64 @@ impl Draft {
         Ok(Added { reference, cursor })
     }
 
+    /// Append another draft without discarding the current text or files.
+    /// Conflicting references are replaced in one pass, never by cascading replacements.
+    pub fn append(&mut self, original: &Draft) -> Result<(), String> {
+        if self.attachments.len() + original.attachments.len() > MAX_ATTACHMENTS {
+            return Err("Attach up to 8 files per message.".into());
+        }
+        let bytes = self
+            .attachments
+            .iter()
+            .chain(&original.attachments)
+            .map(|attachment| attachment.bytes.len())
+            .sum::<usize>();
+        if bytes > MAX_TOTAL_BYTES {
+            return Err("Attachments: 10 MiB per file, 20 MiB per message.".into());
+        }
+        if self.text.is_empty() && self.attachments.is_empty() {
+            self.text.clone_from(&original.text);
+            self.attachments.clone_from(&original.attachments);
+            self.next_attachment_number = self
+                .next_attachment_number
+                .max(original.next_attachment_number);
+            return Ok(());
+        }
+        let mut replacements = Vec::with_capacity(original.attachments.len());
+        for attachment in &original.attachments {
+            let kind = if attachment.mime.starts_with("image/") {
+                "Image"
+            } else {
+                "File"
+            };
+            let reference = loop {
+                let candidate = format!("[{kind} #{}]", self.next_attachment_number);
+                self.next_attachment_number += 1;
+                if !self.text.contains(&candidate)
+                    && !self
+                        .attachments
+                        .iter()
+                        .any(|current| current.reference == candidate)
+                {
+                    break candidate;
+                }
+            };
+            replacements.push((attachment.reference.clone(), reference));
+        }
+        let restored = replace_references(&original.text, &replacements);
+        if !self.text.is_empty() && !restored.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        self.text.push_str(&restored);
+        for ((_, reference), attachment) in replacements.into_iter().zip(&original.attachments) {
+            self.attachments.push(Attachment {
+                reference,
+                ..attachment.clone()
+            });
+        }
+        Ok(())
+    }
+
     /// Remove an attachment and every mention of its reference, ignoring case
     /// as Qt's document search does. Returns the removed attachment.
     pub fn remove(&mut self, index: usize) -> Option<Attachment> {
@@ -267,6 +325,25 @@ fn describe(error: &std::io::Error) -> String {
     match text.find(" (os error ") {
         Some(index) => text[..index].to_owned(),
         None => text,
+    }
+}
+
+fn replace_references(text: &str, replacements: &[(String, String)]) -> String {
+    let mut rest = text;
+    let mut result = String::with_capacity(text.len());
+    loop {
+        let next = replacements
+            .iter()
+            .filter(|(old, _)| !old.is_empty())
+            .filter_map(|(old, new)| rest.find(old).map(|index| (index, old, new)))
+            .min_by_key(|(index, _, _)| *index);
+        let Some((index, old, new)) = next else {
+            result.push_str(rest);
+            return result;
+        };
+        result.push_str(&rest[..index]);
+        result.push_str(new);
+        rest = &rest[index + old.len()..];
     }
 }
 
@@ -721,6 +798,54 @@ mod tests {
         let added = d.add("x", "text/plain", vec![1], at(2)).unwrap();
         assert_eq!(d.text, "😀 [File #1] x");
         assert_eq!(added.cursor, 13);
+    }
+
+    #[test]
+    fn append_preserves_the_current_draft_and_renumbers_conflicting_references() {
+        let mut current = draft("");
+        current
+            .add("current.png", "image/png", vec![9], at(0))
+            .unwrap();
+        current.text = "Current [Image #1]".into();
+        let mut original = draft("");
+        original
+            .add("one.png", "image/png", vec![1], at(0))
+            .unwrap();
+        original
+            .add("two.txt", "text/plain", vec![2], at(0))
+            .unwrap();
+        original.text = "Original [Image #1] and [File #2]".into();
+        current.append(&original).unwrap();
+        assert_eq!(
+            current.text,
+            "Current [Image #1]\n\nOriginal [Image #2] and [File #3]"
+        );
+        assert_eq!(
+            current
+                .attachments
+                .iter()
+                .map(|file| file.reference.as_str())
+                .collect::<Vec<_>>(),
+            ["[Image #1]", "[Image #2]", "[File #3]"]
+        );
+        assert_eq!(current.attachments[0].bytes.as_ref(), &[9]);
+        assert_eq!(current.attachments[1].bytes.as_ref(), &[1]);
+        assert_eq!(current.attachments[2].bytes.as_ref(), &[2]);
+
+        let mut empty = draft("");
+        empty.append(&original).unwrap();
+        assert_eq!(empty, original);
+
+        let mut full = current.clone();
+        for _ in 0..5 {
+            full.add("extra.txt", "text/plain", vec![1], at(0)).unwrap();
+        }
+        let before = full.clone();
+        assert_eq!(
+            full.append(&original).unwrap_err(),
+            "Attach up to 8 files per message."
+        );
+        assert_eq!(full, before);
     }
 
     #[test]

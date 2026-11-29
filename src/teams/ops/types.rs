@@ -556,6 +556,19 @@ pub enum Operation {
         item: u64,
         text: String,
     },
+    AskLead {
+        text: String,
+    },
+    ReplyToPerson {
+        item: u64,
+        text: String,
+    },
+    AcknowledgeLeadNote {
+        card: u64,
+    },
+    ReadLeadNotice {
+        card: u64,
+    },
     OpenCard {
         kind: String,
         text: String,
@@ -699,6 +712,13 @@ pub enum Operation {
     /// close, so a later leave tells the lead again (zerus-63rru.86).
     ClosePausedStarted {
         member: MemberId,
+    },
+    /// The service delivered a standing confirmation the person sees in the
+    /// feed (zerus-f67qp): the journal row is the one line, naming the
+    /// member; nothing else changes.
+    NoteConfirmation {
+        member: MemberId,
+        text: String,
     },
 }
 

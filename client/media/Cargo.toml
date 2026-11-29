@@ -2,7 +2,7 @@
 name = "zerus-client-media"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 description = "Microphone capture for the Zerus desktop client's voice messages"
 publish = false

@@ -84,6 +84,10 @@ class DeepSeekScopedActions(unittest.TestCase):
                              "data": {"role": "user", "content": "Find the fixture needle", "source": {"kind": "user"}}}
                     value = {"generation": self.generation, "sessions": [
                         {"sessionId": sid, "status": "ok", "events": [event], "truncated": False} for sid in params["sessionIds"]]}
+                elif method == "schedules":
+                    value = {"generation": self.generation, "available": True,
+                             "items": [{"id": params["sessionId"], "title": "Fixture schedule"}],
+                             "result": {"session_id": params["sessionId"]}}
                 elif method == "fork":
                     if not self.fork_reply:
                         # The native fork may exist, but its reply is lost.
@@ -222,6 +226,43 @@ class DeepSeekScopedActions(unittest.TestCase):
         self.assertEqual([call["method"] for call in self.calls], ["ping", "ping", "ping", "search-history"])
         self.assertEqual(self.bindings(), before)
         self.assertEqual(json.loads(self.binding.read_text()), self.record)
+
+    def test_schedules_select_the_original_id_after_rename_and_label_reuse(self):
+        self.native = True
+        renamed = {**self.record, "name": "dsh/example/renamed"}
+        path = self.binding.parent / (hashlib.sha256(renamed["name"].encode()).hexdigest() + ".json")
+        path.write_text(json.dumps(renamed))
+        replacement = {**self.record, "session_id": str(uuid.uuid4()),
+                       "run_id": "replacement-run", "conversation_id": "session-replacement"}
+        self.binding.write_text(json.dumps(replacement))
+
+        def listed(*args):
+            result = self.hgs("schedules", *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        original = listed(self.name, "--session-id", renamed["session_id"])
+        self.assertEqual(original["name"], renamed["name"])
+        self.assertEqual([item["id"] for item in original["items"]], [renamed["conversation_id"]])
+        self.assertEqual(listed("--session-id", renamed["session_id"]), original)
+
+        request = {"request_id": str(uuid.uuid4()), "expected_run_id": renamed["run_id"],
+                   "expected_conversation_id": renamed["conversation_id"],
+                   "expected_generation": self.generation, "action": "history", "id": "fixture"}
+        guarded = self.hgs("schedules", self.name, "--session-id", renamed["session_id"], "--json", request=request)
+        self.assertEqual(guarded.returncode, 0, guarded.stderr)
+        self.assertEqual(json.loads(guarded.stdout)["result"]["session_id"], renamed["conversation_id"])
+        self.assertEqual([c["params"]["sessionId"] for c in self.calls if c["method"] == "schedules"],
+                         [renamed["conversation_id"]] * 3)
+        self.calls.clear()
+        for args in ((self.name, "--json"), (self.name, "--session-id", replacement["session_id"], "--json")):
+            refused = self.hgs("schedules", *args, request=request)
+            self.assertNotEqual(refused.returncode, 0)
+        foreign = self.hgs("--expect-machine", str(uuid.uuid4()), "schedules", "--session-id", renamed["session_id"])
+        self.assertNotEqual(foreign.returncode, 0)
+        self.assertIn("identity changed", foreign.stderr)
+        self.assertEqual(self.calls, [], "the stale identity must refuse before pinging the replacement")
+        self.assertEqual(listed(self.name)["items"][0]["id"], replacement["conversation_id"])
 
     def test_unresponsive_hosts_do_not_hold_up_search(self):
         # Two other DeepSeek accounts whose hosts accept and never answer.

@@ -59,6 +59,7 @@ class ConversationCache(context: Context) {
         files.invalidate(null)
         withContext(NonCancellable + Dispatchers.IO) { files.clear() }
     }
+    suspend fun migrate(sessions: List<Session>): Int = withContext(Dispatchers.IO) { files.migrate(sessions) }
     companion object {
         private const val KEY_ALIAS = "zerus_conversation_cache_v1"
         private val KEY_LOCK = Any()
@@ -105,13 +106,16 @@ internal class EncryptedConversationFiles(
         else memory[target.key]?.takeIf { validAge(it.storedAt) }?.raw
     }
     private fun validAge(at: Long) = at > 0 && at <= now() && now() - at <= ttlMillis
-    private fun identity(target: Target, raw: JSONObject): Boolean =
-        target.connectionId.isNotBlank() && target.computerId.isNotBlank() && target.session.isNotBlank() &&
-        target.key.toByteArray(Charsets.UTF_8).size <= 16 * 1024 &&
-        raw.string("name") == target.session && raw.string("run_id") == target.run &&
-        raw.string("conversation_id") == target.conversation && raw.string("archive_id") == target.archiveId &&
-        (target.archiveId.isNotBlank() || raw.string("state") != "archived") &&
-        raw.string("agent_id") == target.agentId && (target.agentId.isBlank() || raw.string("parent_conversation_id") == target.parentConversation)
+    private fun identity(target: Target, raw: JSONObject): Boolean {
+        val sameSession = if (target.sessionId.isNotBlank()) raw.string("session_id") == target.sessionId
+            else raw.string("name") == target.session
+        return target.connectionId.isNotBlank() && target.computerId.isNotBlank() && target.session.isNotBlank() &&
+            target.key.toByteArray(Charsets.UTF_8).size <= 16 * 1024 &&
+            sameSession && raw.string("run_id") == target.run &&
+            raw.string("conversation_id") == target.conversation && raw.string("archive_id") == target.archiveId &&
+            (target.archiveId.isNotBlank() || raw.string("state") != "archived") &&
+            raw.string("agent_id") == target.agentId && (target.agentId.isBlank() || raw.string("parent_conversation_id") == target.parentConversation)
+    }
     private fun name(target: Target) = MessageDigest.getInstance("SHA-256")
         .digest(target.key.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } + ".bin"
     private fun ensureRoot() {
@@ -158,7 +162,7 @@ internal class EncryptedConversationFiles(
         prune()
         val file = File(root, name(target))
         val entry = decode(file)
-        if (entry == null || entry.target != target) { file.delete(); return@synchronized null }
+        if (entry == null || !entry.target.sameDurableIdentity(target)) { file.delete(); return@synchronized null }
         if (remember(entry, generation)) entry.raw else null
     }
     fun write(target: Target, raw: JSONObject, observedAt: Long = now(), generation: Pair<Long, Long> = generation(target.connectionId)) = synchronized(diskLock) {
@@ -217,6 +221,29 @@ internal class EncryptedConversationFiles(
         ensureRoot(); root.listFiles()?.forEach { it.delete() }
         synchronized(memoryLock) { memory.clear(); if (pendingClears > 0) pendingClears-- }
         syncDirectory()
+    }
+    /** Re-key legacy label-keyed cache files to the durable session ID when a catalog row proves the binding. */
+    fun migrate(sessions: List<Session>): Int = synchronized(diskLock) {
+        if (runCatching { ensureRoot() }.isFailure) return@synchronized 0
+        var migrated = 0
+        for (file in objects()) {
+            val entry = decode(file) ?: continue
+            val next = SessionIdentityRebind.target(entry.target, sessions)
+            if (next == entry.target) continue
+            write(next, JSONObject(entry.raw), entry.observedAt, generation(next.connectionId))
+            // Delete the source only after a verified copy of THIS source (same content) or a
+            // destination at least as fresh as the source; a declined write must never delete it.
+            val destination = File(root, name(next))
+            val dest = if (name(next) != file.name) decode(destination) else null
+            if (dest != null && dest.target.sameDurableIdentity(next) &&
+                (dest.raw == entry.raw || dest.observedAt >= entry.observedAt)) {
+                file.delete()
+                synchronized(memoryLock) { memory.remove(entry.target.key) }
+                migrated++
+            }
+        }
+        syncDirectory()
+        migrated
     }
     companion object {
         private val DIRECTORY_LOCKS = ConcurrentHashMap<String, Any>()

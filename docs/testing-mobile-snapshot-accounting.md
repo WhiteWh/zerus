@@ -9,7 +9,7 @@ Build on the qualified source under the shared heavy lease, clearing inherited
 agent `HGS_*` context as for other tests:
 
 ```sh
-cargo +1.99.1 test --manifest-path services/mobile/connector/Cargo.toml \
+cargo +1.100.1 test --manifest-path services/mobile/connector/Cargo.toml \
   --locked --lib --no-run -j 4
 ```
 

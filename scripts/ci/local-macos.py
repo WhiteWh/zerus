@@ -35,8 +35,8 @@ SUPPORTED = {'client-native-macos-core', 'client-native-macos-tauri', 'connector
              'cli-macos-debug', 'cli-macos-core', 'cli-macos-native', 'clippy-macos'}
 RUST_CACHE = ('echo "rustc=$(rustc{toolchain} -Vv | git hash-object --stdin | cut -c1-16)" >> "$GITHUB_OUTPUT"\n'
               'echo "epoch=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"')
-TOOLCHAINS = {'rustup toolchain install 1.99.1 --profile minimal',
-              'rustup toolchain install 1.99.1 --profile minimal --component clippy',
+TOOLCHAINS = {'rustup toolchain install 1.100.1 --profile minimal',
+              'rustup toolchain install 1.100.1 --profile minimal --component clippy',
               'rustup toolchain install stable --profile minimal && rustup default stable'}
 TRANSPORT = {
     'python3 scripts/ci/macos-debug-artifact.py seal --directory artifacts/mac-cli-debug',
@@ -88,12 +88,12 @@ def plan(workflow, cli, selected=None):
                 continue
             if body.rstrip('\n') == 'brew install tmux python' or body.startswith('rustup toolchain install'):
                 if key == 'ios' and '--target' in body:
-                    body = body.replace('rustup toolchain install 1.99.1 --profile minimal --target',
-                                        'rustup target add --toolchain 1.99.1').replace(',', ' ')
+                    body = body.replace('rustup toolchain install 1.100.1 --profile minimal --target',
+                                        'rustup target add --toolchain 1.100.1').replace(',', ' ')
                 elif body.rstrip('\n') == 'brew install tmux python' or body.rstrip('\n') in TOOLCHAINS:
                     item.update(status='local', reason='preflight supplies tools; host package/toolchain mutation excluded')
                     continue
-            if body.rstrip('\n') in {RUST_CACHE.format(toolchain=t) for t in ('', ' +1.99.1')}:
+            if body.rstrip('\n') in {RUST_CACHE.format(toolchain=t) for t in ('', ' +1.100.1')}:
                 item.update(status='local', reason='exclusive local caches; no GitHub cache identity')
                 continue
             condition = step.get('if', '')
@@ -446,9 +446,9 @@ class Runner:
         if not rustup.exists():
             rustup.mkdir()
             (rustup / 'toolchains').mkdir()
-            subprocess.run(['cp', '-cR', str(Path.home() / '.rustup/toolchains/1.99.1-aarch64-apple-darwin'),
+            subprocess.run(['cp', '-cR', str(Path.home() / '.rustup/toolchains/1.100.1-aarch64-apple-darwin'),
                             str(rustup / 'toolchains')], check=True)
-        (rustup / 'settings.toml').write_text('version = "12"\ndefault_toolchain = "1.99.1-aarch64-apple-darwin"\nprofile = "minimal"\nauto_self_update = "disable"\n')
+        (rustup / 'settings.toml').write_text('version = "12"\ndefault_toolchain = "1.100.1-aarch64-apple-darwin"\nprofile = "minimal"\nauto_self_update = "disable"\n')
         cargo = self.cache / 'cargo'
         cargo.mkdir(exist_ok=True)
         if not (cargo / 'registry').exists():
@@ -463,7 +463,7 @@ class Runner:
         self.sandbox.write_text(profile(self.root, objects, self.temporary, system_temp))
         self.report['sandbox_sha256'] = CI.file_digest(self.sandbox)
         self.report['tools'] = {}
-        for name, command in {'rust': [str(self.tools / 'rustc'), '+1.99.1', '-Vv'],
+        for name, command in {'rust': [str(self.tools / 'rustc'), '+1.100.1', '-Vv'],
                               'tmux': ['/opt/homebrew/bin/tmux', '-V'],
                               'node': [str(self.node / 'node'), '--version']}.items():
             p = subprocess.run(command, capture_output=True, text=True, timeout=30,
@@ -509,7 +509,7 @@ class Runner:
                    XDG_CONFIG_HOME=str(home / '.config'), XDG_STATE_HOME=str(home / '.local/state'),
                    XDG_DATA_HOME=str(home / '.local/share'), XDG_CACHE_HOME=str(home / '.cache'),
                    CARGO_HOME=str(self.cache / 'cargo'), RUSTUP_HOME=str(self.cache / 'rustup'),
-                   RUSTUP_TOOLCHAIN='1.99.1', CARGO_TARGET_DIR=str(self.target),
+                   RUSTUP_TOOLCHAIN='1.100.1', CARGO_TARGET_DIR=str(self.target),
                    CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_TEST_DEBUG='0',
                    CARGO_BUILD_JOBS=str(self.args.workers), RUST_TEST_THREADS=str(self.args.workers),
                    DEVELOPER_DIR='/Applications/Xcode.app/Contents/Developer',

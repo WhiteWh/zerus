@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -157,6 +158,12 @@ private val TerminalForeground = Color(0xFFD4D4D4)
                         if(action.status in listOf("failed","reviewed")) TextButton(onClick = { model.restoreTerminalInput(action) }) { Text("Restore input") }
                     }
                 }
+                model.outgoing.lastOrNull { it.belongsTo(target) && it.blocksSending }?.takeIf { it.status == "uncertain" }?.let { message ->
+                    val terminalGeneration = model.terminalNavigation
+                    TerminalOutgoingRecovery(message,
+                        checking = "outgoing:${message.requestId}" in model.receiptFlights,
+                        onCheck = { model.checkOutgoing(message, terminalScope = true, terminalGeneration = terminalGeneration) })
+                }
                 TerminalInputEditor(model,target,selecting,fresh) { key ->
                     if(key in listOf("C-c","C-d")) current?.string("terminal_binding_id")?.let { dangerousKey = key to it }
                     else model.terminalInput(target,key = key)
@@ -183,6 +190,21 @@ private val TerminalForeground = Color(0xFFD4D4D4)
                 dangerousKey = null
             },enabled = model.terminalState?.string("terminal_binding_id") == binding && model.terminalReason(target).isBlank()) { Text("Send $key") } },
             dismissButton = { TextButton(onClick = { dangerousKey = null }) { Text("Cancel") } }) }
+    }
+}
+
+/** Recovery action for the exact saved outgoing original that blocks the live parent Terminal. */
+@Composable private fun TerminalOutgoingRecovery(message: OutgoingMessage, checking: Boolean, onCheck: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Previous message not confirmed", color = MaterialTheme.colorScheme.tertiary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+            Text(message.text.ifBlank { message.attachments.joinToString { it.name } }, maxLines = 1,
+                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onCheck, enabled = !checking) { Text("Check delivery") }
+            }
+        }
     }
 }
 

@@ -23,15 +23,15 @@ APP_CLASSES = {"Lapp/zerus/mobile/SessionProjectController;", "Lapp/zerus/mobile
 IMAGE = "system-images;android-35;google_apis;x86_64"
 SERIAL = "emulator-5554"
 REVISIONS = {"emulator": "37.2.12", IMAGE: "9.0.0"}
-HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1"})
+HOSTED_IMAGES = frozenset({"20261012.334.1", "20261018.339.1", "20261023.334.3", "20261111.370.1", "20261122.23.1"})
 RUNTIME_PACKAGES = {
     "libpulse0": "1:16.1+dfsg1-2ubuntu10.1",
     "libnss3": "2:3.98-1ubuntu0.3",
     "libnspr4": "2:4.35-1.1build1",
     "libpng16-16t64": "1.6.43-5ubuntu0.7",
-    "libexpat1": "2.6.1-2ubuntu0.6",
+    "libexpat1": "2.6.1-2ubuntu0.7",
     "libdrm2": "2.4.125-1ubuntu0.1~24.04.2",
-    "libxi6": "2:1.8.1-1build1",
+    "libxi6": "2:1.8.1-1ubuntu0.1",
     "libxext6": "2:1.3.4-1build2",
     "libxkbfile1": "1:1.1.0-1build4"
 }
@@ -87,10 +87,22 @@ def java_release(text):
     return {name: fields[name] for name in ("JAVA_VERSION", "JAVA_RUNTIME_VERSION", "IMPLEMENTOR_VERSION", "FULL_VERSION", "SEMANTIC_VERSION", "JVM_VERSION", "IMPLEMENTOR") if name in fields}
 
 
+def platform_tools_pin(pins):
+    selected = pins["platform_tools"]
+    assert selected["revision"] == "37.0.3" and selected["channel"] == "channel-0"
+    archive = selected["archive"]
+    assert archive["url"] == "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip"
+    assert type(archive["bytes"]) is int and 0 < archive["bytes"] <= 32 * 1024 ** 2
+    assert archive["checksum_type"] == "sha1" and re.fullmatch(r"[0-9a-f]{40}", archive["checksum"])
+    assert re.fullmatch(r"[0-9a-f]{64}", archive["sha256"])
+    return selected
+
+
 def validate_inputs(environment, pins):
     """Versions are a reviewed selection, never an instruction to take latest."""
     assert re.fullmatch(r"[0-9a-f]{40}", environment["EXPECTED_SOURCE"])
     assert pins["schema"] == 1 and set(pins["packages"]) == set(REVISIONS)
+    platform_tools_pin(pins)
     for package, key in (("emulator", "EMULATOR"), (IMAGE, "SYSTEM_IMAGE")):
         selected = pins["packages"][package]
         expected = environment["EXPECTED_" + key + "_REVISION"]
@@ -277,37 +289,49 @@ def revision(path):
 
 
 def install_emulator(archive, destination, selected):
+    return install_sdk_archive(archive, destination, selected, "emulator")
+
+
+def install_platform_tools(archive, destination, selected):
+    return install_sdk_archive(archive, destination, selected, "platform-tools")
+
+
+def install_sdk_archive(archive, destination, selected, tool):
     """Verify the complete published archive before staging any executable bytes."""
     import shutil
     import stat
     from pathlib import PurePosixPath
+    revision, program, entries_cap, compressed_cap, expanded_cap, properties = {
+        "emulator": (REVISIONS["emulator"], "emulator", 1024, 512 * 1024 ** 2, 1024 ** 3, emulator_properties),
+        "platform-tools": ("37.0.3", "adb", 128, 32 * 1024 ** 2, 128 * 1024 ** 2, platform_tools_properties),
+    }[tool]
     expected = selected["archive"]
-    assert selected["revision"] == REVISIONS["emulator"] and expected["checksum_type"] == "sha1"
-    assert not destination.exists() and not destination.is_symlink(), "emulator destination already exists"
-    assert not archive.is_symlink() and archive.stat().st_size == expected["bytes"] <= 512 * 1024 ** 2, "emulator archive size"
+    assert selected["revision"] == revision and expected["checksum_type"] == "sha1"
+    assert not destination.exists() and not destination.is_symlink(), "SDK destination already exists"
+    assert not archive.is_symlink() and archive.stat().st_size == expected["bytes"] <= compressed_cap, "SDK archive size"
     with archive.open("rb") as source:
         sha1, sha256 = hashlib.sha1(), hashlib.sha256()
         for block in iter(lambda: source.read(1024 * 1024), b""):
             sha1.update(block); sha256.update(block)
-        assert sha1.hexdigest() == expected["checksum"], "emulator published checksum"
-        assert sha256.hexdigest() == expected["sha256"], "emulator archive SHA256"
+        assert sha1.hexdigest() == expected["checksum"], "SDK published checksum"
+        assert sha256.hexdigest() == expected["sha256"], "SDK archive SHA256"
         source.seek(0)
         with zipfile.ZipFile(source) as package:
             entries = package.infolist()
-            assert 0 < len(entries) <= 1024 and sum(entry.file_size for entry in entries) <= 1024 ** 3, "emulator archive expansion"
+            assert 0 < len(entries) <= entries_cap and sum(entry.file_size for entry in entries) <= expanded_cap, "SDK archive expansion"
             names = set()
             for entry in entries:
                 name = entry.filename; path = PurePosixPath(name)
-                assert len(name) <= 1024 and "\\" not in name and path.parts and path.parts[0] == "emulator"
+                assert len(name) <= 1024 and "\\" not in name and path.parts and path.parts[0] == tool
                 assert not path.is_absolute() and ".." not in path.parts and name == path.as_posix() + ("/" if entry.is_dir() else "")
-                assert name not in names and not entry.flag_bits & 1, "emulator duplicate/encrypted entry"
+                assert name not in names and not entry.flag_bits & 1, "SDK duplicate/encrypted entry"
                 names.add(name)
                 kind = stat.S_IFMT(entry.external_attr >> 16)
-                assert kind in ({0, stat.S_IFDIR} if entry.is_dir() else {0, stat.S_IFREG}), "emulator archive entry type"
+                assert kind in ({0, stat.S_IFDIR} if entry.is_dir() else {0, stat.S_IFREG}), "SDK archive entry type"
                 assert entry.is_dir() or len(path.parts) > 1
-            assert {"emulator/emulator", "emulator/source.properties"} <= names
-            assert package.getinfo("emulator/source.properties").file_size <= 4096, "emulator properties size"
-            assert emulator_properties(package.read("emulator/source.properties")) == selected["revision"], "emulator archive revision"
+            assert {f"{tool}/{program}", f"{tool}/source.properties"} <= names
+            assert package.getinfo(f"{tool}/source.properties").file_size <= 4096, "SDK properties size"
+            assert properties(package.read(f"{tool}/source.properties")) == selected["revision"], "SDK archive revision"
             destination.mkdir(mode=0o700)
             try:
                 for entry in entries:
@@ -319,11 +343,16 @@ def install_emulator(archive, destination, selected):
                         with package.open(entry) as incoming, target.open("xb") as output:
                             shutil.copyfileobj(incoming, output, 1024 * 1024)
                         target.chmod(0o700 if entry.external_attr >> 16 & 0o111 else 0o600)
-                assert (destination / "emulator/emulator").stat().st_mode & 0o100, "emulator executable mode"
+                assert (destination / tool / program).stat().st_mode & 0o100, "SDK executable mode"
             except BaseException:
                 shutil.rmtree(destination)
                 raise
-    return destination / "emulator"
+    return destination / tool
+
+
+def platform_tools_properties(raw):
+    assert raw == b"Pkg.UserSrc=false\nPkg.Revision=37.0.3\n", "platform-tools exact properties"
+    return "37.0.3"
 
 
 def emulator_properties(raw):
@@ -513,6 +542,15 @@ def main():
         save("setup-tools.json", {str(path): sha(path) for path in (java / "release", java / "bin/java", sdkmanager,
              project / "mobile/android/gradle/wrapper/gradle-wrapper.jar", project / "mobile/android/gradle/wrapper/gradle-wrapper.properties")})
         run("sdk-packages", [sdkmanager, "--channel=0", "platforms;android-36", "build-tools;36.0.0", IMAGE], 240, b"y\n" * 8)
+        selected_tools = platform_tools_pin(pins)
+        tools_archive = root / "platform-tools.zip"
+        run("platform-tools-download", ["curl", "--fail", "--location", "--silent", "--show-error", "--proto", "=https",
+            "--proto-redir", "=https", "--retry", "0", "--max-time", "90", "--max-filesize", str(selected_tools["archive"]["bytes"]),
+            "--output", tools_archive, selected_tools["archive"]["url"]], 100)
+        platform_tools_root = install_platform_tools(tools_archive, root / "pinned-platform-tools", selected_tools)
+        save("platform-tools-provisioning.json", {"archive": selected_tools["archive"], "actual_sha256": sha(tools_archive),
+            "source_properties_sha256": sha(platform_tools_root / "source.properties"), "revision": selected_tools["revision"]})
+        tools_archive.unlink()
         selected = pins["packages"]["emulator"]
         archive = root / "emulator.zip"
         run("emulator-download", ["curl", "--fail", "--location", "--silent", "--show-error", "--proto", "=https",
@@ -525,9 +563,9 @@ def main():
         image = sdk / "system-images/android-35/google_apis/x86_64"
         assert revision(emulator_root / "source.properties") == os.environ["EXPECTED_EMULATOR_REVISION"]
         assert revision(image / "package.xml") == os.environ["EXPECTED_SYSTEM_IMAGE_REVISION"]
-        assert "Pkg.Revision=37.0.1" in (sdk / "platform-tools/source.properties").read_text().splitlines()
+        assert platform_tools_properties((platform_tools_root / "source.properties").read_bytes()) == "37.0.3"
         assert "Pkg.Revision=36.0.0" in (sdk / "build-tools/36.0.0/source.properties").read_text().splitlines()
-        adb, emulator = sdk / "platform-tools/adb", emulator_root / "emulator"
+        adb, emulator = platform_tools_root / "adb", emulator_root / "emulator"
         library_path = ":".join(str(emulator_root / name) for name in ("lib64", "lib64/qt/lib", "lib64/gles_swiftshader"))
         libraries = run("emulator-ldd", ["env", "LD_LIBRARY_PATH=" + library_path, "ldd", emulator_root / "qemu/linux-x86_64/qemu-system-x86_64"], 30)
         emulator_runtime_libraries(libraries)
@@ -547,9 +585,9 @@ def main():
         assert ndk_properties["Pkg.Revision"] == "28.2.13676358"
         for path in (native_bin / "rustup", native_bin / "cargo-ndk", sdk / "ndk/28.2.13676358/source.properties"):
             tools_before[str(path)] = sha(path)
-        assert run("rust-version", [native_bin / "rustc", "+1.99.1", "--version"]).startswith("rustc 1.99.1 ")
-        assert run("cargo-ndk-version", [native_bin / "cargo", "+1.99.1", "ndk", "--version"]).strip() == "cargo-ndk 4.1.2"
-        targets = run("rust-targets", [native_bin / "rustup", "target", "list", "--installed", "--toolchain", "1.99.1"]).splitlines()
+        assert run("rust-version", [native_bin / "rustc", "+1.100.1", "--version"]).startswith("rustc 1.100.1 ")
+        assert run("cargo-ndk-version", [native_bin / "cargo", "+1.100.1", "ndk", "--version"]).strip() == "cargo-ndk 4.1.2"
+        targets = run("rust-targets", [native_bin / "rustup", "target", "list", "--installed", "--toolchain", "1.100.1"]).splitlines()
         assert {"aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"} <= set(targets)
         save("native-tools.json", {"cargo_home": env["CARGO_HOME"], "rustup_home": env["RUSTUP_HOME"], "targets": targets,
                                    "scope": "prepared disposable hosted tools only; no inherited owner tool/cache environment"})

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 
 HGS = Path(os.environ.get('HGS_TEST_BIN', Path(__file__).resolve().parents[1] / 'target/debug/hgs')).resolve()
 LEAD_ID = '22222222-2222-4222-8222-222222222222'
@@ -197,6 +198,37 @@ class ParentLink(unittest.TestCase):
             self.assertIn('only to new sessions',refused.stderr)
             self.assertEqual(before,len([r for r in requests if r['method']=='create']))
 
+    def test_explicit_parent_choices_follow_the_unindexed_original_after_rename(self):
+        original = self.native('dsh', 43)
+        choice = {key: original[key] for key in ('session_id', 'name', 'run_id', 'conversation_id')}
+        self.path(original).unlink()
+        renamed = dict(original, name='dsh/example/renamed-parent')
+        self.write(renamed)
+        with self.native_host(renamed) as (env, _, requests):
+            for reused in (False, True):
+                if reused:
+                    # Even matching run and conversation do not make the new
+                    # label holder the session that the person chose.
+                    self.write(dict(original, session_id=str(uuid.uuid4())))
+                for action in ('set', 'adopt'):
+                    reply = self.parent(self.worker, action, parent=choice)['parent']
+                    self.assertEqual((reply['session_id'], reply['name']),
+                                     (original['session_id'], renamed['name']))
+                    self.parent(self.worker, 'clear')
+            result = subprocess.run([str(HGS), 'dsh', str(self.root), '--new', '-d', '-n', 'renamed-parent-child',
+                                     '--parent', json.dumps(choice)], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            child = next(json.loads(path.read_text()) for path in (self.state / 'dsh/bindings').glob('*.json')
+                         if json.loads(path.read_text())['name'].endswith('/renamed-parent-child'))
+            self.assertEqual((child['parent']['session_id'], child['parent']['name']),
+                             (original['session_id'], renamed['name']))
+            self.path(renamed).unlink()
+            before = len(requests)
+            refused = self.parent(self.worker, 'adopt', parent=choice, success=False)
+            self.assertIn('not a session on this computer', refused)
+            self.assertEqual(len(requests), before)
+
     def parent(self, target, action, caller=None, success=True, **extra):
         env = dict(self.env)
         if caller:
@@ -342,6 +374,21 @@ class ParentLink(unittest.TestCase):
         self.assertIn('already has the parent', self.choose(self.worker, other, success=False))
         self.assertEqual(self.choose(self.worker, other, replace=True)['previous']['session_id'], LEAD_ID)
 
+    def test_parent_change_selects_the_original_child_after_its_label_is_reused(self):
+        renamed = dict(self.worker, name='codex/example/renamed-child')
+        self.write(renamed)
+        replacement = dict(self.worker, session_id=str(uuid.uuid4()))
+        self.write(replacement)
+        choice = {key: self.lead[key] for key in ('session_id', 'name', 'run_id', 'conversation_id')}
+        request = dict(expected_run_id=renamed['run_id'], expected_conversation_id=renamed['conversation_id'],
+                       action='set', parent=choice)
+        result = subprocess.run([str(HGS), 'parent', self.worker['name'], '--session-id', WORKER_ID, '--json'],
+                                env=self.env, input=json.dumps(request), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['name'], renamed['name'])
+        self.assertEqual(self.read(renamed)['parent']['session_id'], LEAD_ID)
+        self.assertNotIn('parent', self.read(replacement))
+
     def test_an_explicit_parent_must_be_exact_and_never_close_a_loop(self):
         self.assertIn('own parent', self.choose(self.lead, self.lead, success=False))
         self.assertIn('changed', self.choose(self.worker, dict(self.lead, run_id='run-old'), success=False))
@@ -352,6 +399,20 @@ class ParentLink(unittest.TestCase):
         # worker leads lead; making worker a child of lead would close the loop.
         self.choose(self.lead, self.worker)
         self.assertIn('cycle', self.choose(self.worker, self.lead, success=False))
+        self.assertNotIn('parent', self.read(self.worker))
+
+    def test_a_renamed_unindexed_ancestor_does_not_hide_a_cycle(self):
+        intermediate = dict(self.lead, name='claude/example/intermediate',
+                            session_id=str(uuid.uuid4()), run_id='intermediate-run',
+                            conversation_id='intermediate-conversation')
+        self.write(intermediate)
+        self.choose(intermediate, self.worker)
+        self.choose(self.lead, intermediate)
+        renamed = dict(self.read(intermediate), name='claude/example/intermediate-renamed')
+        self.path(intermediate).unlink()
+        (self.state / 'ids' / (intermediate['session_id'] + '.json')).unlink(missing_ok=True)
+        self.write(renamed)
+        self.assertIn('would make a cycle', self.choose(self.worker, self.lead, success=False))
         self.assertNotIn('parent', self.read(self.worker))
 
     def test_native_children_read_adopt_set_clear_and_exact_guards(self):

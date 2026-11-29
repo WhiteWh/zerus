@@ -5,6 +5,8 @@ use sha2::Digest;
 use std::fs::OpenOptions;
 use std::sync::OnceLock;
 
+pub(super) mod codex_busy;
+
 /// Final replies are the conversation itself, not an excerpt: Activity reads
 /// them from the journal once the provider transcript window has moved on.
 pub(super) const REPLY_LIMIT: usize = 32_000;
@@ -308,7 +310,73 @@ pub(super) fn event_db_shared() -> Result<EventDb> {
     })
 }
 
+/// Append the notice and retain its identity in the same transaction. Ordinary
+/// Activity retention can remove a row without making its refusal publish again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn child_policy_notice(
+    tx: &rusqlite::Transaction<'_>,
+    parent: &Value,
+    id: &str,
+    event: &Value,
+) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS child_policy_notices_v1 (id TEXT PRIMARY KEY) WITHOUT ROWID;",
+    )
+    .map_err(|error| error.to_string())?;
+    if tx
+        .execute("INSERT OR IGNORE INTO child_policy_notices_v1(id) VALUES (?1)", [id])
+        .map_err(|error| error.to_string())?
+        != 0
+    {
+        tx.execute(
+            "INSERT INTO events(name, conversation, payload) VALUES (?1, ?2, ?3)",
+            params![journal_name(parent), string(parent, "conversation_id"), event.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn child_policy_notice_tombstone_and_event_commit_together() {
+    let fixture = tempfile::tempdir().unwrap();
+    let parent = json!({"name":"codex/example/parent","conversation_id":"chat"});
+    let notice = json!({"type":"Notification","source":"zerus_child_policy"});
+    let open = || event_db_at(fixture.path()).unwrap();
+    let rows = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM events", [], |row| row.get::<_, u64>(0)).unwrap()
+    };
+    let publish = |db: &mut Connection| -> Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        child_policy_notice(&tx, &parent, "native-event", &notice)?;
+        tx.commit().map_err(|error| error.to_string())
+    };
+    let mut db = open();
+    db.execute_batch(
+        "CREATE TRIGGER fixture_unavailable BEFORE INSERT ON events BEGIN
+            SELECT RAISE(ABORT, 'simulated unavailable writer');
+         END;",
+    ).unwrap();
+    assert!(publish(&mut db).is_err());
+    assert_eq!(rows(&db), 0);
+    db.execute_batch("DROP TRIGGER fixture_unavailable;").unwrap();
+    publish(&mut db).unwrap();
+    drop(db);
+    let mut db = open();
+    publish(&mut db).unwrap();
+    assert_eq!(rows(&db), 1);
+    db.execute_batch("DELETE FROM events;").unwrap();
+    publish(&mut db).unwrap();
+    assert_eq!(rows(&db), 0);
+}
+
 fn event_db_at(root: &Path) -> Result<Connection> {
+    event_db_with_timeout(root, std::time::Duration::from_secs(3))
+}
+
+fn event_db_with_timeout(root: &Path, timeout: std::time::Duration) -> Result<Connection> {
     private_dir(root)?;
     let path = root.join("events.sqlite3");
     // Never close a raw descriptor of the live journal on Unix: it would drop
@@ -329,8 +397,7 @@ fn event_db_at(root: &Path) -> Result<Connection> {
     let db = Connection::open(&path).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     crate::sqlite_file::bind(&db, identity).map_err(|e| e.to_string())?;
-    db.busy_timeout(std::time::Duration::from_secs(3))
-        .map_err(|e| e.to_string())?;
+    db.busy_timeout(timeout).map_err(|e| e.to_string())?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, name TEXT, conversation TEXT, payload TEXT);
         CREATE INDEX IF NOT EXISTS events_session ON events(name, conversation, seq);
         CREATE INDEX IF NOT EXISTS events_subagent_activity ON events(name, conversation,
@@ -372,6 +439,13 @@ fn kimi_completion_logged(db: &Connection, record: &Value, id: u64) -> Result<bo
 }
 
 pub(super) fn log_event(record: &Value, event: &Value) -> Result<()> {
+    log_event_with_send(record, event, None, None, None)
+}
+
+pub(super) fn log_event_with_send(
+    record: &Value, event: &Value, claude_request: Option<&str>, kimi_request: Option<&str>,
+    codex_terminal_request: Option<&str>,
+) -> Result<()> {
     // Kimi's heartbeat and Claude's model switch change state, not Activity;
     // the model selector shows the switch.
     if ["SessionHeartbeat", "PostModelSwitch"].contains(&string(event, "hook_event_name")) {
@@ -402,9 +476,31 @@ pub(super) fn log_event(record: &Value, event: &Value) -> Result<()> {
         }
     }
     retain_message_text(&mut data, event);
+    codex_busy::note_turn(record, event, &mut data);
+    if let Some(request) = codex_terminal_request {
+        data["codex_terminal_request_id"] = json!(request);
+        data["conversation_id"] = record["conversation_id"].clone();
+    }
+    if record["agent"] == "claude" && event["hook_event_name"] == "UserPromptSubmit"
+        && string(&data, "agent_id").is_empty()
+        && string(&data, "origin").is_empty()
+        && ["", "user"].contains(&string(&data, "turn_origin"))
+        && event["session_id"] == record["conversation_id"]
+        && receipt_index::claude_prompt_uuid(string(event, "prompt_id"))
+    {
+        data["claude_prompt_id"] = event["prompt_id"].clone();
+        if let Some(request) = claude_request {
+            data["claude_outbox_request_id"] = json!(request);
+        }
+        data["conversation_id"] = record["conversation_id"].clone();
+    }
     if let Some(id) = kimi_turn_id(record, event) {
         data["kimi_turn_id"] = json!(id);
         data["kimi_conversation_id"] = record["conversation_id"].clone();
+        if let Some(request) = kimi_request {
+            data["kimi_request_id"] = json!(request);
+            data["conversation_id"] = record["conversation_id"].clone();
+        }
         if ["kimi_wire","kimi_hook"].contains(&string(event,"turn_identity_source")) {
             data["turn_identity_source"] = event["turn_identity_source"].clone();
         }
@@ -793,23 +889,33 @@ fn kimi_reply(db: &Connection, record: &Value, skip_scheduled: bool) -> Result<O
 /// A session's status. Its readers of the live pane (the effort footer and
 /// every terminal chooser) share one capture of it.
 pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
-    // Every summary captures the latest reply.
-    #[cfg(test)]
-    read_order::note("reply");
-    kimi_tui_choice::observing(|| observed_summary(record, live_pane, None))
+    kimi_tui_choice::observing(|| observed_summary(record, live_pane, None, false))
 }
 
 pub(super) fn archive_summary(record: &Value, name_taken: bool) -> Value {
-    kimi_tui_choice::observing(|| observed_summary(record, false, Some(name_taken)))
+    kimi_tui_choice::observing(|| observed_summary(record, false, Some(name_taken), false))
 }
 
-fn observed_summary(record: &Value, live_pane: bool, archive_name_taken: Option<bool>) -> Value {
+fn observed_summary(record: &Value, live_pane: bool, archive_name_taken: Option<bool>, details: bool) -> Value {
+    if record["backend"] == "agy" && !string(record, "archive_id").is_empty() {
+        return retired_agy::row(record, None);
+    }
     let mut output = normalized_activity(record, live_pane);
     output["conversation_id"] = record["conversation_id"].clone();
     output
         .as_object_mut()
         .unwrap()
         .extend(goals::summary(record).as_object().unwrap().clone());
+    if let Some((schedules, inventory)) =
+        claude_loops::projection(record, output["process_state"] == "running", details)
+    {
+        output["schedules"] = schedules;
+        if details {
+            output["claude_loops"] = inventory;
+        }
+    }
+    #[cfg(test)]
+    read_order::note("reply");
     if let Ok(reply) = latest_reply(record, output["schedules"]["recurring"].as_u64()) {
         output
             .as_object_mut()
@@ -1366,9 +1472,17 @@ pub(super) fn inspection_with(
         read(name)?
     };
     phases.mark("record");
+    if archive_id.is_some() && record["backend"] == "agy" {
+        drop(_guard);
+        return Ok(retired_agy::row(&record, Some(after.max(0) as u64)));
+    }
     if archive_id.is_some() && record["backend"] == "dsh" {
         drop(_guard);
         return dsh::retirement::inspect(&record, after);
+    }
+    if archive_id.is_some() && record["backend"] == "opencode" {
+        drop(_guard);
+        return Ok(opencode::archives::inspect(&record));
     }
     if archive_id.is_none() {
         input::acceptance::reconcile_locked(&mut record)?;
@@ -1431,7 +1545,7 @@ pub(super) fn inspection_with(
             output[key] = value.clone();
         }
     }
-    let summary = summary(&record, panes.is_some());
+    let summary = kimi_tui_choice::observing(|| observed_summary(&record, panes.is_some(), None, true));
     output
         .as_object_mut()
         .unwrap()
@@ -1446,6 +1560,49 @@ pub(super) fn inspection_with(
     }
     keep_warm::visible(&mut output, &record);
     output["tracked"] = json!(true);
+    // Read under the same record lock and after the same acceptance
+    // reconciliation as the ordinary input gate. A missing observation is
+    // different from a live conversation whose earlier input has cleared.
+    if archive_id.is_none()
+        && panes.is_some()
+        && output["process_state"] == "running"
+        && record["run_identity_version"] == 1
+        && AGENTS.contains(&string(&record, "agent"))
+        && !string(&record, "conversation_id").is_empty()
+        && string(&record, "expected_id").is_empty()
+        && string(&record, "error").is_empty()
+        && !pause_active(&record)
+    {
+        output["previous_message_pending"] = json!(input::previous_message_pending(&record));
+        // This owning host can return the exact pre-input refusal required
+        // by the desktop FIFO. Older inspections leave the field absent.
+        output["guarded_idle_send"] = json!(true);
+        if record["agent"] == "codex" {
+            output["codex_interrupted_outbox_supported"] = json!(true);
+            output["codex_busy_outbox_supported"] = json!(true);
+            // A multi-task pane cannot prove which thread would receive Enter.
+            // Its existing exact-thread queued route remains available.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            { output["codex_ordered_manual_turn_send"] = json!(!codex_tasks::multiple(&record)); }
+            output["codex_manual_turn_send"] = json!(!codex_tasks::multiple(&record));
+            output["codex_idle_outbox_supported"] = json!(true);
+        }
+        if record["agent"] == "claude" {
+            output["claude_outbox_supported"] = json!(true);
+        }
+        if input::supports_native_accept(&record) {
+            output["terminal_native_accept_supported"] = json!(true);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if archive_id.is_none()
+        && panes.is_some()
+        && output["process_state"] == "exited"
+        && catalog_process_unverified(&record)
+        && input::native_readiness::witness_for_inspection(&record)
+    {
+        output["verified_previous_message_pending"] = json!(input::previous_message_pending(&record));
+    }
     if archive_id.is_some() {
         output["state"] = json!("archived");
         // The same locked predicate as Restore admission. Standing resume
@@ -1462,6 +1619,11 @@ pub(super) fn inspection_with(
         }
     }
     phases.mark("summary");
+    if output["previous_message_pending"] == true {
+        if let Some(submission) = input::acceptance::pending_zerus_submission(&record) {
+            output["pending_zerus_submission"] = submission;
+        }
+    }
     // Before the listed questions and the provider messages below.
     if current_read && archive_id.is_none() {
         if let Some(current) = read_marks::current_read(name, &record, summary, panes.is_some()) {
@@ -1637,6 +1799,7 @@ pub(super) fn inspection_with(
     output["message_events_truncated"] = json!(truncated);
     output["message_events_limit"] = json!(MESSAGE_EVENTS_LIMIT);
     output["message_events_max_bytes"] = json!(MESSAGE_EVENTS_BYTES);
+    codex_busy::decorate(&db, &record, &mut output);
     attachments::decorate(&record, "", &mut output);
     // U35: messages hgs holds until the agent takes the previous one, and that
     // this hgs holds them for a client that asks (`queue_when_unconfirmed`).

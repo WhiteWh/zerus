@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use zerus_client_core::drafts::DraftStore;
+use zerus_client_core::drafts::{DraftStore, SessionOwnership, StoredDraft};
 use zerus_client_core::voice_composer::{Preferences, State, Target};
 use zerus_client_core::voice_driver::{Capture, Input, Out, RecorderEvent, VoiceDriver};
 
@@ -334,7 +334,15 @@ fn a_voice_draft_under_the_name_key_moves_to_the_session_id_key() {
     let drafts = Arc::new(DraftStore::open(root.clone()));
     let legacy = "voice-message-draft\nlocal\nclaude/p/fix";
     let moved = "voice-message-draft\nlocal\nid:3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f";
-    let mut held = StoredDraft::default();
+    let mut held = StoredDraft {
+        session_ownership: SessionOwnership::new(
+            "local",
+            Some("3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f"),
+            "run-1",
+            "conv-1",
+        ),
+        ..StoredDraft::default()
+    };
     held.form_state
         .insert("video".into(), json!({"seconds": 3}));
     drafts.save_durable(legacy, held.clone(), |_| {});
@@ -359,9 +367,11 @@ fn a_voice_draft_under_the_name_key_moves_to_the_session_id_key() {
         target: Target {
             key: "local\nid:3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f".into(),
             legacy_key: "local\nclaude/p/fix".into(),
+            host: "local".into(),
             session: "claude/p/fix".into(),
             run: "run-1".into(),
             conversation: "conv-1".into(),
+            session_id: "3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f".into(),
             available: true,
             ..Target::default()
         },
@@ -377,4 +387,75 @@ fn a_voice_draft_under_the_name_key_moves_to_the_session_id_key() {
     let here = read_draft(&root, moved).draft;
     assert_eq!(here.form_state, held.form_state);
     assert_eq!(here.session_label, "claude/p/fix");
+}
+
+#[test]
+fn a_voice_driver_never_adopts_a_legacy_draft_for_a_different_current_id() {
+    let folder = Folder(std::env::temp_dir().join(format!(
+        "zerus-voice-driver-adoption-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let drafts = Arc::new(DraftStore::open(folder.0.join("drafts")));
+    let original_id = "3f2a9c1d-6b7e-4c2a-9d1f-0a1b2c3d4e5f";
+    let replacement_id = "11111111-2222-4333-8444-555555555555";
+    let legacy = "voice-message-draft\nlocal\nclaude/p/fix";
+    let original = StoredDraft {
+        draft: zerus_client_core::attachments::Draft {
+            text: "original voice draft".into(),
+            ..zerus_client_core::attachments::Draft::default()
+        },
+        session_ownership: SessionOwnership::new("local", Some(original_id), "run-1", "conv-1"),
+        ..StoredDraft::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    drafts.save_durable(legacy, original, move |result| tx.send(result).unwrap());
+    rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+
+    let (sink, outs) = mpsc::channel();
+    let sink = Mutex::new(sink);
+    let next = AtomicU64::new(0);
+    let driver = VoiceDriver::start(
+        folder.0.join("no-hgs"),
+        Arc::clone(&drafts),
+        Box::new(FakeCapture {
+            events: Arc::new(Mutex::new(None)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Box::new(move |out| {
+            let _ = sink.lock().unwrap().send(out);
+        }),
+        Box::new(|_| {}),
+        move || id(next.fetch_add(1, Ordering::SeqCst) + 1),
+    );
+    driver.input(Input::Update {
+        target: Target {
+            key: format!("local\nid:{replacement_id}"),
+            legacy_key: "local\nclaude/p/fix".into(),
+            host: "local".into(),
+            session: "claude/p/fix".into(),
+            run: "run-1".into(),
+            conversation: "conv-1".into(),
+            session_id: replacement_id.into(),
+            available: true,
+            ..Target::default()
+        },
+        input_visible: true,
+        preferences: Preferences::default(),
+    });
+    wait(
+        &outs,
+        |out| matches!(out, Out::Shown { shown } if shown.voice_enabled),
+    );
+    drafts.flush();
+    let kept = zerus_client_core::drafts::read_draft(drafts.root(), legacy);
+    assert!(kept.draft.session_ownership.is_some());
+    assert_eq!(kept.draft.draft.text, "original voice draft");
+    let replacement = zerus_client_core::drafts::read_draft(
+        drafts.root(),
+        &format!("voice-message-draft\nlocal\nid:{replacement_id}"),
+    );
+    assert_eq!(replacement.draft, StoredDraft::default());
+    driver.close();
 }

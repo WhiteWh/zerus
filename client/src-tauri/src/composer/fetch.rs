@@ -173,6 +173,28 @@ impl Fetcher {
             .map(|(fetched, _)| fetched)
     }
 
+    async fn preview(
+        self: &Arc<Self>,
+        computer: &str,
+        file: AttachmentRef,
+        expected_digest: Option<&str>,
+    ) -> Result<Fetched, String> {
+        let fetched = self.fetch(computer, file, false).await?;
+        if let Some(expected) = expected_digest {
+            // The native queue can share a read across renderer generations.
+            // A replacement preview may use only a copy of its own bytes.
+            let digest = fetched
+                .path
+                .strip_prefix("cache/")
+                .and_then(|relative| relative.split_once('/'))
+                .map(|(digest, _)| digest);
+            if digest != Some(expected) {
+                return Err("Attachment preview no longer matches the local image.".to_owned());
+            }
+        }
+        Ok(fetched)
+    }
+
     async fn local(
         self: &Arc<Self>,
         computer: &str,
@@ -411,10 +433,13 @@ pub async fn attachment_fetch(
     fetcher: tauri::State<'_, Arc<Fetcher>>,
     computer: String,
     file: AttachmentRef,
+    preview_digest: Option<String>,
 ) -> Result<Fetched, String> {
     // Awaited, not waited for: a queued read holds no thread.
     let fetcher = Arc::clone(fetcher.inner());
-    fetcher.fetch(&computer, file, false).await
+    fetcher
+        .preview(&computer, file, preview_digest.as_deref())
+        .await
 }
 
 /// Read a recording through the same receipt-bound, bounded attachment
@@ -574,6 +599,63 @@ mod tests {
         assert!(
             fetcher.cache().shown(&one.path).is_some(),
             "the path names the copy"
+        );
+    }
+
+    #[test]
+    fn a_replacement_preview_rejects_the_original_coalesced_completion() {
+        let root = dir("fetch-preview-replaced");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (schedule, jobs) = std::sync::mpsc::channel();
+        let spawn: Spawn = Arc::new(move |job| {
+            let _ = schedule.send(job);
+        });
+        let fetcher = Fetcher::new(
+            Cache::new(root.join("cache")),
+            storing("shot.png", PNG, &calls),
+            spawn,
+        );
+        let original_fetcher = Arc::clone(&fetcher);
+        let original =
+            std::thread::spawn(move || get(&original_fetcher, "studio", file("req-1"), false));
+        let held_read = jobs
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the original native read was queued");
+
+        let replacement_fetcher = Arc::clone(&fetcher);
+        let replacement = std::thread::spawn(move || {
+            let digest = "b".repeat(64);
+            tauri::async_runtime::block_on(replacement_fetcher.preview(
+                "studio",
+                file("req-1"),
+                Some(&digest),
+            ))
+        });
+        let key = key_of("studio", &file("req-1"));
+        wait_for("both views to join the original native read", || {
+            lock(&fetcher.queue).jobs[&key].waiters.len() == 2
+        });
+        held_read();
+
+        let original = original.join().unwrap().unwrap();
+        assert!(
+            replacement.join().unwrap().is_err(),
+            "the replacement must not receive the old path"
+        );
+        let original_digest = original.path.split('/').nth(1).unwrap();
+        assert_eq!(
+            tauri::async_runtime::block_on(fetcher.preview(
+                "studio",
+                file("req-1"),
+                Some(original_digest)
+            ))
+            .unwrap(),
+            original,
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "both views shared one native read"
         );
     }
 

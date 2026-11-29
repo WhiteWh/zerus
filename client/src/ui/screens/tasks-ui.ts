@@ -1,6 +1,7 @@
 import type { Session } from "../sessions/types";
 import { tr, trNoop } from "../../i18n";
 import { savedExecution, type SavedExecution } from "./task-execution";
+import { canonicalReviewUuid, quickStatus, readQuickReport, type QuickReport, type QuickStatus } from "./quick-review";
 
 export const STAGES = ["review", "active", "todo", "backlog", "done"] as const;
 export type Stage = typeof STAGES[number];
@@ -14,11 +15,20 @@ export const object = (v: unknown): Record<string, unknown> => v && typeof v ===
 export const text = (v: unknown) => typeof v === "string" ? v : "";
 const number = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : 0;
 export interface TaskRef { host: string | null; name: string; id: string; known: boolean; machine?: string }
+interface ReviewAssignment { owner: "person" | "technical"; criterion: string }
 export interface Task {
   uuid: string; id: string; ref: string; title: string; text: string; stage: string; summary: string; cancelReason: string; historyRevision: string; dispatchId: string;
   createdAt: number; stageAt: number; cancelledAt: number; queue: number; writable: boolean;
   target: TaskRef; executor: TaskRef; author: TaskRef; targetKind: string; worker: string; attachments: number;
   execution?: SavedExecution;
+  executionUnavailable?: true;
+  reviewAssignment?: ReviewAssignment;
+  reviewLane?: "person" | "technical" | "triage" | "team";
+  reviewEditable?: true;
+  teamRouted?: true;
+  team?: { id: string; home: string };
+  quickReport?: QuickReport;
+  quickStatus?: QuickStatus;
 }
 const reference = (v: unknown): TaskRef => {
   const o = object(v);
@@ -27,12 +37,62 @@ const reference = (v: unknown): TaskRef => {
 export function taskItem(value: unknown, queue = 0): Task {
   const t = object(value), target = object(t.target), author = object(t.author);
   const execution = savedExecution(t.execution);
+  const executionUnavailable = t.execution_unavailable === true || (t.execution != null && !execution);
+  const rawTeam = object(t.team);
+  const team = canonicalReviewUuid(rawTeam.team) && canonicalReviewUuid(rawTeam.home)
+    ? { id: rawTeam.team, home: rawTeam.home } : undefined;
+  // An incomplete native Team reference still excludes ordinary task decisions.
+  const teamRouted = t.team != null || t.team_invalid === true || t.review_lane === "team" || t.quick_review_status === "team";
+  const assignment = object(t.review_assignment), criterion = text(assignment.criterion);
+  const owner = assignment.owner;
+  const reviewAssignment: ReviewAssignment | undefined =
+    !teamRouted && (owner === "person" || owner === "technical") && criterion.trim() && new TextEncoder().encode(criterion).length <= 512
+      && !/[\p{Cc}\u2028-\u202e\u2066-\u2069]/u.test(criterion)
+      ? { owner, criterion }
+      : undefined;
+  const status = quickStatus(t.quick_review_status);
+  const quickReport = readQuickReport(t, !teamRouted && !executionUnavailable);
+  const lane = t.review_lane;
+  const reviewLane = lane === "person" || lane === "technical" || lane === "triage" || lane === "team" ? lane : undefined;
   return { uuid: text(t.uuid), id: text(t.id), ref: text(t.ref), title: text(t.title) || text(t.text).split("\n", 1)[0],
     text: text(t.text), stage: text(t.stage), summary: text(t.summary), cancelReason: text(t.cancel_reason), historyRevision: text(t.history_revision), dispatchId: text(t.dispatch_id),
     createdAt: number(t.created_at), stageAt: number(t.stage_at), cancelledAt: number(t.cancelled_at), queue, writable: t.writable !== false,
     target: reference(target.kind === "any" ? undefined : target.parent ?? target), executor: reference(t.session),
     author: reference(author.kind === "agent" ? author : undefined), targetKind: text(target.kind), worker: text(object(t.worker).name),
-    attachments: Array.isArray(t.attachments) ? t.attachments.length : 0, ...(execution ? { execution } : {}) };
+    attachments: Array.isArray(t.attachments) ? t.attachments.length : 0, ...(execution ? { execution } : {}), ...(executionUnavailable ? { executionUnavailable: true } : {}), ...(reviewAssignment ? { reviewAssignment } : {}), ...(teamRouted ? { teamRouted: true } : {}),
+    ...(reviewLane ? { reviewLane } : {}), ...(team ? { team } : {}), ...(quickReport ? { quickReport } : {}), ...(status ? { quickStatus: status } : {}),
+    ...(t.review_editable === true && !teamRouted && !executionUnavailable && /^[0-9a-f]{64}$/.test(text(t.history_revision)) ? { reviewEditable: true } : {}) };
+}
+/** Keep decoded rows in order and append only new UUIDs from the wire page. */
+export function decodeTaskRows(values: readonly unknown[], stage?: Stage, existing: readonly Task[] = []): Task[] {
+  const rows = [...existing];
+  const seen = new Set(existing.map((task) => task.uuid));
+  for (const value of values) {
+    const task = taskItem(value);
+    if (!task.uuid || seen.has(task.uuid) || (stage && task.stage !== stage)) continue;
+    seen.add(task.uuid);
+    rows.push(task);
+  }
+  return rows;
+}
+/** Quick and Team verdicts have their own report- or Team-bound authority. */
+export const reportReviewOnly = (task: Task) => task.stage === "review"
+  && (!!task.teamRouted || !!task.quickStatus || !!task.quickReport);
+
+/** A Team or unresolved report does not get an ordinary stage change. */
+export const ordinaryReviewReturn = (task: Task) => !task.teamRouted && task.quickStatus !== "unresolved";
+
+export function reviewNext(task: Task): string | undefined {
+  if (task.stage !== "review" || task.teamRouted) return;
+  if (task.cancelledAt || task.executionUnavailable || task.execution?.conflict
+    || task.execution?.has_unknown || task.execution?.has_unexplained) {
+    return tr("Coordinator to triage");
+  }
+  switch (task.reviewLane ?? task.reviewAssignment?.owner) {
+    case "person": return tr("Your decision");
+    case "technical": return tr("Coordinator or reviewer next");
+    default: return tr("Coordinator to triage");
+  }
 }
 export const sessionIdentity = (s: Session) => s.launchId ? `launch_id:${s.launchId}` : s.runId ? `run_id:${s.runId}` : "";
 export const sessionLabel = (r: TaskRef) => {

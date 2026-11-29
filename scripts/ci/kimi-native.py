@@ -38,6 +38,9 @@ METHODS = (
     'test_kimi_native.NativeKimi.test_exact_native_wire_repairs_a_lost_acceptance_write_without_replay',
     'test_kimi_native.NativeKimi.test_background_task_completion_settles_its_own_main_turn',
     'test_kimi_native.NativeKimi.test_busy_attachment_send_is_typed_once_and_delivered_once',
+    'test_terminal_native_accept.NativeKimiNext.test_busy_native_input_keeps_draft_and_recovers_the_original_file',
+    'test_terminal_native_accept.NativeKimiNext.test_equal_native_backlog_reoffers_same_request_during_next_working_turn',
+    'test_terminal_native_accept.NativeKimiNext.test_indexed_busy_refusal_keeps_original_file_after_ready_retry',
     'test_kimi_native.NativeKimi.test_clear_input_discards_a_residue_and_kimi_keeps_running',
     'test_kimi_native.NativeKimi.test_hint_reaches_model_through_real_hgs_hook',
     # #2195 (zerus-cdhjm.3): private cache expiry compacts before one delivery,
@@ -64,6 +67,9 @@ METHODS = (
     'test_kimi_questions_native.NativeKimiQuestions.test_short_question_foreign_other_is_preserved_without_submission',
     'test_kimi_native.NativeKimi.test_id_settings_before_first_message_preserves_empty_conversation_and_defaults',
     'test_kimi_native.NativeKimi.test_id_unprimed_pending_settings_then_message_makes_one_model_call_and_keeps_defaults',
+    'test_kimi_native.NativeKimi.test_pending_effort_chooser_confirm_allows_a_new_send',
+    'test_kimi_native.NativeKimi.test_id_pending_effort_chooser_cancel_allows_a_new_send',
+    'test_kimi_native.NativeKimi.test_id_auto_apply_effort_chooser_confirm_allows_a_new_send',
     'test_kimi_native.NativeKimi.test_id_effort_preserves_raw_request_identity_and_shared_defaults',
 )
 # The Agent Teams class (package 15) runs as its own child with its own bound, selected
@@ -125,20 +131,65 @@ discovery_spec.loader.exec_module(discovery)
 OfficialRedirect = discovery.OfficialRedirect
 
 
-def metadata(url, limit, method='GET', *, policy='kimi'):
-    return discovery.fetch_metadata(url, limit, method=method, policy=policy, stage='official Kimi metadata')
+def metadata(url, limit, method='GET', *, policy='kimi', deadline=None):
+    return discovery.fetch_metadata(url, limit, method=method, policy=policy, deadline=deadline,
+                                     stage='official Kimi metadata')
 
 
 PACKAGE = '@moonshot-ai/kimi-code'
 NPM_LATEST = 'https://registry.npmjs.org/' + PACKAGE + '/latest'
-GITHUB_LATEST = 'https://api.github.com/repos/MoonshotAI/kimi-code/releases/latest'
+GITHUB_REPOSITORY = 'https://api.github.com/repos/MoonshotAI/kimi-code'
+GITHUB_TAG_PREFIX = 'refs/tags/' + PACKAGE + '@'
+GITHUB_TAG_REFS = GITHUB_REPOSITORY + '/git/matching-refs/tags/' + urllib.parse.quote(PACKAGE + '@', safe='')
 STABLE_VERSION = r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})'
+PRERELEASE_VERSION = STABLE_VERSION + r'-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
 
 
 def stable_version(value):
     if not isinstance(value, str) or re.fullmatch(STABLE_VERSION, value) is None:
         raise ValueError('official current release is not one bounded stable version')
     return value
+
+
+def github_current_release():
+    # CLI and Desktop share a GitHub repository. Inspect only CLI refs and
+    # verify publication of the highest stable CLI tag without trying older tags.
+    deadline = time.monotonic() + discovery.BUDGET_SECONDS
+    raw, refs_fetch = metadata(GITHUB_TAG_REFS, discovery.MAX_METADATA,
+                              policy='no-redirect', deadline=deadline)
+    refs = strict(raw)
+    if not isinstance(refs, list):
+        raise ValueError('official GitHub CLI tag refs must be a list')
+    versions = []
+    for entry in refs:
+        ref = entry.get('ref') if isinstance(entry, dict) else None
+        if not isinstance(ref, str) or not ref.startswith(GITHUB_TAG_PREFIX):
+            raise ValueError('official GitHub CLI tag refs name another package')
+        version = ref[len(GITHUB_TAG_PREFIX):]
+        if re.fullmatch(STABLE_VERSION, version):
+            versions.append(version)
+        elif not re.fullmatch(PRERELEASE_VERSION, version):
+            raise ValueError('official GitHub CLI tag ref is not a bounded version')
+    if not versions:
+        raise ValueError('official GitHub CLI tag refs have no stable version')
+    version = max(versions, key=lambda value: tuple(map(int, value.split('.'))))
+    tag = PACKAGE + '@' + version
+    endpoint = GITHUB_REPOSITORY + '/releases/tags/' + urllib.parse.quote(tag, safe='')
+    raw, release_fetch = metadata(endpoint, 262144, policy='no-redirect', deadline=deadline)
+    github = strict(raw)
+    if (not isinstance(github, dict) or github.get('draft') is not False
+            or github.get('prerelease') is not False):
+        raise ValueError('official GitHub current release is not published stable metadata')
+    if github.get('tag_name') != tag:
+        raise ValueError('official GitHub current release differs from the selected CLI tag')
+    location = github.get('html_url')
+    if not isinstance(location, str):
+        raise ValueError('official GitHub current release has no text page URL')
+    page = urllib.parse.urlsplit(location)
+    if (page.scheme != 'https' or page.netloc != 'github.com' or page.query or page.fragment
+            or urllib.parse.unquote(page.path) != '/MoonshotAI/kimi-code/releases/tag/' + tag):
+        raise ValueError('official GitHub current release page differs from its tag')
+    return version, release_fetch, refs_fetch
 
 
 def current_release():
@@ -149,31 +200,17 @@ def current_release():
     if not isinstance(npm, dict) or npm.get('name') != PACKAGE:
         raise ValueError('official npm current release names another package')
     npm_version = stable_version(npm.get('version'))
-    raw, github_fetch = metadata(GITHUB_LATEST, 262144, policy='no-redirect')
-    github = strict(raw)
-    if (not isinstance(github, dict) or github.get('draft') is not False
-            or github.get('prerelease') is not False):
-        raise ValueError('official GitHub current release is not published stable metadata')
-    tag = github.get('tag_name')
-    if not isinstance(tag, str) or not tag.startswith(PACKAGE + '@'):
-        raise ValueError('official GitHub current release names another package')
-    github_version = stable_version(tag[len(PACKAGE) + 1:])
-    location = github.get('html_url')
-    if not isinstance(location, str):
-        raise ValueError('official GitHub current release has no text page URL')
-    page = urllib.parse.urlsplit(location)
-    if (page.scheme != 'https' or page.netloc != 'github.com' or page.query or page.fragment
-            or urllib.parse.unquote(page.path) != '/MoonshotAI/kimi-code/releases/tag/' + tag):
-        raise ValueError('official GitHub current release page differs from its tag')
+    github_version, github_fetch, refs_fetch = github_current_release()
     versions = dict(standalone=standalone, npm=npm_version, github=github_version)
     version = max(versions.values(), key=lambda value: tuple(map(int, value.split('.'))))
     agreeing = [name for name, observed in versions.items() if observed == version]
     if len(agreeing) < 2:
         raise ValueError('official current-release disagreement: the highest version is not corroborated')
-    # Never drop a failed source or fall back to an older agreeing pair. Each
-    # source is read once; every later artifact URL uses this one exact decision.
+    # Never drop a failed source or fall back to an older agreeing pair.
+    # Every later artifact URL uses this one exact decision.
     sources = {name: dict(version=versions[name], fetch=fetch) for name, fetch in
                [('standalone', standalone_fetch), ('npm', npm_fetch), ('github', github_fetch)]}
+    sources['github']['refs_fetch'] = refs_fetch
     return version, dict(version=version, agreeing_sources=agreeing, sources=sources)
 
 
@@ -300,7 +337,8 @@ def checked_teams_methods():
 def checked_methods():
     found = []
     for filename, classes in (('test_kimi_native', ('NativeKimi',)),
-                              ('test_kimi_questions_native', ('NativeKimiTrust', 'NativeKimiQuestions'))):
+                              ('test_kimi_questions_native', ('NativeKimiTrust', 'NativeKimiQuestions')),
+                              ('test_terminal_native_accept', ('NativeKimiNext',))):
         tree = ast.parse((ROOT / 'tests' / (filename + '.py')).read_text())
         for name in classes:
             node = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == name)
@@ -326,6 +364,13 @@ def hosted_paths(args, env):
         raise ValueError('the checkout is not the declared workspace')
     if any(not path.resolve().is_relative_to(temporary) for path in (args.hgs, args.tmux)):
         raise ValueError('hgs and tmux must be private runner-temporary builds')
+    # The Teams class's person steps run by the unit-test executable's contract entry
+    # (zerus-63rru.182); it is a private build like hgs, and only the Teams class takes it.
+    person = getattr(args, 'person_bin', None)
+    if getattr(args, 'teams', False) != (person is not None):
+        raise ValueError("--person-bin is the Teams class's, and the Teams class needs it")
+    if person is not None and not person.resolve().is_relative_to(temporary):
+        raise ValueError('the unit-test executable must be a private runner-temporary build')
     # The Teams class takes no Effort seed (--teams refuses one); the original cases require it.
     if not getattr(args, 'teams', False) and (getattr(args,'effort_seed_receipt',None) is None
                                               or not args.effort_seed_receipt.resolve().is_relative_to(temporary)):
@@ -549,6 +594,8 @@ def main():
     parser.add_argument('--effort-seed-receipt', type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--teams', action='store_true', help='Run only the Agent Teams Kimi class, in its own child')
+    parser.add_argument('--person-bin', type=Path,
+                        help="The hgs unit-test executable; the Teams class's person steps run by its contract entry")
     args = parser.parse_args()
     hosted_paths(args, os.environ)
     if args.teams and args.effort_seed_receipt is not None:
@@ -584,10 +631,15 @@ def main():
     hgs = args.hgs.resolve(strict=True)
     hgs.chmod(0o500)
     env = environment(runtime, helpers, hgs)
+    person = args.person_bin.resolve(strict=True) if args.teams else None
+    if person is not None:
+        person.chmod(0o500)
+        env['HGS_TEAMS_PERSON_BIN'] = str(person)
     if effort_seed is not None:
         env.update(seed_helper().environment(effort_seed))
     source, hgs_sha = source_map(), digest(hgs)
-    tools = {str(path): digest(path) for path in (Path(sys.executable).resolve(), args.tmux.resolve(), Path('/usr/bin/cc'))}
+    tools = {str(path): digest(path) for path in (Path(sys.executable).resolve(), args.tmux.resolve(), Path('/usr/bin/cc'),
+                                                  *((person,) if person is not None else ()))}
     write(evidence / 'plan.json', dict(source_sha=args.source_sha, platform=platform_id, methods=methods,
           native_cases=len(methods), mac_shim_compiles=len(methods) if platform_id == 'darwin-arm64' and not args.teams else 0,
           hgs_sha256=hgs_sha, tools=tools, environment=env, runtime=str(runtime), no_retries=True))

@@ -30,7 +30,7 @@ class SpeechRecovery(unittest.TestCase):
                 raise AssertionError("The prepared speech recovery fixture is not executable")
             cls.fixture = cls.fixture.resolve()
             return
-        build = subprocess.run(["cargo", "+1.99.1", "test", "--locked", "--test",
+        build = subprocess.run(["cargo", "+1.100.1", "test", "--locked", "--test",
                                 "voice_recovery_fixture", "--no-run", "--message-format=json"],
                                cwd=REPO, capture_output=True, text=True, timeout=240)
         if build.returncode:

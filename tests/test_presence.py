@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 
 REPO = Path(__file__).resolve().parents[1]
 HGS = Path(os.environ.get('HGS_TEST_BIN', REPO / 'target/debug/hgs')).resolve()
@@ -73,6 +74,37 @@ class Presence(unittest.TestCase):
         self.assertNotIn('read-marks.json', result.stderr)
         # A damaged binding remains visible to its owner.
         self.assertIn(damaged.name, result.stderr)
+
+    def test_one_stable_damaged_binding_keeps_the_healthy_session_and_names_its_file(self):
+        self.hgs('presence', 'set', '--json', data={'idle_seconds': 0, 'locked': False})
+        marks = self.state / 'read-marks.json'
+        marks.write_text(json.dumps({'sessions': {}}))
+        name = 'codex/example/healthy'
+        healthy = self.state / (hashlib.sha256(name.encode()).hexdigest() + '.json')
+        healthy.touch(mode=0o600)
+        healthy.write_text(json.dumps(dict(version=1, name=name, agent='codex',
+                                          run_id=str(uuid.uuid4()), conversation_id=str(uuid.uuid4()),
+                                          phase='interrupted', activity='idle', created=1.0)))
+        damaged = self.state / (hashlib.sha256(b'claude/example/damaged').hexdigest() + '.json')
+        damaged.touch(mode=0o600)
+        damaged.write_bytes(b'{"damaged":')
+        originals = {path: path.read_bytes() for path in (healthy, damaged, marks)}
+        until = time.monotonic() + 3
+        while True:
+            result = subprocess.run([str(HGS), 'ls', '--json', '--local', '--no-archives'],
+                                    env=self.env, text=True, capture_output=True, timeout=20)
+            if result.returncode == 0 or time.monotonic() >= until:
+                break
+            self.assertEqual(result.stdout, '')
+            time.sleep(.02)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = json.loads(result.stdout)
+        self.assertEqual([row['name'] for row in body['sessions']], [name])
+        self.assertEqual(body['session_issues'], [{'file': damaged.name, 'code': 'invalid_json'}])
+        self.assertIn(damaged.name, result.stderr)
+        self.assertNotIn('desktop-presence.json', result.stderr)
+        self.assertNotIn(marks.name, result.stderr)
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
     def test_lock_time_survives_consecutive_locked_writes(self):
         self.hgs('presence', 'set', '--json', data={'idle_seconds': 0, 'locked': True})

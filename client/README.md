@@ -178,9 +178,9 @@ cd client
 npm ci
 npm run check                  # TypeScript
 npm test                       # Vitest: stores, transcript, screens
-cargo +1.99.1 test --manifest-path src-tauri/Cargo.toml
+cargo +1.100.1 test --manifest-path src-tauri/Cargo.toml
 scripts/check-licenses.sh      # a license notice for every shipped crate (Linux, macOS, Windows)
-RUSTUP_TOOLCHAIN=1.99.1 npx tauri dev
+RUSTUP_TOOLCHAIN=1.100.1 npx tauri dev
 ```
 
 The main window remains hidden until the saved theme and local skin library have
@@ -202,7 +202,7 @@ the maintained local engine. The harness stops on screen lock and closes its
 owned windows. It uses a private HOME/bus and the canonical bundle ID, with no
 tray, live data source or service connection.
 
-`scripts/check-licenses.sh` needs the crates in Cargo's cache (`cargo +1.99.1 fetch
+`scripts/check-licenses.sh` needs the crates in Cargo's cache (`cargo +1.100.1 fetch
 --locked --manifest-path src-tauri/Cargo.toml`). When it stops at a crate without a
 notice, add the upstream text under `packaging/rust-licenses` as its README there
 describes.
@@ -307,7 +307,7 @@ settings once.
 From `client/` in PowerShell:
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = "1.99.1"
+$env:RUSTUP_TOOLCHAIN = "1.100.1"
 npm ci
 npm run tauri -- build --no-bundle
 .\src-tauri\target\release\zerus-client.exe --build-info
@@ -404,7 +404,7 @@ window in Xvfb unless its DMA-BUF renderer is off:
 ```sh
 env -u DISPLAY WAYLAND_DISPLAY=zerus-none GDK_BACKEND=x11 ZERUS_CLIENT_HEADLESS=1 \
   WEBKIT_DISABLE_DMABUF_RENDERER=1 xvfb-run -a -s "-screen 0 1440x900x24" \
-  sh -c 'RUSTUP_TOOLCHAIN=1.99.1 ZERUS_CLIENT_REPLAY=$PWD/fixtures/replay.ndjson npx tauri dev'
+  sh -c 'RUSTUP_TOOLCHAIN=1.100.1 ZERUS_CLIENT_REPLAY=$PWD/fixtures/replay.ndjson npx tauri dev'
 ```
 
 ### Smokes and the single-instance guard
@@ -420,16 +420,25 @@ Two rules keep tests away from it (zerus-5a99f):
   profile socket, it exits with code 3 and a message; nothing is sent. It never
   waits for the service socket. Ordinary starts keep the single-instance rule
   and forward as before.
-- Such a start may name a private guard root, `ZERUS_CLIENT_GUARD_ROOT=<absolute
-  0700 directory owned by the user>`, with the same ownership checks. Without
-  `ZERUS_CLIENT_PERF` the variable is ignored. On Windows a measurement start
-  fails while the canonical GUI runs; there is no private root.
+- On Linux such a start may name a private guard root,
+  `ZERUS_CLIENT_GUARD_ROOT=<absolute 0700 directory owned by the user>`, with the
+  same ownership checks. A canonical macOS measurement start with this override
+  exits with code 3 and asks you to remove it. On Windows there is no private
+  root. Ordinary starts ignore the override.
 
 Every app-starting smoke in `client/scripts` starts through
 `scripts/gui_sandbox.py`: bwrap with a private `/tmp`, `/run/user/<uid>`,
 network and IPC, plus a refusal to start the app while a canonical guard is
 reachable. There is no unsandboxed mode. `scripts/test_gui_sandbox.py` requires
 every script that starts a display to use it or to state why not.
+
+The Linux WebKit recovery smoke uses that isolation with no live data source or
+native agents. It kills only the renderer descended from its retained app PID,
+checks three automatic reloads, requires the native Reload action on the fourth
+crash, and activates it. After `npm run build`, build the app with
+`--no-default-features --features tauri/custom-protocol`, then run
+`scripts/webkit-recovery-smoke.py --app src-tauri/target/debug/zerus-client
+--output FRESH_DIRECTORY`.
 
 ## New session
 
@@ -1492,9 +1501,9 @@ npm ci
 npm run check
 npm test
 python3 -m unittest scripts/test_phase4_smoke.py
-cargo +1.99.1 test --locked --manifest-path src-tauri/Cargo.toml
-cargo +1.99.1 clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-npm run build && RUSTUP_TOOLCHAIN=1.99.1 npx tauri build --no-bundle
+cargo +1.100.1 test --locked --manifest-path src-tauri/Cargo.toml
+cargo +1.100.1 clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run build && RUSTUP_TOOLCHAIN=1.100.1 npx tauri build --no-bundle
 ```
 
 Run the smoke with a new scratch directory (choose another name on a rerun):
@@ -1615,7 +1624,7 @@ the real controls before each capture and isolates the single-instance runtime
 of every case:
 
 ```sh
-npm run build && RUSTUP_TOOLCHAIN=1.99.1 npx tauri build --no-bundle
+npm run build && RUSTUP_TOOLCHAIN=1.100.1 npx tauri build --no-bundle
 S=$(mktemp -d)
 python3 scripts/updates-smoke.py --scratch "$S/artifacts"
 ```
@@ -1807,7 +1816,7 @@ ZERUS_CLIENT_MEASURE=1 NODE_OPTIONS=--expose-gc npx vitest run src/store/organiz
 ```
 
 The Rust grouping's own pass over 20,000 rows has an ignored timing test:
-`cargo +1.99.1 test --manifest-path core/Cargo.toml --lib twenty_thousand_sessions_group_within_five_seconds -- --ignored --nocapture`.
+`cargo +1.100.1 test --manifest-path core/Cargo.toml --lib twenty_thousand_sessions_group_within_five_seconds -- --ignored --nocapture`.
 
 ## Measurement run
 
@@ -1859,8 +1868,10 @@ no such message remains (a cleared or fully expired transcript), Activity goes
 to Latest and follows the end.
 
 The synthetic `scripts/activity-position-smoke.html` fixture exercises this with
-the real virtualizer and Markdown; serve it with Vite and run it through
-`scripts/menu-smoke.py --title "Zerus Activity reading position regression" --url
+the real virtualizer and Markdown, including painted cold/warm switches of short
+and long histories; serve it with Vite and run it through
+`scripts/menu-smoke.py --title "Zerus Activity reading position regression"
+--paint-column 100 --url
 http://127.0.0.1:<port>/scripts/activity-position-smoke.html` on its private Xvfb.
 
 While the window is hidden or minimised the pump asks for nothing and schedules

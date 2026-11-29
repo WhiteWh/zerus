@@ -169,8 +169,12 @@ def build(args):
     require(cli.resolve(strict=True) == args.hgs.resolve(strict=True), 'CLI path differs from its Cargo build artifact')
     cli_pin = identity(cli, allow_linked=True)
     with tempfile.TemporaryFile() as output:
+        # This private test image needs executable checks, not debug symbols.
+        # Keep it inside the unchanged bounded-image contract on current Rust.
+        test_environment = git_environment()
+        test_environment['CARGO_PROFILE_TEST_DEBUG'] = '0'
         subprocess.run(['cargo', 'test', '--locked', '--bin', 'hgs', '--no-run', '--message-format=json', '-j', '2'],
-                       cwd=ROOT,env=git_environment(),stdout=output,check=True,timeout=1200)
+                       cwd=ROOT,env=test_environment,stdout=output,check=True,timeout=1200)
         output.seek(0)
         image = cargo_image(output)
     require(source(ROOT, args.source_sha) == bound, 'Source changed during seed compilation')

@@ -6,6 +6,8 @@ mod model;
 mod sends;
 
 pub(super) use sends::target_receipt;
+#[cfg(target_os = "linux")]
+pub(crate) use sends::has_proven_send_origin;
 pub(crate) use sends::{
     caller_agent_for, caller_hosted_backend, caller_opencode_host, caller_machine, caller_record,
     caller_record_for, forward_send, hosted_agent_call, hosted_claim, hosted_proof_refusal,
@@ -22,7 +24,9 @@ pub(crate) use sends::{caller_binding_reads, caller_host_reads};
 // caller proof calls for a DeepSeek claim (zerus-63rru.28); main's send and
 // task attribution reach it through `caller_record`.
 pub(crate) use sends::hosted_caller;
-pub(super) use sends::target_receipt_for_machine;
+pub(crate) use sends::target_receipt_for_machine;
+#[cfg(any(test, debug_assertions))]
+pub(crate) use sends::receipt_pause;
 // Read by the desktop's ancestor environment check, which exists there only.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) use sends::HOSTED_AGENT;

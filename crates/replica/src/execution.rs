@@ -980,6 +980,9 @@ mod tests {
             reported_attempt: None,
             reviews: None,
             of: None,
+            person_request: None,
+            quick_review: None,
+            technical_review: None,
         }
     }
 

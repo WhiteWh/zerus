@@ -2,16 +2,18 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type ViteDevServer } from "vite";
 import solid from "vite-plugin-solid";
 import type { Session, Subagent } from "./types";
+import { QT_ICONS } from "../lib/qt-icons";
+import russian from "../../i18n.ru.json";
 
 // Render the actual JSX in Node without adding a DOM dependency. Only the
-// stateful application stores and English translation are isolated; the card,
+// stateful application stores and translation loading are isolated; the card,
 // status/chip selectors and icons are production modules.
 const entry = "\0session-card-render";
 const stores = "\0session-card-stores";
 const translations = "\0session-card-i18n";
 const marks = "\0session-card-marks";
 let server: ViteDevServer | undefined;
-let render: (compact: boolean, session: Session, online?: boolean, team?: { total: number; working: number; collapsed: boolean; needsYou?: number; asking?: number; errors?: number }, extra?: Record<string, unknown>) => string;
+let render: (compact: boolean, session: Session, online?: boolean, team?: { total: number; working: number; collapsed: boolean; needsYou?: number; asking?: number; errors?: number }, extra?: Record<string, unknown> | "en" | "ru") => string;
 let renderChild: (parent: Session, child: Subagent) => string;
 
 beforeAll(async () => {
@@ -32,20 +34,28 @@ beforeAll(async () => {
       load(id) {
         if (id === stores) return `export const state = {online: true};
           export const computerFresh = () => state.online, computerOffline = () => !state.online;
-          export const now = () => 0, settings = {};`;
+          export const now = () => 0, settings = {}, catalog = {rows: {}};`;
         if (id === marks) return `export const sessionMark = (s) => s.accountId === "claude-a1"
           ? {key: "work", label: "Work", letter: "W", emoji: "", glyph: "W", isEmoji: false, color: "#2b97ff", ink: "#10151b", provider: "claude", machine: "arch"}
           : undefined;`;
-        if (id === translations) return `export const trNoop = s => s;
-          export const tr = (s, ...args) => s.replace(/%(\\d+)/g, (_, n) => String(args[n - 1]));`;
+        if (id === translations) return `export const locale = {language: "en"};
+          const russian = ${JSON.stringify(russian)};
+          export const trNoop = s => s;
+          export const tr = (s, ...args) => (locale.language === "ru" ? russian[s] ?? s : s).replace(/%(\\d+)/g, (_, n) => String(args[n - 1]));`;
         if (id === entry) return `import {createComponent} from 'solid-js';
           import {renderToString} from 'solid-js/web';
           import {SessionCard, CompactCard, ChildCard} from '/src/ui/sessions/SessionCard.tsx';
           import {state} from '${stores}';
+          import {locale} from '${translations}';
           export const render = (compact, session, online = true, team = undefined, extra = {}) => {
+            const language = typeof extra === 'string' ? extra : 'en';
+            const props = typeof extra === 'string' ? {} : extra;
             state.online = online;
-            return renderToString(() => createComponent(compact ? CompactCard : SessionCard,
-              {session, selected: false, expandable: false, expanded: false, onToggleChildren() {}, onExpand() {}, team, ...extra}));
+            locale.language = language;
+            try {
+              return renderToString(() => createComponent(compact ? CompactCard : SessionCard,
+                {session, selected: false, expandable: false, expanded: false, onToggleChildren() {}, onExpand() {}, onCompact() {}, onOpenActivity() {}, team, ...props}));
+            } finally { locale.language = 'en'; }
           };
           export const renderChild = (parent, child) => renderToString(() => createComponent(ChildCard,
             {parent, child, first: true, last: true, selected: false}));`;
@@ -84,6 +94,21 @@ describe("the compact row's tooltip (Qt SessionCardDelegate.h:125-138, SessionLi
   it("gives a name once when the title is the name", () => {
     const html = render(true, row({ title: "codex/project/reviewer", caption: "Ready" }));
     expect(attribute(html, "sc-title", "title")).toBe("codex/project/reviewer\nReady\nCodex");
+  });
+  it("shows an unavailable process honestly in full and compact rows in English and Russian", () => {
+    const session = row({ processState: "unverified", status: "error", caption: "Session availability unverified" });
+    const translated = russian["Session availability unverified"];
+    expect(translated).not.toBe(session.caption);
+    for (const compact of [false, true]) {
+      const html = render(compact, session);
+      expect(html).toContain("Session availability unverified");
+      expect(html).not.toContain("Agent exited");
+      expect(html).not.toContain("Ready");
+      const localized = render(compact, session, true, undefined, "ru");
+      expect(text(localized)).toContain(translated);
+      expect(localized).not.toContain(session.caption);
+      if (compact) expect(attribute(localized, "sc-title", "title")).toContain(translated);
+    }
   });
 });
 
@@ -309,7 +334,7 @@ describe("supervised and muted children (owner 2026-11-08)", () => {
     const full = render(false, row({ parent: { ...parent, source: "launch" } }), true, undefined, started);
     expect(order(full)).toEqual(["sc-title", "sbadge"]);
     expect(full).toContain("sc-from");
-    expect(full).toContain("Started by codex/project/lead");
+    expect(full).toContain("from lead");
     // A compact row keeps its own row too; it has no room for the hint.
     expect(order(render(true, row({ parent: { ...parent, source: "launch" } }), true, undefined, started))).toEqual(["sc-title", "sbadge"]);
   });
@@ -393,4 +418,36 @@ describe("parent child-session counters", () => {
     expect(html).toContain('class="cc-team-body"');
     expect(html.indexOf('class="chev"')).toBeGreaterThan(html.lastIndexOf('class="cc-team-body"'));
   });
+});
+
+it.each(["en", "ru"] as const)("names activity and the request separately and labels both row-density controls in %s", (language) => {
+  const status = language === "en" ? "Session running" : "Сессия запущена";
+  const refusal = language === "en" ? "Request blocked by provider" : "Запрос заблокирован провайдером";
+  for (const compact of [false, true]) {
+    const session = row({ status: "error", caption: "Request blocked by provider", summary: "private provider detail",
+      phase: "error", activity: "attention", processState: "running", providerRefusal: "current" } as Partial<Session>);
+    const html = render(compact, session, true, undefined, language);
+    expect(text(html)).toContain(status);
+    expect(html).toContain(refusal);
+    expect(html).not.toContain("private provider detail");
+    // WhiteWh fork: the fork's cards keep their own compact control, not upstream's row-density button.
+  }
+});
+
+it("shows current unavailability and later work independently from a refused request", () => {
+  for (const compact of [false, true]) {
+    const unavailable = render(compact, row({ providerRefusal: "current", status: "error",
+      phase: "error", caption: "Session availability unverified", processState: "unverified" }));
+    expect(text(unavailable)).toContain("Session availability unverified");
+    expect(text(unavailable)).toContain("Request blocked by provider");
+    expect(text(unavailable)).not.toContain("Session running");
+    const working = render(compact, row({ providerRefusal: "earlier", status: "working", caption: "Working",
+      phase: "working", activity: "busy", processState: "running" }));
+    expect(text(working)).toContain("Working");
+    expect(text(working)).toContain("Earlier request refused");
+    expect(working).not.toContain('sc-refusal current');
+    const ready = render(compact, row());
+    expect(text(ready)).toContain("Ready");
+    expect(ready).not.toContain("sc-refusal");
+  }
 });

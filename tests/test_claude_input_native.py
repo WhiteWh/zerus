@@ -1,11 +1,38 @@
 """Exact message acceptance by real Claude using a private home and localhost API."""
 import re
+import shlex
+import subprocess
 import sys
 import time
 import unittest
 import json
+from pathlib import Path
 import test_input as fixtures
 import test_claude_questions_native as native
+
+
+def identity_recorder(root):
+    """A hook command that appends each payload it receives to a log."""
+    import shlex
+    path = root / 'observe-native-hook.py'
+    path.write_text('import json, sys\nfrom pathlib import Path\n'
+                    'event = json.load(sys.stdin)\n'
+                    'with Path(sys.argv[1]).open(\'a\') as output:\n'
+                    '    output.write(json.dumps(event) + \'\\n\')\n')
+    log = root / 'native-hook.jsonl'
+    return log, shlex.join([sys.executable, str(path), str(log)])
+
+
+def identity_rows(path):
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True)
+            if line.endswith(b'\n')]
+
+
+def canonical_uuid(value):
+    import uuid
+    return isinstance(value, str) and str(uuid.UUID(value)) == value
 
 
 @unittest.skipUnless(native.CLAUDE, 'Set HGS_CLAUDE_TEST_BIN for isolated native message coverage')
@@ -13,6 +40,11 @@ class NativeClaudeInput(unittest.TestCase):
     message_fixture = True
     native_env = ('DISABLE_AUTOUPDATER=1',)
     def native_settings(self, work):
+        if 'native_identity' in self._testMethodName:
+            # A recorder of Claude's own UserPromptSubmit payloads.
+            self.hook_log, command = identity_recorder(self.root)
+            return {'hooks': {'UserPromptSubmit': [{'hooks': [
+                {'type': 'command', 'command': command, 'timeout': 5}]}]}}
         if 'pending_settings_then_message' not in self._testMethodName:
             return {}
         import copy
@@ -93,6 +125,169 @@ class NativeClaudeInput(unittest.TestCase):
     def test_id_hidden_pending_settings_then_message_makes_one_model_call_and_keeps_defaults(self):
         self.pending_message()
 
+    def test_native_identity_the_send_witnessed_is_the_hooks_prompt(self):
+        # zerus-46l1q review R3-1 (the reviewer's probe): one natural
+        # UserPromptSubmit, one typed user row and the send's own receipt name
+        # the same prompt, so the person turn's hook joins exactly the input
+        # the send saw.
+        text = 'Review fixture: check a normal Claude input identity.'
+        receipt = self.send(self.payload(text=text))
+        self.assertEqual(receipt['status'], 'submitted')
+        self.wait_for(lambda: self.accepted(text))
+        hooks = [event for event in identity_rows(self.hook_log) if event.get('prompt') == text]
+        rows = [row for row in native.records(self.record['transcript'])
+                if row.get('type') == 'user' and row.get('message', {}).get('content') == text]
+        self.assertEqual((len(hooks), len(rows)), (1, 1))
+        self.assertTrue(canonical_uuid(hooks[0].get('prompt_id')))
+        self.assertEqual(hooks[0]['prompt_id'], rows[0].get('promptId'))
+        self.assertEqual(receipt['native'], 'transcript')
+        self.assertEqual(receipt['native_input'],
+                         {'prompt_id': rows[0]['promptId'], 'uuid': rows[0]['uuid']})
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PID namespace and procfs proof')
+    def test_native_identity_send_and_its_pinned_claude_hook(self):
+        # This whole fixture (agent, tmux, hooks and hgs) also runs in a
+        # private PID namespace. No caller process outside it is required.
+        import os
+        import shutil
+        import hook_caller_fixtures
+
+        def call(*args, env=None, payload):
+            return subprocess.run([str(fixtures.HGS), *args], env=env or self.env,
+                                  input=json.dumps(payload), text=True, capture_output=True, timeout=12)
+
+        in_namespace = os.environ.get('HGS_TEST_WHOLE_PID_NAMESPACE') == '1'
+        namespace_reason = 'inside a separate process namespace'
+        request = self.payload(text='One ordinary Claude send to the exact live run.')
+        if in_namespace:
+            self.assertEqual(Path('/proc/1/stat').read_text().split(') ', 1)[1].split()[1], '0')
+        self.assertEqual(self.accepted(request['text']), 0)
+        receipt = self.send(request)
+        self.assertEqual(receipt['status'], 'submitted')
+        self.wait_for(lambda: self.accepted(request['text']) == 1)
+        replay = call('__state', 'send', self.name, '--json', payload=request)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout), receipt)
+        self.assertEqual(self.accepted(request['text']), 1)
+
+        event, = [row for row in identity_rows(self.hook_log) if row.get('prompt') == request['text']]
+        env = dict(self.env, HGS_SESSION=self.name, HGS_RUN_ID=self.run_id)
+        impostor = call('__state', 'hook', env=env, payload=event)
+        self.assertIn('Claude hook caller cannot be proven', impostor.stderr)
+        if in_namespace:
+            marked = hook_caller_fixtures.run(self, event, dict(env, HGS_AGENT='dsh'))
+            self.assertIn(namespace_reason, marked.stderr)
+            pinned = json.loads(self.record_path.read_bytes())
+            unpinned = dict(pinned)
+            unpinned.pop('pid')
+            unpinned.pop('process_start')
+            self.record_path.write_text(json.dumps(unpinned))
+            try:
+                refused = hook_caller_fixtures.run(self, event, env)
+                self.assertIn(namespace_reason, refused.stderr)
+            finally:
+                self.record_path.write_text(json.dumps(pinned))
+        admitted = hook_caller_fixtures.run(self, event, env)
+        self.assertEqual(admitted.returncode, 0, admitted.stderr)
+        self.assertNotIn('Claude hook caller cannot be proven', admitted.stderr)
+        current = json.loads(self.record_path.read_bytes())
+        self.assertGreater(current.get('input_seen_at', 0), 0)
+        self.assertEqual(current['conversation_id'], self.conversation_id)
+        self.assertNotIn('person_turn', current)
+
+        negative = self.payload(text='This unverified request must never reach Claude.')
+        if in_namespace:
+            for markers in ({'HGS_AGENT': 'dsh'}, {'HGS_DSH_CALL_TOKEN': 'fixture'},
+                            {'HGS_SESSION': 'dsh/fixture/hidden'}):
+                blocked = call('send', self.name, '--json', payload=negative, env=dict(self.env, **markers))
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn(namespace_reason, blocked.stderr)
+            remote = call('--dry-run', '@peer', 'send', self.name, '--json', payload=negative,
+                          env=dict(self.env, HGS_PEERS='peer'))
+            self.assertNotEqual(remote.returncode, 0)
+            self.assertIn(namespace_reason, remote.stderr)
+            self.assertNotIn('ssh', remote.stdout)
+            for client in ('local', 'fixture-peer'):
+                refused = call('--client', client, 'send', self.name, '--json', payload=negative)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(namespace_reason, refused.stderr)
+            job = self.state / 'recovery/jobs' / self.record_path.name
+            job.parent.mkdir(parents=True)
+            original_job = json.dumps(dict(state='waiting', identity=[self.run_id, self.conversation_id]))
+            job.write_text(original_job)
+            recovery_input = self.payload(text='Input must not replace automatic recovery.')
+            refused = call('send', self.name, '--json', payload=recovery_input)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('Automatic recovery owns the next input', refused.stderr)
+            fixtures.InputTransport.assert_refusal(self, recovery_input)
+            self.assertEqual(job.read_text(), original_job)
+            self.assertEqual(self.accepted(recovery_input['text']), 0)
+            job.unlink()
+            wrong_run = dict(negative, expected_run_id=self.conversation_id)
+            stale = call('send', self.name, '--json', payload=wrong_run)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn('session identity changed', stale.stderr)
+            bad_record = self.state / 'dsh/hosts' / ('a' * 16) / 'host.identity.json'
+            bad_record.parent.mkdir(parents=True)
+            bad_record.write_text('{}')
+            damaged = call('send', self.name, '--json', payload=negative)
+            self.assertNotEqual(damaged.returncode, 0)
+            self.assertIn('Cannot verify the DeepSeek agent host record', damaged.stderr)
+            bad_record.unlink()
+            bad_record.parent.rmdir()
+
+        if node := shutil.which('node'):
+            # The conventional native host argv is visible in this same
+            # namespace. The script only runs one read of the production gate.
+            entry = self.root / 'node_modules/@deepseek-ai/dsh/lib/bin.js'
+            entry.parent.mkdir(parents=True)
+            entry.write_text("const {spawnSync}=require('node:child_process');"
+                             "const p=spawnSync(process.env.PROBE_HGS, "
+                             "['send', process.env.PROBE_TARGET, '--json'], {stdio: 'inherit'});"
+                             "process.exit(p.status ?? 99);")
+            blocked = subprocess.run([node, str(entry), '--no-open'], input=json.dumps(negative),
+                                     text=True, capture_output=True, timeout=12, env=dict(
+                                         self.env, PROBE_HGS=str(fixtures.HGS), PROBE_TARGET=self.name))
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('unregistered DeepSeek agent host', blocked.stderr)
+
+        self.assertEqual(self.accepted(negative['text']), 0)
+        self.assertFalse((self.state / 'input_receipts' / (negative['request_id'] + '.json')).exists())
+
+    def test_pending_settings_then_message_keeps_its_receipt_identity(self):
+        # zerus-46l1q review R3-4 (the reviewer's probe): after an ordinary
+        # send, a message that applies pending settings first publishes the
+        # same acceptance metadata as the ordinary writer for its new input.
+        import hashlib
+        text = 'Review fixture: complete an ordinary send before scheduling model settings.'
+        original = self.send(self.payload(text=text))
+        self.wait_for(lambda: self.accepted(text))
+        current = json.loads(self.record_path.read_bytes())
+        self.assertEqual(current['input_pending_request'], original['request_id'])
+        self.assertEqual(current['input_pending_digest'], original['digest'])
+        # This private model fixture observes the reply directly instead of
+        # installing the Zerus activity hook: supply that settled observation.
+        current['last_event_at'] = time.time()
+        current['input_seen_at'] = current['last_event_at']
+        current['main_done'] = True
+        current['active_tools'] = {}
+        current['activity'] = current['phase'] = 'idle'
+        self.record = current
+        self.write_record()
+        newest, _ = self.pending_message()
+        actual = json.loads(self.record_path.read_bytes())
+        self.assertEqual(actual['input_pending_request'], newest['request_id'])
+        self.assertEqual(actual.get('input_pending_digest'), newest['digest'],
+                         'the pending-settings writer kept the previous input digest')
+        self.assertEqual(actual.get('input_pending_text_sha256'),
+                         hashlib.sha256(newest['submitted_text'].encode()).hexdigest())
+        # Its own Claude proof records the exact row it saw, like the
+        # ordinary writer's.
+        rows = [row for row in native.records(self.record['transcript'])
+                if row.get('type') == 'user' and row.get('promptId') == newest.get('native_input', {}).get('prompt_id')]
+        self.assertEqual(newest['native'], 'transcript', newest)
+        self.assertEqual([row['uuid'] for row in rows], [newest['native_input']['uuid']])
+
     def pending_message(self):
         import native_effort_id as identity
         defaults = self.root / '.claude/settings.json'
@@ -112,10 +307,86 @@ class NativeClaudeInput(unittest.TestCase):
         self.assertEqual(json.loads(path.read_bytes())['model'], 'claude-fable-5-2')
         return receipt, attempts
 
+    def test_id_pending_settings_then_message_preserves_a_late_draft(self):
+        import native_effort_id as identity
+
+        record, path, _ = identity.moved_record(self, self.name, self.record, existing_machine=True)
+        self.record, self.record_path = record, path
+        text = 'Send this only when the native composer is empty.'
+        draft = 'Keep the private native draft in the composer.'
+        scheduled, request, raw, command = identity.pending_message_request(
+            self, self.name, record, path, 'claude-fable-5-2', 'xhigh', text)
+        probe = self.root / 'late-draft-observer.py'
+        injected = self.root / 'late-draft-seen'
+        effects = self.root / 'late-draft-effects'
+        terminal = [fixtures.TMUX, '-S', str(self.socket), '-f', '/dev/null']
+        probe.write_text(
+            f'TERMINAL = {terminal!r}\nPANE = {self.pane!r}\nRECORD = {str(path)!r}\n'
+            f'REQUEST = {request["request_id"]!r}\nDRAFT = {draft!r}\n'
+            f'INJECTED = {str(injected)!r}\nEFFECTS = {str(effects)!r}\n'
+            + '''import json, os, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if json.loads(Path(RECORD).read_bytes()).get('input_pending_request') == REQUEST:
+    # Inject through the real socket on the first terminal command after the
+    # original input marker is durable. All keeper I/O still reaches tmux.
+    if not Path(INJECTED).exists():
+        subprocess.run(TERMINAL + ['send-keys', '-t', PANE, '-l', '--', DRAFT], check=True)
+        deadline = time.monotonic() + 1
+        while True:
+            screen = subprocess.check_output(TERMINAL + ['capture-pane', '-p', '-t', PANE], text=True)
+            if DRAFT in screen:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError('The private native draft never appeared')
+            time.sleep(.01)
+        Path(INJECTED).write_text(args[0])
+    if args[0] in ('paste-buffer', 'send-keys'):
+        with Path(EFFECTS).open('a') as log:
+            log.write(args[0] + '\\n')
+os.execv(TERMINAL[0], TERMINAL + args)
+''')
+        self.script('tmux', '#!/bin/sh\nexec ' + shlex.join([sys.executable, str(probe)]) + ' "$@"\n')
+        before = len(self.native_requests)
+        result = subprocess.run(command, env=self.env, input=raw, text=True, capture_output=True, timeout=30)
+        self.assertTrue(injected.exists(), result.stdout + result.stderr)
+        self.assertFalse(effects.exists(), effects.read_text() if effects.exists() else '')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('terminal has a draft', result.stderr)
+        self.assertRegex(self.screen(), r'(?m)^❯\s+' + re.escape(draft) + r'\s*$')
+        self.assertEqual(len(self.native_requests), before)
+        self.assertEqual(self.accepted(text), 0)
+        self.assertEqual(json.loads(scheduled.read_bytes())['status'], 'applied')
+        receipt = self.state / 'input_receipts' / (request['request_id'] + '.json')
+        self.assertEqual(json.loads(receipt.read_bytes())['status'], 'in_progress')
+
     def assert_pending_requests(self, before, text, model):
         self.wait_for(lambda: len(self.native_requests) >= before + 1)
         self.assertEqual(len(self.native_requests), before + 1, self.native_requests[before:])
         self.assertEqual(self.native_requests[-1]['model'], model)
+
+
+@unittest.skipUnless(native.CLAUDE and sys.platform == 'linux', 'isolated native Linux Claude')
+class NativeClaudePidNamespace(unittest.TestCase):
+    def test_whole_install_runs_in_one_pid_namespace(self):
+        import os
+        import shutil
+        if not (unshare := shutil.which('unshare')):
+            self.skipTest('unshare is unavailable')
+        isolation = [unshare, '--user', '--map-current-user', '--pid', '--fork', '--mount-proc']
+        probe = subprocess.run([*isolation, 'true'], capture_output=True, text=True, timeout=5)
+        if probe.returncode:
+            self.skipTest(f'private user/PID namespace unavailable: {probe.stderr.strip()}')
+        # Keep a shell as PID 1 with the fixture and all its processes below it.
+        command = [*isolation, '/bin/sh', '-c', '"$@"; result=$?; exit "$result"', 'fixture',
+                   sys.executable, '-m', 'unittest',
+                   'test_claude_input_native.NativeClaudeInput.test_native_identity_send_and_its_pinned_claude_hook',
+                   'test_kimi_expiry.KimiExpiry.test_namespace_send_cannot_start_pre_send_compaction']
+        outcome = subprocess.run(command, cwd=Path(__file__).parent,
+                                 env=dict(os.environ, HGS_TEST_WHOLE_PID_NAMESPACE='1'),
+                                 capture_output=True, text=True, timeout=70)
+        self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
 
 
 # zerus-33caz: the shape of the stuck send, with synthetic identities. Three
@@ -136,8 +407,10 @@ class NativeClaudeTallInput(NativeClaudeInput):
     test_trailing_backslash_starts_one_turn_with_the_exact_message = None
     test_multiline_message_ending_in_backslashes_is_preserved = None
     test_leading_absolute_path_is_literal_message_text = None
+    test_native_identity_send_and_its_pinned_claude_hook = None
     test_native_refusal_has_an_opted_in_terminal_outcome = None
     test_id_hidden_pending_settings_then_message_makes_one_model_call_and_keeps_defaults = None
+    test_id_pending_settings_then_message_preserves_a_late_draft = None
 
     def native_response_blocks(self, body):
         messages = body.get('messages') or [{}]
@@ -206,6 +479,105 @@ class NativeClaudeTallInput(NativeClaudeInput):
             self.assert_confirmed(self.payload(text=TALL), ('transcript', 'queue'))
         finally:
             (self.root / 'turn-release').touch()
+
+    def test_typing_during_inline_paste_settle_never_submits_mixed_input(self):
+        text = 'Deliver only this fixture.'
+        self.assert_an_inline_edit_stays_in_the_composer(text, text)
+
+    def test_typing_after_an_inline_image_caption_never_submits_mixed_input(self):
+        text = self.short_image_paste()
+        self.assert_an_inline_edit_stays_in_the_composer(text, '[Image #1]Look at this.')
+
+    def test_a_short_image_caption_is_submitted_once(self):
+        payload = self.payload(text=self.short_image_paste())
+        before = len(self.native_requests)
+        receipt = self.send(payload)
+        self.assertEqual(receipt['status'], 'submitted')
+        self.wait_for(lambda: len(self.native_requests) > before)
+        self.assertEqual(self.send(payload), receipt)
+        self.assertEqual(len(self.native_requests), before + 1)
+
+    def test_an_eight_row_pane_still_submits_a_collapsed_two_line_paste(self):
+        self.tmux('resize-window', '-t', self.pane, '-y', '8')
+        self.wait_for(lambda: self.screen().rstrip().splitlines()[-2].strip() == '❯')
+        payload = self.payload(text='Short first line of the fixture.\nShort third line of the fixture.')
+        before = len(self.native_requests)
+        receipt = self.send(payload)
+        self.assertEqual((receipt['status'], receipt['native']), ('submitted', 'transcript'))
+        self.wait_for(lambda: len(self.native_requests) > before)
+        self.assertEqual(self.send(payload), receipt)
+        self.assertEqual(len(self.native_requests), before + 1)
+
+    def short_image_paste(self):
+        from test_busy_input_native import screenshot_png
+
+        image = self.root / 'private-caption-fixture.png'
+        image.write_bytes(screenshot_png(0, 64, 48))
+        return f'{image}\nLook at this.'
+
+    def assert_an_inline_edit_stays_in_the_composer(self, text, displayed):
+        suffix = ' Extra input from the terminal.'
+        mixed = displayed + suffix
+        terminal = [fixtures.TMUX, '-S', str(self.socket), '-f', '/dev/null']
+        calls = self.root / 'inline-paste-calls'
+        self.script('tmux', f'#!{sys.executable}\n'
+                    f'TERMINAL = {terminal!r}\nPANE = {self.pane!r}\nCALLS = {str(calls)!r}\n'
+                    f'DISPLAYED = {displayed!r}\nSUFFIX = {suffix!r}\n'
+                    + r'''import os, subprocess, sys, time
+
+args = sys.argv[1:]
+if args[0] == 'paste-buffer':
+    subprocess.run(TERMINAL + args, check=True)
+    capture = TERMINAL + ['capture-pane', '-p', '-t', PANE]
+    for expected in (DISPLAYED, DISPLAYED + SUFFIX):
+        deadline = time.monotonic() + 2
+        while not any(row.startswith('❯') and row[1:].strip() == expected
+                      for row in subprocess.check_output(capture, text=True).splitlines()):
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Expected inline composer text: ' + expected)
+            time.sleep(.01)
+        if expected == DISPLAYED:
+            subprocess.run(TERMINAL + ['send-keys', '-t', PANE, '-l', SUFFIX], check=True)
+    with open(CALLS, 'a') as log:
+        log.write('paste and terminal edit\n')
+    sys.exit(0)
+if args[0] == 'send-keys' and args[-1] == 'Enter':
+    with open(CALLS, 'a') as log:
+        log.write('Enter\n')
+os.execv(TERMINAL[0], TERMINAL + args)
+''')
+        original = self.payload(text=text)
+        requests = len(self.native_requests)
+        result = subprocess.run([str(fixtures.HGS), 'send', self.name, '--json'],
+                                env=self.env, input=json.dumps(original), text=True,
+                                capture_output=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        error = result.stderr
+        self.assertTrue(calls.exists(), error + '\n' + self.screen())
+        self.assertEqual(calls.read_text().splitlines(), ['paste and terminal edit'],
+                         f'Mixed text transcript rows: {self.accepted(mixed)}; '
+                         f'model calls: {len(self.native_requests) - requests}\n{error}')
+        self.assertIn('no Enter was pressed', error)
+        self.assertIn(mixed, error)
+        self.assertRegex(self.screen(), r'(?m)^❯\s+' + re.escape(mixed) + r'\s*$')
+        self.assertEqual((self.accepted(text), self.accepted(mixed)), (0, 0))
+        self.assertEqual(len(self.native_requests), requests)
+        receipt = self.state / 'input_receipts' / (original['request_id'] + '.json')
+        recorded = receipt.read_bytes()
+        value = json.loads(recorded)
+        self.assertEqual((value['request_id'], value['status'], value['delivery']),
+                         (original['request_id'], 'in_progress', 'uncertain'))
+        self.send(original, success=False)
+        self.assertEqual(calls.read_text().splitlines(), ['paste and terminal edit'])
+        self.assertEqual(receipt.read_bytes(), recorded)
+
+    def test_an_inline_paste_with_combining_text_is_confirmed_once(self):
+        text = 'Compare coffee ☕️ with the café menu.'
+        payload = self.payload(text=text)
+        receipt = self.send(payload)
+        self.wait_for(lambda: self.accepted(text))
+        self.assertEqual(self.send(payload), receipt)
+        self.assertEqual(self.accepted(text), 1)
 
     def test_a_draft_typed_after_the_send_gate_is_never_submitted_with_the_message(self):
         # zerus-7cq23: a person types `x` into Claude's composer right after

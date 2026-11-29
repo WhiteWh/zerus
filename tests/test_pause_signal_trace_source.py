@@ -260,6 +260,28 @@ ARCHIVE_RESTORE_EXPECTATION_UPDATE = """        # #2162 / zerus-wyrqg: a missing
 """
 
 
+# Exact archive reader update 365d46f0a: bounded background readiness.
+# Reverse only this entire method before the unchanged historical class pin.
+ARCHIVE_ROWS_UPDATE = """def rows(self, name=None):
+        # Lifecycle controls assert ready archive projections. Cold/incomplete
+        # coverage is exercised separately in test_archive_pages; the native
+        # metadata worker never starts an agent or changes the selected source.
+        if not LEGACY_STATE:
+            self.hgs("__state", "archive-catalog-worker")
+        pages = []
+        def ready():
+            page = json.loads(self.hgs("ls", "--local", "--json"))
+            if page.get("archive_page", {}).get("catalog_complete") is False:
+                return False
+            pages.append(page)
+            return True
+        self.wait(ready)
+        return [row for row in pages[0]["sessions"] if name is None or row["name"] == name]"""
+ARCHIVE_ROWS_ORIGINAL = """def rows(self, name=None):
+        rows = json.loads(self.hgs("ls", "--local", "--json"))["sessions"]
+        return [row for row in rows if name is None or row["name"] == name]"""
+
+
 # Reviewed updates of the protected sources after their pins were set. Each is
 # removed (or restored to the reviewed original) exactly once before hashing,
 # so the original pins still hold and any other change still fails.
@@ -296,6 +318,13 @@ def mac_protected_source(name, text):
         return text.replace(update, "", 1)
     if name != "Archive":
         return text
+    archive = ast.parse(text).body[0]
+    rows = next((node for node in archive.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "rows"), None)
+    if (rows is None or text.count(ARCHIVE_ROWS_UPDATE) != 1
+            or ast.get_source_segment(text, rows) != ARCHIVE_ROWS_UPDATE):
+        raise AssertionError("reviewed archive reader is missing, changed, duplicated or moved")
+    text = text.replace(ARCHIVE_ROWS_UPDATE, ARCHIVE_ROWS_ORIGINAL, 1)
     archive = ast.parse(text).body[0]
     method = next(node for node in archive.body if isinstance(node, ast.FunctionDef)
                   and node.name == "test_missing_history_and_wrong_name_cannot_destroy_archive")
@@ -347,6 +376,20 @@ class MacPauseObserverSource(unittest.TestCase):
                      and node.name != "test_missing_history_and_wrong_name_cannot_destroy_archive")
         body = ast.get_source_segment(text, other)
         moved = text.replace(update, "", 1).replace(body, body + "\n" + update, 1)
+        with self.assertRaises(AssertionError):
+            mac_protected_source("Archive", moved)
+
+    def test_reviewed_archive_reader_update_is_exact_and_owned_by_rows(self):
+        archive = next(node for node in TREE.body if isinstance(node, ast.ClassDef) and node.name == "Archive")
+        text = ast.get_source_segment(SOURCE, archive)
+        original = mac_protected_source("Archive", text)
+        self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), MAC_PROTECTED["Archive"])
+        for replacement in ("", ARCHIVE_ROWS_UPDATE.replace("self.wait(ready)", "self.wait(other)", 1),
+                            ARCHIVE_ROWS_UPDATE + "\n\n    " + ARCHIVE_ROWS_UPDATE):
+            with self.subTest(replacement=replacement):
+                with self.assertRaises(AssertionError):
+                    mac_protected_source("Archive", text.replace(ARCHIVE_ROWS_UPDATE, replacement, 1))
+        moved = text.replace("def rows(self, name=None):", "def moved_rows(self, name=None):", 1)
         with self.assertRaises(AssertionError):
             mac_protected_source("Archive", moved)
 

@@ -829,7 +829,7 @@ class NativeWindowsClaude(NativeAgent, host.HostCase):
         answer channel beside its PermissionRequest hook in the same form."""
         settings = json.loads((self.agent_home / "settings.json").read_text(encoding="utf-8"))
         stable = os.path.realpath(self.bin / "hgs.exe").replace(os.sep, "/")
-        hook = {"hooks": [{"type": "command", "command": stable, "args": ["__state", "hook"], "timeout": 5}]}
+        hook = {"hooks": [{"type": "command", "command": stable, "args": ["__state", "hook"], "timeout": 15}]}
         self.assertEqual(settings["hooks"]["Stop"], [hook])
         self.assertEqual(settings["hooks"]["PermissionRequest"], [hook, {"hooks": [{
             "type": "command", "command": stable, "args": ["__state", "answer-channel"], "timeout": 86400}]}])
@@ -923,7 +923,8 @@ class NativeWindowsClaude(NativeAgent, host.HostCase):
         (self.agent_home / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         name = self.launch("tall")
         written = json.loads((self.agent_home / "settings.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertEqual(written["PermissionRequest"], settings["hooks"]["PermissionRequest"])
+        self.assertEqual(written["PermissionRequest"], [{"hooks": [
+            {"type": "command", "command": f'"{stable}" __state hook', "timeout": 15}]}])
         self.assertNotIn("answer-channel", json.dumps(written))
         self.deliver_prompt(name, api.TALL_QUESTION)
         # No client views the pane, so the session host grows it from 80x24
@@ -1280,7 +1281,7 @@ class NativeWindowsCodex(NativeAgent, host.HostCase):
         stable = os.path.realpath(self.bin / "hgs.exe").replace(os.sep, "/")
         self.assertEqual(hooks["hooks"]["Stop"], [{"hooks": [{
             "type": "command", "command": f'"{stable}" __state hook',
-            "commandWindows": f'& "{stable}" __state hook; exit $LASTEXITCODE', "timeout": 5}]}])
+            "commandWindows": f'& "{stable}" __state hook; exit $LASTEXITCODE', "timeout": 15}]}])
 
     def user_messages(self, conversation_id):
         """The user messages Codex gave its model in a conversation, as their text."""

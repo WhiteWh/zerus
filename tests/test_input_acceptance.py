@@ -105,7 +105,18 @@ class InputAcceptance(unittest.TestCase):
         if hasattr(os,'mkfifo'):
             os.mkfifo(self.path); self.assert_unknown(); self.path.unlink()
         self.write([self.header,self.row]); self.path.write_bytes(self.path.read_bytes().rstrip(b'\n')); self.assert_unknown()
-        self.write([self.header, dict(type='padding', text='x'*(1024*1024)), self.row]); self.assert_unknown()
+        # ecedcc7b5 admits Codex tool rows up to the same 16 MiB aggregate
+        # tail bound. An actually clipped row still cannot prove acceptance.
+        self.write([self.header, dict(type='padding', text='x'*(16*1024*1024+1)), self.row]); self.assert_unknown()
+
+    def test_one_mib_codex_tool_row_keeps_exact_user_evidence(self):
+        self.write([self.header, dict(type='response_item', payload=dict(type='function_call_output',
+            call_id='synthetic-tool', output='x'*(1024*1024))), self.row])
+        record = self.inspect()
+        self.assertGreaterEqual(record['input_seen_at'], record['input_pending_at'])
+        self.assertEqual(record['input_acceptance']['request_id'], self.payload['request_id'])
+        self.assertEqual(record['input_acceptance']['digest'], self.receipt['digest'])
+        self.assertEqual(self.receipt_path.read_bytes(), self.original)
 
     def test_kimi_old_hook_before_prompt_row_never_credits_next_send(self):
         self.f.record=dict(self.record,agent='kimi');self.f.write_record()

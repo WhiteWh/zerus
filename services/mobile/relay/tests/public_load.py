@@ -85,7 +85,7 @@ async def qualify(image, repeats):
             with tempfile.TemporaryDirectory(prefix=name) as directory:
                 environment = os.environ.copy()
                 environment["ZERUS_RELAY_PUBLIC_FIXTURE_DIR"] = directory
-                subprocess.run(["cargo", "+1.99.1", "test", "--manifest-path", str(ROOT / "services/mobile/relay/Cargo.toml"),
+                subprocess.run(["cargo", "+1.100.1", "test", "--manifest-path", str(ROOT / "services/mobile/relay/Cargo.toml"),
                                 "--locked", "--test", "public_workspace", "generate_public_load_fixtures", "--",
                                 "--ignored", "--exact"], env=environment, check=True, stdout=subprocess.DEVNULL)
                 directory = Path(directory)

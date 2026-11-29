@@ -42,6 +42,35 @@ impl RecoveryControl {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    /// Automatic offer of an already accepted Composer outbox entry.
+    SendWhenIdle {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    /// Constructed only by the native Composer's reserved FIFO head.
+    #[serde(skip_deserializing)]
+    SendToCodexQueue {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    /// A fresh manual Send chooses current-turn steering or ordered append on the owning host.
+    #[serde(skip_deserializing)]
+    SendToOrderedCodexTurn {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    /// Only a reserved Composer head on an exact capable terminal uses this route.
+    #[serde(skip_deserializing)]
+    SendWhenNativeAccepts {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    /// A reserved FIFO head for an explicitly supported OpenCode or DeepSeek queue.
+    #[serde(skip_deserializing)]
+    SendToNativeQueue {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// Qt's guarded `hgs settings NAME --json`, including pending applies.
     Settings {
         model: String,
@@ -77,6 +106,9 @@ pub enum Action {
         #[serde(default)]
         accept_stale: bool,
     },
+    /// Resume an exact native conversation before sending a waiting draft.
+    #[serde(skip_deserializing)]
+    ResumeNativeForSend,
     /// `hgs resume NAME --fresh [--expected-run-id RUN] -d`
     /// (`startFreshSession`): a new conversation in the same folder, with the
     /// same account and model.
@@ -87,6 +119,7 @@ pub enum Action {
     },
     Archive,
     Terminate,
+    StopSaved,
     /// `hgs kill NAME`: Terminate for a live session without an HGS archive
     /// (`killSession`; `SessionsWindow::terminateSession` picks it).
     Kill,
@@ -138,6 +171,16 @@ pub enum Action {
         tag: String,
         #[serde(default)]
         archive_id: Option<String>,
+    },
+    /// `hgs switch NAME --agent A [--account ID] -n TAG [--keep]
+    /// [--expected-run-id R]`: the session's work continues in a new session
+    /// with another agent or account; the session is archived unless kept.
+    Switch {
+        agent: String,
+        #[serde(default)]
+        account_id: Option<String>,
+        tag: String,
+        archive: bool,
     },
     /// `hgs compact-context NAME --json` (`requestCompactContext`): the
     /// agent's native /compact. Its receipt's `request_id` is the compaction
@@ -432,6 +475,14 @@ pub fn invocation(
     action: &Action,
     request_id: &str,
 ) -> Result<Invocation, String> {
+    if target.name.starts_with("agy/")
+        && !matches!(
+            action,
+            Action::MarkRead { .. } | Action::PauseAll { .. } | Action::ResumeAll { .. }
+        )
+    {
+        return Err(crate::launch::ANTIGRAVITY_RETIRED.into());
+    }
     let name = if matches!(action, Action::PauseAll { .. } | Action::ResumeAll { .. }) {
         String::new()
     } else {
@@ -535,6 +586,12 @@ pub fn invocation(
                 None,
             )
         }
+        Action::ResumeNativeForSend => {
+            if !matches!(name.split('/').next(), Some("dsh")) || target.conversation_id.is_empty() {
+                return Err("Native resume requires an exact saved conversation.".into());
+            }
+            return scoped_lifecycle_invocation(target, "resume", request_id, 45, 60);
+        }
         Action::Pause => (vec!["pause".to_owned(), name], None, 45, 45, None),
         Action::Resume => (
             vec!["resume".to_owned(), name, "-d".to_owned()],
@@ -581,7 +638,7 @@ pub fn invocation(
         // scoped `hgs session-action` envelope (`end_action::Captured`) or a
         // confirmed cleanup's; never as a name-only or run-only call. An
         // untracked shell keeps its own proof-bound envelope below.
-        Action::Archive | Action::Terminate | Action::Kill | Action::Forget => {
+        Action::Archive | Action::Terminate | Action::StopSaved | Action::Kill | Action::Forget => {
             return Err(crate::end_action::UNDELAYED.into())
         }
         Action::TerminateShell { identity } => {
@@ -630,6 +687,59 @@ pub fn invocation(
                 45,
                 Some(request_id.to_owned()),
             )
+        }
+        Action::SendWhenIdle { text, attachments }
+        | Action::SendToCodexQueue { text, attachments }
+        | Action::SendToOrderedCodexTurn { text, attachments }
+        | Action::SendWhenNativeAccepts { text, attachments }
+        | Action::SendToNativeQueue { text, attachments } => {
+            if target.conversation_id.is_empty() {
+                return Err("Queued input needs an exact conversation.".into());
+            }
+            let flag = match action {
+                Action::SendToCodexQueue { .. } if target.name.starts_with("codex/") => {
+                    "--codex-queue"
+                }
+                Action::SendToOrderedCodexTurn { .. } if target.name.starts_with("codex/") => {
+                    "--codex-ordered-turn"
+                }
+                Action::SendToCodexQueue { .. } | Action::SendToOrderedCodexTurn { .. } => {
+                    return Err("The native queue needs a Codex session.".into())
+                }
+                Action::SendWhenNativeAccepts { .. }
+                    if target.name.starts_with("claude/") || target.name.starts_with("kimi/") =>
+                {
+                    "--when-native-accepts"
+                }
+                Action::SendWhenNativeAccepts { .. } => {
+                    return Err("Expected a native terminal Send target.".into())
+                }
+                _ => "--when-idle",
+            };
+            let mut input = send_value(target, text, attachments, None, None, request_id)?;
+            // Keep the frozen outbox envelope byte-for-byte compatible. The
+            // extra argv flag selects the new guarded provider admission.
+            input["only_when_idle"] = json!(true);
+            let input = serde_json::to_vec(&input).map_err(|error| error.to_string())?;
+            let args = if matches!(action, Action::SendToNativeQueue { .. }) {
+                let queue = if target.name.starts_with("opencode/") {
+                    "--opencode-queue"
+                } else if target.name.starts_with("dsh/") {
+                    "--deepseek-queue"
+                } else {
+                    return Err("Native queue admission is unavailable for this provider.".into());
+                };
+                vec![
+                    "delivery".into(),
+                    "outbox-offer".into(),
+                    name,
+                    queue.into(),
+                    "--json".into(),
+                ]
+            } else {
+                vec!["send".into(), name, flag.into(), "--json".into()]
+            };
+            (args, Some(input), 30, 45, Some(request_id.to_owned()))
         }
         Action::StopProcess {
             process_id,
@@ -740,7 +850,49 @@ pub fn invocation(
             }
             (args, None, 60, 90, None)
         }
+        Action::Switch {
+            agent,
+            account_id,
+            tag,
+            archive,
+        } => {
+            if target.run_id.is_empty() || target.conversation_id.is_empty() {
+                return Err(crate::source!(
+                    "Refresh the session before switching its agent or account."
+                )
+                .into());
+            }
+            if let Some(problem) = tag_problem(tag) {
+                return Err(problem.into());
+            }
+            let mut args = vec![
+                "switch".to_owned(),
+                name,
+                "--agent".to_owned(),
+                agent.clone(),
+            ];
+            if let Some(account) = account_id.as_ref().filter(|id| !id.is_empty()) {
+                args.extend(["--account".to_owned(), account.clone()]);
+            }
+            args.extend(["-n".to_owned(), tag.clone()]);
+            if !archive {
+                args.push("--keep".to_owned());
+            }
+            // The stop, archive and new launch keep this exact incarnation.
+            args.extend([
+                "--expected-run-id".to_owned(),
+                target.run_id.clone(),
+                "--expected-conversation-id".to_owned(),
+                target.conversation_id.clone(),
+            ]);
+            (args, None, 90, 120, None)
+        }
         Action::CompactContext => {
+            if target.run_id.is_empty() || target.conversation_id.is_empty() {
+                return Err(
+                    crate::source!("Refresh the session before compacting its context.").into(),
+                );
+            }
             let input = json!({
                 "request_id": request_id,
                 "expected_run_id": target.run_id,
@@ -779,6 +931,19 @@ pub fn invocation(
                 45,
                 Some(request_id.to_owned()),
             )
+        }
+        Action::Restore { archive_id }
+            if matches!(target.name.split('/').next(), Some("opencode")) =>
+        {
+            if !crate::creation::canonical_uuid(archive_id) || target.conversation_id.is_empty() {
+                return Err("Missing exact archive identity".into());
+            }
+            let mut scoped = scoped_lifecycle_invocation(target, "restore", request_id, 30, 45)?;
+            let mut body: Value = serde_json::from_slice(scoped.stdin.as_deref().unwrap())
+                .map_err(|error| error.to_string())?;
+            body["archive_id"] = json!(archive_id);
+            scoped.stdin = Some(serde_json::to_vec(&body).map_err(|error| error.to_string())?);
+            return Ok(scoped);
         }
         Action::Restore { archive_id } | Action::ForgetArchive { archive_id } => {
             // Archive identity must never collapse to a generic resume or
@@ -869,6 +1034,9 @@ pub(crate) fn scoped_lifecycle_invocation(
     local: u64,
     peer: u64,
 ) -> Result<Invocation, String> {
+    if target.name.starts_with("agy/") {
+        return Err(crate::launch::ANTIGRAVITY_RETIRED.into());
+    }
     if target.run_id.is_empty() {
         return Err("the session has no identified run".into());
     }
@@ -909,6 +1077,18 @@ pub fn send_input(
     compaction_id: Option<&str>,
     request_id: &str,
 ) -> Result<Vec<u8>, String> {
+    let input = send_value(target, text, files, agent_id, compaction_id, request_id)?;
+    serde_json::to_vec(&input).map_err(|error| error.to_string())
+}
+
+fn send_value(
+    target: &Target,
+    text: &str,
+    files: &[Attachment],
+    agent_id: Option<&str>,
+    compaction_id: Option<&str>,
+    request_id: &str,
+) -> Result<Value, String> {
     if target.name.is_empty() || target.run_id.is_empty() {
         return Err("Refresh the session before sending a message.".into());
     }
@@ -941,7 +1121,7 @@ pub fn send_input(
     if let Some(compaction) = compaction_id.filter(|id| !id.is_empty()) {
         input["expected_compaction_id"] = json!(compaction);
     }
-    serde_json::to_vec(&input).map_err(|error| error.to_string())
+    Ok(input)
 }
 
 /// `send_input` with Qt's U35 opt-in (`HgsClient.cpp:2316-2317`): hgs holds
@@ -1292,6 +1472,26 @@ pub fn classify(target: &Target, action: &Action, invocation: &Invocation, exit:
             ..
         } => classify_settings(target, invocation, model, effort, *without_terminal, exit),
         Action::SettingsCheck { .. } => classify_settings_check(exit),
+        Action::CompactContext if target.name.starts_with("opencode/") => {
+            let outcome = classify_typed(
+                target,
+                invocation,
+                exit,
+                &["submitted", "uncertain", "failed", "completed", "cancelled"],
+            );
+            match &outcome {
+                Outcome::Done { receipt, .. } if receipt["status"] == "uncertain" => {
+                    uncertain(crate::source!("OpenCode compaction is unconfirmed. Check this conversation before trying again."))
+                }
+                Outcome::Done { receipt, .. } if receipt["status"] == "failed" => {
+                    failed(crate::source!("OpenCode refused this compaction."))
+                }
+                Outcome::Done { receipt, .. } if receipt["status"] == "cancelled" => {
+                    failed(crate::source!("OpenCode cancelled this compaction."))
+                }
+                _ => outcome,
+            }
+        }
         Action::Interrupt { .. } | Action::CompactContext => {
             classify_typed(target, invocation, exit, &["submitted"])
         }
@@ -1316,6 +1516,16 @@ pub fn classify(target: &Target, action: &Action, invocation: &Invocation, exit:
             let held = *queue_when_unconfirmed && agent_id.as_deref().unwrap_or("").is_empty();
             classify_send(target, invocation, agent_id.as_deref(), held, exit)
         }
+        Action::SendWhenIdle { .. }
+        | Action::SendToCodexQueue { .. }
+        | Action::SendToOrderedCodexTurn { .. }
+        | Action::SendWhenNativeAccepts { .. }
+        | Action::SendToNativeQueue { .. } => classify_idle_send(
+            target,
+            invocation,
+            exit,
+            matches!(action, Action::SendToCodexQueue { .. }),
+        ),
         Action::StopProcess { process_id, .. } => classify_stop(target, process_id, exit),
         Action::SendNow { queue_id } => classify_send_now(target, invocation, queue_id, exit),
         Action::RemoveQueued { .. } => classify_remove_queued(target, invocation, exit),
@@ -1326,11 +1536,21 @@ pub fn classify(target: &Target, action: &Action, invocation: &Invocation, exit:
         Action::Recovery { job_id, action } => {
             classify_recovery(target, invocation, job_id, *action, exit)
         }
+        Action::ResumeNativeForSend => classify_native_resume_for_send(target, invocation, exit),
+        Action::Pause if invocation.request_id.is_some() => {
+            classify_scoped_lifecycle(target, invocation, exit, "The session was not paused.")
+        }
+        Action::Restore { archive_id }
+            if matches!(target.name.split('/').next(), Some("opencode")) =>
+        {
+            classify_archive_lifecycle(target, invocation, exit, Some(archive_id))
+        }
         Action::ForgetBinding => {
             classify_scoped_lifecycle(target, invocation, exit, "The session was not forgotten.")
         }
         Action::MarkRead { .. } => classify_read(target, exit),
         Action::Archive | Action::Terminate => classify_write(exit, true),
+        Action::Switch { .. } => classify_switch(exit),
         Action::TerminateShell { .. } => crate::end_action::Captured {
             target: target.clone(),
             action: action.clone(),
@@ -1637,7 +1857,7 @@ fn classify_answer(
 
 /// OpenCode's message ID as `hgs` checks it: `msg_` and at most 128 ASCII
 /// letters, digits, `_` and `-`.
-fn native_message_id(id: &str) -> bool {
+pub fn native_message_id(id: &str) -> bool {
     id.strip_prefix("msg_").is_some_and(|rest| {
         (1..=124).contains(&rest.len())
             && rest
@@ -1731,6 +1951,77 @@ fn classify_recovery(
                 uncertain("Invalid recovery response. Reload its state before trying again.")
             }
         }
+    }
+}
+
+pub(crate) fn native_resume_result_run<'a>(
+    receipt: &'a Value,
+    name: &str,
+    original_run: &str,
+    conversation: &str,
+) -> Option<&'a str> {
+    let result = &receipt["result_target"];
+    let run = field(result, "run_id");
+    (field(result, "name") == name
+        && field(result, "conversation_id") == conversation
+        && result["archive_id"].is_null()
+        && !run.is_empty()
+        && run != original_run)
+        .then_some(run)
+}
+
+fn classify_native_resume_for_send(
+    target: &Target,
+    invocation: &Invocation,
+    exit: Exit,
+) -> Outcome {
+    let unknown = || {
+        uncertain(crate::source!(
+            "Resume was not confirmed. Check the session before trying again."
+        ))
+    };
+    match exit {
+        Exit::StartFailed(error) => failed(error),
+        Exit::Code {
+            code: 0, stdout, ..
+        } => {
+            let result: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
+            if invocation.request_id.is_none()
+                || result["request_id"].as_str() != invocation.request_id.as_deref()
+                || field(&result, "name") != target.name
+                || field(&result, "run_id") != target.run_id
+                || field(&result, "conversation_id") != target.conversation_id
+                || !result["archive_id"].is_null()
+            {
+                return unknown();
+            }
+            match field(&result, "status") {
+                "completed"
+                    if native_resume_result_run(
+                        &result,
+                        &target.name,
+                        &target.run_id,
+                        &target.conversation_id,
+                    )
+                    .is_some() =>
+                {
+                    done(result, None)
+                }
+                "failed" if result["result_target"].is_null() => {
+                    let reason = result["error"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty());
+                    failed(
+                        reason
+                            .map(|text| text.chars().take(STDERR_CHARS).collect::<String>())
+                            .unwrap_or_else(|| "The session change did not complete.".into()),
+                    )
+                }
+                _ => unknown(),
+            }
+        }
+        _ => unknown(),
     }
 }
 
@@ -1894,6 +2185,278 @@ fn classify_send(
     }
 }
 
+/// A positive pre-input refusal comes from this opt-in invocation's exact
+/// native input-lock witness. An older helper or a generic refusal supplies
+/// no permission for the queue to reoffer.
+fn classify_idle_send(
+    target: &Target,
+    invocation: &Invocation,
+    exit: Exit,
+    codex_queue: bool,
+) -> Outcome {
+    use sha2::{Digest, Sha256};
+
+    let opencode = target.name.starts_with("opencode/");
+    let claude = target.name.starts_with("claude/");
+    let dsh = target.name.starts_with("dsh/");
+    let ordered = invocation
+        .args
+        .iter()
+        .any(|arg| arg == "--codex-ordered-turn");
+    let native_kimi = target.name.starts_with("kimi/")
+        && invocation
+            .args
+            .iter()
+            .any(|flag| flag == "--when-native-accepts");
+    if let Exit::Code {
+        code: 0, stdout, ..
+    } = &exit
+    {
+        let receipt: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+        let exact_pre_offer = receipt["schema"] == 1
+            && receipt["proof"]
+                == if opencode {
+                    "native_opencode_queue"
+                } else if dsh {
+                    "native_dsh_idle_guard"
+                } else {
+                    "native_input_lock"
+                }
+            && receipt["request_id"]
+                .as_str()
+                .zip(invocation.request_id.as_deref())
+                .is_some_and(|(actual, expected)| actual == expected)
+            && receipt["name"] == target.name
+            && receipt["run_id"] == target.run_id
+            && receipt["conversation_id"] == target.conversation_id
+            && invocation.stdin.as_deref().is_some_and(|input| {
+                receipt["input_sha256"] == format!("{:x}", Sha256::digest(input))
+            });
+        if exact_pre_offer
+            && receipt["status"] == "waiting_for_idle"
+            && (!(codex_queue || ordered) || terminal_outbox_refusal(target, &receipt))
+        {
+            return done(receipt, None);
+        }
+        if let (true, Some(reason)) = (
+            exact_pre_offer
+                && (dsh || terminal_outbox_refusal(target, &receipt))
+                && receipt["status"] == "not_offered",
+            receipt["reason"]
+                .as_str()
+                .filter(|reason| !reason.trim().is_empty()),
+        ) {
+            return failed(reason);
+        }
+        if opencode
+            && (receipt["transport"] != "native_opencode"
+                || !receipt["native_message_id"]
+                    .as_str()
+                    .is_some_and(native_message_id)
+                || invocation.args.iter().any(|arg| arg == "--opencode-queue")
+                    && !(receipt["outbox_guarded"] == true
+                        && invocation.stdin.as_deref().is_some_and(|input| {
+                            receipt["outbox_input_sha256"] == format!("{:x}", Sha256::digest(input))
+                        })))
+        {
+            return uncertain("The original OpenCode Send is unconfirmed.");
+        }
+        if ordered
+            && (!matches!(
+                receipt["transport"].as_str(),
+                Some("terminal" | "codex_queue")
+            ) || !invocation
+                .stdin
+                .as_deref()
+                .is_some_and(|input| receipt["digest"] == format!("{:x}", Sha256::digest(input))))
+        {
+            return uncertain("The ordered Codex Send receipt is unconfirmed.");
+        }
+        if (codex_queue || ordered && receipt["transport"] == "codex_queue")
+            && !(codex_outbox_submitted(&receipt)
+                && invocation.stdin.as_deref().is_some_and(|input| {
+                    receipt["digest"] == format!("{:x}", Sha256::digest(input))
+                }))
+        {
+            return uncertain("The original Codex queue submission is unconfirmed.");
+        }
+        if claude
+            && !(claude_outbox_submitted(&receipt)
+                && invocation.stdin.as_deref().is_some_and(|input| {
+                    receipt["digest"] == format!("{:x}", Sha256::digest(input))
+                }))
+        {
+            return uncertain("The original Claude Send is unconfirmed.");
+        }
+        if dsh
+            && !(dsh_outbox_submitted(&receipt)
+                && invocation.stdin.as_deref().is_some_and(|input| {
+                    receipt["input_sha256"] == format!("{:x}", Sha256::digest(input))
+                }))
+        {
+            return uncertain("The original DeepSeek Send is unconfirmed.");
+        }
+        if native_kimi
+            && !(kimi_outbox_submitted(&receipt)
+                && invocation.stdin.as_deref().is_some_and(|input| {
+                    receipt["digest"] == format!("{:x}", Sha256::digest(input))
+                }))
+        {
+            return uncertain("The original Kimi Send is unconfirmed.");
+        }
+    }
+    let started = !matches!(exit, Exit::StartFailed(_));
+    match classify_send(target, invocation, None, false, exit) {
+        Outcome::Failed { detail } if started => uncertain(detail),
+        outcome => outcome,
+    }
+}
+
+/// Read one original guarded offer by its exact stdin hash.
+pub fn outbox_status(
+    target: &Target,
+    action: &Action,
+    request_id: &str,
+) -> Result<Invocation, String> {
+    use sha2::{Digest, Sha256};
+
+    if !["opencode/", "claude/", "dsh/", "codex/", "kimi/"]
+        .iter()
+        .any(|prefix| target.name.starts_with(prefix))
+        || !matches!(
+            action,
+            Action::SendWhenIdle { .. }
+                | Action::SendToCodexQueue { .. }
+                | Action::SendToOrderedCodexTurn { .. }
+                | Action::SendWhenNativeAccepts { .. }
+                | Action::SendToNativeQueue { .. }
+        )
+    {
+        return Err("Expected an original outbox request.".into());
+    }
+    let original = invocation(target, action, request_id)?;
+    let input = original
+        .stdin
+        .ok_or("The original outbox input is unavailable.")?;
+    let mut args = vec![
+        "delivery".into(),
+        "outbox-status".into(),
+        target.name.clone(),
+        "--json".into(),
+    ];
+    let remote = prepend_alias(&mut args, &target.computer);
+    let query = json!({"request_id": request_id, "expected_run_id":target.run_id,
+        "expected_conversation_id":target.conversation_id, "input_sha256":format!("{:x}", Sha256::digest(input))});
+    Ok(Invocation {
+        args,
+        stdin: Some(serde_json::to_vec(&query).map_err(|e| e.to_string())?),
+        timeout: Duration::from_secs(if remote { 10 } else { 3 }),
+        request_id: Some(request_id.into()),
+    })
+}
+
+pub fn codex_outbox_submitted(receipt: &Value) -> bool {
+    receipt["codex_outbox"] == true
+        && receipt["transport"] == "codex_queue"
+        && receipt["status"] == "submitted"
+        && receipt["native_queued_message_id"]
+            .as_str()
+            .is_some_and(crate::creation::canonical_uuid)
+}
+
+fn claude_outbox_submitted(receipt: &Value) -> bool {
+    receipt["claude_outbox"] == true
+        && receipt["transport"] == "terminal"
+        && matches!(receipt["native"].as_str(), Some("transcript" | "queue"))
+}
+
+pub fn claude_outbox_prompt(receipt: &Value) -> Option<&str> {
+    if !claude_outbox_submitted(receipt)
+        || receipt["native"] != "transcript"
+        || !receipt["native_input"]["uuid"]
+            .as_str()
+            .is_some_and(crate::creation::canonical_uuid)
+    {
+        return None;
+    }
+    receipt["native_input"]["prompt_id"]
+        .as_str()
+        .filter(|id| crate::creation::canonical_uuid(id))
+}
+
+pub(crate) fn dsh_outbox_submitted(receipt: &Value) -> bool {
+    receipt["schema"] == 1
+        && receipt["status"] == "submitted"
+        && receipt["proof"] == "native_dsh_receipt"
+        && receipt["transport"] == "native_dsh"
+        && receipt["native_message_id"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        })
+}
+
+pub fn terminal_outbox_refusal(target: &Target, receipt: &Value) -> bool {
+    (target.name.starts_with("codex/")
+        || target.name.starts_with("kimi/")
+        || target.name.starts_with("claude/"))
+        && receipt["schema"] == 1
+        && receipt["proof"] == "native_input_lock"
+        && receipt["transport"] == "terminal"
+        && matches!(
+            receipt["status"].as_str(),
+            Some("waiting_for_idle" | "not_offered")
+        )
+}
+
+fn kimi_outbox_submitted(receipt: &Value) -> bool {
+    receipt["kimi_outbox"] == true
+        && receipt["status"] == "submitted"
+        && receipt["transport"] == "terminal"
+}
+
+pub fn outbox_receipt(target: &Target, query: &Invocation, exit: Exit) -> Option<Value> {
+    let Exit::Code {
+        code: 0, stdout, ..
+    } = exit
+    else {
+        return None;
+    };
+    if stdout.len() > 8192 {
+        return None;
+    }
+    let receipt: Value = serde_json::from_slice(&stdout).ok()?;
+    let input: Value = serde_json::from_slice(query.stdin.as_deref()?).ok()?;
+    let terminal_refusal = terminal_outbox_refusal(target, &receipt);
+    let provider = if target.name.starts_with("codex/") {
+        receipt["proof"] == "native_codex_receipt" && codex_outbox_submitted(&receipt)
+    } else if target.name.starts_with("claude/") {
+        receipt["proof"] == "native_claude_receipt" && claude_outbox_submitted(&receipt)
+    } else if target.name.starts_with("kimi/") {
+        receipt["proof"] == "native_kimi_terminal_receipt" && kimi_outbox_submitted(&receipt)
+    } else if target.name.starts_with("dsh/") {
+        dsh_outbox_submitted(&receipt)
+    } else {
+        target.name.starts_with("opencode/")
+            && receipt["proof"] == "native_opencode_receipt"
+            && receipt["transport"] == "native_opencode"
+            && receipt["native_message_id"]
+                .as_str()
+                .is_some_and(native_message_id)
+    };
+    ((terminal_refusal || (provider && receipt["status"] == "submitted"))
+        && receipt["schema"] == 1
+        && receipt["request_id"].as_str() == query.request_id.as_deref()
+        && query.request_id.is_some()
+        && receipt["input_sha256"] == input["input_sha256"]
+        && receipt["name"] == target.name
+        && receipt["run_id"] == target.run_id
+        && receipt["conversation_id"] == target.conversation_id)
+        .then_some(receipt)
+}
+
 /// A stop receipt names the same process, run and conversation, and says
 /// `requested` or `already-finished`.
 fn classify_stop(target: &Target, process_id: &str, exit: Exit) -> Outcome {
@@ -1927,6 +2490,70 @@ pub fn clearable(details: &Value) -> bool {
         && (flag("clear_context_supported") || flag("clear_context_dismiss"))
 }
 
+/// An unproved response after offering a native archive action must not
+/// imply that a new request is safe. Only the exact original receipt can settle it.
+pub(crate) fn classify_archive_lifecycle(
+    target: &Target,
+    invocation: &Invocation,
+    exit: Exit,
+    restored_archive: Option<&str>,
+) -> Outcome {
+    const UNKNOWN: &str = crate::source!(
+        "The archive action is unconfirmed. Refresh the session and Archive before trying again."
+    );
+    if let Exit::StartFailed(error) = exit {
+        return failed(error);
+    }
+    let Exit::Code {
+        code: 0, stdout, ..
+    } = exit
+    else {
+        return uncertain(UNKNOWN);
+    };
+    if stdout.len() > 64 * 1024 {
+        return uncertain(UNKNOWN);
+    }
+    let Ok(receipt) = serde_json::from_slice::<Value>(&stdout) else {
+        return uncertain(UNKNOWN);
+    };
+    if invocation.request_id.is_none()
+        || receipt["request_id"].as_str() != invocation.request_id.as_deref()
+        || receipt["name"] != target.name
+        || receipt["run_id"] != target.run_id
+        || receipt["conversation_id"] != target.conversation_id
+        || receipt["archive_id"].as_str() != restored_archive
+    {
+        return uncertain(UNKNOWN);
+    }
+    if receipt["status"] == "failed" {
+        return failed(
+            receipt["error"]
+                .as_str()
+                .unwrap_or("The session refused this action."),
+        );
+    }
+    let result = &receipt["result_target"];
+    let exact_result = result["name"] == target.name
+        && result["conversation_id"] == target.conversation_id
+        && if restored_archive.is_some() {
+            result["archive_id"].is_null()
+                && result["run_id"] != target.run_id
+                && result["run_id"]
+                    .as_str()
+                    .is_some_and(crate::creation::canonical_uuid)
+        } else {
+            result["archive_id"]
+                .as_str()
+                .is_some_and(crate::creation::canonical_uuid)
+                && result["run_id"] == target.run_id
+        };
+    if receipt["status"] == "completed" && exact_result {
+        done(receipt, None)
+    } else {
+        uncertain(UNKNOWN)
+    }
+}
+
 /// The scoped `runSessionAction` (`HgsClient.cpp:2169-2245`) for the OpenCode
 /// forget: only a `completed` receipt naming this request, session, run and
 /// conversation is done; a durable `failed` or `uncertain` one is never retried.
@@ -1936,16 +2563,40 @@ pub(crate) fn classify_scoped_lifecycle(
     exit: Exit,
     not_completed: &str,
 ) -> Outcome {
+    classify_lifecycle(target, invocation, exit, not_completed, failed)
+}
+
+pub(crate) fn classify_stop_saved(target: &Target, invocation: &Invocation, exit: Exit) -> Outcome {
+    classify_lifecycle(
+        target,
+        invocation,
+        exit,
+        "The session was not stopped.",
+        uncertain,
+    )
+}
+
+fn classify_lifecycle(
+    target: &Target,
+    invocation: &Invocation,
+    exit: Exit,
+    not_completed: &str,
+    unconfirmed: impl Fn(String) -> Outcome,
+) -> Outcome {
     const FALLBACK: &str = "Could not complete the request. Check the session before retrying.";
     match exit {
-        Exit::TimedOut => failed("Request timed out. Check the session before retrying."),
-        Exit::WriteFailed => failed("Transfer failed. Check the session before retrying."),
+        Exit::TimedOut => {
+            unconfirmed("Request timed out. Check the session before retrying.".into())
+        }
+        Exit::WriteFailed => {
+            unconfirmed("Transfer failed. Check the session before retrying.".into())
+        }
         Exit::StartFailed(error) => failed(error),
         Exit::Abnormal { stderr } => {
-            failed(trimmed_stderr(&stderr).unwrap_or_else(|| FALLBACK.to_owned()))
+            unconfirmed(trimmed_stderr(&stderr).unwrap_or_else(|| FALLBACK.to_owned()))
         }
         Exit::Code { code, stderr, .. } if code != 0 => {
-            failed(trimmed_stderr(&stderr).unwrap_or_else(|| FALLBACK.to_owned()))
+            unconfirmed(trimmed_stderr(&stderr).unwrap_or_else(|| FALLBACK.to_owned()))
         }
         Exit::Code { stdout, .. } => {
             let receipt: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
@@ -1962,14 +2613,16 @@ pub(crate) fn classify_scoped_lifecycle(
                 (true, Some("failed")) => {
                     failed(reason.unwrap_or_else(|| not_completed.to_owned()))
                 }
-                (true, Some("uncertain")) => failed(match reason {
+                (true, Some("uncertain")) => unconfirmed(match reason {
                     Some(reason) => format!(
                         "The result was not confirmed ({reason}). Refresh before trying again."
                     ),
                     None => "The result was not confirmed. Refresh before trying again.".to_owned(),
                 }),
                 (true, Some("completed")) => done(receipt, None),
-                _ => failed("Invalid acknowledgement. Check the session before retrying."),
+                _ => unconfirmed(
+                    "Invalid acknowledgement. Check the session before retrying.".into(),
+                ),
             }
         }
     }
@@ -2054,6 +2707,33 @@ fn classify_settings_check(exit: Exit) -> Outcome {
     }
 }
 
+/// A switch that was stopped or ended abnormally may already have archived
+/// the session or started its successor: never a definite failure.
+/// A switch's receipt says whether the conversation itself continues with
+/// the other account (`moved`) or a new agent studies it (`studied`).
+fn classify_switch(exit: Exit) -> Outcome {
+    match exit {
+        Exit::TimedOut | Exit::Abnormal { .. } => Outcome::Uncertain {
+            detail: "The switch did not report back. Check its sessions before trying again."
+                .into(),
+        },
+        Exit::Code {
+            code: 0,
+            ref stdout,
+            ..
+        } => {
+            let moved = String::from_utf8_lossy(stdout).lines().any(|line| {
+                line.starts_with("hgs: switched ") && line.ends_with(" with its conversation")
+            });
+            done(
+                json!({"conversation": if moved { "moved" } else { "studied" }}),
+                None,
+            )
+        }
+        exit => classify_write(exit, false),
+    }
+}
+
 fn classify_write(exit: Exit, may_clean_up: bool) -> Outcome {
     match exit {
         Exit::Code {
@@ -2096,15 +2776,24 @@ pub(crate) fn cleanup_line(stderr: &str) -> Option<WorktreeCleanup> {
 /// actions win; without them every operation is allowed except that an
 /// "opencode" session only renames and forgets.
 pub fn allowed(row: &ViewRow, operation: &str) -> bool {
+    if row.agent == "agy" || row.name.starts_with("agy/") {
+        return false;
+    }
     match &row.allowed_actions {
         Some(list) => list.iter().any(|action| action == operation),
-        None => row.agent != "opencode" || matches!(operation, "rename" | "forget"),
+        None => match row.agent.as_str() {
+            "opencode" => matches!(operation, "rename" | "forget"),
+            _ => true,
+        },
     }
 }
 
 /// `NativeSessionCapabilities::action` with the inspection: its
 /// `allowed_actions` list wins over the row's.
 pub fn allowed_with(row: &ViewRow, details: &Value, operation: &str) -> bool {
+    if row.agent == "agy" || row.name.starts_with("agy/") {
+        return false;
+    }
     match details.get("allowed_actions").and_then(Value::as_array) {
         Some(list) => list.iter().any(|action| action.as_str() == Some(operation)),
         None => allowed(row, operation),
@@ -2113,6 +2802,387 @@ pub fn allowed_with(row: &ViewRow, details: &Value, operation: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_terminal_route_keeps_the_original_stdin_and_checks_kimi_receipts() {
+        use sha2::{Digest, Sha256};
+
+        let mut target = target("fixture-peer");
+        target.name = "kimi/sample/terminal".into();
+        let text = "same original prompt".to_owned();
+        let action = Action::SendWhenNativeAccepts {
+            text: text.clone(),
+            attachments: vec![],
+        };
+        let legacy = Action::SendWhenIdle {
+            text,
+            attachments: vec![],
+        };
+        let request = "99b76a8f-a69b-4fd4-ba38-062ae5dd1bb1";
+        let native = invocation(&target, &action, request).unwrap();
+        let idle = invocation(&target, &legacy, request).unwrap();
+        assert_eq!(native.stdin, idle.stdin);
+        assert!(native.args.iter().any(|arg| arg == "--when-native-accepts"));
+        let native_query = outbox_status(&target, &action, request).unwrap();
+        let legacy_query = outbox_status(&target, &legacy, request).unwrap();
+        assert_eq!(native_query.stdin, legacy_query.stdin);
+
+        let hash = format!("{:x}", Sha256::digest(native.stdin.as_deref().unwrap()));
+        let mut receipt = json!({"schema":1,"status":"submitted","transport":"terminal",
+            "proof":"native_kimi_terminal_receipt","request_id":request,"name":target.name,
+            "run_id":target.run_id,"conversation_id":target.conversation_id,
+            "input_sha256":hash,"digest":hash,"kimi_outbox":true});
+        let response = |value: &Value| exit(0, value.to_string().as_bytes(), "");
+        assert!(matches!(
+            classify(&target, &action, &native, response(&receipt)),
+            Outcome::Done { .. }
+        ));
+        assert!(outbox_receipt(&target, &legacy_query, response(&receipt)).is_some());
+        receipt["input_sha256"] = json!("wrong original");
+        assert!(outbox_receipt(&target, &legacy_query, response(&receipt)).is_none());
+        receipt["kimi_outbox"] = json!(false);
+        assert!(matches!(
+            classify(&target, &action, &native, response(&receipt)),
+            Outcome::Uncertain { .. }
+        ));
+    }
+
+    #[test]
+    fn guarded_terminal_refusal_requires_the_exact_input_digest() {
+        use sha2::{Digest, Sha256};
+
+        let mut target = target("");
+        target.name = "codex/sample/terminal".into();
+        let action = Action::SendWhenIdle {
+            text: "queued prompt".into(),
+            attachments: vec![],
+        };
+        let request = "99b76a8f-a69b-4fd4-ba38-062ae5dd1bb1";
+        let inv = invocation(&target, &action, request).unwrap();
+        let mut refusal = json!({"schema":1,"transport":"terminal","proof":"native_input_lock",
+            "status":"not_offered","reason":"target changed","request_id":request,"name":target.name,
+            "run_id":target.run_id,"conversation_id":target.conversation_id,
+            "input_sha256":format!("{:x}", Sha256::digest(inv.stdin.as_deref().unwrap()))});
+        let result = |value: &Value| {
+            classify(
+                &target,
+                &action,
+                &inv,
+                exit(0, value.to_string().as_bytes(), ""),
+            )
+        };
+        assert!(matches!(result(&refusal), Outcome::Failed { .. }));
+        refusal["input_sha256"] = json!("b".repeat(64));
+        assert!(matches!(result(&refusal), Outcome::Uncertain { .. }));
+    }
+
+    #[test]
+    fn codex_native_queue_claim_binds_the_original_offer_and_status_query() {
+        use sha2::{Digest, Sha256};
+
+        let mut target = target("");
+        target.name = "codex/sample/review".into();
+        let action = Action::SendToCodexQueue {
+            text: "queued text".into(),
+            attachments: vec![],
+        };
+        let request = "11111111-1111-4111-8111-111111111111";
+        let inv = invocation(&target, &action, request).unwrap();
+        let query = outbox_status(&target, &action, request).unwrap();
+        let digest = format!("{:x}", Sha256::digest(inv.stdin.as_deref().unwrap()));
+        let old = invocation(
+            &target,
+            &Action::SendWhenIdle {
+                text: "queued text".into(),
+                attachments: vec![],
+            },
+            request,
+        )
+        .unwrap();
+        assert_eq!(old.stdin, inv.stdin);
+        assert!(inv.args.iter().any(|arg| arg == "--codex-queue"));
+        assert!(old.args.iter().any(|arg| arg == "--when-idle"));
+        let receipt = json!({"schema":1,"transport":"codex_queue","codex_outbox":true,"proof":"native_codex_receipt",
+            "status":"submitted","native_queued_message_id":"99999999-9999-4999-8999-999999999999",
+            "request_id":request,"name":target.name,"run_id":target.run_id,
+            "conversation_id":target.conversation_id,"input_sha256":digest,"digest":digest});
+        let reply = |value: &Value| exit(0, value.to_string().as_bytes(), "");
+        let accepted = |value: &Value| {
+            matches!(
+                classify(&target, &action, &inv, reply(value)),
+                Outcome::Done { .. }
+            )
+        };
+        let recovered = |value: &Value| outbox_receipt(&target, &query, reply(value)).is_some();
+        assert!(accepted(&receipt) && recovered(&receipt));
+        let ordered = Action::SendToOrderedCodexTurn {
+            text: "queued text".into(),
+            attachments: vec![],
+        };
+        let ordered_inv = invocation(&target, &ordered, request).unwrap();
+        assert!(ordered_inv
+            .args
+            .iter()
+            .any(|arg| arg == "--codex-ordered-turn"));
+        assert_eq!(ordered_inv.stdin, inv.stdin);
+        let ordered_accepts = |value: &Value| {
+            matches!(
+                classify(&target, &ordered, &ordered_inv, reply(value)),
+                Outcome::Done { .. }
+            )
+        };
+        assert!(ordered_accepts(&receipt));
+        let mut terminal = receipt.clone();
+        terminal["transport"] = json!("terminal");
+        terminal.as_object_mut().unwrap().remove("codex_outbox");
+        terminal
+            .as_object_mut()
+            .unwrap()
+            .remove("native_queued_message_id");
+        assert!(ordered_accepts(&terminal));
+        terminal["digest"] = json!("0".repeat(64));
+        assert!(!ordered_accepts(&terminal));
+        for (field, value) in [
+            ("native_queued_message_id", Value::Null),
+            ("transport", json!("terminal")),
+            ("codex_outbox", Value::Null),
+            (
+                "native_queued_message_id",
+                json!("00000000-0000-0000-0000-000000000000"),
+            ),
+            ("status", json!("in_progress")),
+            ("conversation_id", json!("other")),
+            ("run_id", json!("other")),
+            ("request_id", json!("other")),
+        ] {
+            let mut wrong = receipt.clone();
+            wrong[field] = value;
+            assert!(!accepted(&wrong) && !recovered(&wrong), "{field}");
+        }
+        let mut held = receipt.clone();
+        held["proof"] = json!("native_input_lock");
+        held["status"] = json!("waiting_for_idle");
+        assert!(!accepted(&held) && !recovered(&held) && !ordered_accepts(&held));
+        held["transport"] = json!("terminal");
+        assert!(accepted(&held) && recovered(&held));
+        let mut wrong = receipt;
+        wrong["digest"] = json!("0".repeat(64));
+        wrong["input_sha256"] = wrong["digest"].clone();
+        assert!(!accepted(&wrong) && !recovered(&wrong));
+    }
+
+    #[test]
+    fn open_code_and_deepseek_queue_offers_keep_the_original_recovery_digest() {
+        use sha2::{Digest, Sha256};
+
+        let request = "11111111-1111-4111-8111-111111111111";
+        let legacy = Action::SendWhenIdle {
+            text: "queued text".into(),
+            attachments: vec![],
+        };
+        let action = Action::SendToNativeQueue {
+            text: "queued text".into(),
+            attachments: vec![],
+        };
+        for (name, flag, transport, proof) in [
+            (
+                "opencode/sample/review",
+                "--opencode-queue",
+                "native_opencode",
+                "native_opencode_receipt",
+            ),
+            (
+                "dsh/sample/review",
+                "--deepseek-queue",
+                "native_dsh",
+                "native_dsh_receipt",
+            ),
+        ] {
+            let mut target = target("");
+            target.name = name.into();
+            let offer = invocation(&target, &action, request).unwrap();
+            let previous = invocation(&target, &legacy, request).unwrap();
+            assert_eq!(offer.stdin, previous.stdin);
+            assert_eq!(
+                offer.args,
+                ["delivery", "outbox-offer", name, flag, "--json"]
+            );
+            let peer = Target {
+                computer: "fixture-peer".into(),
+                ..target.clone()
+            };
+            let id = "22222222-2222-4222-8222-222222222222";
+            let selected =
+                crate::session_selector::selected_invocation(&peer, &action, request, Some(id))
+                    .unwrap();
+            assert_eq!(
+                selected.args,
+                [
+                    "@fixture-peer",
+                    "delivery",
+                    "outbox-offer",
+                    name,
+                    "--session-id",
+                    id,
+                    flag,
+                    "--json"
+                ]
+            );
+            assert_eq!(
+                crate::session_selector::selected_id(&peer, &selected),
+                Some(id)
+            );
+            assert_eq!(selected.stdin, offer.stdin);
+            let query = outbox_status(&target, &legacy, request).unwrap();
+            let digest = format!("{:x}", Sha256::digest(offer.stdin.as_deref().unwrap()));
+            let mut receipt = json!({"schema":1,"status":"submitted","transport":transport,"proof":proof,
+                "name":target.name,"request_id":request,"run_id":target.run_id,"conversation_id":target.conversation_id,
+                "input_sha256":digest,"outbox_guarded":true,"outbox_input_sha256":digest,
+                "native_message_id":"msg_exact"});
+            let result = |receipt: &Value| exit(0, receipt.to_string().as_bytes(), "");
+            assert!(matches!(
+                classify(&target, &action, &offer, result(&receipt)),
+                Outcome::Done { .. }
+            ));
+            assert!(outbox_receipt(&target, &query, result(&receipt)).is_some());
+            receipt["input_sha256"] = json!("0".repeat(64));
+            receipt["outbox_input_sha256"] = receipt["input_sha256"].clone();
+            assert!(matches!(
+                classify(&target, &action, &offer, result(&receipt)),
+                Outcome::Uncertain { .. }
+            ));
+            assert!(outbox_receipt(&target, &query, result(&receipt)).is_none());
+        }
+        assert!(serde_json::from_value::<Action>(serde_json::to_value(&action).unwrap()).is_err());
+    }
+
+    #[test]
+    fn claude_outbox_submission_requires_the_original_input_digest() {
+        use sha2::{Digest, Sha256};
+
+        let target = Target {
+            name: "claude/sample/review".into(),
+            computer: String::new(),
+            run_id: "run".into(),
+            conversation_id: "conversation".into(),
+        };
+        let action = Action::SendWhenIdle {
+            text: "same prompt".into(),
+            attachments: vec![],
+        };
+        let request = "99b76a8f-a69b-4fd4-ba38-062ae5dd1bb1";
+        let invocation = invocation(&target, &action, request).unwrap();
+        let input = invocation.stdin.as_deref().unwrap();
+        let digest = format!("{:x}", Sha256::digest(input));
+        let accepted = |digest: &str| Exit::Code {
+            code: 0,
+            stderr: String::new(),
+            stdout: serde_json::to_vec(&json!({"claude_outbox":true,"transport":"terminal",
+              "native":"queue","status":"submitted","request_id":request,"name":target.name,
+              "run_id":target.run_id,"conversation_id":target.conversation_id,"digest":digest}))
+            .unwrap(),
+        };
+        assert!(matches!(
+            classify(&target, &action, &invocation, accepted(&digest)),
+            Outcome::Done { .. }
+        ));
+        assert!(matches!(
+            classify(&target, &action, &invocation, accepted(&"0".repeat(64))),
+            Outcome::Uncertain { .. }
+        ));
+    }
+
+    #[test]
+    fn native_restore_names_the_archive_and_classifies_only_the_original_receipt() {
+        let mut target = target("fixture-peer");
+        target.name = "opencode/example/restore".into();
+        let archive_id = "22222222-2222-4222-8222-222222222222";
+        let request = "11111111-1111-4111-8111-111111111111";
+        let action = Action::Restore {
+            archive_id: archive_id.into(),
+        };
+        let inv = invocation(&target, &action, request).unwrap();
+        assert_eq!(
+            inv.args,
+            [
+                "@fixture-peer",
+                "session-action",
+                target.name.as_str(),
+                "--json"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(inv.stdin.as_deref().unwrap()).unwrap(),
+            json!({"action":"restore","archive_id":archive_id,"request_id":request,
+                   "expected_run_id":target.run_id,"expected_conversation_id":target.conversation_id})
+        );
+        let receipt = json!({"request_id":request,"status":"completed","name":target.name,
+            "run_id":target.run_id,"conversation_id":target.conversation_id,"archive_id":archive_id,
+            "result_target":{"name":target.name,"run_id":"33333333-3333-4333-8333-333333333333",
+            "conversation_id":target.conversation_id}});
+        let outcome = |value: &Value| {
+            classify(
+                &target,
+                &action,
+                &inv,
+                Exit::Code {
+                    code: 0,
+                    stdout: value.to_string().into_bytes(),
+                    stderr: String::new(),
+                },
+            )
+        };
+        assert!(matches!(outcome(&receipt), Outcome::Done { .. }));
+        let mut wrong = receipt;
+        wrong["archive_id"] = json!("44444444-4444-4444-8444-444444444444");
+        assert!(matches!(outcome(&wrong), Outcome::Uncertain { .. }));
+    }
+
+    #[test]
+    fn opencode_compact_classifies_the_exact_native_receipt() {
+        let mut target = target("");
+        target.name = "opencode/sample/compact".into();
+        let action = Action::CompactContext;
+        let invocation = invocation(&target, &action, "original").unwrap();
+        let result = |id: &str, status: &str| {
+            let receipt = json!({"status":status,"request_id":id,"name":target.name,
+                "run_id":target.run_id,"conversation_id":target.conversation_id});
+            classify(
+                &target,
+                &action,
+                &invocation,
+                exit(0, receipt.to_string().as_bytes(), ""),
+            )
+        };
+        assert!(matches!(
+            result("original", "submitted"),
+            Outcome::Done { .. }
+        ));
+        assert!(matches!(
+            result("original", "completed"),
+            Outcome::Done { .. }
+        ));
+        assert!(matches!(
+            result("original", "cancelled"),
+            Outcome::Failed { .. }
+        ));
+        assert!(matches!(
+            result("original", "failed"),
+            Outcome::Failed { .. }
+        ));
+        assert!(matches!(
+            result("original", "uncertain"),
+            Outcome::Uncertain { .. }
+        ));
+        assert!(matches!(
+            result("other", "submitted"),
+            Outcome::Uncertain { .. }
+        ));
+        assert!(matches!(
+            result("other", "completed"),
+            Outcome::Uncertain { .. }
+        ));
+    }
+
     #[test]
     fn new_session_tags_reject_shell_syntax() {
         let names: serde_json::Value = serde_json::from_str(include_str!(
@@ -3315,6 +4385,124 @@ mod tests {
     }
 
     #[test]
+    fn switch_invocation_names_target_and_archive_choice() {
+        let switch = |account: Option<&str>, archive: bool| Action::Switch {
+            agent: "kimi".into(),
+            account_id: account.map(str::to_owned),
+            tag: "next".into(),
+            archive,
+        };
+        for field in ["run", "conversation"] {
+            let mut missing = target("");
+            if field == "run" {
+                missing.run_id.clear();
+            } else {
+                missing.conversation_id.clear();
+            }
+            assert!(invocation(&missing, &switch(None, true), "u").is_err());
+        }
+        let inv = invocation(&target(""), &switch(None, true), "u").unwrap();
+        assert_eq!(
+            inv.args,
+            [
+                "switch",
+                "claude/sample-project/review",
+                "--agent",
+                "kimi",
+                "-n",
+                "next",
+                "--expected-run-id",
+                "run-1",
+                "--expected-conversation-id",
+                "conv-1"
+            ]
+        );
+        assert_eq!(inv.stdin, None);
+        let kept = invocation(&target("mac"), &switch(Some("work"), false), "u").unwrap();
+        assert_eq!(
+            kept.args,
+            [
+                "@mac",
+                "switch",
+                "claude/sample-project/review",
+                "--agent",
+                "kimi",
+                "--account",
+                "work",
+                "-n",
+                "next",
+                "--keep",
+                "--expected-run-id",
+                "run-1",
+                "--expected-conversation-id",
+                "conv-1"
+            ]
+        );
+        let bad = Action::Switch {
+            agent: "kimi".into(),
+            account_id: None,
+            tag: "a/b".into(),
+            archive: true,
+        };
+        assert!(invocation(&target(""), &bad, "u").is_err());
+        let refused = Exit::Code {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: "hgs: claude/sample-project/review: agent is busy\n".into(),
+        };
+        assert_eq!(
+            classify(&target(""), &switch(None, true), &inv, refused),
+            failed("hgs: claude/sample-project/review: agent is busy")
+        );
+        // A stopped call may still have archived the session or started its successor.
+        for exit in [
+            Exit::TimedOut,
+            Exit::Abnormal {
+                stderr: String::new(),
+            },
+        ] {
+            assert!(matches!(
+                classify(&target(""), &switch(None, true), &inv, exit),
+                Outcome::Uncertain { .. }
+            ));
+        }
+        // The receipt says whether the conversation itself moved to the other account.
+        let ok = |stdout: &str| Exit::Code {
+            code: 0,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: String::new(),
+        };
+        let moved = ok("hgs: paused claude/p/x\nhgs: switched claude/p/x to claude/p/x with its conversation\n");
+        assert_eq!(
+            classify(&target(""), &switch(None, true), &inv, moved),
+            done(json!({"conversation":"moved"}), None)
+        );
+        let studied = ok("hgs: started kimi/p/x\nhgs: switched claude/p/x to kimi/p/x\n");
+        assert_eq!(
+            classify(&target(""), &switch(None, true), &inv, studied),
+            done(json!({"conversation":"studied"}), None)
+        );
+    }
+
+    #[test]
+    fn a_switch_copy_refusal_preserves_the_original_archive_restore_hint() {
+        let detail = "hgs: claude/sample-project/review did not start: sharing violation; claude/sample-project/review is archived as original-archive: restore it with hgs resume 'claude/sample-project/review' --archive original-archive";
+        let action = Action::Switch {
+            agent: "claude".into(),
+            account_id: Some("next".into()),
+            tag: "review".into(),
+            archive: true,
+        };
+        let inv = invocation(&target(""), &action, "u").unwrap();
+        let exit = Exit::Code {
+            code: 1,
+            stdout: b"hgs: paused claude/sample-project/review\n".to_vec(),
+            stderr: format!("{detail}\n"),
+        };
+        assert_eq!(classify(&target(""), &action, &inv, exit), failed(detail));
+    }
+
+    #[test]
     fn a_fresh_start_names_the_run_it_replaces() {
         let inv = invocation(&target("mac"), &Action::StartFresh, "u").unwrap();
         assert_eq!(
@@ -3421,6 +4609,40 @@ mod tests {
             "Create an independent conversation from this saved context.\nWorking folder: /home/example/project"
         );
         assert_eq!(fork_texts::forking("studio"), "Forking session on studio…");
+    }
+
+    #[test]
+    fn retired_antigravity_cannot_write_even_when_an_old_peer_reports_actions() {
+        let t = Target {
+            name: "agy/project/session".into(),
+            ..target("old-peer")
+        };
+        let row = ViewRow {
+            name: t.name.clone(),
+            agent: "agy".into(),
+            ..ViewRow::default()
+        };
+        let details = json!({"allowed_actions":["resume","restore","terminate"]});
+        assert!(!allowed_with(&row, &details, "resume"));
+        for action in [
+            Action::Pause,
+            Action::Resume,
+            Action::Restore {
+                archive_id: "22222222-2222-4222-8222-222222222222".into(),
+            },
+            Action::Send {
+                text: "keep draft".into(),
+                attachments: vec![],
+                agent_id: None,
+                expected_compaction_id: None,
+                queue_when_unconfirmed: false,
+            },
+        ] {
+            assert_eq!(
+                invocation(&t, &action, "request").unwrap_err(),
+                crate::launch::ANTIGRAVITY_RETIRED
+            );
+        }
     }
 
     #[test]

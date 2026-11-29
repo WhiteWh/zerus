@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def image(source, target, label, evidence):
-    command = ["cargo", "+1.99.1", "test", "--locked", "-j", "4", "--bin", "hgs", "--no-run", "--message-format=json"]
+    command = ["cargo", "+1.100.1", "test", "--locked", "-j", "4", "--bin", "hgs", "--no-run", "--message-format=json"]
     env = os.environ.copy()
     if label == "previous":
         # Cargo can share output filenames across two path-package roots.

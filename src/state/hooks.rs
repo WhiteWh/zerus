@@ -1178,7 +1178,19 @@ pub(super) fn install_hooks(agent: &str, program: &str) -> Result<()> {
     if agent == hermes::AGENT {
         return hermes::prepare(&runner_executable()?);
     }
-    let path = hook_config(agent)?;
+    install_hooks_at(hook_config(agent)?, agent, program)
+}
+
+/// Brings this installation's hook entries in a Codex account at `home` up to
+/// date, as a session start does, so that a Teams pre-trust records Codex's
+/// trust for the very entries the start finds (zerus-f67qp). `program` is the
+/// agent executable whose version decides versioned events.
+#[cfg(unix)]
+pub(crate) fn install_codex_hooks(home: &Path, program: &str) -> Result<()> {
+    install_hooks_at(resolved_target(&home.join("hooks.json"))?, "codex", program)
+}
+
+fn install_hooks_at(path: PathBuf, agent: &str, program: &str) -> Result<()> {
     let lock_path = path.with_file_name(format!(
         "{}.hgs.lock",
         path.file_name().unwrap().to_string_lossy()
@@ -1296,6 +1308,27 @@ pub(super) fn health_version(path: &Path, program: &str) -> Option<(u64, u64, u6
     let bytes = super::hook_health::read_bounded(&seen_version(path), 4096).ok()??;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     (value["executable"] == identity).then(|| version::version_in(value["version"].as_str()?))?
+}
+
+/// The hook entry this installation writes into a Codex account's `hooks.json`
+/// for each of its events: the command line, its timeout and the events, as
+/// `install_hooks` writes them. A Teams standing confirmation of Codex's hook
+/// review compares each pending entry with it (zerus-f67qp).
+#[cfg(unix)]
+pub(crate) fn codex_hook_definition() -> Result<(String, u64, Vec<&'static str>)> {
+    let executable = runner_executable()?;
+    Ok((
+        fresh_command(&executable)?,
+        HOOK_TIMEOUT,
+        health_events("codex"),
+    ))
+}
+
+/// The matcher group this installation writes into a Codex `hooks.json` for
+/// each event, exactly: the whole definition Codex hashes, no field more.
+#[cfg(unix)]
+pub(crate) fn codex_hook_group() -> Result<Value> {
+    Ok(Entry::shell(fresh_command(&runner_executable()?)?).group())
 }
 
 pub(super) fn health_events(agent: &str) -> Vec<&'static str> {
@@ -2095,7 +2128,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     } else {
         own.map(|record| hook_caller::admit(&record).map(|caller| (record, caller))).transpose()?
     };
-    let Some((mut record, _caller)) = admitted else {
+    let Some((mut record, caller)) = admitted else {
         return Ok(0);
     };
     if !matches(&record, panes_of(&panes, &record)) {
@@ -2280,30 +2313,44 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     }
     super::hook_health::observe(&mut record, &event);
     telemetry::observe(&mut record, &event);
+    if caller.foreground_claude() {
+        claude_loops::observe(&mut record, &event);
+    }
     tasks::observe(&mut record, &event);
     processes::observe(&mut record, &event);
     keep_warm::observe(&mut record, &mut event, now());
-    if external_agents::main_codex_hook(&record) && codex_tasks::observe(&mut record, &event) {
+    let main_codex = external_agents::main_codex_hook(&record);
+    if main_codex && codex_tasks::observe(&mut record, &event) {
         // A newly created task can emit its own SessionStart immediately.
         // Do not let a busy activity journal lose the main/task distinction.
         write(&mut record)?;
     }
     let seen_before = record["input_seen_at"].clone();
+    let person_before = person_turn::before(&record);
     let acceptance_allowed = input::acceptance::allows_hook(&record, &event);
     journal::update_activity(&mut record, &event);
     if !acceptance_allowed {
         record["input_seen_at"] = seen_before.clone();
     }
+    // The person turn starts only at the native prompt that accepted the
+    // person's marked message, and any other prompt ends it (zerus-46l1q).
+    person_turn::observe(&mut record, &event, &person_before);
     keep_warm::settle(&mut record, &event, now());
     // Native acceptance is gate evidence, not a by-product of Activity or
     // analytics. Persist it after the existing caller/conversation checks and
     // keep-warm classification, before a busy journal can exhaust the hook's
     // native timeout. A later journal failure must not lose this acceptance.
     let first_context = input::acceptance::first_native_context(&mut record, &event);
-    if record["input_seen_at"] != seen_before {
-        input::acceptance::record_native_context(&mut record, &event);
-    }
-    if record["input_seen_at"] != seen_before || first_context {
+    let kimi_request = if record["input_seen_at"] != seen_before {
+        input::acceptance::record_native_context(&mut record, &event)
+    } else {
+        None
+    };
+    let claude_outbox_request = input::acceptance::claim_claude_outbox_hook(&mut record, &event, &seen_before);
+    let codex_terminal_request = main_codex
+        .then(|| input::acceptance::codex_terminal_prompt(&record, &event, &seen_before))
+        .flatten();
+    if record["input_seen_at"] != seen_before || first_context || claude_outbox_request.is_some() {
         write(&mut record)?;
     }
     if resumed_clear_end {
@@ -2326,7 +2373,8 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
             journal::log_event(&record, &clear)?;
         }
     }
-    journal::log_event(&record, &event)?;
+    journal::log_event_with_send(&record, &event, claude_outbox_request.as_deref(), kimi_request.as_deref(),
+        codex_terminal_request.as_deref())?;
     if clear_boundary && successor.is_none() {
         if let Some(mut clear) = clear_context::event(&record) {
             clear["hook_event_name"] = json!("SessionCleared");
@@ -4554,5 +4602,45 @@ mod tests {
         std::env::remove_var("HGS_SESSION");
         std::env::remove_var("HGS_RUN_ID");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Each event's matcher group the Codex writer puts in an account's
+    /// `hooks.json`, new or refreshed from an older timeout, is exactly the
+    /// group a Teams hook trust compares, every field Codex hashes
+    /// (zerus-f67qp).
+    #[cfg(unix)]
+    #[test]
+    fn codex_writer_groups_are_the_group_teams_hook_trust_compares() {
+        let executable = runner_executable().unwrap();
+        let installed = Installed {
+            program: "codex",
+            agent: "codex",
+            version: std::cell::OnceCell::new(),
+            seen: PathBuf::from("/unused"),
+        };
+        let group = codex_hook_group().unwrap();
+        let (_, _, events) = codex_hook_definition().unwrap();
+        let older = json!({"hooks": events.iter().map(|event| (event.to_string(),
+            json!([{"hooks":[{"type":"command","command":fresh_command(&executable).unwrap(),"timeout":5}]}])))
+            .collect::<serde_json::Map<_, _>>()})
+        .to_string();
+        let _own = OwnProgram::for_config(Some(&executable), &path());
+        for original in [String::new(), older] {
+            let merged = merge_json(
+                &original,
+                &path(),
+                "codex",
+                false,
+                &mut || fresh_entry("codex", &executable, &installed),
+                &mut || None,
+            )
+            .unwrap()
+            .unwrap();
+            let written: Value = serde_json::from_str(&merged).unwrap();
+            assert_eq!(written["hooks"].as_object().unwrap().len(), events.len());
+            for event in &events {
+                assert_eq!(written["hooks"][event], json!([group.clone()]), "{event}");
+            }
+        }
     }
 }

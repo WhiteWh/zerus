@@ -500,6 +500,177 @@ async fn duplicate_label_parent_and_child_reads_keep_the_original_listed_id_acro
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn live_inspection_follows_a_renamed_id_and_replays_only_the_original_result() {
+    use zerus_mobile_connector::session_selector::LABELS_MARKER;
+
+    let h = Harness::new("renamed-inspection", &[], None);
+    h.connector.flags.set(Flags::from_help(
+        &[SELECTOR_MARKER, PEER_MARKER, LABELS_MARKER].join("\n"),
+    ));
+    h.connector.state.borrow_mut().capabilities_next_poll = 1_000_000.0;
+    h.connector
+        .fleet
+        .as_ref()
+        .unwrap()
+        .local_id
+        .replace(Some(MACHINE.into()));
+    let renamed = "codex/example/renamed";
+    let replacement = "22222222-2222-4222-8222-222222222222";
+    let current = json!({
+        "name":renamed, "agent":"codex", "run_id":RUN,
+        "conversation_id":CONVERSATION, "session_id":ID,
+    });
+    h.answer(
+        &["ls", "--json", "--local"],
+        Ok(json!({"host":"fixture","sessions":[current]})),
+    );
+    let native = [
+        "--expect-machine",
+        MACHINE,
+        "inspect",
+        renamed,
+        "--session-id",
+        ID,
+    ];
+    h.answer(&native, Ok(current.clone()));
+    let connector = Rc::new(h.connector);
+    connector.snapshot().await.unwrap();
+    connector.native.calls.borrow_mut().clear();
+
+    let request = |id: &str| {
+        json!({
+            "request_id":id, "operation":"inspect", "session":SESSION, "payload":identity(),
+        })
+    };
+    let first = request("d4318e5a-cd17-483e-9b01-98d8aa0c9383");
+    let Outcome::Finished(receipt) = connector.execute(first.clone()).await.unwrap() else {
+        panic!("expected a completed inspection");
+    };
+    assert_eq!(receipt["state"], "completed", "{receipt}");
+    assert_eq!(receipt["result"]["name"], renamed);
+    assert_eq!(receipt["result"]["session_id"], ID);
+    assert_eq!(connector.native.calls.borrow()[0].argv, argv(&native));
+    assert_eq!(connector.execute(first).await.unwrap(), Outcome::Replayed);
+    assert_eq!(connector.native.calls.borrow().len(), 1);
+
+    let occupied = json!({
+        "name":SESSION, "agent":"codex", "run_id":"replacement-run",
+        "conversation_id":"replacement-conversation", "session_id":replacement,
+    });
+    connector.native.answers.borrow_mut().insert(
+        argv(&["ls", "--json", "--local"]),
+        Ok(json!({"host":"fixture","sessions":[current, occupied]})),
+    );
+    connector.snapshot().await.unwrap();
+    connector.native.calls.borrow_mut().clear();
+    let id = uuid::Uuid::new_v4().to_string();
+    let Outcome::Finished(reused) = connector.execute(request(&id)).await.unwrap() else {
+        panic!("expected the original inspection despite old-name reuse");
+    };
+    assert_eq!(reused["state"], "completed", "{reused}");
+    assert_eq!(reused["result"]["session_id"], ID);
+
+    for (field, value) in [
+        ("session_id", replacement),
+        ("machine_id", replacement),
+        ("run_id", "replacement-run"),
+        ("conversation_id", "replacement-conversation"),
+        ("name", SESSION),
+    ] {
+        let mut impostor = current.clone();
+        impostor[field] = json!(value);
+        connector
+            .native
+            .answers
+            .borrow_mut()
+            .insert(argv(&native), Ok(impostor));
+        let id = uuid::Uuid::new_v4().to_string();
+        let Outcome::Finished(failed) = connector.execute(request(&id)).await.unwrap() else {
+            panic!("expected a definite refusal");
+        };
+        assert_eq!(failed["state"], "failed", "{field}: {failed}");
+        assert!(failed["result"].is_null());
+    }
+    {
+        let calls = connector.native.calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert!(calls.iter().all(|call| call.argv == argv(&native)));
+    }
+
+    let routed = ["swarm", "__mobile-peer-local", "--json"];
+    connector
+        .native
+        .answers
+        .borrow_mut()
+        .insert(argv(&routed), Ok(current.clone()));
+    let id = uuid::Uuid::new_v4().to_string();
+    let Outcome::Finished(routed_read) =
+        Connector::<Scripted>::guarded(MACHINE.into(), connector.execute(request(&id)))
+            .await
+            .unwrap()
+    else {
+        panic!("expected the original inspection on the guarded route");
+    };
+    assert_eq!(routed_read["state"], "completed", "{routed_read}");
+    {
+        let calls = connector.native.calls.borrow();
+        let routed_call = calls.last().unwrap();
+        assert_eq!(routed_call.argv, argv(&routed));
+        let envelope = routed_call.payload.as_ref().unwrap();
+        assert_eq!(envelope["target_machine_id"], MACHINE);
+        assert_eq!(
+            envelope["argv"],
+            json!(["inspect", renamed, "--session-id", ID])
+        );
+    }
+
+    let legacy = ["inspect", SESSION];
+    let mut collision = occupied.clone();
+    collision["run_id"] = json!(RUN);
+    collision["conversation_id"] = json!(CONVERSATION);
+    connector.native.answers.borrow_mut().extend([
+        (
+            argv(&["ls", "--json", "--local"]),
+            Ok(json!({"host":"fixture","sessions":[current, collision]})),
+        ),
+        (argv(&legacy), Ok(collision)),
+    ]);
+    connector.snapshot().await.unwrap();
+    connector.native.calls.borrow_mut().clear();
+    let id = uuid::Uuid::new_v4().to_string();
+    let Outcome::Finished(ambiguous) = connector.execute(request(&id)).await.unwrap() else {
+        panic!("expected a definite refusal for the ambiguous run");
+    };
+    assert_eq!(ambiguous["state"], "failed", "{ambiguous}");
+    assert!(ambiguous["result"].is_null());
+    assert!(connector.native.calls.borrow().is_empty());
+
+    connector.flags.set(Flags::default());
+    let id = uuid::Uuid::new_v4().to_string();
+    let Outcome::Finished(old_host) = connector.execute(request(&id)).await.unwrap() else {
+        panic!("expected the downlevel inspection to use the original label");
+    };
+    assert_eq!(old_host["state"], "completed", "{old_host}");
+    assert_eq!(old_host["result"]["session_id"], replacement);
+    assert_eq!(connector.native.calls.borrow()[0].argv, argv(&legacy));
+
+    connector
+        .native
+        .answers
+        .borrow_mut()
+        .insert(argv(&legacy), Ok(occupied));
+    let id = uuid::Uuid::new_v4().to_string();
+    let Outcome::Finished(legacy_read) = connector.execute(request(&id)).await.unwrap() else {
+        panic!("expected the legacy same-label guard");
+    };
+    assert_eq!(legacy_read["state"], "failed", "{legacy_read}");
+    assert_eq!(
+        connector.native.calls.borrow().last().unwrap().argv,
+        argv(&legacy)
+    );
+}
+
 #[test]
 fn auxiliary_routing_never_rewrites_an_archive_original_status_or_effect_plan() {
     use zerus_mobile_connector::session_selector::auxiliary_argv;

@@ -46,7 +46,7 @@ struct Composer: View {
             VoiceComposerStatus()
             RoundVideoRecordingOverlay()
             if !draft.attachments.isEmpty { chips(draft) }
-            if model.messageState.pickerDraft?.target == target && model.attachmentImporting {
+            if model.messageState.pendingAttachmentSelection(target) && model.attachmentImporting {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
                     Text("Adding files…")
@@ -61,7 +61,7 @@ struct Composer: View {
                 } else {
                     messageField(draft)
                 }
-                if app.voice.recording || (text.isEmpty && draft.attachments.isEmpty && model.messageState.pickerDraft?.target != target) {
+                if app.voice.recording || (text.isEmpty && draft.attachments.isEmpty && !model.messageState.pendingAttachmentSelection(target)) {
                     VoiceButton(target: target) { if model.draft(target).text != text { model.edit(target, text: text) } }
                 } else {
                 Button {
@@ -136,7 +136,7 @@ struct Composer: View {
                     .font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
             }
             Spacer(minLength: 4)
-            Button { Task { await model.checkOutgoing(message) } } label: {
+            Button { Task { await model.checkOutgoing(message, currentTarget: session.target) } } label: {
                 if checking { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.clockwise") }
             }
             .frame(width: 44, height: 44)
@@ -201,7 +201,7 @@ struct Composer: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(Theme.muted)
-                        .disabled(model.messageState.pickerDraft?.target == target || draft.status != "editing")
+                        .disabled(model.messageState.pendingAttachmentSelection(target) || draft.status != "editing")
                         .accessibilityLabel("Remove \(file.name)")
                     }
                     .font(.caption)
@@ -264,7 +264,7 @@ struct Composer: View {
         if !app.storageReady { return "Private storage is not ready. Sending is unavailable." }
         if draft.status == "submitting" { return "Sending the saved draft. Wait for its result." }
         if draft.status != "editing" { return "Review the saved draft before sending again." }
-        if model.messageState.pickerDraft?.target == target { return "Wait for the selected files to finish importing." }
+        if model.messageState.pendingAttachmentSelection(target) { return "Wait for the selected files to finish importing." }
         if !draft.attachments.isEmpty, let attachments = model.attachmentReason(target).nonEmpty { return attachments }
         if !block.isEmpty { return block }
         if !online || target.run.isEmpty { return "Refresh to verify the session before sending." }
