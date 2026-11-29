@@ -7943,5 +7943,10 @@
   "The run goes on with revision %1.": "Прогон продолжается по ревизии %1.",
   "Revision %1 is attached; this run still follows revision %2.": "Привязана ревизия %1; этот прогон всё ещё идёт по ревизии %2.",
   "Move the run to revision %1": "Перевести прогон на ревизию %1",
-  "Journal in CodeLore store %1": "Журнал в хранилище CodeLore %1"
+  "Journal in CodeLore store %1": "Журнал в хранилище CodeLore %1",
+  "Not a workflow operation.": "Это не операция сценария.",
+  "Choose a session first.": "Сначала выберите сессию.",
+  "Not a workflow request.": "Это не запрос сценария.",
+  "Invalid workflow response.": "Неверный ответ сценария.",
+  "Update this computer's hgs to use Session Workflow.": "Обновите hgs на этом компьютере, чтобы пользоваться сценариями сессий."
 }
