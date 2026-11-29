@@ -167,3 +167,80 @@ fn a_session_runs_its_attached_workflow_through_the_journal() {
     });
     std::env::remove_var("LORE_CACHE");
 }
+
+/// A command step runs in the session's folder and reports by its exit; an
+/// agent step is delivered once as a guarded message, again only after a
+/// refusal that reached nothing.
+#[test]
+fn execute_runs_a_command_and_delivers_an_agent_step_once() {
+    if lore().is_none() {
+        eprintln!("skipped: no lore binary on this computer");
+        return;
+    }
+    use super::super::teams::dispatcher::{fake_output, set_fake_hgs};
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LORE_CACHE", dir.path().join("cache"));
+    let folder = dir.path().join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    super::super::with_test_state_root(dir.path(), || {
+        let name = "claude/example/exec";
+        let mut record = json!({"version":1,"name":name,"agent":"claude","run_id":"run-9","cwd":folder.display().to_string(),
+            "session_id":"22222222-2222-4222-8222-222222222222","conversation_id":"conv-9","state":"running"});
+        super::super::write(&mut record).unwrap();
+        let run = |op: &str, extra: Value| {
+            let mut input = json!({"session": name});
+            input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            super::run(op, &input)
+        };
+        #[cfg(windows)]
+        let command = r#"echo {"share":0.5}"#;
+        #[cfg(not(windows))]
+        let command = r#"printf '%s\n' '{"share":0.5}'"#;
+        let definition = json!({"schema":1,"revision":0,"nodes":[
+            {"id":"start","label":"","kind":{"type":"start"}},
+            {"id":"measure","label":"Measure","kind":{"type":"command","command":command,"outcomes":["ok","failed"]}},
+            {"id":"fix","label":"Fix it","kind":{"type":"agent","role":"optimizer","instructions":"Make it faster.","outcomes":["done","blocked"]}},
+            {"id":"finish","label":"","kind":{"type":"finish"}}],
+            "edges":[{"from":"start","outcome":"next","to":"measure"},{"from":"measure","outcome":"ok","to":"fix"},
+            {"from":"measure","outcome":"failed","to":"finish"},{"from":"fix","outcome":"done","to":"finish"},{"from":"fix","outcome":"blocked","to":"finish"}]});
+        let saved = run("draft-save", json!({"definition": definition, "heads": []})).unwrap();
+        let applied = run("apply", json!({"draft_heads": saved["heads"]})).unwrap();
+        let on = run("enable", json!({"enabled": true, "heads": applied["heads"]})).unwrap();
+        let started = run("start", json!({"request": "Faster", "heads": on["heads"]})).unwrap();
+        let id = started["run"].as_str().unwrap().to_owned();
+
+        let measured = run("execute", json!({"run": id, "heads": started["heads"]})).unwrap();
+        assert_eq!((measured["outcome"].clone(), measured["next"]["node"].clone()), (json!("ok"), json!("fix")), "{measured}");
+        let shown = run("show", json!({})).unwrap();
+        let first = &shown["run"]["visits"][0]["visit"];
+        assert_eq!((first["result"]["share"].clone(), first["result"]["exit"].clone(), first["delivery"].clone()), (json!(0.5), json!(0), json!("ran")));
+
+        // The terminal holds a draft: refused, nothing reached the agent.
+        let sends = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Value>::new()));
+        let seen = sends.clone();
+        set_fake_hgs(Some(Box::new(move |_, args: &[&str], input: Option<&Value>| {
+            assert_eq!(args, ["send", name, "--json"]);
+            seen.borrow_mut().push(input.cloned().unwrap_or_default());
+            Ok(if seen.borrow().len() == 1 { fake_output(1, "", "terminal has a draft, dialog, or unrecognized prompt") }
+               else { fake_output(0, r#"{"status":"submitted"}"#, "") })
+        })));
+        let refused = run("execute", json!({"run": id, "heads": measured["heads"]})).unwrap();
+        assert!(refused["delivery"].as_str().unwrap().starts_with("refused"), "{refused}");
+        let delivered = run("execute", json!({"run": id, "heads": measured["heads"]})).unwrap();
+        assert_eq!(delivered["delivery"], "delivered");
+        let again = run("execute", json!({"run": id, "heads": measured["heads"]}));
+        set_fake_hgs(None);
+        assert!(again.unwrap_err().to_string().contains("already has attempt"));
+        let sends = sends.borrow();
+        assert_eq!(sends.len(), 2, "a delivered step is never sent again");
+        assert_eq!((sends[1]["request_id"].clone(), sends[1]["expected_run_id"].clone(), sends[1]["expected_conversation_id"].clone()),
+            (delivered["attempt"].clone(), json!("run-9"), json!("conv-9")));
+        let text = sends[1]["text"].as_str().unwrap();
+        assert!(text.contains("Make it faster.") && text.contains("hgs project workflow report --json") && text.contains(&id), "{text}");
+
+        // The agent reports through the command it was given.
+        let done = run("report", json!({"run": id, "node": "fix", "outcome": "done", "heads": measured["heads"]})).unwrap();
+        assert_eq!(done["next"]["next"], "finished");
+    });
+    std::env::remove_var("LORE_CACHE");
+}

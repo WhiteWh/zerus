@@ -15,7 +15,7 @@ use std::time::Duration;
 pub const MARKER: &str = "session-workflow-v1";
 const READ_LIMIT: usize = 4 * 1024 * 1024;
 const READS: &[&str] = &["validate", "preview", "draft-get", "show"];
-const WRITES: &[&str] = &["draft-save", "apply", "enable", "start", "report"];
+const WRITES: &[&str] = &["draft-save", "apply", "enable", "start", "report", "execute"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowCall {
@@ -82,7 +82,12 @@ impl WorkflowCall {
         if !self.input.is_object() && !self.input.is_null() {
             return failed(crate::text!("Not a workflow request."));
         }
-        let timeout = if self.op == "preview" || self.op == "validate" { 30 } else { 120 };
+        // A command step runs up to ten minutes in hgs (COMMAND_LIMIT).
+        let timeout = match self.op.as_str() {
+            "preview" | "validate" => 30,
+            "execute" => 660,
+            _ => 120,
+        };
         Ok(Invocation {
             args: vec!["project".into(), "workflow".into(), self.op.clone(), "--json".into()],
             stdin: Some(self.stdin().to_string().into_bytes()),

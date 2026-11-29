@@ -30,7 +30,7 @@ pub(crate) const KINDS: &[(&str, &[(&str, &str)])] = &[
     ("workflow-revision", &[("session", "string"), ("revision", "number"), ("definition", "object")]),
     ("workflow-attachment", &[("session", "string"), ("revision", "number"), ("enabled", "bool"), ("run", "string")]),
     ("workflow-run", &[("session", "string"), ("revision", "number"), ("request", "string"), ("state", "object"), ("next", "object")]),
-    ("workflow-visit", &[("run", "string"), ("visit", "number"), ("node", "string"), ("outcome", "string"), ("result", "object"), ("record", "string")]),
+    ("workflow-visit", &[("run", "string"), ("visit", "number"), ("node", "string"), ("outcome", "string"), ("result", "object"), ("record", "string"), ("attempt", "string"), ("delivery", "string")]),
 ];
 
 /// One entry as `lore ledger get` folds it.

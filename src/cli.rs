@@ -307,7 +307,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs notify [--bell] <session> [text]   event for the tray (no tray = no-op)
        hgs project ls [--json] | add <name> <dir> | set <name> <dir> | rm <name>
        hgs project config get|set|move|find --json   project memory (RustCodeLore), project-memory-v1 (JSON stdin)
-       hgs project workflow validate|preview|draft-get|draft-save|apply|enable|start|report|show --json   Session Workflow, session-workflow-v1 (JSON stdin)
+       hgs project workflow validate|preview|draft-get|draft-save|apply|enable|start|report|execute|show --json   Session Workflow, session-workflow-v1 (JSON stdin)
        hgs task list|get|add|edit|move|stage|target|start|send|handoff|cancel|report|comment|settings …   project tasks (JSON; agents read one line)
        hgs task list --project P --stage S --limit N [--after|--before CURSOR] [--if-revision R]   one indexed page
        hgs task attachment REF --file N [--entry ID]   one task file's bytes, for metadata-only history pages

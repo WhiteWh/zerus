@@ -16,7 +16,7 @@ import {
 import "../styles/session-workflow.css";
 
 interface Attachment { revision: number; enabled: boolean; heads: string[] }
-interface Visit { key: string; visit: { visit: number; node: string; outcome?: string; result?: unknown; record?: string } }
+interface Visit { key: string; visit: { visit: number; node: string; outcome?: string; result?: unknown; record?: string; attempt?: string; delivery?: string } }
 interface RunView { id: string; request: string; revision: number; next: Next; iterations: Record<string, number>; heads: string[]; visits: Visit[]; visit_total: number }
 
 const KIND_LABEL: Record<KindName, string> = {
@@ -131,6 +131,19 @@ export function WorkflowTab(props: { session: Session }) {
     await load();
     return typeof reply.note === "string" && reply.note ? reply.note : reply.record ? tr("Recorded in CodeLore as %1.", String(reply.record)) : undefined;
   });
+  /** Runs the waiting command, or delivers the waiting agent step to this chat. */
+  const execute = () => act(async () => {
+    const reply = await call("execute", { run: run()!.id, heads: run()!.heads });
+    await load();
+    if (typeof reply.delivery === "string") return reply.delivery === "delivered" ? tr("Sent to the agent; it reports the outcome.") : tr("Not sent: %1", reply.delivery);
+    return tr("The command reported %1.", String(reply.outcome));
+  });
+  const currentVisit = () => run()?.visits.find((v) => v.visit.node === waitingAt() && !v.visit.outcome);
+  const canExecute = () => {
+    const kind = waitingNode()?.kind.type;
+    const delivery = currentVisit()?.visit.delivery ?? "";
+    return (kind === "agent" || kind === "command") && (!delivery || delivery.startsWith("refused"));
+  };
   const runPreview = () => act(async () => {
     let parsed: unknown;
     try { parsed = JSON.parse(samples() || "[]"); } catch { return tr("The samples are not JSON."); }
@@ -280,8 +293,13 @@ export function WorkflowTab(props: { session: Session }) {
           <ul class="wf-visits"><For each={r().visits}>{(v) =>
             <li><span>{v.visit.visit}</span><span>{v.visit.node}</span><span>{v.visit.outcome ?? tr("waiting")}</span>
               <Show when={v.visit.result && Object.keys(v.visit.result as object).length}><code>{JSON.stringify(v.visit.result)}</code></Show>
+              <Show when={v.visit.delivery}><span class="wf-note">{v.visit.delivery}</span></Show>
               <Show when={v.visit.record}><code>{v.visit.record}</code></Show></li>}</For></ul>
           <Show when={r().visit_total > r().visits.length}><p class="wf-note">{tr("Showing the last %1 of %2 visits.", String(r().visits.length), String(r().visit_total))}</p></Show>
+          <Show when={canExecute()}>
+            <p><button class="btn small" disabled={busy()} onClick={() => void execute()}>
+              {waitingNode()?.kind.type === "command" ? tr("Run the command") : tr("Send to the agent")}</button></p>
+          </Show>
           <Show when={waitingNode() && waits(waitingNode()!.kind)}>
             <div class="wf-fields">
               <label>{tr("Outcome")}</label>

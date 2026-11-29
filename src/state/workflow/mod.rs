@@ -21,15 +21,18 @@ use zerus_workflow::{Definition, Sample};
 
 use super::*;
 use ledger::{Ledger, WriteError};
+use super::teams::dispatcher::Sent;
 
 pub(crate) const MARKER: &str = "session-workflow-v1";
+/// The longest a command step runs before it is stopped and reported failed.
+const COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Visits one `show` returns, newest last.
 const PAGE: usize = 50;
 
 pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
     if args.len() != 2 || args[1] != "--json" {
         return Err(format!(
-            "usage: hgs project workflow validate|preview|draft-get|draft-save|apply|enable|start|report|show --json (JSON stdin), {MARKER}"
+            "usage: hgs project workflow validate|preview|draft-get|draft-save|apply|enable|start|report|execute|show --json (JSON stdin), {MARKER}"
         ));
     }
     let input = stdin_json()?;
@@ -48,9 +51,10 @@ pub(crate) fn run(op: &str, input: &Value) -> anyhow::Result<Value> {
                 Err(problems) => Ok(json!({"problems": problems})),
             }
         }
+        "execute" => execute(input),
         _ => {
             let place = Place::of(input)?;
-            let _guard = lock(None).map_err(|error| anyhow!(error))?;
+            let _guard = workflow_lock()?;
             let result = match op {
                 "draft-get" => return place.draft_get(),
                 "show" => return place.show(),
@@ -92,6 +96,8 @@ fn object(pairs: Value) -> Map<String, Value> {
 /// A session's workflow: its stable session ID and the ledger it lives in.
 struct Place {
     session: String,
+    /// The session's record when the call began (name, run, conversation, folder).
+    record: Value,
     ledger: Ledger,
 }
 
@@ -110,7 +116,7 @@ impl Place {
         let store = store_for(string(input, "project"))?;
         ledger::ensure_kinds(&store)?;
         let bin = super::teams::lore_sync::lore_bin().ok_or_else(|| anyhow!("The lore binary is not installed beside hgs"))?;
-        Ok(Self { session, ledger: Ledger { bin, pending: pending_file(&store)?, store } })
+        Ok(Self { session, record, ledger: Ledger { bin, pending: pending_file(&store)?, store } })
     }
 
     fn attachment(&self) -> anyhow::Result<Option<ledger::Entry>> {
@@ -282,6 +288,19 @@ impl Place {
         Ok(json!({"run": run, "next": next, "heads": [id], "record": record, "note": note}))
     }
 
+    /// Writes what became of a visit's attempt; nothing when the visit has
+    /// another attempt by now.
+    fn settle_attempt(&self, key: &str, attempt: &str, delivery: &str) -> anyhow::Result<()> {
+        let visit = self.ledger.get("workflow-visit", key)?.ok_or_else(|| anyhow!("Visit {key} is not in the journal"))?;
+        if visit.set.get("attempt").and_then(Value::as_str) != Some(attempt) {
+            return Ok(());
+        }
+        let mut set = visit.set.clone();
+        set.insert("delivery".into(), json!(delivery));
+        written(self.ledger.write("workflow-visit", key, set, &visit.heads))?;
+        Ok(())
+    }
+
     /// The attachment and the active run with its latest visits.
     fn show(&self) -> anyhow::Result<Value> {
         let Some(attachment) = self.attachment()? else {
@@ -300,6 +319,179 @@ impl Place {
         };
         Ok(json!({"attachment": {"revision": attachment.set.get("revision"), "enabled": attachment.set.get("enabled"), "heads": attachment.heads},
             "run": run_view}))
+    }
+}
+
+/// Session Workflow's own writer lock: one workflow writer at a time on this
+/// computer, without holding hgs's state lock while lore runs.
+fn workflow_lock() -> anyhow::Result<Guard> {
+    lock(Some(&root().join("workflow").join(".lock"))).map_err(|error| anyhow!(error))
+}
+
+/// Performs the step the run waits at: a command runs in the session's
+/// folder and its exit reports the outcome; an agent step is delivered to the
+/// session as one guarded message, and the agent reports. The attempt is
+/// written to the visit before the effect, so an attempt that may have
+/// happened is never started again by itself: only a delivery refused before
+/// anything reached the agent may be tried again. The effect runs outside the
+/// workflow lock.
+fn execute(input: &Value) -> anyhow::Result<Value> {
+    use zerus_workflow::model::NodeKind;
+    let place = Place::of(input)?;
+    let run = string(input, "run").to_owned();
+    let (entry, def, node, visit_key, attempt) = {
+        let _guard = workflow_lock()?;
+        let entry = place.run_entry(&run)?;
+        if entry.heads != heads(&input["heads"]) {
+            bail!("The run moved on meanwhile; read it again");
+        }
+        let next: Next = serde_json::from_value(entry.set.get("next").cloned().unwrap_or_default()).context("run")?;
+        let Next::Wait { node, visit } = next else { bail!("Run {run} waits at no step") };
+        let def = place.revision(entry.set.get("revision").and_then(Value::as_u64).unwrap_or(0))?;
+        let step = def.node(&node).ok_or_else(|| anyhow!("Step {node} is not in the revision"))?;
+        if !matches!(step.kind, NodeKind::Agent { .. } | NodeKind::Command { .. }) {
+            bail!("A review waits for its reviewer; report its decision instead");
+        }
+        let visit_key = format!("{run}/v{visit:06}");
+        let current = place.ledger.get("workflow-visit", &visit_key)?.ok_or_else(|| anyhow!("Visit {visit_key} is not in the journal"))?;
+        let delivery = current.set.get("delivery").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if !delivery.is_empty() && !delivery.starts_with("refused") {
+            let attempt = current.set.get("attempt").and_then(Value::as_str).unwrap_or_default();
+            bail!("Step {node} already has attempt {attempt} ({delivery}); wait for its report");
+        }
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let mut set = current.set.clone();
+        set.insert("attempt".into(), json!(attempt));
+        set.insert("delivery".into(), json!("reserved"));
+        written(place.ledger.write("workflow-visit", &visit_key, set, &current.heads))?;
+        let _ = ledger::commit_journal(&place.ledger.store, "lore: Session Workflow attempt");
+        (entry, def, node, visit_key, attempt)
+    };
+    let step = def.node(&node).expect("checked above");
+    let label = if step.label.trim().is_empty() { step.id.clone() } else { step.label.trim().to_owned() };
+    let delivery_of = |sent: Sent| match sent {
+        Sent::Delivered => "delivered".to_owned(),
+        Sent::Refused(reason) => format!("refused: {}", clip(&reason, 300)),
+        Sent::Uncertain(reason) => format!("uncertain: {}", clip(&reason, 300)),
+    };
+    match &step.kind {
+        NodeKind::Agent { role, instructions, outcomes } => {
+            let text = agent_message(&place, &entry, &run, &node, &label, role, instructions, outcomes);
+            let session = super::teams::model::SessionRef {
+                host: String::new(),
+                name: string(&place.record, "name").to_owned(),
+                run_id: string(&place.record, "run_id").to_owned(),
+                conversation_id: string(&place.record, "conversation_id").to_owned(),
+            };
+            let delivery = delivery_of(super::teams::dispatcher::send(&session, &attempt, &text));
+            let _guard = workflow_lock()?;
+            place.settle_attempt(&visit_key, &attempt, &delivery)?;
+            Ok(json!({"run": run, "node": node, "attempt": attempt, "delivery": delivery, "heads": entry.heads}))
+        }
+        NodeKind::Command { command, outcomes } => {
+            let folder = string(&place.record, "cwd").to_owned();
+            let (outcome, result) = run_command(command, &folder, outcomes);
+            let _guard = workflow_lock()?;
+            place.settle_attempt(&visit_key, &attempt, "ran")?;
+            let report = json!({"run": run, "node": node, "outcome": outcome, "result": result, "heads": entry.heads});
+            let mut reply = place.report(&report)?;
+            let _ = ledger::commit_journal(&place.ledger.store, "lore: Session Workflow execute");
+            reply["attempt"] = json!(attempt);
+            reply["outcome"] = json!(outcome);
+            Ok(reply)
+        }
+        _ => unreachable!("checked above"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_message(place: &Place, entry: &ledger::Entry, run: &str, node: &str, label: &str, role: &str, instructions: &str, outcomes: &[String]) -> String {
+    let request = entry.set.get("request").and_then(Value::as_str).unwrap_or_default();
+    let name = string(&place.record, "name");
+    let example = json!({"session": name, "run": run, "node": node, "outcome": outcomes.first().cloned().unwrap_or_default(),
+        "result": {}, "heads": entry.heads});
+    let mut text = format!("[Session Workflow] Step \"{label}\" of run {run}, as {role}.\n\nRequest: {request}\n");
+    if !instructions.trim().is_empty() {
+        text.push_str(&format!("\n{}\n", instructions.trim()));
+    }
+    text.push_str(&format!(
+        "\nWhen the step is done, report exactly one outcome ({}) with what you found as JSON in result:\n\necho '{example}' | hgs project workflow report --json\n",
+        outcomes.join(", ")
+    ));
+    text
+}
+
+/// Runs a command step in `folder`: exit 0 is its first outcome, any other
+/// exit or a stop at the limit its last. The last line of output that is a
+/// JSON object is the result, with the exit code.
+fn run_command(command: &str, folder: &str, outcomes: &[String]) -> (String, Value) {
+    let first = outcomes.first().cloned().unwrap_or_default();
+    let last = outcomes.last().cloned().unwrap_or_default();
+    if folder.is_empty() || !Path::new(folder).is_dir() {
+        return (last, json!({"error": "The session has no folder to run the command in"}));
+    }
+    let Ok(dir) = tempfile::tempdir() else { return (last, json!({"error": "No temporary folder for the output"})) };
+    let (out_path, err_path) = (dir.path().join("out"), dir.path().join("err"));
+    let (Ok(out), Ok(err)) = (std::fs::File::create(&out_path), std::fs::File::create(&err_path)) else {
+        return (last, json!({"error": "The output files were not created"}));
+    };
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
+        let mut shell = std::process::Command::new("cmd");
+        // cmd reads its own command line: the step's text goes as written.
+        shell.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
+        shell
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
+        let mut shell = std::process::Command::new("sh");
+        shell.args(["-c", command]);
+        shell
+    };
+    shell.current_dir(folder).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    for name in ["HGS_SESSION", "HGS_RUN_ID", "TMUX", "HGS_HOST_PANE"] {
+        shell.env_remove(name);
+    }
+    let mut child = match shell.spawn() {
+        Ok(child) => child,
+        Err(error) => return (last, json!({"error": format!("The command did not start: {error}")})),
+    };
+    let deadline = std::time::Instant::now() + COMMAND_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let tail = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let start = text.char_indices().rev().nth(1999).map(|(index, _)| index).unwrap_or(0);
+        text[start..].to_owned()
+    };
+    let output = tail(&out_path);
+    let mut result = output
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok().filter(Value::is_object))
+        .unwrap_or_else(|| json!({"output": output.trim()}));
+    match status {
+        Some(status) => {
+            result["exit"] = json!(status.code());
+            if !status.success() {
+                result["stderr"] = json!(tail(&err_path).trim());
+            }
+            (if status.success() { first } else { last }, result)
+        }
+        None => {
+            result["timed_out"] = json!(true);
+            (last, result)
+        }
     }
 }
 

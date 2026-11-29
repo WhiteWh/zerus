@@ -3965,5 +3965,9 @@
   "Walks sample outcomes through this draft; nothing runs and nothing is written.": "Проводит примерные исходы через черновик; ничего не запускается и не записывается.",
   "What should this run do?": "Что должен сделать этот прогон?",
   "When exhausted": "Когда исчерпан",
-  "waiting": "ожидает"
+  "waiting": "ожидает",
+  "Sent to the agent; it reports the outcome.": "Отправлено агенту; он сообщит исход.",
+  "The command reported %1.": "Команда сообщила исход %1.",
+  "Run the command": "Выполнить команду",
+  "Send to the agent": "Отправить агенту"
 }
