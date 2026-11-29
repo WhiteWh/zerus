@@ -27,6 +27,84 @@ fn codex_supports_no_daemon(executable: &str) -> Result<bool> {
     Ok(agent_help(executable)?.split_whitespace().any(|word| word == "--no-daemon"))
 }
 
+/// Qwen Code's default "virtualized
+/// history" draws the whole screen on every frame and turns on mouse tracking.
+/// In a Zerus terminal a wheel scroll then moved both views, and a frame that
+/// came out a few rows taller than the pane scrolled it each time: the whole
+/// terminal shook. Its sessions start with Qwen Code's own scrollback
+/// rendering instead, as a default in `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, which
+/// the user's own settings still override. A path the user set is kept.
+///
+/// Qwen Code starts a subagent without asking (its agent
+/// tool is allowed by default). The defaults add a bare `Agent` ask rule, which
+/// matches every launch whatever its description or type; Qwen Code unions ask
+/// rules across settings files, and YOLO still runs without asking.
+fn qwen_defaults() -> Result<()> {
+    if nonempty_env("QWEN_CODE_SYSTEM_DEFAULTS_PATH").is_some() {
+        return Ok(());
+    }
+    // The administrator's own defaults file stays in force: its settings are
+    // copied, and only an unset `ui.useTerminalBuffer` becomes false.
+    let system = if cfg!(windows) {
+        PathBuf::from(r"C:\ProgramData\qwen-code\system-defaults.json")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/QwenCode/system-defaults.json")
+    } else {
+        PathBuf::from("/etc/qwen-code/system-defaults.json")
+    };
+    let mut defaults = std::fs::read(&system).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    qwen_default_settings(&mut defaults);
+    let path = root().join("qwen-defaults.json");
+    let wanted = format!("{defaults}\n");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(wanted.as_str()) {
+        atomic(&path, &wanted)?;
+    }
+    std::env::set_var("QWEN_CODE_SYSTEM_DEFAULTS_PATH", &path);
+    Ok(())
+}
+
+/// The settings Zerus adds to Qwen Code's defaults, keeping the administrator's.
+fn qwen_default_settings(defaults: &mut Value) {
+    if !defaults["ui"].is_object() {
+        defaults["ui"] = json!({});
+    }
+    if defaults["ui"].get("useTerminalBuffer").is_none() {
+        defaults["ui"]["useTerminalBuffer"] = json!(false);
+    }
+    if !defaults["permissions"].is_object() {
+        defaults["permissions"] = json!({});
+    }
+    if !defaults["permissions"]["ask"].is_array() {
+        defaults["permissions"]["ask"] = json!([]);
+    }
+    let ask = defaults["permissions"]["ask"].as_array_mut().expect("ask is an array");
+    if !ask.iter().any(|rule| rule == "Agent") {
+        ask.push(json!("Agent"));
+    }
+}
+
+#[cfg(test)]
+mod qwen_default_tests {
+    use super::*;
+
+    #[test]
+    fn qwen_defaults_ask_before_every_subagent_and_keep_the_administrators_rules() {
+        let mut empty = json!({});
+        qwen_default_settings(&mut empty);
+        assert_eq!(empty, json!({"ui": {"useTerminalBuffer": false}, "permissions": {"ask": ["Agent"]}}));
+        let mut admin = json!({"ui": {"useTerminalBuffer": true}, "permissions": {"ask": ["Bash(rm *)"], "deny": ["WebFetch"]}});
+        qwen_default_settings(&mut admin);
+        assert_eq!(admin["ui"]["useTerminalBuffer"], true);
+        assert_eq!(admin["permissions"]["ask"], json!(["Bash(rm *)", "Agent"]));
+        assert_eq!(admin["permissions"]["deny"], json!(["WebFetch"]));
+        qwen_default_settings(&mut admin);
+        assert_eq!(admin["permissions"]["ask"], json!(["Bash(rm *)", "Agent"]), "added once");
+    }
+}
+
 pub(super) fn agent_help(executable: &str) -> Result<String> {
     use std::process::Stdio;
     // Probe capabilities without starting a conversation or inheriting a hook identity.
@@ -113,7 +191,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         std::env::remove_var(key);
     }
     let codex_no_daemon = agent == "codex" && codex_daemon_flag(&base[0])?;
-    for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME"] {
+    for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"] {
         if nonempty_env(key).is_none() {
             std::env::remove_var(key);
         }
@@ -158,6 +236,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     }
     if !experimental {
         crate::accounts::prepare_mcp_servers(&agent).map_err(|e| e.message)?;
+    }
+    if agent == "qwen" {
+        qwen_defaults()?;
     }
     // A PowerShell interpreter is not an agent version witness. Keep the
     // project script's unknown-version behavior, as for Unix launchers; it is

@@ -1619,6 +1619,7 @@
   "Quick review": "Быстрая проверка",
   "Quit": "Выйти",
   "Quit Zerus from its menu, move the new Zerus app into Applications and confirm replacing it, then open Zerus again. Your agents and tmux sessions keep running.": "Завершите Zerus из его меню, переместите новое приложение Zerus в «Программы» и подтвердите замену, затем снова откройте Zerus. Агенты и сессии tmux продолжат работу.",
+  "Qwen Code reports no usage limits here.": "Qwen Code не сообщает здесь лимиты использования.",
   "Rate limited": "Слишком частые запросы",
   "Read again": "Прочитать снова",
   "Read earlier activity": "Прочитать более раннюю историю",

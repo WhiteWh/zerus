@@ -104,7 +104,7 @@ fn decode(bytes: &[u8]) -> Result<Catalog> {
         if provider == "agy" && id == retired_agy::ACCOUNT {
             continue;
         }
-        if !["codex", "claude", "kimi"].contains(&provider.as_str())
+        if !["codex", "claude", "kimi", "qwen"].contains(&provider.as_str())
             || catalog.hidden_profiles.contains(id)
             || (id != &format!("native-{provider}") && catalog.profiles.get(id).is_none_or(|p| &p.provider != provider)) {
             return Err(Error::new(1, "Invalid default account profile."));
@@ -113,11 +113,11 @@ fn decode(bytes: &[u8]) -> Result<Catalog> {
     Ok(catalog)
 }
 pub fn default_account(config: &Config, provider: &str) -> Result<Option<String>> {
-    if !["codex", "claude", "kimi"].contains(&provider) { return Ok(None); }
+    if !["codex", "claude", "kimi", "qwen"].contains(&provider) { return Ok(None); }
     Ok(decode(&read(config)?)?.defaults.get(provider).cloned())
 }
 fn native_id(id: &str) -> bool {
-    ["native-codex", "native-claude", "native-kimi", "native-dsh", "native-opencode"].contains(&id)
+    ["native-codex", "native-claude", "native-kimi", "native-qwen", "native-dsh", "native-opencode"].contains(&id)
 }
 fn revision(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -151,7 +151,8 @@ pub fn home_var(provider: &str) -> Result<&'static str> {
         "codex" => Ok("CODEX_HOME"),
         "claude" => Ok("CLAUDE_CONFIG_DIR"),
         "kimi" => Ok("KIMI_CODE_HOME"),
-        _ => Err(Error::new(1, "Accounts support Codex, Claude and Kimi.")),
+        "qwen" => Ok("QWEN_HOME"),
+        _ => Err(Error::new(1, "Accounts support Codex, Claude, Kimi and Qwen Code.")),
     }
 }
 fn native_home(config: &Config, provider: &str) -> PathBuf {
@@ -171,6 +172,8 @@ fn native_home(config: &Config, provider: &str) -> PathBuf {
             ".codex"
         } else if provider == "dsh" {
             ".dsh"
+        } else if provider == "qwen" {
+            ".qwen"
         } else {
             ".claude"
         })
@@ -281,8 +284,17 @@ fn credential_file(home: &Path, provider: &str) -> bool {
     match provider {
         "codex" => home.join("auth.json").is_file(),
         "claude" => home.join(".credentials.json").is_file(),
+        // Qwen OAuth's credentials, or a provider chosen in its settings (an
+        // API key in its environment or in the settings' own `env`).
+        "qwen" => home.join("oauth_creds.json").is_file() || qwen_auth_selected(home),
         _ => false,
     }
+}
+/// Whether Qwen Code's settings in `home` choose an authentication type.
+fn qwen_auth_selected(home: &Path) -> bool {
+    fs::read(home.join("settings.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|settings| settings["security"]["auth"]["selectedType"].as_str().is_some_and(|kind| !kind.is_empty()))
 }
 fn row(config: &Config, id: &str, p: &Profile, native: bool) -> Value {
     let home = if native {
@@ -326,6 +338,14 @@ fn listing(config: &Config, only: Option<&str>) -> Result<Value> {
             },
             true,
         ));
+    }
+    // Qwen Code's own account wherever it is installed or was removed by hand.
+    if platform::available("qwen") || catalog.hidden_profiles.contains("native-qwen") {
+        let id = "native-qwen";
+        rows.push(row(config, id, &Profile {
+            provider: "qwen".into(),
+            label: catalog.native_labels.get(id).cloned().unwrap_or_else(|| default_label("qwen").into()),
+        }, true));
     }
     for (id, p) in catalog.profiles.iter().filter(|(_, p)| wanted(&p.provider)) {
         rows.push(row(config, id, p, false));
@@ -421,7 +441,7 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// DeepSeek keep their native configuration: OpenCode refuses a Zerus mode,
 /// and DeepSeek's bypass needs its own confirmed setup.
 pub fn default_permission_mode(provider: &str) -> &'static str {
-    if matches!(provider, "claude" | "codex" | "kimi") { "bypass" } else { "provider" }
+    if matches!(provider, "claude" | "codex" | "kimi" | "qwen") { "bypass" } else { "provider" }
 }
 
 /// Called before state lookup: a resumed/forked record still retains its original native home.
@@ -443,6 +463,7 @@ pub fn apply_permissions(provider: &str, mode: &str, argv: &mut Vec<String>) {
         "claude" => &["--permission-mode", "--dangerously-skip-permissions"],
         "codex" => &["--ask-for-approval", "-a", "--sandbox", "-s", "--full-auto", "--yolo", "--dangerously-bypass-approvals-and-sandbox"],
         "kimi" => &["--auto", "--yolo", "-y", "--plan"],
+        "qwen" => &["--approval-mode", "--yolo", "-y"],
         _ => &[],
     };
     if argv[..at].iter().any(|v|explicit.contains(&v.split('=').next().unwrap_or(""))) { return; }
@@ -450,6 +471,7 @@ pub fn apply_permissions(provider: &str, mode: &str, argv: &mut Vec<String>) {
         "claude" => &["--permission-mode", "bypassPermissions"],
         "codex" => &["--dangerously-bypass-approvals-and-sandbox"],
         "kimi" => &["--auto"],
+        "qwen" => &["--approval-mode", "yolo"],
         _ => &[],
     };
     argv.splice(at..at,values.iter().map(|v|(*v).to_owned()));
@@ -573,7 +595,7 @@ fn session_profile_variables(
     };
     let home = home(&id);
     let is = |key: &str, path: &Path| var(key).is_some_and(|value| Path::new(&value) == path);
-    let mut found: Vec<&'static str> = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME"]
+    let mut found: Vec<&'static str> = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"]
         .into_iter()
         .filter(|key| is(key, &home))
         .collect();
@@ -613,7 +635,7 @@ pub(crate) fn model_settings(config: &Config, id: &str) -> Result<Value> {
     model_defaults::inspect(config, id)
 }
 /// The providers `account ls --provider` accepts.
-const PROVIDERS: [&str; 5] = ["codex", "claude", "kimi", "dsh", "opencode"];
+const PROVIDERS: [&str; 6] = ["codex", "claude", "kimi", "qwen", "dsh", "opencode"];
 pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
     let dry = dry || args.iter().any(|arg| arg == "--dry-run");
     let operation = args.first().map(String::as_str).unwrap_or("ls");
@@ -708,7 +730,7 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         "rename"=>{
             let label=arg(args,"--label").ok_or_else(||Error::new(1,"Account name is required."))?.trim();validate_label(label)?;
             let _lock=locked(config)?;let bytes=read(config)?;check_revision(&bytes,args)?;let mut catalog=decode(&bytes)?;
-            if ["native-codex","native-claude","native-kimi","native-dsh","native-opencode"].contains(&id) {
+            if ["native-codex","native-claude","native-kimi","native-qwen","native-dsh","native-opencode"].contains(&id) {
                 catalog.native_labels.insert(id.into(),label.into());
             } else {
                 catalog.profiles.get_mut(id).ok_or_else(||Error::new(1,"Account profile does not exist."))?.label=label.into();
@@ -771,7 +793,10 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
             }
             let (p,home,native)=lookup(config,id)?; let key=home_var(&p.provider)?;
             let arguments: Vec<&str> = if p.provider == "claude" && !native { vec!["auth", "login", "--claudeai"] }
-                else if p.provider == "claude" { vec!["auth", "login"] } else { vec!["login"] };
+                else if p.provider == "claude" { vec!["auth", "login"] }
+                // Qwen Code signs in inside its own terminal (`/auth`); its
+                // `auth` command is gone.
+                else if p.provider == "qwen" { vec![] } else { vec!["login"] };
             if dry {println!("{}",json!({"provider":p.provider,"home":home,"arguments":arguments}));return Ok(0);}
             if !native {private_dir(&home)?;}
             let mut command = inspection::native_command(&p.provider, &home, native);

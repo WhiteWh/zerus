@@ -3063,6 +3063,7 @@
   "Quit": "Выйти",
   "Quit Zerus from its menu, move the new Zerus app into Applications and confirm replacing it, then open Zerus again. Your agents and tmux sessions keep running.": "Завершите Zerus из его меню, переместите новое приложение Zerus в «Программы» и подтвердите замену, затем снова откройте Zerus. Агенты и сессии tmux продолжат работу.",
   "Quit Zerus from its notification area menu, then run this in PowerShell or Command Prompt. winget lists a release once its manifest is accepted, which can take a while after GitHub. Agents and local sessions keep running.": "Завершите Zerus из меню в области уведомлений, затем выполните её в PowerShell или командной строке. winget показывает выпуск после принятия его манифеста, что может занять время после публикации на GitHub. Агенты и локальные сессии продолжат работу.",
+  "Qwen Code reports no usage limits here.": "Qwen Code не сообщает здесь лимиты использования.",
   "RECORDED ACTIVITY — Messages and tool excerpts": "ЗАПИСАННАЯ ДЕЯТЕЛЬНОСТЬ — Сообщения и отрывки из инструментов",
   "RECORDED CONTEXT — Outside the available timeline": "ЗАПИСАННЫЙ КОНТЕКСТ — за пределами доступной временной шкалы",
   "Rate limit reached": "Достигнут лимит запросов",

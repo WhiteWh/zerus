@@ -163,3 +163,30 @@ Unknown layouts remain blocked and can be completed in Terminal.
 No full repository task, maximum-context run, simultaneous speech recognition, remote
 client UI or other local model was qualified by this small example. Keep inference
 host memory headroom and choose model/context limits for your actual workload.
+
+## Qwen Code
+
+`hgs qwen PROJECT` starts Qwen Code (the `qwen` CLI, 0.27.4 or later) as a tracked
+agent beside Claude Code, Codex and Kimi: its hooks track the session's state, a
+session resumes with `qwen --resume ID`, Zerus's bypass mode passes
+`--approval-mode yolo`, and its account folder is `QWEN_HOME` (`~/.qwen` for
+`native-qwen`, listed wherever `qwen` is installed). An account of
+`--provider qwen` signs in inside Qwen Code itself (`/auth`); an account whose
+`settings.json` selects an authentication type (for example an OpenAI-compatible
+local server with its key in the settings' `env`) counts as signed in.
+
+Activity, conversation history and search read the person's prompts and the
+model's replies (without its thoughts or tool calls) from Qwen Code's
+`projects/<folder>/chats/<id>.jsonl`. Clear input reads and clears its draft, and
+`/clear` and `/compact` run in its composer.
+
+Zerus starts Qwen Code with its scrollback rendering: `ui.useTerminalBuffer` is
+false in a defaults file that `QWEN_CODE_SYSTEM_DEFAULTS_PATH` names
+(`qwen-defaults.json` in the state folder). Qwen Code's default "virtualized
+history" redraws the whole screen on every frame and tracks the mouse, so in a
+Zerus terminal a wheel scroll moved both views and the pane shook. The user's own
+Qwen settings still override it, and a `QWEN_CODE_SYSTEM_DEFAULTS_PATH` the user
+set is kept. The same file adds a bare `Agent` ask rule: Qwen Code otherwise
+starts a subagent without asking, and the rule asks before every launch whatever
+its description. Qwen Code unions ask rules across settings files; YOLO still
+runs without asking.

@@ -7,7 +7,7 @@ use std::time::Duration;
 mod source;
 
 fn unavailable(record: &Value, live_pane: bool) -> Option<&'static str> {
-    if !AGENTS.contains(&string(record, "agent")) {
+    if !AGENTS.contains(&string(record, "agent")) || string(record, "agent") == "qwen" {
         return Some("This provider does not support session forks");
     }
     if string(record, "conversation_id").is_empty()
@@ -390,7 +390,7 @@ fn start_in(
         || allocation.environment(),
         |helper| helper.environment(&allocation),
     ));
-    for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME"] {
+    for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"] {
         environment.insert(key, String::new());
     }
     environment.insert(home_var(&agent).map_err(kept)?, string(record, "agent_home").into());

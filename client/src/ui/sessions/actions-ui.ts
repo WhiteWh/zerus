@@ -158,7 +158,7 @@ export const terminates = (s: Pick<ActionRow, "state" | "allowed" | "cmd">, deta
 
 /** The same session types stop into Archive from the termination confirmation. */
 const archivesOnTerminate = (s: Pick<ActionRow, "tracked" | "cmd">) =>
-  s.tracked && ["codex", "claude", "kimi"].includes(s.cmd);
+  s.tracked && ["codex", "claude", "kimi", "qwen"].includes(s.cmd);
 
 export function menuState(s: ActionRow, online: boolean, updating: boolean, details?: Details, options: MenuOptions = {}): MenuState {
   const available = online && !updating && !options.batchRunning;
@@ -453,7 +453,7 @@ export function headerClearSlot(mainContext: boolean, state: ActionRow["state"])
  * compacting, composer sending, rename in flight) have no client state yet.
  */
 export function canStartStopped(s: Pick<ActionRow, "state" | "tracked" | "cmd">, online: boolean, updating: boolean, batchRunning = false): boolean {
-  return online && (s.state === "paused" || s.state === "stopped") && s.tracked && ["codex", "claude", "kimi"].includes(s.cmd)
+  return online && (s.state === "paused" || s.state === "stopped") && s.tracked && ["codex", "claude", "kimi", "qwen"].includes(s.cmd)
     && !updating && !batchRunning;
 }
 
