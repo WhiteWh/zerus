@@ -14,6 +14,11 @@ use std::process::{Command, Stdio};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 
+/// The CodeLore area of what runs learn (plan, Knowledge in CodeLore).
+/// One area for every workflow: lore areas are declared in lore.toml, and a
+/// record names its run and visit in its title.
+pub(crate) const AREA: &str = "workflow";
+
 /// Who writes: lore's ledger names allow `[a-z0-9][a-z0-9._-]*`.
 pub(crate) const BY: &str = "zerus-workflow";
 
@@ -25,7 +30,7 @@ pub(crate) const KINDS: &[(&str, &[(&str, &str)])] = &[
     ("workflow-revision", &[("session", "string"), ("revision", "number"), ("definition", "object")]),
     ("workflow-attachment", &[("session", "string"), ("revision", "number"), ("enabled", "bool"), ("run", "string")]),
     ("workflow-run", &[("session", "string"), ("revision", "number"), ("request", "string"), ("state", "object"), ("next", "object")]),
-    ("workflow-visit", &[("run", "string"), ("visit", "number"), ("node", "string"), ("outcome", "string"), ("result", "object")]),
+    ("workflow-visit", &[("run", "string"), ("visit", "number"), ("node", "string"), ("outcome", "string"), ("result", "object"), ("record", "string")]),
 ];
 
 /// One entry as `lore ledger get` folds it.
@@ -86,9 +91,11 @@ impl Ledger {
         if output.status.success() {
             return Ok(value);
         }
-        Err(value["error"].as_str().map(str::to_owned).unwrap_or_else(|| {
-            String::from_utf8_lossy(&output.stderr).lines().find(|line| !line.trim().is_empty()).unwrap_or("lore refused").to_owned()
-        }))
+        let details: Vec<&str> = value["details"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if let Some(error) = value["error"].as_str() {
+            return Err(if details.is_empty() { error.to_owned() } else { format!("{error}: {}", details.join("; ")) });
+        }
+        Err(String::from_utf8_lossy(&output.stderr).lines().find(|line| !line.trim().is_empty()).unwrap_or("lore refused").to_owned())
     }
 
     /// The entry in force, or None when it was never written. A state that is
@@ -151,6 +158,23 @@ impl Ledger {
     }
 }
 
+impl Ledger {
+    /// Adds one knowledge record of `kind` to the store; its ID. A record lore
+    /// already holds (a report retried after a crash) answers with that ID.
+    pub(crate) fn add_record(&self, kind: &str, record: &Value) -> std::result::Result<String, String> {
+        match self.run(&["add", kind, "--json", "--skip-duplicates"], &record.to_string()) {
+            Ok(added) => added["records"][0]["id"].as_str().map(str::to_owned).ok_or_else(|| "lore named no record".to_owned()),
+            // "left out '<title>': it is <id> (words 1.0)"
+            Err(error) if error.contains("duplicate") => error
+                .split_once("it is ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .map(str::to_owned)
+                .ok_or(error),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Declares Session Workflow's ledger kinds in `store`'s lore.toml (adding a
 /// `[ledger]` table when it has none), and commits that in a store that is
 /// its own repository. A kind or field already declared is left as it is.
@@ -168,6 +192,13 @@ pub(crate) fn ensure_kinds(store: &Path) -> Result<()> {
 /// `text` with the workflow kinds declared; unchanged when they all are.
 pub(crate) fn with_kinds(text: &str) -> Result<String> {
     let mut document = text.parse::<toml_edit::DocumentMut>().context("lore.toml does not parse")?;
+    let mut changed = false;
+    let areas = document.entry("areas").or_insert(toml_edit::value(toml_edit::Array::new()));
+    let areas = areas.as_array_mut().ok_or_else(|| anyhow!("lore.toml's areas is not a list"))?;
+    if !areas.iter().any(|area| area.as_str() == Some(AREA)) {
+        areas.push(AREA);
+        changed = true;
+    }
     let ledger = document.entry("ledger").or_insert(toml_edit::table());
     let ledger = ledger.as_table_mut().ok_or_else(|| anyhow!("lore.toml's ledger is not a table"))?;
     if !ledger.contains_key("dir") {
@@ -176,7 +207,6 @@ pub(crate) fn with_kinds(text: &str) -> Result<String> {
     let kinds = ledger.entry("kinds").or_insert(toml_edit::table());
     let kinds = kinds.as_table_mut().ok_or_else(|| anyhow!("lore.toml's ledger.kinds is not a table"))?;
     kinds.set_implicit(true);
-    let mut changed = false;
     for (kind, fields) in KINDS {
         let table = kinds.entry(kind).or_insert(toml_edit::table());
         let table = table.as_table_mut().ok_or_else(|| anyhow!("ledger kind {kind} is not a table"))?;

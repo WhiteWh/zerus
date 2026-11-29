@@ -194,7 +194,7 @@ impl Place {
         let def = self.revision(revision)?;
         let (state, next) = zerus_workflow::start(&def).map_err(|problem| anyhow!(problem.message))?;
         let run = uuid::Uuid::new_v4().to_string();
-        self.record_visit(&run, &next, &[])?;
+        self.record_visit(&run, &next)?;
         let set = object(json!({"session": self.session, "revision": revision, "request": request, "state": state, "next": next}));
         let run_id = written(self.ledger.write("workflow-run", &run, set, &[]))?;
         let mut attached = attachment.set.clone();
@@ -203,16 +203,29 @@ impl Place {
         Ok(json!({"run": run, "next": next, "heads": [run_id]}))
     }
 
-    /// A new visit's entry when the run waits at a step.
-    fn record_visit(&self, run: &str, next: &Next, expected: &[String]) -> anyhow::Result<()> {
+    /// A new visit's entry when the run waits at a step. A visit already
+    /// there for the same step (a report retried after a crash) is kept.
+    fn record_visit(&self, run: &str, next: &Next) -> anyhow::Result<()> {
         if let Next::Wait { node, visit } = next {
-            let set = object(json!({"run": run, "visit": visit, "node": node}));
-            written(self.ledger.write("workflow-visit", &format!("{run}/v{visit:06}"), set, expected))?;
+            let key = format!("{run}/v{visit:06}");
+            match self.ledger.get("workflow-visit", &key)? {
+                Some(entry) if entry.set.get("node").and_then(Value::as_str) == Some(node.as_str()) => {}
+                Some(_) => bail!("Visit {key} belongs to another step; the journal needs review"),
+                None => {
+                    let set = object(json!({"run": run, "visit": visit, "node": node}));
+                    written(self.ledger.write("workflow-visit", &key, set, &[]))?;
+                }
+            }
         }
         Ok(())
     }
 
     /// The outcome of the step the run waits at, then the next step.
+    ///
+    /// Three writes, the run's last: the reported visit, the next visit, the
+    /// run. The run is the commit point, so after a crash between them the
+    /// same report with the same run heads finishes what was begun; each
+    /// earlier write is found and kept, never written twice.
     fn report(&self, input: &Value) -> anyhow::Result<Value> {
         let run = string(input, "run").to_owned();
         let entry = self.run_entry(&run)?;
@@ -227,19 +240,38 @@ impl Place {
         }))
         .context("report")?;
         let (next_state, next) = zerus_workflow::advance(&def, &state, &report).map_err(|problem| anyhow!(problem.message))?;
-        // The visit keeps what its step reported; the run's state moves after.
         let key = format!("{run}/v{:06}", state.visits);
         let visit = self.ledger.get("workflow-visit", &key)?.ok_or_else(|| anyhow!("Visit {key} is not in the journal"))?;
-        let mut reported = visit.set.clone();
-        reported.insert("outcome".into(), json!(report.outcome));
-        reported.insert("result".into(), if report.result.is_object() { report.result.clone() } else { json!({"value": report.result}) });
-        written(self.ledger.write("workflow-visit", &key, reported, &visit.heads))?;
-        self.record_visit(&run, &next, &[])?;
+        let mut note = Value::Null;
+        let record = match visit.set.get("outcome").and_then(Value::as_str) {
+            Some(outcome) if outcome == report.outcome => visit.set.get("record").cloned().unwrap_or(json!("")),
+            Some(outcome) => bail!("Visit {key} already reported {outcome}; resend that report to continue"),
+            None => {
+                let result = if report.result.is_object() { report.result.clone() } else { json!({"value": report.result}) };
+                let record = match knowledge(&def, &run, state.visits, &report.node, &report.outcome, &result) {
+                    Some((kind, body)) => match self.ledger.add_record(kind, &body) {
+                        Ok(id) => json!(id),
+                        Err(reason) => {
+                            note = json!(format!("Not recorded in CodeLore: {reason}"));
+                            json!("")
+                        }
+                    },
+                    None => json!(""),
+                };
+                let mut reported = visit.set.clone();
+                reported.insert("outcome".into(), json!(report.outcome));
+                reported.insert("result".into(), result);
+                reported.insert("record".into(), record.clone());
+                written(self.ledger.write("workflow-visit", &key, reported, &visit.heads))?;
+                record
+            }
+        };
+        self.record_visit(&run, &next)?;
         let mut set = entry.set.clone();
         set.insert("state".into(), json!(next_state));
         set.insert("next".into(), json!(next));
         let id = written(self.ledger.write("workflow-run", &run, set, &entry.heads))?;
-        Ok(json!({"run": run, "next": next, "heads": [id]}))
+        Ok(json!({"run": run, "next": next, "heads": [id], "record": record, "note": note}))
     }
 
     /// The attachment and the active run with its latest visits.
@@ -261,6 +293,47 @@ impl Place {
         Ok(json!({"attachment": {"revision": attachment.set.get("revision"), "enabled": attachment.set.get("enabled"), "heads": attachment.heads},
             "run": run_view}))
     }
+}
+
+/// What a reported visit teaches, as a CodeLore record: a review's verdict
+/// is a decision; a command's result measured at a commit is a reading. Every
+/// record names its run and visit; anything else stays in the journal only.
+fn knowledge(def: &Definition, run: &str, visit: u64, node: &str, outcome: &str, result: &Value) -> Option<(&'static str, Value)> {
+    use zerus_workflow::model::{NodeKind, Reviewer};
+    let step = def.node(node)?;
+    let label = if step.label.trim().is_empty() { step.id.as_str() } else { step.label.trim() };
+    let short: String = run.chars().take(8).collect();
+    let cite = format!("run {short}, visit {visit}");
+    let text = |field: &str| result.get(field).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    match &step.kind {
+        NodeKind::Review { reviewer, .. } => {
+            let decided_by = match reviewer {
+                Reviewer::Person => text("by").unwrap_or("person").to_owned(),
+                Reviewer::Role { role } => role.clone(),
+            };
+            Some(("decision", json!({"area": ledger::AREA, "title": clip(&format!("{label}: {outcome} ({cite})"), 120),
+                "question": clip(&format!("{label} in Session Workflow {cite}"), 300), "choice": outcome,
+                "reason": clip(text("reason").unwrap_or("No reason given"), 600), "decided_by": decided_by, "status": "active"})))
+        }
+        NodeKind::Command { command, .. } => {
+            let commit = text("commit")?;
+            let mut values = result.as_object()?.clone();
+            values.remove("commit");
+            let value = clip(&Value::Object(values).to_string(), 300);
+            Some(("reading", json!({"area": ledger::AREA, "title": clip(&format!("{label}: {value} ({cite})"), 120),
+                "what": clip(label, 200), "command": clip(command, 300), "value": value, "measured_at": commit, "status": "current"})))
+        }
+        _ => None,
+    }
+}
+
+fn clip(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(chars.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 /// The project's store when its memory is on, else this computer's local

@@ -119,6 +119,42 @@ fn a_session_runs_its_attached_workflow_through_the_journal() {
         // Another run cannot start while this one is active.
         let busy = super::run("start", &json!({"session": name, "request": "again", "heads": shown["attachment"]["heads"]}));
         assert!(busy.unwrap_err().to_string().contains("still active"));
+
+        // A crash after the visit's write and before the run's: the same
+        // report with the same run heads finishes it, without a second line.
+        let place = super::Place::of(&json!({"session": name})).unwrap();
+        let key = format!("{id}/v000002");
+        let visit = place.ledger.get("workflow-visit", &key).unwrap().unwrap();
+        let mut reported = visit.set.clone();
+        reported.insert("outcome".into(), json!("done"));
+        reported.insert("result".into(), json!({}));
+        place.ledger.write("workflow-visit", &key, reported, &visit.heads).unwrap();
+        let other = super::run("report", &json!({"session": name, "run": id, "node": "fix", "outcome": "blocked", "heads": hot["heads"]}));
+        assert!(other.unwrap_err().to_string().contains("already reported done"));
+        let resumed = run("report", json!({"run": id, "node": "fix", "outcome": "done", "heads": hot["heads"]}));
+        assert_eq!(resumed["next"]["node"], "measure");
+        assert_eq!(run("show", json!({}))["run"]["visit_total"], 3);
+
+        // A result measured at a commit the store does not hold stays in the journal only.
+        let clear = run("report", json!({"run": id, "node": "measure", "outcome": "ok",
+            "result": {"interval_ms": 5, "share": 0.01, "commit": "0123456789abcdef0123456789abcdef01234567"}, "heads": resumed["heads"]}));
+        assert_eq!((clear["next"]["node"].clone(), clear["record"].clone()), (json!("review"), json!("")));
+        assert!(clear["note"].as_str().unwrap_or_default().contains("CodeLore"), "{clear}");
+
+        // The person's verdict is a CodeLore decision citing the run.
+        let verdict = run("report", json!({"run": id, "node": "review", "outcome": "accept",
+            "result": {"reason": "Import is 30% faster"}, "heads": clear["heads"]}));
+        assert_eq!(verdict["next"]["next"], "finished");
+        let record = verdict["record"].as_str().unwrap().to_owned();
+        assert!(!record.is_empty(), "{verdict}");
+        let shown = std::process::Command::new(lore().unwrap()).arg("-C").arg(&place.ledger.store)
+            .args(["--json", "show", &record]).output().unwrap();
+        let shown: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        let text = shown.to_string();
+        assert!(text.contains("\"decision\"") && text.contains("Import is 30% faster") && text.contains(&id[..8]), "{text}");
+        // The run is over: a new one may start.
+        let attachment = run("show", json!({}))["attachment"]["heads"].clone();
+        run("start", json!({"request": "Again", "heads": attachment}));
     });
     std::env::remove_var("LORE_CACHE");
 }
