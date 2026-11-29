@@ -877,6 +877,15 @@ export async function projectMemory(call: MemoryCall): Promise<MemoryOutcome> {
   if (!inTauri()) throw new Error(DESKTOP_ONLY);
   return invoke("project_memory", { call });
 }
+/** Session Workflow: one guarded `hgs project workflow` call on this computer (client/core session_workflow). */
+export interface WorkflowCall { session: string; session_id?: string; project?: string; op: string; input?: Record<string, unknown> }
+export type WorkflowOutcome =
+  | { outcome: "done"; reply: Record<string, unknown> }
+  | { outcome: "unsupported" | "failed" | "uncertain"; detail: Text };
+export async function sessionWorkflow(call: WorkflowCall): Promise<WorkflowOutcome> {
+  if (!inTauri()) throw new Error(DESKTOP_ONLY);
+  return invoke("session_workflow", { call });
+}
 /** Notices are translated prose (zerus-0y2yx); errors carry hgs's own text. */
 export interface AccountEditResult { notices: Text[]; errors: string[];
   /** A mark edit's members whose computer keeps no marks (an older hgs), and those whose computer saved it (zerus-sa9qn.6). */

@@ -448,6 +448,21 @@ pub async fn project_memory(
     .map_err(|error| error.to_string())
 }
 
+/// Session Workflow: one guarded `hgs project workflow` call for a session
+/// on this computer (draft, apply, enable, start, report, show, preview).
+#[tauri::command]
+pub async fn session_workflow(
+    teams: State<'_, Teams>,
+    call: zerus_client_core::session_workflow::WorkflowCall,
+) -> Result<zerus_client_core::session_workflow::WorkflowOutcome, String> {
+    if teams.replay {
+        return Err("Session Workflow needs hgs; a replay has none.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || zerus_client_core::session_workflow::run(&default_hgs(), &call))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// zerus-un7n phase 5/6: multi-person host access on one computer: the
 /// caller's status, the provider support matrix and shared project history
 /// and memory. client/core probes the host's capability marker first; the

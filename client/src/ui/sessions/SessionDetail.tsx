@@ -61,6 +61,7 @@ const LeadTitleBadge = lazyView(() => import("../teams/TeamTab"), (m) => m.LeadT
 const NewTeamPage = lazyView(() => import("../teams/NewTeamPage"), (m) => m.NewTeamPage);
 const WaitingBanner = lazyView(() => import("../teams/Waiting"), (m) => m.WaitingBanner);
 // Opened on demand, outside the entry chunk and preloaded on idle (zerus-ycycu).
+const WorkflowTab = lazyView(() => import("./WorkflowTab"), (m) => m.WorkflowTab);
 const ProcessesTab = lazyView(() => import("./Processes"), (m) => m.ProcessesTab);
 const TerminalTab = lazyView(() => import("./Terminal"), (m) => m.TerminalTab);
 
@@ -192,7 +193,7 @@ const TABS: readonly Tab[] = [{ id: "activity", label: "Activity" }, { id: "term
 /** Task #331: the strip renders these fixed ids, never a fresh tab object, so
  * a status poll, a team read or an unread change cannot remount a button and
  * restart the active tab's underline animation. */
-export const TAB_ORDER = ["activity", "terminal", "native", "processes", "taskview", "team", "newteam"] as const;
+export const TAB_ORDER = ["activity", "terminal", "native", "processes", "taskview", "team", "workflow", "newteam"] as const;
 
 /** The selected child's bounded page, an archive's recorded page, or the live parent follow. */
 export const activitySourceFor = (key: string): ActivitySource => (subagentOpen() ? subagentActivity : activityReadOnly(key) ? archiveActivity : activity);
@@ -269,6 +270,8 @@ export const tabs = () => {
     // Task #326 (N2): Qt also offers "+ New team" on a session that has no team.
     // WhiteWh fork (owner, 2026-11-18): a peer's session starts a team on that computer too.
     { id: "newteam" as const, label: tr("+ New team"), show: !selectedTeam() && !subagentOpen() && !!selected() && selected()?.state !== "archived" },
+    // Session Workflow (plan 2026-11-28): this computer's chats; hgs keeps the journal where the session lives.
+    { id: "workflow" as const, label: tr("Session Workflow"), show: !subagentOpen() && !!selected() && selected()?.computer === "" && selected()?.state !== "archived" },
   ];
   const s = selected();
   return s ? detailTabs(s.key, all) : all;
@@ -451,6 +454,7 @@ export function SessionDetail() {
                   {/* WhiteWh fork: the form belongs to one computer; another computer's session opens a new one. */}
                   <Match when={detailTab() === "team" && selectedTeam()?.status === "draft" && selectedTeam()}>{(team) => <For each={[selectedComputer()]}>{(computer) => <LazyBoundary><NewTeamPage embedded computer={computer} draft={team().id} /></LazyBoundary>}</For>}</Match>
                   <Match when={detailTab() === "team" && selectedTeam()}>{(team) => <LazyBoundary><TeamTab computer={selected()!.computer} team={team().id} /></LazyBoundary>}</Match>
+                  <Match when={detailTab() === "workflow" && selected()}>{(session) => <LazyBoundary loading={<div class="lazy-waiting">{tr("Loading…")}</div>}><WorkflowTab session={session()} /></LazyBoundary>}</Match>
                   <Match when={detailTab() === "newteam" && !selectedTeam() && selected()}><For each={[selectedComputer()]}>{(computer) => <LazyBoundary><NewTeamPage embedded computer={computer} /></LazyBoundary>}</For></Match>
                 </Switch>
               </div>

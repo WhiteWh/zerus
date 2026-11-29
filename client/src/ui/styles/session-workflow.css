@@ -1,0 +1,26 @@
+/* Session Workflow tab: toolbar, node list with palette, inspector, run. */
+@layer components {
+  .wf { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; min-height: 0; overflow: auto; font-size: var(--fs-sm); }
+  .wf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .wf-bar .wf-state { color: var(--z-color-muted); margin-right: auto; }
+  .wf-main { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(260px, 1.2fr); gap: 12px; align-items: start; }
+  .wf-card { border: 1px solid var(--z-color-card-border); border-radius: 8px; padding: 10px; min-width: 0; }
+  .wf-card h3 { margin: 0 0 8px; font-size: var(--fs-sm); font-weight: 600; }
+  .wf-palette { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+  .wf-nodes { list-style: none; margin: 0; padding: 0; }
+  .wf-node { display: flex; align-items: baseline; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .wf-node:hover { background: color-mix(in srgb, var(--z-color-accent) 8%, transparent); }
+  .wf-node.selected { background: color-mix(in srgb, var(--z-color-accent) 16%, transparent); }
+  .wf-node.current { outline: 1px solid var(--z-color-accent); }
+  .wf-node .wf-kind { color: var(--z-color-muted); font-size: var(--fs-xs); }
+  .wf-node .wf-problem { color: var(--z-color-warn); font-size: var(--fs-xs); }
+  .wf-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 10px; align-items: center; }
+  .wf-fields label { color: var(--z-color-label); }
+  .wf-fields input, .wf-fields select, .wf-fields textarea { width: 100%; min-width: 0; }
+  .wf-fields textarea { min-height: 90px; font-family: var(--z-font-mono, monospace); font-size: var(--fs-xs); }
+  .wf-problems { margin: 0; padding-left: 18px; color: var(--z-color-warn); }
+  .wf-visits { list-style: none; margin: 0; padding: 0; max-height: 240px; overflow: auto; }
+  .wf-visits li { display: flex; gap: 10px; padding: 2px 0; border-bottom: 1px solid color-mix(in srgb, var(--z-color-divider) 55%, transparent); }
+  .wf-visits code { font-size: var(--fs-xs); overflow-wrap: anywhere; }
+  .wf-note { color: var(--z-color-muted); }
+}

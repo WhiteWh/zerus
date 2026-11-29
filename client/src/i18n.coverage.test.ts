@@ -15,6 +15,7 @@ const DYNAMIC_FILES: Record<string, string> = {
   "./store/phase-controls.ts": "the closed product/Core phase-control reasons registered in its trNoop table; unknown prose stays verbatim",
   "./ui/components/Rail.tsx": "its own screen table",
   "./ui/components/TitleBar.tsx": "the rail's screen table (Rail.tsx ITEMS)",
+  "./ui/sessions/WorkflowTab.tsx": "its step kind table, registered with trNoop",
   "./ui/teams/decisions.ts": "the lead-changes digest's group names (trNoop GROUP_LABELS)",
   "./ui/screens/Machines.tsx": "field labels passed as literal props",
   "./ui/screens/MachineConnectionDialog.tsx": "its own option tables",

@@ -141,6 +141,8 @@ describe("the session tab row (task #361)", () => {
     expect(ids[0]).toBe("activity");
     expect(ids[ids.length - 1]).toBe("newteam");
     expect(buttonOf(html, "newteam")).not.toMatch(/\shidden/);
+    // Session Workflow sits next to New team for this computer's chats.
+    expect(ids[ids.length - 2]).toBe("workflow");
   });
 
   it("hides the tab once the session has a team", () => {

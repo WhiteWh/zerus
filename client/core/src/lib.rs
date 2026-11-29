@@ -48,6 +48,7 @@ pub mod input_queue;
 pub mod iron_rules;
 pub mod keep_warm;
 pub mod project_memory;
+pub mod session_workflow;
 pub mod launch;
 pub mod legacy;
 pub mod linux_notify;
