@@ -15,5 +15,5 @@ pub mod validate;
 pub use model::{Condition, Definition, Edge, Node, NodeKind, OnExhausted, Op, Reviewer, Rule};
 pub use preview::{preview, PreviewStep, Sample};
 pub use problem::Problem;
-pub use step::{advance, start, Next, Report, RunState};
+pub use step::{advance, rebase, start, Next, Report, RunState};
 pub use validate::validate;

@@ -15,7 +15,7 @@ use std::time::Duration;
 pub const MARKER: &str = "session-workflow-v1";
 const READ_LIMIT: usize = 4 * 1024 * 1024;
 const READS: &[&str] = &["validate", "preview", "draft-get", "show"];
-const WRITES: &[&str] = &["draft-save", "apply", "enable", "start", "report", "execute"];
+const WRITES: &[&str] = &["draft-save", "apply", "enable", "start", "report", "execute", "rebase"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowCall {

@@ -120,6 +120,19 @@ fn a_session_runs_its_attached_workflow_through_the_journal() {
         let busy = super::run("start", &json!({"session": name, "request": "again", "heads": shown["attachment"]["heads"]}));
         assert!(busy.unwrap_err().to_string().contains("still active"));
 
+        // A step not reached yet changes: revision 2 raises the threshold, and
+        // the run moves to it where it stands.
+        let mut edited = fixture.clone();
+        edited["nodes"][3]["kind"]["rules"][0]["when"][1]["value"] = json!(0.15);
+        let draft = run("draft-get", json!({}));
+        let saved2 = run("draft-save", json!({"definition": edited, "heads": draft["heads"]}));
+        let applied2 = run("apply", json!({"draft_heads": saved2["heads"]}));
+        assert_eq!(applied2["revision"], 2);
+        let moved = run("rebase", json!({"run": id, "heads": hot["heads"]}));
+        assert_eq!((moved["revision"].clone(), moved["next"]["node"].clone()), (json!(2), json!("fix")));
+        assert_eq!(run("show", json!({}))["run"]["revision"], 2);
+        let hot = json!({"heads": moved["heads"]});
+
         // A crash after the visit's write and before the run's: the same
         // report with the same run heads finishes it, without a second line.
         let place = super::Place::of(&json!({"session": name})).unwrap();
@@ -153,8 +166,10 @@ fn a_session_runs_its_attached_workflow_through_the_journal() {
         let text = shown.to_string();
         assert!(text.contains("\"decision\"") && text.contains("Import is 30% faster") && text.contains(&id[..8]), "{text}");
         // The run is over: a new one may start.
+        // Revision 2 was applied with execution off: on again, then a new run.
         let attachment = run("show", json!({}))["attachment"]["heads"].clone();
-        run("start", json!({"request": "Again", "heads": attachment}));
+        let on = run("enable", json!({"enabled": true, "heads": attachment}));
+        run("start", json!({"request": "Again", "heads": on["heads"]}));
 
         // The local store is a private repository: every write is committed.
         let git = |args: &[&str]| {

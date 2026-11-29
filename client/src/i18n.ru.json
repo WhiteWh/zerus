@@ -7939,5 +7939,8 @@
   "Sent to the agent; it reports the outcome.": "Отправлено агенту; он сообщит исход.",
   "The command reported %1.": "Команда сообщила исход %1.",
   "Run the command": "Выполнить команду",
-  "Send to the agent": "Отправить агенту"
+  "Send to the agent": "Отправить агенту",
+  "The run goes on with revision %1.": "Прогон продолжается по ревизии %1.",
+  "Revision %1 is attached; this run still follows revision %2.": "Привязана ревизия %1; этот прогон всё ещё идёт по ревизии %2.",
+  "Move the run to revision %1": "Перевести прогон на ревизию %1"
 }

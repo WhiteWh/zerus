@@ -48,4 +48,5 @@ pub mod code {
     pub const NOT_WAITING: &str = "not_waiting";
     pub const OUTCOME: &str = "outcome";
     pub const RUNAWAY: &str = "runaway";
+    pub const REBASE: &str = "rebase";
 }

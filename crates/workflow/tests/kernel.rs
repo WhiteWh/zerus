@@ -286,3 +286,56 @@ fn preview_follows_the_same_transitions_with_samples() {
     broken.edges.clear();
     assert!(preview(&broken, &samples).is_err());
 }
+
+#[test]
+fn a_run_moves_to_a_later_revision_that_keeps_where_it_stands() {
+    let def = fixture();
+    let (state, _) = start(&def).unwrap();
+    let (state, next) = advance(
+        &def,
+        &state,
+        &report("measure", "ok", json!({"interval_ms": 40, "share": 0.2})),
+    )
+    .unwrap();
+    assert_eq!(waits_at(&next), "fix");
+
+    // A later step changes: the selection threshold goes from 10% to 15%.
+    let mut later = def.clone();
+    later.revision = 2;
+    let hotspot = later.nodes.iter_mut().find(|n| n.id == "hotspot").unwrap();
+    let NodeKind::Decision { rules, .. } = &mut hotspot.kind else {
+        panic!()
+    };
+    rules[0].when[1].value = 0.15;
+    let moved = rebase(&later, &state).unwrap();
+    assert_eq!(
+        (moved.revision, moved.at.as_str(), moved.iterations.clone()),
+        (2, "fix", state.iterations.clone())
+    );
+    let (moved, next) = advance(&later, &moved, &report("fix", "done", json!({}))).unwrap();
+    assert_eq!(waits_at(&next), "measure");
+    let (_, next) = advance(
+        &later,
+        &moved,
+        &report("measure", "ok", json!({"interval_ms": 40, "share": 0.12})),
+    )
+    .unwrap();
+    assert_eq!(waits_at(&next), "review", "12% is below the new threshold");
+
+    // Not older, not without the step it stands at, not out of its loop.
+    assert_eq!(rebase(&def, &state).unwrap_err()[0].code, code::REBASE);
+    let mut gone = later.clone();
+    gone.revision = 3;
+    gone.nodes
+        .iter_mut()
+        .find(|n| n.id == "fix")
+        .unwrap()
+        .parent = None;
+    let problems = rebase(&gone, &state).unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.code == code::REBASE || p.code == code::LOOP_EDGE),
+        "{problems:?}"
+    );
+}

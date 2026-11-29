@@ -125,6 +125,61 @@ pub fn advance(
     Ok((next_state, next))
 }
 
+/// Moves a waiting or held run to `def`, a later revision of its workflow,
+/// so a step not reached yet can change while the run goes on. The step the
+/// run stands at and every loop frame it is inside must keep their kind and
+/// nesting; results of steps the new revision drops are left behind.
+pub fn rebase(def: &Definition, state: &RunState) -> Result<RunState, Vec<Problem>> {
+    let problems = crate::validate(def);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    let refuse = |message: String| Err(vec![Problem::new(code::REBASE, message).at(&state.at)]);
+    if state.status == Status::Finished {
+        return refuse("A finished run stays on its revision.".into());
+    }
+    if def.revision <= state.revision {
+        return refuse(format!(
+            "Revision {} is not newer than the run's {}.",
+            def.revision, state.revision
+        ));
+    }
+    let Some(node) = def.node(&state.at) else {
+        return refuse(format!(
+            "The new revision has no step {}, where the run stands.",
+            state.at
+        ));
+    };
+    let stands = match state.status {
+        Status::Waiting => node.kind.waits(),
+        Status::Held => matches!(node.kind, NodeKind::Loop { .. }),
+        Status::Finished => false,
+    };
+    if !stands {
+        return refuse(format!(
+            "Step {} is no longer a step the run can stand at.",
+            state.at
+        ));
+    }
+    let mut frames: Vec<&str> = def.loops_of(&state.at);
+    if state.status == Status::Held {
+        frames.insert(0, state.at.as_str());
+    }
+    let active: Vec<&str> = state.iterations.keys().map(String::as_str).collect();
+    for frame in &active {
+        if !frames.contains(frame) {
+            return refuse(format!(
+                "Loop {frame} no longer contains step {}.",
+                state.at
+            ));
+        }
+    }
+    let mut next = state.clone();
+    next.revision = def.revision;
+    next.results.retain(|id, _| def.node(id).is_some());
+    Ok(next)
+}
+
 fn route<'a>(def: &'a Definition, from: &str, outcome: &str) -> Result<&'a str, Problem> {
     def.route(from, outcome).ok_or_else(|| {
         Problem::new(

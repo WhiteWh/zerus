@@ -32,7 +32,7 @@ const PAGE: usize = 50;
 pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
     if args.len() != 2 || args[1] != "--json" {
         return Err(format!(
-            "usage: hgs project workflow validate|preview|draft-get|draft-save|apply|enable|start|report|execute|show --json (JSON stdin), {MARKER}"
+            "usage: hgs project workflow validate|preview|draft-get|draft-save|apply|enable|start|report|execute|rebase|show --json (JSON stdin), {MARKER}"
         ));
     }
     let input = stdin_json()?;
@@ -63,6 +63,7 @@ pub(crate) fn run(op: &str, input: &Value) -> anyhow::Result<Value> {
                 "enable" => place.enable(input),
                 "start" => place.start(input),
                 "report" => place.report(input),
+                "rebase" => place.rebase(input),
                 _ => bail!("unknown workflow operation {op}"),
             };
             // A refused write may still have written its first lines (a
@@ -286,6 +287,29 @@ impl Place {
         set.insert("next".into(), json!(next));
         let id = written(self.ledger.write("workflow-run", &run, set, &entry.heads))?;
         Ok(json!({"run": run, "next": next, "heads": [id], "record": record, "note": note}))
+    }
+
+    /// Moves the active run to the attached revision, so a step it has not
+    /// reached yet runs as edited. The kernel refuses a revision without the
+    /// step the run stands at or its loops.
+    fn rebase(&self, input: &Value) -> anyhow::Result<Value> {
+        let run = string(input, "run").to_owned();
+        let entry = self.run_entry(&run)?;
+        if entry.heads != heads(&input["heads"]) {
+            bail!("The run moved on meanwhile; read it again");
+        }
+        let attachment = self.attachment()?.ok_or_else(|| anyhow!("No workflow is attached to this session"))?;
+        let revision = attachment.set.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        let state: RunState = serde_json::from_value(entry.set.get("state").cloned().unwrap_or_default()).context("run state")?;
+        let def = self.revision(revision)?;
+        let moved = zerus_workflow::rebase(&def, &state).map_err(|problems| {
+            anyhow!(problems.iter().map(|problem| problem.message.as_str()).collect::<Vec<_>>().join(" "))
+        })?;
+        let mut set = entry.set.clone();
+        set.insert("revision".into(), json!(revision));
+        set.insert("state".into(), json!(moved));
+        let id = written(self.ledger.write("workflow-run", &run, set, &entry.heads))?;
+        Ok(json!({"run": run, "revision": revision, "next": entry.set.get("next"), "heads": [id]}))
     }
 
     /// Writes what became of a visit's attempt; nothing when the visit has

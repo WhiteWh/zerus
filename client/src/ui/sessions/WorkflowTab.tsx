@@ -138,6 +138,12 @@ export function WorkflowTab(props: { session: Session }) {
     if (typeof reply.delivery === "string") return reply.delivery === "delivered" ? tr("Sent to the agent; it reports the outcome.") : tr("Not sent: %1", reply.delivery);
     return tr("The command reported %1.", String(reply.outcome));
   });
+  const rebase = () => act(async () => {
+    const reply = await call("rebase", { run: run()!.id, heads: run()!.heads });
+    await load();
+    return tr("The run goes on with revision %1.", String(reply.revision));
+  });
+  const behind = () => runActive() && (attachment()?.revision ?? 0) > (run()?.revision ?? 0);
   const currentVisit = () => run()?.visits.find((v) => v.visit.node === waitingAt() && !v.visit.outcome);
   const canExecute = () => {
     const kind = waitingNode()?.kind.type;
@@ -296,6 +302,10 @@ export function WorkflowTab(props: { session: Session }) {
               <Show when={v.visit.delivery}><span class="wf-note">{v.visit.delivery}</span></Show>
               <Show when={v.visit.record}><code>{v.visit.record}</code></Show></li>}</For></ul>
           <Show when={r().visit_total > r().visits.length}><p class="wf-note">{tr("Showing the last %1 of %2 visits.", String(r().visits.length), String(r().visit_total))}</p></Show>
+          <Show when={behind()}>
+            <p class="wf-note">{tr("Revision %1 is attached; this run still follows revision %2.", String(attachment()?.revision), String(run()?.revision))}{" "}
+              <button class="btn small" disabled={busy()} onClick={() => void rebase()}>{tr("Move the run to revision %1", String(attachment()?.revision))}</button></p>
+          </Show>
           <Show when={canExecute()}>
             <p><button class="btn small" disabled={busy()} onClick={() => void execute()}>
               {waitingNode()?.kind.type === "command" ? tr("Run the command") : tr("Send to the agent")}</button></p>
