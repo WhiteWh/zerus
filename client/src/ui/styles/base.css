@@ -339,7 +339,7 @@
       .team-waiting-output, .team-questions, .ms-list, .ms-raw, .ms-logs, .cat-list, .cat-proposals, .nt-body, .pt-plan-scroll, .pt-phase-body, .pm-board-phase, .team-findings-list, .nt-lead-pane, .nt-template-list, .nt-intro, .nt-intro-lead, .tg-nav, .tg-article, .nt-phases, .qcard-subagents, .team-drawer-rows, .pt-detail,
       .cat-form, .cat-routing, .cat-rules, .designer-draft, .newteam-page, .catalog-page, .nsd-acc-list,
       .pm-board, .pm-column-body, .pm-layers, .pm-layer-body, .pm-lanes, .pm-profile, .pm-tests, .pm-profile-scroll, .tl-host, .cl-list, .diff-text,
-      .xterm-viewport, .clear-input-text):not(
+      .xterm-viewport, .clear-input-text, .wf, .wf-visits):not(
       :is(.menu, .att-pop, .archive-pop, .acct-more, .acct-switch-pop, .ns-choice-list, .tk-tip, .goto-scrim, .goto, .cat-confirm, .nt-confirm, .pm-lane-menu, .designer-model-menu, .term-menu, dialog.ns-model-pop[open], dialog.diff-dlg[open], :popover-open) *) {
     scrollbar-width: none;
   }

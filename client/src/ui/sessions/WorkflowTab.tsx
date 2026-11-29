@@ -13,6 +13,7 @@ import {
   PALETTE, addNode, depth, emptyDefinition, measurementLoop, ordered, outcomesOf, removeNode, setEdge, splitList, target, updateNode, waits,
   type Definition, type KindName, type Next, type NodeKind, type PreviewStep, type Problem, type WorkflowNode,
 } from "../../store/sessionWorkflow";
+import { TextArea, TextInput } from "../lib/TextField";
 import "../styles/session-workflow.css";
 
 interface Attachment { revision: number; enabled: boolean; heads: string[] }
@@ -215,7 +216,7 @@ export function WorkflowTab(props: { session: Session }) {
               <h3>{tr(KIND_LABEL[n().kind.type])}{": "}<code>{n().id}</code></h3>
               <div class="wf-fields">
                 <label>{tr("Label")}</label>
-                <input value={n().label} onChange={(e) => edit(updateNode(def(), n().id, (x) => ({ ...x, label: e.currentTarget.value })))} />
+                <TextInput value={n().label} onChange={(e) => edit(updateNode(def(), n().id, (x) => ({ ...x, label: e.currentTarget.value })))} />
                 <Show when={n().kind.type !== "start"}>
                   <label>{tr("Inside loop")}</label>
                   <select value={n().parent ?? ""} onChange={(e) => edit(updateNode(def(), n().id, (x) => {
@@ -229,22 +230,22 @@ export function WorkflowTab(props: { session: Session }) {
                 <Switch>
                   <Match when={n().kind.type === "agent" && n().kind as Extract<NodeKind, { type: "agent" }>}>{(k) => <>
                     <label>{tr("Role")}</label>
-                    <input value={k().role} onChange={(e) => setKind((x) => ({ ...x, role: e.currentTarget.value }) as NodeKind)} />
+                    <TextInput value={k().role} onChange={(e) => setKind((x) => ({ ...x, role: e.currentTarget.value }) as NodeKind)} />
                     <label>{tr("Instructions")}</label>
-                    <textarea value={k().instructions ?? ""} onChange={(e) => setKind((x) => ({ ...x, instructions: e.currentTarget.value }) as NodeKind)} />
+                    <TextArea value={k().instructions ?? ""} onChange={(e) => setKind((x) => ({ ...x, instructions: e.currentTarget.value }) as NodeKind)} />
                   </>}</Match>
                   <Match when={n().kind.type === "command" && n().kind as Extract<NodeKind, { type: "command" }>}>{(k) => <>
                     <label>{tr("Command")}</label>
-                    <input class="mono" value={k().command} onChange={(e) => setKind((x) => ({ ...x, command: e.currentTarget.value }) as NodeKind)} />
+                    <TextInput class="mono" value={k().command} onChange={(e) => setKind((x) => ({ ...x, command: e.currentTarget.value }) as NodeKind)} />
                   </>}</Match>
                   <Match when={n().kind.type === "review" && n().kind as Extract<NodeKind, { type: "review" }>}>{(k) => <>
                     <label>{tr("Reviewer")}</label>
-                    <input value={(() => { const reviewer = k().reviewer; return reviewer.type === "role" ? reviewer.role : ""; })()} placeholder={tr("The person")}
+                    <TextInput value={(() => { const reviewer = k().reviewer; return reviewer.type === "role" ? reviewer.role : ""; })()} placeholder={tr("The person")}
                       onChange={(e) => setKind((x) => ({ ...x, reviewer: e.currentTarget.value.trim() ? { type: "role", role: e.currentTarget.value.trim() } : { type: "person" } }) as NodeKind)} />
                   </>}</Match>
                   <Match when={n().kind.type === "loop" && n().kind as Extract<NodeKind, { type: "loop" }>}>{(k) => <>
                     <label>{tr("At most")}</label>
-                    <input type="number" min="1" max="1000" value={k().max_iterations}
+                    <TextInput type="number" min="1" max="1000" value={k().max_iterations}
                       onChange={(e) => setKind((x) => ({ ...x, max_iterations: Math.max(1, Number(e.currentTarget.value) || 1) }) as NodeKind)} />
                     <label>{tr("When exhausted")}</label>
                     <select value={k().on_exhausted ?? "ask_person"} onChange={(e) => setKind((x) => ({ ...x, on_exhausted: e.currentTarget.value as "exit" | "ask_person" }) as NodeKind)}>
@@ -254,16 +255,16 @@ export function WorkflowTab(props: { session: Session }) {
                   </>}</Match>
                   <Match when={n().kind.type === "decision" && n().kind as Extract<NodeKind, { type: "decision" }>}>{(k) => <>
                     <label>{tr("Rules")}</label>
-                    <textarea value={JSON.stringify(k().rules, null, 1)} onChange={(e) => {
+                    <TextArea value={JSON.stringify(k().rules, null, 1)} onChange={(e) => {
                       try { const rules = JSON.parse(e.currentTarget.value); setKind((x) => ({ ...x, rules }) as NodeKind); } catch { setMessage(tr("The rules are not JSON.")); }
                     }} />
                     <label>{tr("Otherwise")}</label>
-                    <input value={k().otherwise} onChange={(e) => setKind((x) => ({ ...x, otherwise: e.currentTarget.value.trim() }) as NodeKind)} />
+                    <TextInput value={k().otherwise} onChange={(e) => setKind((x) => ({ ...x, otherwise: e.currentTarget.value.trim() }) as NodeKind)} />
                   </>}</Match>
                 </Switch>
                 <Show when={"outcomes" in n().kind}>
                   <label>{tr("Outcomes")}</label>
-                  <input value={("outcomes" in n().kind ? (n().kind as { outcomes: string[] }).outcomes : []).join(", ")}
+                  <TextInput value={("outcomes" in n().kind ? (n().kind as { outcomes: string[] }).outcomes : []).join(", ")}
                     onChange={(e) => setKind((x) => ({ ...x, outcomes: splitList(e.currentTarget.value) }) as NodeKind)} />
                 </Show>
                 <For each={outcomesOf(n().kind)}>{(o) => <>
@@ -287,7 +288,7 @@ export function WorkflowTab(props: { session: Session }) {
         <p class="wf-note">{tr("Walks sample outcomes through this draft; nothing runs and nothing is written.")}</p>
         <div class="wf-fields">
           <label>{tr("Samples")}</label>
-          <textarea value={samples()} placeholder='[{"node": "measure", "outcome": "ok", "result": {"share": 0.2}}]' onInput={(e) => setSamples(e.currentTarget.value)} />
+          <TextArea value={samples()} placeholder='[{"node": "measure", "outcome": "ok", "result": {"share": 0.2}}]' onInput={(e) => setSamples(e.currentTarget.value)} />
         </div>
         <p><button class="btn small" disabled={busy()} onClick={() => void runPreview()}>{tr("Preview")}</button></p>
         <Show when={preview()}>{(steps) =>
@@ -321,14 +322,14 @@ export function WorkflowTab(props: { session: Session }) {
                 <For each={outcomesOf(waitingNode()!.kind)}>{(o) => <option value={o}>{o}</option>}</For>
               </select>
               <label>{tr("Result")}</label>
-              <textarea value={result()} onInput={(e) => setResult(e.currentTarget.value)} />
+              <TextArea value={result()} onInput={(e) => setResult(e.currentTarget.value)} />
             </div>
             <p><button class="btn small" disabled={busy() || !outcome()} onClick={() => void report()}>{tr("Report")}</button></p>
           </Show>
         </>}</Show>
         <Show when={attachment()?.enabled && !runActive()}>
           <div class="wf-bar">
-            <input placeholder={tr("What should this run do?")} value={request()} onInput={(e) => setRequest(e.currentTarget.value)} />
+            <TextInput placeholder={tr("What should this run do?")} value={request()} onInput={(e) => setRequest(e.currentTarget.value)} />
             <button class="btn small" disabled={busy() || !request().trim()} onClick={() => void start()}>{tr("Start run")}</button>
           </div>
         </Show>
