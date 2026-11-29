@@ -61,6 +61,7 @@
           "is_default": false,
           "home": "/home/example/claude-work",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "ready",
           "detail": {
@@ -74,10 +75,9 @@
           },
           "signed_in": true,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -102,6 +102,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -172,7 +176,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -211,6 +215,7 @@
           "is_default": false,
           "home": "/home/example/claude-spare",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "signed-out",
           "detail": {
@@ -224,10 +229,9 @@
           },
           "signed_in": false,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -252,6 +256,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -322,7 +330,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -361,6 +369,7 @@
           "is_default": false,
           "home": "/home/example/kimi-work",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "ready",
           "detail": {
@@ -374,10 +383,9 @@
           },
           "signed_in": true,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -402,6 +410,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -472,7 +484,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -511,6 +523,7 @@
           "is_default": false,
           "home": "/home/example/codex-work",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "ready",
           "detail": {
@@ -524,10 +537,9 @@
           },
           "signed_in": true,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -552,6 +564,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -622,7 +638,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -663,6 +679,7 @@
           "is_default": false,
           "home": "/home/example/claude-work",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "ready",
           "detail": {
@@ -676,10 +693,9 @@
           },
           "signed_in": true,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -704,6 +720,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -774,7 +794,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -813,6 +833,7 @@
           "is_default": false,
           "home": "/home/example/claude-spare",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "signed-out",
           "detail": {
@@ -826,10 +847,9 @@
           },
           "signed_in": false,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -854,6 +874,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -924,7 +948,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -963,6 +987,7 @@
           "is_default": false,
           "home": "/home/example/kimi-work",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "ready",
           "detail": {
@@ -976,10 +1001,9 @@
           },
           "signed_in": true,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -1004,6 +1028,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -1074,7 +1102,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,
@@ -1113,6 +1141,7 @@
           "is_default": false,
           "home": "/home/example/codex-work",
           "auth_revision": "a1",
+          "gateway": "",
           "online": true,
           "state": "ready",
           "detail": {
@@ -1126,10 +1155,9 @@
           },
           "signed_in": true,
           "permission": "unknown",
-          "permission_mode": "provider",
           "permission_default": false,
           "permission_label": {
-            "source": "Unverified"
+            "source": "Default"
           },
           "permission_hint": {
             "source": "%1\n%2\n%3",
@@ -1154,6 +1182,10 @@
               }
             ]
           },
+          "permission_source": "provider",
+          "permission_catalog": null,
+          "permission_current": null,
+          "permission_mode": "provider",
           "model_supported": false,
           "compact_on_expiry_supported": false,
           "compact_on_expiry": true,
@@ -1224,7 +1256,7 @@
         "seeded": false
       },
       "permission": {
-        "source": "Unverified"
+        "source": "Default"
       },
       "permissions_per_computer": false,
       "model_differs": false,

@@ -287,7 +287,7 @@ pub fn can_start_stopped(session: &Session, busy: bool) -> bool {
         && session.tracked
         && !session.run_id.is_empty()
         && matches!(session.process_state.as_str(), "" | "exited")
-        && (matches!(session.cmd.as_str(), "codex" | "claude" | "kimi" | "qwen" | "hermes" | "dsh")
+        && (matches!(session.cmd.as_str(), "codex" | "claude" | "kimi" | "qwen" | "hermes")
             || (session.native_resume && session.resumable && !session.conversation_id.is_empty()))
         && !session.terminating
         && !busy
@@ -1199,38 +1199,6 @@ mod continuation_tests {
             .starts_with(
                 "Resume continues the saved conversation, and the message is sent with its full context.\n\n"
             ));
-    }
-
-    #[test]
-    fn an_exited_deepseek_session_resumes_to_send_without_a_fresh_start() {
-        let session = Session {
-            name: "dsh/sample-project/review".into(),
-            cmd: "dsh".into(),
-            ..stopped()
-        };
-        assert!(can_start_stopped(&session, false));
-        assert!(!can_start_stopped(&session, true));
-        let options: Vec<_> = start_question(&session, "")
-            .options
-            .iter()
-            .map(|o| (o.choice, o.enabled, o.tooltip.as_ref().map(|t| t.english())))
-            .collect();
-        assert_eq!(
-            options,
-            [
-                (StartChoice::Resume, true, None),
-                (
-                    StartChoice::ResumeCompact,
-                    true,
-                    Some("Resume the saved conversation, run native /compact when ready, then send this exact message after successful completion.".to_owned())
-                ),
-                (
-                    StartChoice::Fresh,
-                    false,
-                    Some("Native DeepSeek sessions cannot start fresh. Start a new session instead.".to_owned())
-                ),
-            ]
-        );
     }
 
     #[test]

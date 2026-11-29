@@ -542,7 +542,7 @@ mod tests {
             "each folder keeps the computer identity the team service matches"
         );
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../src/ui/teams/fixtures/new-team-projects.json");
+            .join("src/upstream_teams/fixtures/new-team-projects.json");
         let written = serde_json::to_string_pretty(&view).unwrap() + "\n";
         if std::env::var_os("ZERUS_UPDATE_NEW_TEAM_PROJECTS_FIXTURE").is_some() {
             std::fs::write(&path, &written).unwrap();

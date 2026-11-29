@@ -3910,5 +3910,13 @@
   "the team lead": "лид команды",
   "this item": "этот пункт",
   "this team": "(без названия)",
-  "you": "вы"
+  "you": "вы",
+  "Move phase": "Переместить фазу",
+  "Reply": "Ответить",
+  "Route": "Направить",
+  "Stop member": "Остановить участника",
+  "Submit corrections": "Отправить доработки",
+  "Swap member": "Заменить участника",
+  "Undo correction rejection": "Отменить отклонение доработок",
+  "Undo phase rejection": "Отменить отклонение фазы"
 }
