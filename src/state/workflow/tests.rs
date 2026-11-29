@@ -109,6 +109,10 @@ fn a_session_runs_its_attached_workflow_through_the_journal() {
 
         let shown = run("show", json!({}));
         assert_eq!(shown["attachment"]["enabled"], true);
+        // A display name the desktop passes picks no store: the session's
+        // catalog project does, else this computer's workflow store.
+        let named = run("show", json!({"project": "example"}));
+        assert!(named["store"].as_str().unwrap().replace('\\', "/").ends_with("lore/workflows"), "{named}");
         assert_eq!(shown["run"]["next"]["node"], "fix");
         assert_eq!(shown["run"]["visit_total"], 2);
         let visits = shown["run"]["visits"].as_array().unwrap();
@@ -262,4 +266,14 @@ fn execute_runs_a_command_and_delivers_an_agent_step_once() {
         assert_eq!(done["next"]["next"], "finished");
     });
     std::env::remove_var("LORE_CACHE");
+}
+
+#[test]
+fn show_reads_only_the_pages_of_the_last_visits() {
+    for (total, first, pages) in [(0, 1, 0..=0), (1, 1, 0..=0), (49, 1, 0..=0), (50, 1, 0..=1), (51, 2, 0..=1), (120, 71, 1..=2), (150, 101, 2..=3)] {
+        let (got_first, got_pages) = super::last_pages(total);
+        assert_eq!((got_first, got_pages.clone()), (first, pages), "total {total}");
+        assert!(got_pages.count() <= 2);
+        assert_eq!(total.saturating_sub(got_first) + 1, total.min(50).max(1));
+    }
 }

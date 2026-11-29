@@ -41,6 +41,7 @@ export function WorkflowTab(props: { session: Session }) {
   const [result, setResult] = createSignal("{}");
   const [samples, setSamples] = createSignal("[]");
   const [preview, setPreview] = createSignal<PreviewStep[] | null>(null);
+  const [store, setStore] = createSignal("");
 
   const call = async (op: string, input: Record<string, unknown> = {}) => {
     const reply = await bridge.sessionWorkflow({ session: props.session.name, project: props.session.project, op, input });
@@ -53,6 +54,7 @@ export function WorkflowTab(props: { session: Session }) {
     const [shown, draft] = await Promise.all([call("show"), call("draft-get")]);
     setAttachment((shown.attachment as Attachment | null) ?? null);
     setRun((shown.run as RunView | null) ?? null);
+    setStore(typeof shown.store === "string" ? shown.store : "");
     const saved = draft.definition as Definition | null;
     setDef(saved ?? emptyDefinition());
     setDraftHeads((draft.heads as string[]) ?? []);
@@ -178,6 +180,7 @@ export function WorkflowTab(props: { session: Session }) {
           <button class="btn small" disabled={busy()} onClick={() => void enable(!a().enabled)}>{a().enabled ? tr("Turn off") : tr("Turn on")}</button>}</Show>
         <button class="btn small" disabled={busy()} onClick={() => void act(load)}>{tr("Reload")}</button>
       </div>
+      <Show when={store()}><p class="wf-note" title={store()}>{tr("Journal in CodeLore store %1", store())}</p></Show>
       <Show when={message()}><div class="notice">{message()}</div></Show>
 
       <div class="wf-main">

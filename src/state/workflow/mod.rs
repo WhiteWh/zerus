@@ -114,7 +114,7 @@ impl Place {
         if !expected.is_empty() && expected != session {
             bail!("The session changed; open its workflow again");
         }
-        let store = store_for(string(input, "project"))?;
+        let store = store_for(&session_project(name, string(input, "project")))?;
         ledger::ensure_kinds(&store)?;
         let bin = super::teams::lore_sync::lore_bin().ok_or_else(|| anyhow!("The lore binary is not installed beside hgs"))?;
         Ok(Self { session, record, ledger: Ledger { bin, pending: pending_file(&store)?, store } })
@@ -227,7 +227,7 @@ impl Place {
                 Some(entry) if entry.set.get("node").and_then(Value::as_str) == Some(node.as_str()) => {}
                 Some(_) => bail!("Visit {key} belongs to another step; the journal needs review"),
                 None => {
-                    let set = object(json!({"run": run, "visit": visit, "node": node}));
+                    let set = object(json!({"run": run, "visit": visit, "page": visit / PAGE as u64, "node": node}));
                     written(self.ledger.write("workflow-visit", &key, set, &[]))?;
                 }
             }
@@ -328,21 +328,30 @@ impl Place {
     /// The attachment and the active run with its latest visits.
     fn show(&self) -> anyhow::Result<Value> {
         let Some(attachment) = self.attachment()? else {
-            return Ok(json!({"attachment": null, "run": null}));
+            return Ok(json!({"attachment": null, "run": null, "store": self.ledger.store.display().to_string()}));
         };
         let run = attachment.set.get("run").and_then(Value::as_str).unwrap_or_default().to_owned();
         let run_view = if run.is_empty() {
             Value::Null
         } else {
             let entry = self.run_entry(&run)?;
-            let visits = self.ledger.find("workflow-visit", "run", &run)?;
-            let shown: Vec<Value> = visits.iter().skip(visits.len().saturating_sub(PAGE)).map(|(key, set)| json!({"key": key, "visit": set})).collect();
+            // Bounded: only the one or two pages holding the last PAGE visits.
+            let total = entry.set["state"]["visits"].as_u64().unwrap_or(0);
+            let (first, pages) = last_pages(total);
+            let mut shown = Vec::new();
+            for page in pages {
+                for (key, set) in self.ledger.find_all("workflow-visit", &[("run", &run), ("page", &page.to_string())])? {
+                    if set.get("visit").and_then(Value::as_u64).is_some_and(|visit| visit >= first) {
+                        shown.push(json!({"key": key, "visit": set}));
+                    }
+                }
+            }
             json!({"id": run, "request": entry.set.get("request"), "revision": entry.set.get("revision"),
                 "next": entry.set.get("next"), "iterations": entry.set["state"]["iterations"], "heads": entry.heads,
-                "visits": shown, "visit_total": visits.len()})
+                "visits": shown, "visit_total": total})
         };
         Ok(json!({"attachment": {"revision": attachment.set.get("revision"), "enabled": attachment.set.get("enabled"), "heads": attachment.heads},
-            "run": run_view}))
+            "run": run_view, "store": self.ledger.store.display().to_string()}))
     }
 }
 
@@ -562,6 +571,30 @@ fn clip(text: &str, chars: usize) -> String {
     let mut cut: String = text.chars().take(chars.saturating_sub(1)).collect();
     cut.push('…');
     cut
+}
+
+/// The first of the last PAGE visits of `total` (numbered from 1) and the
+/// pages (`visit / PAGE`) that hold them: at most two.
+fn last_pages(total: u64) -> (u64, std::ops::RangeInclusive<u64>) {
+    let page = PAGE as u64;
+    let first = total.saturating_sub(page - 1).max(1);
+    (first, first / page..=total / page)
+}
+
+/// The catalog project of a session, as `hgs task` finds a session's own
+/// project: the organization catalog, else its team's project. A project
+/// the caller names counts only when it is a catalog ID; a display name
+/// never picks a store.
+fn session_project(name: &str, named: &str) -> String {
+    let Ok(config) = crate::config::Config::load() else { return String::new() };
+    if let Ok(Some((id, _))) = crate::swarm::session_project(&config, name) {
+        return id;
+    }
+    if let Some((id, _, _)) = super::teams::project_for_session(name).filter(|(id, _, _)| !id.is_empty()) {
+        return id;
+    }
+    let catalog = crate::swarm::projects(&config).unwrap_or_default();
+    if catalog.iter().any(|(id, _)| id == named) { named.to_owned() } else { String::new() }
 }
 
 /// The project's store when its memory is on, else this computer's local

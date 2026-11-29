@@ -30,7 +30,7 @@ pub(crate) const KINDS: &[(&str, &[(&str, &str)])] = &[
     ("workflow-revision", &[("session", "string"), ("revision", "number"), ("definition", "object")]),
     ("workflow-attachment", &[("session", "string"), ("revision", "number"), ("enabled", "bool"), ("run", "string")]),
     ("workflow-run", &[("session", "string"), ("revision", "number"), ("request", "string"), ("state", "object"), ("next", "object")]),
-    ("workflow-visit", &[("run", "string"), ("visit", "number"), ("node", "string"), ("outcome", "string"), ("result", "object"), ("record", "string"), ("attempt", "string"), ("delivery", "string")]),
+    ("workflow-visit", &[("run", "string"), ("visit", "number"), ("page", "number"), ("node", "string"), ("outcome", "string"), ("result", "object"), ("record", "string"), ("attempt", "string"), ("delivery", "string")]),
 ];
 
 /// One entry as `lore ledger get` folds it.
@@ -123,9 +123,19 @@ impl Ledger {
     }
 
     /// The entries of `kind` whose `field` equals `value`, by key.
+    #[cfg(test)]
     pub(crate) fn find(&self, kind: &str, field: &str, value: &str) -> Result<Vec<(String, Map<String, Value>)>> {
-        let filter = format!("{field}={value}");
-        let found = self.run(&["ledger", "find", kind, "--where", &filter], "").map_err(|error| anyhow!(error))?;
+        self.find_all(kind, &[(field, value)])
+    }
+
+    /// The entries of `kind` matching every `field=value`, by key.
+    pub(crate) fn find_all(&self, kind: &str, wheres: &[(&str, &str)]) -> Result<Vec<(String, Map<String, Value>)>> {
+        let filters: Vec<String> = wheres.iter().map(|(field, value)| format!("{field}={value}")).collect();
+        let mut args = vec!["ledger", "find", kind];
+        for filter in &filters {
+            args.extend(["--where", filter.as_str()]);
+        }
+        let found = self.run(&args, "").map_err(|error| anyhow!(error))?;
         let mut entries: Vec<(String, Map<String, Value>)> = found["entries"]
             .as_array()
             .into_iter()

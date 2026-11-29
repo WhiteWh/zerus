@@ -3972,5 +3972,6 @@
   "Send to the agent": "Отправить агенту",
   "The run goes on with revision %1.": "Прогон продолжается по ревизии %1.",
   "Revision %1 is attached; this run still follows revision %2.": "Привязана ревизия %1; этот прогон всё ещё идёт по ревизии %2.",
-  "Move the run to revision %1": "Перевести прогон на ревизию %1"
+  "Move the run to revision %1": "Перевести прогон на ревизию %1",
+  "Journal in CodeLore store %1": "Журнал в хранилище CodeLore %1"
 }
