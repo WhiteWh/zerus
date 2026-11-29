@@ -50,6 +50,7 @@ ureq = { version = "3.4", default-features = false, features = ["rustls", "platf
 zerus-replica = { path = "crates/replica" }
 zerus-mobile-task-edit = { path = "crates/mobile-task-edit" }
 zerus-team-plan = { path = "crates/team-plan" }
+zerus-workflow = { path = "crates/workflow" }
 zerus-file-lock = { path = "crates/file-lock" }
 zerus-watch-protocol = { path = "crates/watch-protocol" }
 zerus-desktop-migration = { path = "crates/desktop-migration" }

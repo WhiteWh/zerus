@@ -4043,6 +4043,8 @@ fn project(config: &Config, args: &[String], dry: bool) -> Result<i32> {
     match subcommand {
         // Task 126: project memory, by the project's stable identity.
         "config" => return crate::state::project_memory::dispatch(args).map_err(|e| Error::new(1, e)),
+        // Session Workflow (docs/superpowers/plans/2026-11-28-session-workflow.md).
+        "workflow" => return crate::state::workflow::dispatch(args).map_err(|e| Error::new(1, e)),
         "ls" => {
             let projects = config.projects()?;
             if has(args, "--json") {
