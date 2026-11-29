@@ -18,6 +18,44 @@ pub(super) struct Page {
     pub next: Option<Cursor>,
     pub fresh: bool,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RevisionCursor {
+    epoch: String,
+    generation: i64,
+    since: i64,
+    through: i64,
+    after_revision: i64,
+    after_source: String,
+}
+
+#[derive(Debug)]
+pub(super) struct SourceRevision {
+    pub revision: i64,
+    pub source: String,
+    pub value: Option<Value>,
+    pub stamp: Option<String>,
+    pub tombstone: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct RevisionPage {
+    pub items: Vec<SourceRevision>,
+    pub next: Option<RevisionCursor>,
+    pub through: i64,
+    pub bytes: usize,
+    pub fresh: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct RevisionGap;
+impl std::fmt::Display for RevisionGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listing revision history has a retention gap; a new snapshot is required")
+    }
+}
+impl std::error::Error for RevisionGap {}
 impl Store {
     pub fn page(&self, cursor: Option<&Cursor>) -> anyhow::Result<Page> {
         self.page_limit(cursor, ROWS)
@@ -227,6 +265,170 @@ impl Reader {
         current.verify()?;
         Ok(true)
     }
+
+    pub fn revisions(&self, since: i64, cursor: Option<&RevisionCursor>) -> anyhow::Result<RevisionPage> {
+        self.0.verify()?;
+        let version: i64 = self.0.db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != 4 {
+            return Err(PublicationPending("Listing revision history is still being prepared").into());
+        }
+        let (epoch, generation, current): (String, i64, i64) = self.0.db.query_row(
+            "SELECT epoch,generation,revision FROM meta WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let floor: i64 = self.0.db.query_row(
+            "SELECT floor FROM source_change_state WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if since < floor {
+            return Err(RevisionGap.into());
+        }
+        anyhow::ensure!(since >= 0 && since <= current, "Invalid listing revision");
+        let after_revision = since.checked_add(1).ok_or_else(|| anyhow::anyhow!("Listing revision is exhausted"))?;
+        let cursor = cursor.cloned().unwrap_or_else(|| RevisionCursor {
+            epoch: epoch.clone(),
+            generation,
+            since,
+            through: current,
+            after_revision,
+            after_source: String::new(),
+        });
+        anyhow::ensure!(
+            cursor.epoch == epoch
+                && cursor.generation >= 0
+                && cursor.since == since
+                && cursor.through >= since
+                && cursor.through <= current
+                && cursor.after_revision > since
+                && cursor.after_revision <= cursor.through.saturating_add(1)
+                && cursor.after_source.len() <= 256,
+            "Listing revision cursor is stale"
+        );
+        let generation_bound = if cursor.generation == 0 {
+            generation == 0
+        } else {
+            self.0.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM generations WHERE generation=?1 AND epoch=?2)",
+                params![cursor.generation, cursor.epoch],
+                |row| row.get(0),
+            )?
+        };
+        anyhow::ensure!(generation_bound, "Listing revision generation is not bound to its epoch");
+        if cursor.generation != 0 {
+            let current = Store::read_index(&self.0.root.path, self.0.index)?;
+            let admitted: bool = current.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM generations WHERE generation=?1 AND epoch=?2 AND complete=1)",
+                params![cursor.generation, cursor.epoch],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(admitted, "Listing revision generation is retired");
+        }
+        let mut statement = self.0.db.prepare_cached(
+            "SELECT revision,source,seed,stamp,tombstone,bytes FROM source_changes
+             WHERE (revision,source)>(?1,?2) AND revision<=?3
+             ORDER BY revision,source LIMIT ?4",
+        )?;
+        let mut query = statement.query(params![
+            cursor.after_revision,
+            cursor.after_source,
+            cursor.through,
+            ROWS + 1
+        ])?;
+        let (mut items, mut bytes, mut more, mut fresh) = (Vec::new(), 0usize, false, true);
+        while let Some(row) = query.next()? {
+            let charge: i64 = row.get(5)?;
+            anyhow::ensure!(charge > 0 && charge as usize <= BYTES, "Invalid display revision size");
+            if items.len() == ROWS || bytes + charge as usize > BYTES {
+                more = true;
+                break;
+            }
+            let revision: i64 = row.get(0)?;
+            let source: String = row.get(1)?;
+            let seed: Option<String> = row.get(2)?;
+            let stamp: Option<String> = row.get(3)?;
+            let tombstone: bool = row.get(4)?;
+            let key = Key(source.clone());
+            key.validate()?;
+            anyhow::ensure!(
+                source.len() <= 256
+                    && seed.as_ref().is_none_or(|seed| seed.len() <= model::SEED_BYTES)
+                    && stamp.as_ref().is_none_or(|stamp| stamp.len() <= 1024)
+                    && (!tombstone || seed.is_none())
+                    && (tombstone || seed.is_some() && stamp.is_some()),
+                "Invalid display revision row"
+            );
+            let expected = source.len() + seed.as_ref().map_or(0, String::len) + stamp.as_ref().map_or(0, String::len) + 64;
+            anyhow::ensure!(charge == expected as i64, "Display revision size mismatch");
+            fresh &= self.0.source_stamp(&key)?.as_deref() == stamp.as_deref();
+            let value = seed
+                .as_deref()
+                .map(|seed| {
+                    let mut value = model::display_decode(&key, seed)?;
+                    value["native_stamp"] = json!(stamp);
+                    Ok::<_, anyhow::Error>(value)
+                })
+                .transpose()?;
+            bytes += charge as usize;
+            items.push(SourceRevision {
+                revision,
+                source,
+                value,
+                stamp,
+                tombstone,
+            });
+        }
+        let next = if more {
+            let last = items.last().ok_or_else(|| anyhow::anyhow!("Display revision page cannot advance"))?;
+            Some(RevisionCursor {
+                after_revision: last.revision,
+                after_source: last.source.clone(),
+                ..cursor.clone()
+            })
+        } else {
+            None
+        };
+        let through = cursor.through;
+        let current = (|| -> anyhow::Result<bool> {
+            let current = Store::read_index(&self.0.root.path, self.0.index)?;
+            let (current_epoch, current_revision, ready): (String, i64, bool) = current.db.query_row(
+                "SELECT epoch,revision,ready FROM meta WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let page_current = if cursor.generation == 0 {
+                current_revision == cursor.through
+            } else {
+                current.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM generations WHERE generation=?1 AND epoch=?2 AND complete=1)",
+                    params![cursor.generation, cursor.epoch],
+                    |row| row.get(0),
+                )?
+            };
+            let (dirs, gap): (String, String) = current.db.query_row(
+                "SELECT g.dirs,g.gap FROM meta m JOIN generations g ON g.generation=m.generation AND g.complete=1 WHERE m.id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(current_epoch == epoch
+                && current_revision == cursor.through
+                && page_current
+                && ready
+                && repair::directories(&current)? == dirs
+                && repair::gap_stamp(&current)? == gap
+                && current.active_cut()?.is_some_and(|cut| current.covers(&cut)))
+        })()
+        .unwrap_or(false);
+        self.0.verify()?;
+        Ok(RevisionPage {
+            items,
+            next,
+            through,
+            bytes,
+            fresh: fresh && current,
+        })
+    }
 }
 
 impl Reader {
@@ -339,6 +541,12 @@ impl Reader {
             .db
             .query_row("SELECT generation FROM meta WHERE id=1", [], |r| r.get(0))?)
     }
+    pub fn revision(&self) -> anyhow::Result<i64> {
+        Ok(self
+            .0
+            .db
+            .query_row("SELECT revision FROM meta WHERE id=1", [], |r| r.get(0))?)
+    }
 }
 
 impl Cursor {
@@ -355,5 +563,27 @@ impl Cursor {
     }
     pub fn generation(&self) -> i64 {
         self.generation
+    }
+    pub fn high_water(&self) -> i64 {
+        self.high_water
+    }
+}
+
+impl RevisionCursor {
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn encode(&self) -> anyhow::Result<String> {
+        use base64::Engine;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?))
+    }
+
+    pub fn decode(value: &str) -> anyhow::Result<Self> {
+        use base64::Engine;
+        anyhow::ensure!(value.len() <= 2048, "Display revision cursor exceeds its bound");
+        Ok(serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value)?,
+        )?)
     }
 }

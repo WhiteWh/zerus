@@ -369,6 +369,7 @@ pub(in crate::state) fn merge(
     archives: bool,
     query: &Query,
     until: Instant,
+    replies: &ListingReplies,
 ) -> anyhow::Result<Value> {
     let run = || -> anyhow::Result<Value> {
         let root = root();
@@ -447,6 +448,7 @@ pub(in crate::state) fn merge(
         let routing = if query.counts { None } else { question_routing::load() };
         let outcomes = if query.counts { None } else { question_route_outcomes::Reader::load() };
         let shared = Shared {
+            replies,
             marks: &marks,
             preferences: preferences.as_ref(),
             keep_warm: warm.as_ref(),
@@ -471,7 +473,11 @@ pub(in crate::state) fn merge(
                             .any(|(_, seed)| seed["record"]["name"] == name),
                     }
             };
-            Some(checked(archive_catalog::preview(&marks, Some(&name_taken)))?)
+            Some(checked(archive_catalog::preview(
+                &marks,
+                Some(&name_taken),
+                replies,
+            ))?)
         } else {
             None
         };
@@ -657,7 +663,7 @@ pub(in crate::state) fn merge(
                     );
                 } else {
                     row.as_object_mut().unwrap().extend(
-                        journal::summary(&record, false)
+                        journal::listing_summary(&record, false, None, replies)
                             .as_object()
                             .unwrap()
                             .clone(),

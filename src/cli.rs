@@ -2674,6 +2674,11 @@ const CALLBACK_PORT: u16 = 1455;
 /// local port is busy.
 const CALLBACK_FORWARD: [&str; 6] = ["-o", "ExitOnForwardFailure=no", "-o", "ControlPath=none", "-L", "1455:localhost:1455"];
 
+fn account_uses_terminal(args: &[String]) -> bool {
+    // With no operation, account lists the catalog.
+    matches!(args.first().map(String::as_str), Some("login" | "install"))
+}
+
 /// The account selected for a peer login, with or without a machine guard.
 fn account_sign_in<'a>(command: &str, args: &'a [String]) -> Option<&'a str> {
     let rest = if command == "--expect-machine" {
@@ -2753,7 +2758,7 @@ fn remote_via(
             all.extend(args.clone());
             all
         }
-        "account" if args.first().is_some_and(|s| s != "login" && s != "install") => {
+        "account" if !account_uses_terminal(&args) => {
             flags = vec![
                 "-o".into(),
                 "BatchMode=yes".into(),
@@ -2796,7 +2801,7 @@ fn remote_via(
         "--expect-machine" => {
             let expected=require(&args,0,"Missing expected machine identity")?;
             let actual=require(&args,1,"Missing guarded command")?;
-            let terminal=!has(&args,"-d")&&!matches!(actual,"dirs"|"path-info"|"worktrees"|"repository"|"session-action-status"|"delivery"|"--help"|"dsh"|"opencode"|"listing-index")
+            let terminal=!has(&args,"-d")&&(actual!="account"||account_uses_terminal(&args[2..]))&&!matches!(actual,"dirs"|"path-info"|"worktrees"|"repository"|"session-action-status"|"delivery"|"--help"|"dsh"|"opencode"|"listing-index")
                 && !(actual == "ls" && has(&args, "--paged"));
             flags=vec!["-o".into(),"BatchMode=yes".into(),"-o".into(),crate::windows_peer::connect_timeout(config, target, 3)];
             if terminal { flags.insert(0,"-t".into()); }
@@ -3335,11 +3340,19 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
         return Ok(crate::status::Counts::default().render());
     }
     let query = state::ListingQuery { counts: true, ..state::ListingQuery::default() };
+    let replies = state::ListingReplies::default();
     state::retry_ordinary_listing(Some(&query), |until| {
         let listing = terminal().listing().map_err(|error| anyhow::anyhow!(error))?;
         let raw = json!({"sessions":state::listed_rows(&listing)});
-        state::merge_ordinary_listing(raw, &state::listed_ids(&listing), true, &query, until)
-            .map(|value| value["sessions"].clone())
+        state::merge_ordinary_listing(
+            raw,
+            &state::listed_ids(&listing),
+            true,
+            &query,
+            until,
+            &replies,
+        )
+        .map(|value| value["sessions"].clone())
     })
     .map_err(|error| Error::new(1, state::listing_public_error(&error)))
 }
@@ -3351,8 +3364,9 @@ fn local_json_archives_with(
     archives: bool,
     ordinary: Option<&state::ListingQuery>,
 ) -> Result<Value> {
+    let replies = state::ListingReplies::default();
     state::retry_ordinary_listing(ordinary, |until| {
-        local_json_archives_attempt(config, archives, ordinary, until)
+        local_json_archives_attempt(config, archives, ordinary, until, &replies)
     })
     .map_err(|error| match error.downcast::<Error>() {
         Ok(error) => error,
@@ -3365,6 +3379,7 @@ fn local_json_archives_attempt(
     archives: bool,
     ordinary: Option<&state::ListingQuery>,
     until: Instant,
+    replies: &state::ListingReplies,
 ) -> anyhow::Result<Value> {
     if !platform::local_sessions() {
         // A control console: no tmux, session state or local projects. Absent
@@ -3418,8 +3433,9 @@ fn local_json_archives_attempt(
     // A session renamed before merge_listing reads the panes keeps its ID.
     let ids = state::listed_ids(&listing);
     let mut merged = match ordinary {
-        Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query, until),
-        None => state::merge_canonical_listing(raw, &ids, archives, until).map_err(anyhow::Error::msg),
+        Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query, until, replies),
+        None => state::merge_canonical_listing(raw, &ids, archives, until, replies)
+            .map_err(anyhow::Error::msg),
     }?;
     phases.mark("merge");
     merged["archive_paging"] = json!(true);

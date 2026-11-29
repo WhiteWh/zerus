@@ -314,7 +314,18 @@ pub(crate) fn rows(wanted: &BTreeSet<String>) -> Result<Option<(Vec<Value>, u64)
     let keep_warm_settings = keep_warm::load();
     let question_routing = question_routing::load();
     let route_outcomes = question_route_outcomes::Reader::load();
-    let shared = Shared { marks: &marks, preferences: preferences.as_ref(), keep_warm: keep_warm_settings.as_ref(), question_routing: question_routing.as_ref(), route_outcomes: route_outcomes.as_ref(), budget: read_marks::question_budget(), #[cfg(target_os = "linux")] readiness_until: native_launch::catalog_deadline() };
+    let replies = ListingReplies::default();
+    let shared = Shared {
+        replies: &replies,
+        marks: &marks,
+        preferences: preferences.as_ref(),
+        keep_warm: keep_warm_settings.as_ref(),
+        question_routing: question_routing.as_ref(),
+        route_outcomes: route_outcomes.as_ref(),
+        budget: read_marks::question_budget(),
+        #[cfg(target_os = "linux")]
+        readiness_until: native_launch::catalog_deadline(),
+    };
     let mut process_work = processes::WorkSample::default();
     let mut rows = Vec::with_capacity(records.len());
     for record in records {

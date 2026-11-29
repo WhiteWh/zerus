@@ -19,6 +19,7 @@ final class FakeComputer: Sendable {
         var receipts: [String: Receipt] = [:]
         /// Whole replies for an operation instead of its receipt: a lost answer, a relay refusal.
         var raw: [String: @Sendable () -> StubProtocol.Reply] = [:]
+        var readReceipt: (@Sendable (String) -> StubProtocol.Reply)?
     }
 
     let store: TaskStore
@@ -36,6 +37,11 @@ final class FakeComputer: Sendable {
     func update(_ change: (inout State) -> Void) { state.withLock { change(&$0) } }
 
     private func reply(_ recorded: StubProtocol.Recorded) -> StubProtocol.Reply {
+        let id = recorded.url.lastPathComponent
+        if recorded.method == "GET", recorded.url.path == "/v1/requests/\(id)",
+           let readReceipt = state.withLock({ $0.readReceipt }) {
+            return readReceipt(id)
+        }
         guard let envelope = recorded.json?.object else { return StubProtocol.json(400, #"{"error":"no envelope"}"#) }
         let operation = envelope.string("operation")
         let (delay, refusal, receipt, raw, queued, modifyExchange) = state.withLock { state in

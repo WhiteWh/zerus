@@ -118,6 +118,40 @@ fn parked_with(record: &Value, alive: fn(&Value) -> bool) -> Option<String> {
     Some(string(&entry, "parkedJobId").to_owned()).filter(|job| !job.is_empty())
 }
 
+/// The window and job at the native Clear input boundary. Keep the PID birth
+/// through the registry read so a reused PID cannot inherit an issued Clear.
+pub(super) fn clear_window(record: &Value) -> Option<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if record["agent"] != "claude" {
+            return None;
+        }
+        let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
+        let birth = crate::platform::process_identity(pid)?.birth;
+        let job = parked_with(record, hook_caller::native_alive)?;
+        if birth.is_empty()
+            || crate::platform::process_identity(pid)?.birth != birth
+            || !hook_caller::native_alive(record)
+        {
+            return None;
+        }
+        Some(json!({"pid": pid, "birth": birth, "job": job}))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = record;
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn job_conversation(record: &Value, pid: u32, job: &str, sid: &str) -> bool {
+    !job.is_empty()
+        && registry_for(record, pid).is_some_and(|entry| {
+            entry["kind"] == "bg" && entry["jobId"] == job && entry["sessionId"] == sid
+        })
+}
+
 /// Read-only correlation for a hook already bound to this window's run.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn caller_job(record: &Value, alive: fn(&Value) -> bool) -> Option<u32> {

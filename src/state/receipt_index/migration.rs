@@ -789,8 +789,17 @@ impl Migration {
 /// stays the long-running owner; this only keeps a synchronous indexer from
 /// waiting on worker scheduling, one short budget at a time.
 pub(super) fn advance(state: &Path, budget: Duration) -> Result<bool> {
+    advance_with(state, budget, cfg!(windows), request)
+}
+
+fn advance_with(
+    state: &Path,
+    budget: Duration,
+    handoff_discovery: bool,
+    wake_worker: impl FnOnce(&Path),
+) -> Result<bool> {
     let deadline = Instant::now() + budget;
-    let Some(_guard) = try_guard(&state.join("receipt-index-worker.lock"))? else {
+    let Some(guard) = try_guard(&state.join("receipt-index-worker.lock"))? else {
         return Ok(false);
     };
     if priority(state, true)?.is_none() {
@@ -800,20 +809,34 @@ pub(super) fn advance(state: &Path, budget: Duration) -> Result<bool> {
         Err(error) if error == FOREGROUND => return Ok(false),
         result => result?,
     };
-    loop {
-        let done = {
+    // Reopening ReadDir starts at the beginning. Where an original's stamp
+    // cannot justify prefix reuse, let one worker keep the real iterator.
+    // An already verified row-count cursor can still resume inline.
+    let reopened_discovery = migration
+        .walk
+        .as_ref()
+        .is_some_and(|walk| walk.entries.is_some());
+    let complete = if handoff_discovery && reopened_discovery {
+        false
+    } else {
+        loop {
             let Some(_publication) = priority(state, true)? else {
-                return Ok(false);
+                break false;
             };
-            migration.step()?
-        };
-        if done {
-            return Ok(true);
+            if migration.step()? {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
         }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
+    };
+    if handoff_discovery && !complete {
+        drop(migration);
+        drop(guard);
+        wake_worker(state);
     }
+    Ok(complete)
 }
 
 pub(super) fn worker(state: &Path) -> Result<i32> {

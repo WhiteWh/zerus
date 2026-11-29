@@ -221,10 +221,12 @@ fn begin(store: &Store, base: i64) -> anyhow::Result<Scan> {
     store
         .db
         .execute("UPDATE meta SET ready=0,serial=serial+1 WHERE id=1", [])?;
-    store.db.execute(
-        "INSERT INTO generations(generation,complete,dirs,gap) SELECT serial,0,?1,?2 FROM meta WHERE id=1",
-        params![dirs, gap],
-    )?;
+    let generation = if cfg!(target_os = "linux") {
+        "INSERT INTO generations(generation,complete,dirs,gap,epoch) SELECT serial,0,?1,?2,epoch FROM meta WHERE id=1"
+    } else {
+        "INSERT INTO generations(generation,complete,dirs,gap) SELECT serial,0,?1,?2 FROM meta WHERE id=1"
+    };
+    store.db.execute(generation, params![dirs, gap])?;
     store.db.execute(
         "INSERT INTO scan SELECT 1,serial,?3,0,'',?1,writes,?2,0,?4 FROM meta WHERE id=1",
         params![dirs, gap, if base == 0 { 0 } else { 6 }, base],
@@ -394,6 +396,17 @@ fn project(store: &Store, s: &mut Scan, key: &Key, stats: &mut Stats) -> anyhow:
             store
                 .db
                 .execute("DELETE FROM intents WHERE source=?1", [&key.0])?;
+            #[cfg(target_os = "linux")]
+            {
+                let shadow = seed.as_deref().map(serde_json::from_str::<Value>).transpose()?;
+                Store::record_change(
+                    &store.db,
+                    key,
+                    seed.as_deref(),
+                    stamp.as_deref(),
+                    stamp.is_none() || shadow.as_ref().is_some_and(|value| value["record"]["rename_shadow"] == true),
+                )?;
+            }
             if let Some(seed) = seed {
                 let value: Value = serde_json::from_str(&seed)?;
                 if value.get("damaged").is_some() || value["record"]["rename_shadow"] != true {
@@ -444,6 +457,11 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
     let failed:Option<i64>=store.db.query_row("SELECT generation FROM generations WHERE complete=0 AND generation!=?1 ORDER BY generation LIMIT 1",[scanning.unwrap_or(-1)],|r|r.get(0)).optional()?;
     let old:Option<i64>=store.db.query_row("SELECT generation FROM generations WHERE complete=1 AND generation<?1 ORDER BY generation LIMIT 1",[previous.unwrap_or(-1)],|r|r.get(0)).optional()?;
     if let Some(generation) = failed.or(old) {
+        #[cfg(target_os = "linux")]
+        store.db.execute(
+            "UPDATE source_change_state SET floor=max(floor,(SELECT high_water FROM generations WHERE generation=?1)) WHERE id=1",
+            [generation],
+        )?;
         // A retired cursor must fail, not return a truncated old generation
         // while its rows are being collected in bounded batches.
         store.db.execute(
@@ -560,6 +578,14 @@ impl Background {
                 "UPDATE meta SET epoch=?1,generation=0,ready=0 WHERE id=1",
                 [&epoch],
             )?;
+            #[cfg(target_os = "linux")]
+            {
+                reset.execute("DELETE FROM source_changes", [])?;
+                reset.execute(
+                    "UPDATE source_change_state SET floor=(SELECT revision FROM meta WHERE id=1) WHERE id=1",
+                    [],
+                )?;
+            }
             reset.execute("DELETE FROM scan", [])?;
             reset.commit()?;
         }

@@ -19,13 +19,38 @@ final class TaskRequestNegotiationTests: XCTestCase {
         let calls = Mutex<[JSONObject]>([]), outcome = Mutex("completed")
         let beforeSend = Mutex<(@Sendable () throws -> Void)?>(nil)
         let modifyExchange = Mutex<(@Sendable (JSONObject) -> JSONObject)?>(nil)
+        let omitSendResult = Mutex(false)
+        let sendHeader = Mutex<WorkspaceHeader?>(nil)
+        let nativeReceiptState = Mutex<String?>(nil)
+        let receiptReads = Mutex<[String]>([])
         let computer: TaskStore, replicas: TaskReplicas, features: Features
         init(_ connection: Connection, _ key: ProjectKey, _ sync: TaskSync, _ task: String, _ computer: TaskStore, _ replicas: TaskReplicas, _ features: Features) {
             self.connection = connection; self.key = key; self.sync = sync; self.task = task
             self.computer = computer; self.replicas = replicas; self.features = features
         }
         func payloads(_ operation: String) -> [JSONObject] { calls.withLock { $0.filter { $0.string("operation") == operation }.compactMap { $0.object("payload") } } }
+        var sendRequestIds: [String] {
+            calls.withLock { $0.filter { $0.string("operation") == "task_send" }.map { $0.string("request_id") } }
+        }
     }
+
+    private static func outerCompletion(_ id: String) -> StubProtocol.Reply {
+        let outer: JSON = ["request_id": .string(id), "state": "completed", "envelope": .null]
+        return StubProtocol.json(200, outer.compact)
+    }
+
+    private static func encryptedResult(_ request: WorkspaceHeader, state: String, reply: JSONObject,
+                                        host: WorkspaceIdentity, phone: WorkspaceIdentity) throws -> StubProtocol.Reply {
+        let header = try WorkspaceHeader(workspaceId: request.workspaceId, senderDeviceId: host.device.deviceId,
+            recipientDeviceId: phone.device.deviceId, senderKeyGeneration: host.device.keyGeneration,
+            recipientKeyGeneration: phone.device.keyGeneration, gatewayId: request.gatewayId, routeId: request.routeId,
+            requestId: request.requestId, kind: "result", operationClass: request.operationClass, expiresAt: request.expiresAt,
+            membershipRevision: request.membershipRevision, membershipHead: request.membershipHead)
+        let answer = try WorkspaceEnvelope.seal(identity: host, recipient: phone.device, header: header, plaintext: JSON.object(reply).data())
+        let outer: JSON = ["request_id": .string(request.requestId), "state": .string(state), "envelope": .object(answer.json)]
+        return .response(status: 200, body: try outer.data())
+    }
+
     private func world(features: [MachineKey: Set<String>]? = nil, protocolVersion: Int = 2,
                        _ body: (World) async throws -> Void) async throws {
         let fixture = try XCTUnwrap(SharedFixture.json("encrypted-workspace-v1.json").object)
@@ -61,6 +86,17 @@ final class TaskRequestNegotiationTests: XCTestCase {
                 if request.url.path == "/v2/membership" {
                     return .response(status: 200, body: try JSON.object(["changes": [], "membership_revision": .int(roster.revision), "membership_head": .string(roster.head), "next_after": .null]).data())
                 }
+                let receiptId = request.url.lastPathComponent
+                if request.method == "GET", request.url.path == "/v2/requests/\(receiptId)" {
+                    world.receiptReads.withLock { $0.append(receiptId) }
+                    guard let header = world.sendHeader.withLock({ $0 }), header.requestId == receiptId else {
+                        return StubProtocol.json(404, "{}")
+                    }
+                    guard let state = world.nativeReceiptState.withLock({ $0 }) else { return Self.outerCompletion(receiptId) }
+                    return try Self.encryptedResult(header, state: state,
+                        reply: ["request_id": .string(receiptId), "state": .string(state), "error": "Signed computer outcome"],
+                        host: host, phone: phone)
+                }
                 guard request.method == "POST", let outer = request.json?.object else { return StubProtocol.json(404, "{}") }
                 let encrypted = protocolVersion == 2 ? try WorkspaceEnvelope.parse(XCTUnwrap(outer["envelope"]?.object)) : nil
                 let clear: JSONObject
@@ -84,12 +120,11 @@ final class TaskRequestNegotiationTests: XCTestCase {
                 let id = encrypted?.header.requestId ?? clear.string("request_id")
                 let reply: JSONObject = ["request_id": .string(id), "state": .string(state), "result": result, "error": state == "completed" ? .null : "Private action outcome"]
                 guard let encrypted else { return .response(status: 200, body: try JSON.object(reply).data()) }
-                let h = encrypted.header
-                let header = try WorkspaceHeader(workspaceId: h.workspaceId, senderDeviceId: host.device.deviceId, recipientDeviceId: phone.device.deviceId,
-                    senderKeyGeneration: host.device.keyGeneration, recipientKeyGeneration: phone.device.keyGeneration, gatewayId: h.gatewayId, routeId: h.routeId,
-                    requestId: id, kind: "result", operationClass: h.operationClass, expiresAt: h.expiresAt, membershipRevision: h.membershipRevision, membershipHead: h.membershipHead)
-                let answer = try WorkspaceEnvelope.seal(identity: host, recipient: phone.device, header: header, plaintext: JSON.object(reply).data())
-                return .response(status: 200, body: try JSON.object(["request_id": .string(id), "state": .string(state), "envelope": .object(answer.json)]).data())
+                if operation == "task_send" {
+                    world.sendHeader.withLock { $0 = encrypted.header }
+                    if world.omitSendResult.withLock({ $0 }) { return Self.outerCompletion(id) }
+                }
+                return try Self.encryptedResult(encrypted.header, state: state, reply: reply, host: host, phone: phone)
             } catch { XCTFail("Private encrypted fixture failed: \(error)"); return StubProtocol.json(500, "{}") }
         }
         try await body(world)
@@ -134,6 +169,35 @@ final class TaskRequestNegotiationTests: XCTestCase {
             let result = await send(w); guard case .uncertain = result else { return XCTFail("Expected an unknown original") }
             let repeated = await send(w); guard case .refused = repeated else { return XCTFail("An unknown original is held") }
             XCTAssertEqual(w.payloads("task_send").count, 1); XCTAssertEqual(w.payloads("task_send").first?.int("schema"), 2)
+            await w.sync.settleSends(w.connection) { _ in "Fixture" }
+            let held = await w.sync.held(w.task)
+            XCTAssertFalse(held)
+            XCTAssertTrue(w.receiptReads.withLock { $0 }.isEmpty)
+        }
+    }
+    func testEncryptedOuterCompletionNeedsTheOriginalSignedReceipt() async throws {
+        try await world { w in
+            w.omitSendResult.withLock { $0 = true }
+            let outcome = await send(w)
+            guard case .uncertain = outcome else { return XCTFail("Expected an unsigned completion to be unconfirmed") }
+            let original = try XCTUnwrap(w.sendRequestIds.only)
+            try await w.sync.exchangeNow(w.connection, w.key, name: "Fixture", computerId: "computer-1", fetch: [w.task])
+            let callsBeforeCheck = w.calls.withLock { $0.count }
+            await w.sync.settleSends(w.connection) { _ in "Fixture" }
+            var held = await w.sync.held(w.task)
+            XCTAssertTrue(held, "An outer completion and a clean exchange cannot settle this Send")
+            let repeated = await send(w)
+            guard case .uncertain = repeated else { return XCTFail("The same original is still unconfirmed") }
+            XCTAssertEqual(w.receiptReads.withLock { $0 }, [original])
+            XCTAssertEqual(w.sendRequestIds, [original])
+            XCTAssertEqual(w.calls.withLock { $0.count }, callsBeforeCheck)
+
+            w.nativeReceiptState.withLock { $0 = "uncertain" }
+            await w.sync.settleSends(w.connection) { _ in "Fixture" }
+            held = await w.sync.held(w.task)
+            XCTAssertFalse(held, "An original signed computer outcome can settle with a clean exchange")
+            XCTAssertEqual(w.receiptReads.withLock { $0 }, [original, original])
+            XCTAssertEqual(w.sendRequestIds, [original])
         }
     }
     func testIdentityBoundDoneFilterUsesAdvertisedSchema() async throws {

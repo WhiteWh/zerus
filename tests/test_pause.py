@@ -1993,6 +1993,50 @@ exec {tmux} "$@"
         path.write_text(json.dumps(record) + "\n")
 
 
+class ForegroundConversation(Harness):
+    @unittest.skipIf(LEGACY_STATE, "requires the native hook")
+    def test_direct_same_provider_child_cannot_replace_the_foreground_conversation(self):
+        child = '''
+if "--fixture-child" in args:
+    path = (home / ".claude" / (sid + ".jsonl") if agent == "claude"
+            else home / ("rollout-" + sid + ".jsonl"))
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"session_id": sid}) + "\\n")
+    event("SessionStart", transcript_path=str(path))
+    sys.exit(0)
+'''
+        action = '''
+    elif line.strip() == "start-direct-child":
+        subprocess.run([sys.executable, __file__, "--fixture-child"], check=True)
+        (home / "direct-child-hook-finished").touch()
+'''
+        foreground = '\n' + hook_caller_fixtures.scripted_source() + '\nevent("SessionStart")'
+        fixture = AGENT.replace(foreground, child + foreground).replace(
+            '    elif line.strip() == "busy":', action + '    elif line.strip() == "busy":')
+        for agent in ("claude", "codex"):
+            with self.subTest(agent=agent):
+                self.script(agent, fixture)
+                name = self.start(agent)
+                old = self.binding(name)
+                done = self.root / "direct-child-hook-finished"
+                done.unlink(missing_ok=True)
+                self.t("send-keys", "-t", "=" + name + ":", "start-direct-child", "Enter")
+                self.wait(done.exists)
+                after = self.binding(name)
+                self.assertEqual((after["conversation_id"], after["transcript"]),
+                                 (old["conversation_id"], old["transcript"]))
+
+                self.hgs("pause", name)
+                self.resume(name)
+                resumed = self.binding(name)
+                self.assertEqual(resumed["conversation_id"], old["conversation_id"])
+                self.t("send-keys", "-t", "=" + name + ":", "switch", "Enter")
+                self.wait(lambda: self.binding(name)["conversation_id"] != old["conversation_id"])
+                changed = self.binding(name)
+                self.assertNotEqual(changed["transcript"], old["transcript"])
+                self.assertEqual((changed["run_id"], changed["pid"]), (resumed["run_id"], resumed["pid"]))
+
+
 class Lifecycle(Harness):
     @unittest.skipUnless(sys.platform in ("linux", "darwin"), "Linux/macOS recorded registry metadata")
     def test_default_claude_registry_home_is_captured_without_setting_native_config(self):

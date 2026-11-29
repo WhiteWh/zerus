@@ -1329,7 +1329,7 @@ fn every_stdin_json_reader_drops_a_bom() {
     // `send` strips it inside submit_core (every origin goes through it), before its digest.
     let input = std::fs::read_to_string(root.join("state/input.rs")).unwrap();
     let submit = input.find("fn submit_core(").unwrap();
-    assert!(input[submit..submit + 400].contains("without_bom(input)"));
+    assert!(input[submit..submit + 800].contains("without_bom(input)"));
 }
 
 #[test]

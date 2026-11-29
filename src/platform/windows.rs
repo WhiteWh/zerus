@@ -1518,7 +1518,11 @@ impl FileIdentity {
     }
     /// The identity of a file this process has open.
     pub fn of(file: &fs::File) -> io::Result<Self> {
-        let info = file_information(file)?;
+        Self::of_handle(file.as_handle())
+    }
+
+    pub(crate) fn of_handle(handle: BorrowedHandle<'_>) -> io::Result<Self> {
+        let info = file_information(handle)?;
         let (modified, modified_nanos) = unix_time(ticks(info.ftLastWriteTime));
         Ok(Self {
             device: info.dwVolumeSerialNumber.into(),
@@ -1528,9 +1532,9 @@ impl FileIdentity {
         })
     }
 }
-fn file_information(file: &fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+fn file_information(handle: BorrowedHandle<'_>) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle() as HANDLE, &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(info)
@@ -1855,7 +1859,7 @@ mod process {
     /// stays usable as an ancestor of a private record, which itself must
     /// still pass `verify_private_directory`/`verify_private_file`.
     pub fn verify_guarded_directory(file: &fs::File) -> io::Result<bool> {
-        let info = file_information(file)?;
+        let info = file_information(file.as_handle())?;
         let attributes = info.dwFileAttributes;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Ok(false);
@@ -1939,7 +1943,7 @@ mod process {
         Ok(true)
     }
     fn private_entry(file: &fs::File, kind: Private) -> io::Result<bool> {
-        let info = file_information(file)?;
+        let info = file_information(file.as_handle())?;
         let attributes = info.dwFileAttributes;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(false);
@@ -2037,7 +2041,7 @@ mod process {
         };
         // Looked at first through a handle that changes nothing.
         let entry = open(READ_CONTROL | FILE_READ_ATTRIBUTES)?;
-        let info = file_information(&entry)?;
+        let info = file_information(entry.as_handle())?;
         let attributes = info.dwFileAttributes;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(PrivateRepair::Refused("it is a link or reparse point".into()));
@@ -2070,7 +2074,7 @@ mod process {
             }
             Err(error) => return Err(error),
         };
-        let same = file_information(&writer)?;
+        let same = file_information(writer.as_handle())?;
         if (same.dwVolumeSerialNumber, same.nFileIndexHigh, same.nFileIndexLow)
             != (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
             || same.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -2110,7 +2114,7 @@ mod process {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
-        let info = file_information(&entry)?;
+        let info = file_information(entry.as_handle())?;
         let attributes = info.dwFileAttributes;
         if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Ok(Some("it is a link or reparse point".into()));

@@ -109,6 +109,7 @@ pub(crate) use task_binding_index::rows as task_binding_rows;
 mod process_index;
 // Advisory display data only; no production reader uses it in this slice.
 mod listing_metadata;
+pub(crate) use journal::ListingReplies;
 pub(crate) use listing_metadata::control::MARKER as LISTING_METADATA_MARKER;
 pub(crate) use listing_metadata::listing::retry as retry_ordinary_listing;
 pub(crate) use listing_metadata::public_index_error as listing_public_error;
@@ -122,8 +123,9 @@ pub(crate) fn merge_ordinary_listing(
     archives: bool,
     query: &ListingQuery,
     until: std::time::Instant,
+    replies: &ListingReplies,
 ) -> anyhow::Result<Value> {
-    listing_metadata::listing::merge(value, ids, archives, query, until)
+    listing_metadata::listing::merge(value, ids, archives, query, until, replies)
 }
 pub(crate) fn listing_index(args: &[String]) -> Result<Value> {
     listing_metadata::control::dispatch(args)
@@ -698,18 +700,40 @@ pub fn merge_listing(box_value: Value, ids: &BTreeMap<String, String>) -> Result
     merge_listing_archives(box_value, ids, true)
 }
 
-pub fn merge_listing_archives(box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool) -> Result<Value> {
-    merge_listing_archives_inner(box_value, ids, include_archives, None)
+pub fn merge_listing_archives(
+    box_value: Value,
+    ids: &BTreeMap<String, String>,
+    include_archives: bool,
+) -> Result<Value> {
+    merge_listing_archives_inner(
+        box_value,
+        ids,
+        include_archives,
+        None,
+        &ListingReplies::default(),
+    )
 }
 
-pub(crate) fn merge_canonical_listing(box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool, until: std::time::Instant) -> Result<Value> {
+pub(crate) fn merge_canonical_listing(
+    box_value: Value,
+    ids: &BTreeMap<String, String>,
+    include_archives: bool,
+    until: std::time::Instant,
+    replies: &ListingReplies,
+) -> Result<Value> {
     let issues = if root().exists() {
         Some(listing_metadata::DisplayIssueCapture::new(&root(), until).map_err(|e| e.to_string())?)
     } else { None };
-    merge_listing_archives_inner(box_value, ids, include_archives, issues)
+    merge_listing_archives_inner(box_value, ids, include_archives, issues, replies)
 }
 
-fn merge_listing_archives_inner(mut box_value: Value, ids: &BTreeMap<String, String>, include_archives: bool, mut issues: Option<listing_metadata::DisplayIssueCapture>) -> Result<Value> {
+fn merge_listing_archives_inner(
+    mut box_value: Value,
+    ids: &BTreeMap<String, String>,
+    include_archives: bool,
+    mut issues: Option<listing_metadata::DisplayIssueCapture>,
+    replies: &ListingReplies,
+) -> Result<Value> {
     local_sessions()?;
     // Task 193 (owner decision, 2026-11-07): a listing reads committed state and
     // never takes or waits for the writer's state lock. The pane snapshot and
@@ -779,10 +803,27 @@ fn merge_listing_archives_inner(mut box_value: Value, ids: &BTreeMap<String, Str
             .ok_or("invalid session")?
             .extend(telemetry::unavailable().as_object().unwrap().clone());
     }
-    let mut archive_page = if include_archives { Some(archive_catalog::preview(&marks, None)?) } else { None };
-    let archived: &[Value] = archive_page.as_ref().and_then(|page| page["sessions"].as_array()).map_or(&[], Vec::as_slice);
+    let mut archive_page = if include_archives {
+        Some(archive_catalog::preview(&marks, None, replies)?)
+    } else {
+        None
+    };
+    let archived: &[Value] = archive_page
+        .as_ref()
+        .and_then(|page| page["sessions"].as_array())
+        .map_or(&[], Vec::as_slice);
     // Archive preparation does not consume the live question-indexing budget.
-    let shared = Shared { marks: &marks, preferences: notification_preferences.as_ref(), keep_warm: keep_warm_settings.as_ref(), question_routing: question_routing.as_ref(), route_outcomes: route_outcomes.as_ref(), budget: read_marks::question_budget(), #[cfg(target_os = "linux")] readiness_until: native_launch::catalog_deadline() };
+    let shared = Shared {
+        replies,
+        marks: &marks,
+        preferences: notification_preferences.as_ref(),
+        keep_warm: keep_warm_settings.as_ref(),
+        question_routing: question_routing.as_ref(),
+        route_outcomes: route_outcomes.as_ref(),
+        budget: read_marks::question_budget(),
+        #[cfg(target_os = "linux")]
+        readiness_until: native_launch::catalog_deadline(),
+    };
     let mut process_work = processes::WorkSample::default();
     // Task 234: the rows loop's parts, summed over its rows.
     let (mut live_ms, mut probe_ms, mut saved_ms, mut saved_rows) = (0u64, 0u64, 0u64, 0u64);
@@ -851,6 +892,7 @@ fn merge_listing_archives_inner(mut box_value: Value, ids: &BTreeMap<String, Str
 
 /// What every row of one listing shares besides its process sample.
 struct Shared<'a> {
+    replies: &'a ListingReplies,
     marks: &'a Value,
     preferences: Option<&'a notifications::Store>,
     keep_warm: Option<&'a keep_warm::Store>,
@@ -873,7 +915,7 @@ fn saved_row(record: &Value, shared: &Shared) -> Value {
         "created": record["created"], "state": if record["paused"].as_bool().unwrap_or(false) {"paused"} else {"stopped"},
         "resumable": true});
     session.as_object_mut().unwrap().extend(
-        journal::summary(record, false)
+        journal::listing_summary(record, false, None, shared.replies)
             .as_object()
             .unwrap()
             .clone(),
@@ -931,7 +973,7 @@ fn live_display_row(
     // Task 193: a listing's per-session cost, named in slow-calls when a row
     // takes 100 ms or more (the rows a listing cannot afford).
     let mut phases = slow_calls::Phases::start();
-    let mut summary = journal::summary(&record, true);
+    let mut summary = journal::listing_summary(&record, true, None, shared.replies);
     if summary["process_state"] == "exited" && catalog_process_unverified(&record) {
         summary["process_state"] = json!(zerus_client_core::view::PROCESS_UNVERIFIED);
         #[cfg(target_os = "linux")]

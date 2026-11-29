@@ -33,7 +33,9 @@ pub(crate) fn listed_live_row(mut record: Value) -> Result<Value> {
     let keep_warm_settings = keep_warm::load();
     let question_routing = question_routing::load();
     let route_outcomes = question_route_outcomes::Reader::load();
+    let replies = ListingReplies::default();
     let shared = Shared {
+        replies: &replies,
         marks: &marks,
         preferences: preferences.as_ref(),
         keep_warm: keep_warm_settings.as_ref(),

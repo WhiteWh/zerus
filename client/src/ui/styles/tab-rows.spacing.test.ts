@@ -149,7 +149,10 @@ function rowGap(row: string[], source: Record<string, string>): number {
       for (const rule of rules(source[file] ?? "")) {
         for (const selector of rule.prelude.split(",")) {
           const parts = selector.trim().split(/\s+/).filter(Boolean);
-          const hit = parts.length ? compoundMatches(parts[parts.length - 1], row) : null;
+          // The row is a container, never a button: `X button` rules style
+          // the tabs (or other buttons), not the row's gap.
+          const last = parts[parts.length - 1] ?? "";
+          const hit = parts.length && !last.startsWith("button") ? compoundMatches(last, row) : null;
           if (hit !== true) continue;
           const match = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i").exec(rule.body);
           if (!match) continue;

@@ -217,7 +217,7 @@ fn digest_at(
 
 #[derive(Debug)]
 pub(in crate::state) enum Admission {
-    Ready(Prepared),
+    Ready(Box<Prepared>),
     Unavailable(&'static str),
 }
 
@@ -294,13 +294,13 @@ fn check_until(record: &Value, target_home: &Path, until: Instant) -> Result<Adm
     };
     directory.verify()?;
     time_left(until)?;
-    Ok(Admission::Ready(Prepared {
+    Ok(Admission::Ready(Box::new(Prepared {
         source,
         target,
         destination,
         _destination_file: destination_file,
         directory,
-    }))
+    })))
 }
 
 pub(in crate::state) fn copy(prepared: &Prepared) -> Result<PathBuf> {
@@ -410,6 +410,36 @@ fn copy_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_account_copy_keeps_pins_through_original_file_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("c1.jsonl");
+        std::fs::write(&source, b"original").unwrap();
+        let record = json!({"agent":"claude","conversation_id":"c1","launch_dir":"/synthetic/project","transcript":source});
+        let home = root.path().join("next-account");
+        let prepared = match check(&record, &home).unwrap() {
+            Admission::Ready(prepared) => prepared,
+            other => panic!("private conversation copy must admit: {other:?}"),
+        };
+        assert!(!home.exists(), "preflight must not create the target home");
+        let original_parent = prepared.directory.anchor().object().unwrap();
+        assert_eq!(copy(&prepared).unwrap(), prepared.target);
+        assert_eq!(
+            prepared.directory.anchor().object().unwrap(),
+            original_parent
+        );
+        assert_eq!(std::fs::read(&prepared.target).unwrap(), b"original");
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        let named = std::fs::File::open(&prepared.target).unwrap();
+        assert!(crate::platform::verify_private_file(&named).unwrap());
+        assert_eq!(
+            std::fs::read_dir(prepared.target.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn claude_target_path_uses_the_launch_dir_slug() {
@@ -533,19 +563,19 @@ mod tests {
             file.sync_all().unwrap();
             Ok(())
         });
-        assert!(
-            result.is_err(),
-            "a late destination must refuse publication"
-        );
+        let refusal = result.expect_err("a late destination must refuse publication");
         assert_eq!(std::fs::read(&target).unwrap(), concurrent);
         assert_eq!(std::fs::read(&source).unwrap(), original);
-        assert!(std::fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .all(|entry| !entry
+        assert!(
+            std::fs::read_dir(target.parent().unwrap())
                 .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".tmp")));
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")),
+            "a proven late-target refusal must retire only its own staging: {refusal}"
+        );
     }
 
     #[cfg(unix)]
@@ -626,22 +656,82 @@ mod tests {
             let Admission::Ready(prepared) = check(&record, &next).unwrap() else {
                 panic!("available")
             };
-            let retained = root.path().join("original-target");
+            let retained = target.parent().unwrap().join("original-target");
+            #[cfg(windows)]
+            let mut moved = None;
+            #[cfg(windows)]
+            let mut published = None;
             let result = copy_prepared(
                 &prepared,
                 |_| Ok(()),
                 |path| {
-                    std::fs::rename(path, &retained).unwrap();
-                    std::fs::write(path, "original").unwrap();
+                    #[cfg(unix)]
+                    {
+                        std::fs::rename(path, &retained).unwrap();
+                        std::fs::write(path, "original").unwrap();
+                    }
+                    #[cfg(windows)]
+                    if existing {
+                        // The admitted reader allows DELETE sharing. Establish
+                        // the real same-parent substitution through the owned
+                        // existing-source fault guard, keeping every pin alive.
+                        let directory = prepared.directory.anchor();
+                        moved = Some(
+                            directory
+                                .move_private_for_fault(
+                                    prepared._destination_file.as_ref().unwrap(),
+                                    path.file_name().unwrap().to_str().unwrap(),
+                                    "original-target",
+                                )
+                                .unwrap(),
+                        );
+                        std::fs::write(path, "original").unwrap();
+                    } else {
+                        // The actual CREATE_NEW writer denies DELETE sharing
+                        // until final verification. A legitimate replacement
+                        // refuses before it can substitute any same-byte file.
+                        let reader = std::fs::File::open(path).unwrap();
+                        let identity = crate::platform::FileIdentity::of(&reader).unwrap();
+                        let error = std::fs::rename(path, &retained).unwrap_err();
+                        assert_eq!(error.raw_os_error(), Some(32));
+                        published = Some((reader, identity));
+                    }
                     Ok(())
                 },
             );
+            #[cfg(unix)]
             assert!(
                 result.is_err(),
                 "same-byte replacement must refuse, existing={existing}"
             );
+            #[cfg(windows)]
+            if existing {
+                assert!(result.is_err(), "an admitted replacement must refuse");
+                moved.as_ref().unwrap().verify_replacement().unwrap();
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "the native sharing guard kept the original: {result:?}"
+                );
+                let (reader, identity) = published.as_ref().unwrap();
+                assert_eq!(
+                    crate::platform::FileIdentity::of(reader).unwrap(),
+                    *identity
+                );
+                assert_eq!(
+                    crate::platform::FileIdentity::of(&std::fs::File::open(&target).unwrap())
+                        .unwrap(),
+                    *identity
+                );
+                assert!(
+                    !retained.exists(),
+                    "the refused replacement moved no original"
+                );
+            }
             assert_eq!(std::fs::read(&target).unwrap(), b"original");
-            assert_eq!(std::fs::read(&retained).unwrap(), b"original");
+            if existing || cfg!(unix) {
+                assert_eq!(std::fs::read(&retained).unwrap(), b"original");
+            }
             assert_eq!(std::fs::read(&source).unwrap(), b"original");
         }
     }

@@ -1691,6 +1691,68 @@ struct Agent {
     cwd: Option<String>,
 }
 
+/// One character's cells, as tmux and Claude measure them: width 1 or 2.
+fn cell_width(ch: char) -> Option<usize> {
+    use unicode_width::UnicodeWidthChar;
+    ch.width().filter(|cells| matches!(cells, 1 | 2))
+}
+
+/// Wrap one composer line at `columns` cells, exactly as Claude's settle proof
+/// wraps it: word-boundary first, and a word longer than a row fills each row.
+fn wrap_composer(line: &str, columns: usize) -> Vec<(String, usize)> {
+    let mut rows = vec![(String::new(), 0usize)];
+    for (index, word) in line.split(' ').enumerate() {
+        let length = word
+            .chars()
+            .map(cell_width)
+            .sum::<Option<usize>>()
+            .unwrap_or(word.chars().count());
+        let mut row_length = rows.last().map_or(0, |(_, cells)| *cells);
+        if index != 0 {
+            if row_length >= columns {
+                rows.push((String::new(), 0));
+                row_length = 0;
+            }
+            let row = rows.last_mut().unwrap();
+            row.0.push(' ');
+            row.1 += 1;
+            row_length += 1;
+        }
+        if length > columns {
+            let remaining = columns - row_length;
+            if (length - 1) / columns < 1 + (length.saturating_sub(remaining) - 1) / columns {
+                rows.push((String::new(), 0));
+            }
+            let mut visible = rows.last().map_or(0, |(_, cells)| *cells);
+            let count = word.chars().count();
+            for (n, ch) in word.chars().enumerate() {
+                let cell = cell_width(ch).unwrap_or(1);
+                if visible + cell <= columns {
+                    let row = rows.last_mut().unwrap();
+                    row.0.push(ch);
+                    row.1 += cell;
+                } else {
+                    rows.push((ch.to_string(), cell));
+                    visible = 0;
+                }
+                visible += cell;
+                if visible == columns && n + 1 < count {
+                    rows.push((String::new(), 0));
+                    visible = 0;
+                }
+            }
+            continue;
+        }
+        if row_length + length > columns && row_length > 0 && length > 0 {
+            rows.push((String::new(), 0));
+        }
+        let row = rows.last_mut().unwrap();
+        row.0.push_str(word);
+        row.1 += length;
+    }
+    rows
+}
+
 impl Agent {
     fn run_until(&mut self, deadline: Option<Instant>, done: fn(&Agent) -> bool) {
         loop {
@@ -1947,17 +2009,30 @@ impl Agent {
     /// Claude Code's composer frame from the top of the screen: a rule, `❯ `
     /// and the composer's lines, a rule below, the cursor after the text.
     fn frame(&self) {
+        // Claude renders a pasted tab as four spaces, and wraps its composer at
+        // the pane's columns less the prompt gutter and its right margin (the
+        // settle proof's own width). The fixed 40-column frame wraps at 36.
         let rule = "─".repeat(40);
-        let lines: Vec<&str> = self.composer.split('\n').collect();
+        let columns = 36usize;
+        let mut rows: Vec<(String, usize)> = Vec::new();
+        for line in self.composer.split('\n') {
+            for (index, (text, cells)) in wrap_composer(&line.replace('\t', "    "), columns)
+                .into_iter()
+                .enumerate()
+            {
+                let kept = if index == 0 { text.as_str() } else { text.trim_start_matches(' ') };
+                rows.push((kept.to_owned(), cells - (text.len() - kept.len())));
+            }
+        }
         let mut screen = format!("\x1b[H\x1b[J{rule}\r\n");
-        for (n, line) in lines.iter().enumerate() {
+        for (n, (text, _)) in rows.iter().enumerate() {
             screen.push_str(if n == 0 { "❯ " } else { "  " });
-            screen.push_str(line);
+            screen.push_str(text);
             screen.push_str("\r\n");
         }
         screen.push_str(&rule);
-        let column = 3 + lines.last().map_or(0, |line| line.chars().count());
-        screen.push_str(&format!("\x1b[{};{column}H", lines.len() + 1));
+        let column = 3 + rows.last().map_or(0, |(_, cells)| *cells);
+        screen.push_str(&format!("\x1b[{};{column}H", rows.len() + 1));
         out(screen.as_bytes());
     }
 

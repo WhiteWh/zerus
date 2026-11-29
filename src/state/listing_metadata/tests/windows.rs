@@ -27,15 +27,13 @@ fn retained_publication_refuses_a_second_writer_until_the_original_closes() {
         .read(true)
         .write(true)
         .open(&path)
-        .err()
-        .expect("the original denies a second writer");
+        .expect_err("the original denies a second writer");
     assert_eq!(error.raw_os_error(), Some(32), "{error}");
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let error = Connection::open_with_flags(&path, flags)
-        .err()
-        .expect("SQLite cannot bypass the original share barrier");
+        .expect_err("SQLite cannot bypass the original share barrier");
     cannot_open(&error.into());
     assert_eq!(identity(&path), before);
     assert!(fs::read(&path).unwrap().is_empty());

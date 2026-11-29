@@ -6,6 +6,7 @@ import subprocess
 import time
 import unittest
 import uuid
+import hook_caller_fixtures
 import test_input
 import test_effort
 
@@ -57,13 +58,18 @@ AGENT = AGENT.replace("        if stage and key == b'\\x1b[B':", r"""        if 
         elif stage and key == b'\x1b[B':""")
 AGENT = AGENT.replace("if char==b'\\r' and text=='/effort':", "if char==b'\\r' and text=='/model':stage='kmodel';text='';choice=0;effort_choice=1\n          elif char==b'\\r' and text=='/effort':")
 
+AGENT = (test_input.SIGNAL_SAFE_READ + hook_caller_fixtures.scripted_source()
+         + AGENT[len(test_input.SIGNAL_SAFE_READ):])
+
+
 class SessionSettings(test_effort.EffortTransport):
     # Reuse fixture methods, not the legacy command tests.
     def setUp(self):
         original = test_effort.AGENT
         test_effort.AGENT = AGENT
-        try: super().setUp()
+        try: super().setUp(agent_name="codex")
         finally: test_effort.AGENT = original
+        self.native_hook_socket = hook_caller_fixtures.scripted_path(self.root, "")
         self.cache=self.root/'.codex/models_cache.json'
         models=json.loads(self.cache.read_text())['models']
         models[0]['display_name']='GPT-6-Astra'
@@ -298,8 +304,9 @@ class SessionSettings(test_effort.EffortTransport):
         event=dict(session_id=self.conversation_id,hook_event_name='SessionStart',
                    transcript_path=str(self.root / '.codex' / ('rollout-'+self.conversation_id+'.jsonl')))
         env=dict(self.env,HGS_SESSION=self.name,HGS_RUN_ID=self.run_id)
-        hook=subprocess.run([str(test_input.HGS),'__state','hook'],env=env,input=json.dumps(event),text=True,capture_output=True,timeout=10)
+        hook=hook_caller_fixtures.run(self,event,env)
         self.assertEqual(hook.returncode,0,hook.stderr)
+        self.assertEqual(self.inspect()['conversation_id'], self.conversation_id)
         self.assertEqual(self.inspect()['pending_effort'],'')
         self.assertNotIn('resume_settings',json.loads(self.record_path.read_text()))
         message=dict(request_id=str(uuid.uuid4()),expected_run_id=self.run_id,expected_conversation_id=self.conversation_id,text='continue')

@@ -1,5 +1,5 @@
 """Native clear commands over a private tmux socket; never real user sessions."""
-import json, subprocess, time, unittest, uuid
+import json, shlex, subprocess, time, unittest, uuid
 import test_input
 
 AGENT = test_input.SIGNAL_SAFE_READ + r'''
@@ -43,7 +43,9 @@ finally:termios.tcsetattr(fd,termios.TCSANOW,old)
 # the saved rollout open, echoes typed text and shows the reset panel after /clear.
 RESUMED_CODEX = r'''
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <termios.h>
 #include <time.h>
@@ -67,7 +69,18 @@ int main(int argc, char **argv) {
     write(1, "\033[?2004h", 8); show();
     FILE *f = fopen("agent-pid", "w"); fprintf(f, "%d", getpid()); fclose(f);
     char b[4096]; ssize_t n; int escape = 0;
-    while ((n = read(0, b, sizeof b)) > 0) {
+    for (;;) {
+        /* Dispatch a synthetic hook from the tracked native process without
+           injecting fake terminal input into the clear/send assertions. */
+        if (!access("clear-hook-command", X_OK)) {
+            if (rename("clear-hook-command", "clear-hook-running")) return 4;
+            int result = system("./clear-hook-running");
+            unlink("clear-hook-running");
+            if (result) return 5;
+        }
+        struct pollfd input = { .fd = 0, .events = POLLIN };
+        if (poll(&input, 1, 50) <= 0) continue;
+        if ((n = read(0, b, sizeof b)) <= 0) break;
         append("received", b, n);
         for (ssize_t i = 0; i < n; ++i) {
             unsigned char c = b[i];
@@ -110,7 +123,7 @@ class ClearContext(unittest.TestCase):
  tearDown=test_input.InputTransport.tearDown
  def setUp(self):
   original=test_input.FAKE_AGENT;test_input.FAKE_AGENT=AGENT
-  try:test_input.InputTransport.setUp(self)
+  try:test_input.InputTransport.setUp(self,agent_name='codex')
   finally:test_input.FAKE_AGENT=original
   # Other state JSON (including locator metadata) is not a session record.
   (self.root/'session-record-path').write_text(str(self.record_path))
@@ -122,9 +135,10 @@ class ClearContext(unittest.TestCase):
  def inspect(self,*args):
   result=subprocess.run([str(test_input.HGS),'inspect',self.name,*args],env=self.env,text=True,capture_output=True,timeout=12)
   self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
- def hook(self,event):
+ def hook(self,event,*,from_agent=False):
   env=dict(self.env,HGS_SESSION=self.name,HGS_RUN_ID=self.run_id)
-  result=hook_caller_fixtures.run(self,event,env) if self.record['agent']=='claude' else subprocess.run([str(test_input.HGS),'__state','hook'],env=env,input=json.dumps(event),text=True,capture_output=True,timeout=12)
+  from_agent=from_agent or self.record['agent']=='claude'
+  result=hook_caller_fixtures.run(self,event,env) if from_agent else subprocess.run([str(test_input.HGS),'__state','hook'],env=env,input=json.dumps(event),text=True,capture_output=True,timeout=12)
   self.assertEqual(result.returncode,0,result.stderr)
  def usage_history(self,sid,tokens,cache):
   path=self.root/('rollout-'+sid+'.jsonl')
@@ -187,7 +201,7 @@ class ClearContext(unittest.TestCase):
   self.assertEqual(sum(e['type']=='SessionCleared' for e in fresh['events']),1)
   self.assertEqual(self.inspect()['session_clear'],fresh['session_clear']);self.assertEqual(self.received(),b'/clear\r')
   new=str(uuid.uuid4());path=self.usage_history(new,32,8)
-  self.hook(dict(hook_event_name='SessionStart',session_id=new,source='clear',cwd='/fixture',transcript_path=path))
+  self.hook(dict(hook_event_name='SessionStart',session_id=new,source='clear',cwd='/fixture',transcript_path=path),from_agent=True)
   started=self.inspect();self.assertEqual(started['conversation_id'],new)
   self.assertEqual(started['session_clear']['at'],fresh['session_clear']['at'])
   self.assertEqual(started['session_usage']['context']['used'],32);self.assertEqual(started['session_usage']['totals']['cache_read'],8)
@@ -202,7 +216,7 @@ class ClearContext(unittest.TestCase):
  def test_native_hook_records_clear_and_counters_belong_to_the_new_conversation(self):
   self.record.update(transcript=self.usage_history(self.conversation_id,109000,100000));self.write_record()
   new=str(uuid.uuid4());event=dict(hook_event_name='SessionStart',session_id=new,source='clear',transcript_path=self.usage_history(new,25,5))
-  self.hook(event);self.hook(event)
+  self.hook(event,from_agent=True);self.hook(event)
   fresh=self.inspect();self.assertEqual(sum(e['type']=='SessionCleared' for e in fresh['events']),1)
   self.assertEqual(fresh['session_usage']['context']['used'],25);self.assertEqual(fresh['session_usage']['prompt_cache']['cache_read'],5)
  def test_activity_keeps_the_earlier_conversation_after_a_clear(self):
@@ -210,7 +224,7 @@ class ClearContext(unittest.TestCase):
   self.hook(dict(hook_event_name='UserPromptSubmit',session_id=old,prompt='Earlier request'))
   self.hook(dict(hook_event_name='Stop',session_id=old,last_assistant_message='Earlier answer'))
   cursor=self.inspect()['cursor']
-  self.hook(dict(hook_event_name='SessionStart',session_id=new,source='clear',transcript_path=self.usage_history(new,25,5)))
+  self.hook(dict(hook_event_name='SessionStart',session_id=new,source='clear',transcript_path=self.usage_history(new,25,5)),from_agent=True)
   self.hook(dict(hook_event_name='UserPromptSubmit',session_id=new,prompt='Fresh request'))
   fresh=self.inspect();self.assertEqual(fresh['conversation_id'],new);self.assertEqual(fresh['cleared_conversations'],[old])
   timeline=[e['detail'] or e['type'] for e in fresh['events'] if e['type'] in ('UserPromptSubmit','Stop','SessionCleared')]
@@ -220,7 +234,7 @@ class ClearContext(unittest.TestCase):
   later=self.inspect('--after',str(cursor))
   self.assertEqual([e['detail'] or e['type'] for e in later['events'] if e['type']!='SessionStart'],['SessionCleared','Fresh request'])
   # Another conversation starts its own timeline.
-  other=str(uuid.uuid4());self.hook(dict(hook_event_name='SessionStart',session_id=other,source='resume',transcript_path=self.usage_history(other,25,5)))
+  other=str(uuid.uuid4());self.hook(dict(hook_event_name='SessionStart',session_id=other,source='resume',transcript_path=self.usage_history(other,25,5)),from_agent=True)
   resumed=self.inspect();self.assertEqual(resumed['cleared_conversations'],[])
   self.assertFalse(any(e['detail'] in ('Earlier request','Fresh request') for e in resumed['events']))
  def test_unconfirmed_clear_keeps_reported_usage_and_has_no_success_notice(self):
@@ -352,7 +366,21 @@ class ResumedClearContext(unittest.TestCase):
   self.record.update(cwd='/fixture',prompt='Previous fixture request',last_message='Previous fixture answer');self.write_record()
  def started(self,source='clear'):
   new=str(uuid.uuid4())
-  self.hook(dict(hook_event_name='SessionStart',session_id=new,source=source,cwd='/fixture',transcript_path=self.usage_history(new,32,8)))
+  event=dict(hook_event_name='SessionStart',session_id=new,source=source,cwd='/fixture',
+             transcript_path=self.usage_history(new,32,8))
+  # Wait for the hgs child of the pinned Codex fixture, even when its event
+  # is expected to be rejected by the subsequent clear/restore checks.
+  result=self.root/'clear-hook-result'
+  result.unlink(missing_ok=True)
+  (self.root/'clear-hook-event').write_text(json.dumps(event))
+  env=['HGS_SESSION='+self.name,'HGS_RUN_ID='+self.run_id]
+  argv=shlex.join(['env',*env,str(test_input.HGS),'__state','hook'])
+  staged=self.root/'clear-hook-staged'
+  staged.write_text(f'#!/bin/sh\n{argv} < clear-hook-event > clear-hook-out 2>&1\n'
+                    'printf "%s\\n" "$?" > clear-hook-status\nmv clear-hook-status clear-hook-result\n')
+  staged.chmod(0o700);staged.replace(self.root/'clear-hook-command')
+  self.wait_for(result.exists)
+  self.assertEqual(result.read_text().strip(),'0',(self.root/'clear-hook-out').read_text())
   return new
  def assert_cleared(self,new):
   current=json.loads(self.record_path.read_text())

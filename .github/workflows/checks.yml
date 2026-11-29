@@ -1057,8 +1057,9 @@ jobs:
     needs: source
     if: needs.source.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
-    # Regular runs take 27-30 minutes; the keyless agent checks need headroom.
-    timeout-minutes: 50
+    # Regular runs take 27-30 minutes; the keyless agent checks and the larger
+    # Python suites need headroom.
+    timeout-minutes: 75
     env:
       CARGO_TERM_COLOR: always
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -1138,7 +1139,9 @@ jobs:
     needs: source
     if: needs.source.outputs.run_macos == 'true'
     runs-on: macos-15
-    timeout-minutes: 35
+    # Unit and debug builds ran to the 35-minute cap on the standard runner;
+    # give the larger Python suites headroom.
+    timeout-minutes: 60
     outputs:
       artifact_id: ${{ steps.debug-upload.outputs.artifact-id }}
       manifest_sha256: ${{ steps.seal.outputs.manifest_sha256 }}
@@ -1604,11 +1607,14 @@ jobs:
           mkdir -p artifacts/test-results
           cargo test --locked --test mobile_target_contract </dev/null 2>&1 \
             | tee artifacts/test-results/windows-mobile-target.log
-      - name: Root unit tests and pinned lints
+      - name: Pinned all-target lints
+        run: |
+          mkdir -p artifacts/test-results
+          cargo +1.100.1 clippy --locked --all-targets -- -D warnings 2>&1 | tee artifacts/test-results/clippy.log
+      - name: Root unit tests
         run: |
           mkdir -p artifacts/test-results
           cargo test --locked </dev/null 2>&1 | tee artifacts/test-results/rust.log
-          cargo +1.100.1 clippy --locked --all-targets -- -D warnings 2>&1 | tee artifacts/test-results/clippy.log
       - name: Windows connector filesystem contracts
         run: |
           cargo +1.100.1 clippy --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --all-targets -- -D warnings

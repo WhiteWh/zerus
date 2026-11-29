@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// A non-2xx gateway response. Statuses 400, 401, 403, 404, 409, 413 and 429
 /// prove a mutation was not accepted; other failures leave delivery uncertain.
@@ -12,6 +13,17 @@ public struct RelayError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? { message }
     public static let rejectionStatuses: Set<Int> = [400, 401, 403, 404, 409, 413, 429]
     public var rejected: Bool { Self.rejectionStatuses.contains(status) }
+}
+
+/// Evidence that one mutation may have reached the relay, even if its reply cannot be read.
+final class RelayPostAttempt: Sendable {
+    private let enqueued = Mutex(false)
+    private let verifiedReceipt = Mutex(false)
+    var wasEnqueued: Bool { enqueued.withLock { $0 } }
+    fileprivate func markEnqueued() { enqueued.withLock { $0 = true } }
+    /// Set only after verifying the encrypted result of this POST.
+    var hasVerifiedPostReceipt: Bool { verifiedReceipt.withLock { $0 } }
+    func verifiedPostReceipt() { verifiedReceipt.withLock { $0 = true } }
 }
 
 /// A local refusal (nothing sent), a protocol identity mismatch or a size limit.
@@ -81,6 +93,11 @@ public struct RelayClient: Sendable {
     // MARK: Transport
 
     public func call(_ url: String, token: String, path: String, body: JSONObject? = nil, method: String? = nil) async throws -> JSONObject {
+        try await call(url, token: token, path: path, body: body, method: method, attempt: nil)
+    }
+
+    func call(_ url: String, token: String, path: String, body: JSONObject?, method: String? = nil,
+              attempt: RelayPostAttempt?) async throws -> JSONObject {
         guard let endpoint = URL(string: ManagedRelay.transport(url) + path) else { throw ZerusError.invalid("Invalid gateway address.") }
         var request = URLRequest(url: endpoint)
         request.httpMethod = method ?? (body == nil ? "GET" : "POST")
@@ -92,6 +109,10 @@ public struct RelayClient: Sendable {
             guard data.count <= limit else { throw ZerusError(.limit, "The request exceeds the gateway's size limit.") }
             request.httpBody = data
             request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        }
+        if let attempt {
+            try Task.checkCancellation()
+            attempt.markEnqueued()
         }
         let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirects.shared)
         guard let http = response as? HTTPURLResponse else { throw ZerusError(.unavailable, "The gateway returned an invalid response.") }
@@ -178,11 +199,16 @@ public struct RelayClient: Sendable {
 
     /// A computer-scoped request (empty session), such as catalog or speech operations.
     public func post(_ connection: Connection, computerId: String, session: String = "", operation: String, payload: JSONObject, id: String) async throws -> JSONObject {
+        try await post(connection, computerId: computerId, session: session, operation: operation, payload: payload, id: id, attempt: nil)
+    }
+
+    func post(_ connection: Connection, computerId: String, session: String = "", operation: String,
+              payload: JSONObject, id: String, attempt: RelayPostAttempt?) async throws -> JSONObject {
         let body: JSONObject = ["request_id": .string(id), "computer_id": .string(computerId), "session": .string(session),
                                 "operation": .string(operation), "payload": .object(payload)]
         let result: JSONObject
-        if connection.protocolVersion == 2 { result = try await encryptedPost(connection, body: body) }
-        else { result = try await call(connection.url, token: connection.token, path: "/v1/requests", body: body) }
+        if connection.protocolVersion == 2 { result = try await encryptedPost(connection, body: body, attempt: attempt) }
+        else { result = try await call(connection.url, token: connection.token, path: "/v1/requests", body: body, attempt: attempt) }
         guard result.string("request_id") == id else { throw Self.mismatchedReceipt }
         return result
     }
@@ -253,7 +279,7 @@ public struct RelayClient: Sendable {
 
     /// Reads the original receipt; it never creates a replacement request.
     public func receipt(_ connection: Connection, id: String) async throws -> JSONObject {
-        if connection.protocolVersion == 2 { return try await encryptedReceipt(connection, id: id) }
+        if connection.protocolVersion == 2 { return try await encryptedReceipt(connection, id: id).payload }
         guard let escaped = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_"))) else {
             throw ZerusError.invalid("Invalid request identity.")
         }

@@ -41,14 +41,7 @@ pub(super) fn publish(
     phase!("validate_name");
     // A bounded single native component; never accept a path, stream, device
     // prefix or a Win32 trailing-dot/space alias for the published name.
-    if name.is_empty()
-        || name.len() > 1020
-        || name.encode_utf16().count() > 255
-        || name.contains(['/', '\\', ':', '\0'])
-        || name.ends_with(['.', ' '])
-    {
-        return Err("Invalid file name".into());
-    }
+    validate_name(name)?;
     phase!("verify_parent_before_create");
     directory.verify()?;
     let staging = directory
@@ -58,20 +51,7 @@ pub(super) fn publish(
     // unlink a guessed name after a potentially completed publication.
     // All flags are combined in ONE custom_flags call. A second setter would
     // replace the no-reparse/write-through flags instead of adding to them.
-    phase!("create_source");
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
-        .share_mode(FILE_SHARE_READ)
-        .open(&staging)
-        .map_err(|e| e.to_string())?;
-    phase!("source_privacy");
-    if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {
-        return Err("The new file must be private, regular and singly linked".into());
-    }
+    let mut file = create_private_source(&staging)?;
     phase!("write_source");
     file.write_all(bytes).map_err(|e| e.to_string())?;
     phase!("flush_source");
@@ -123,6 +103,40 @@ pub(super) fn publish(
     phase!("complete");
     Ok(file)
 }
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 1020
+        || name.encode_utf16().count() > 255
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.ends_with(['.', ' '])
+    {
+        return Err("Invalid file name".into());
+    }
+    Ok(())
+}
+
+fn create_private_source(staging: &std::path::Path) -> Result<File> {
+    phase!("create_source");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+        .share_mode(FILE_SHARE_READ)
+        .open(staging)
+        .map_err(|e| e.to_string())?;
+    phase!("source_privacy");
+    if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {
+        return Err("The new file must be private, regular and singly linked".into());
+    }
+    Ok(file)
+}
+
+#[path = "windows_publication/staged.rs"]
+mod staged;
+pub(in crate::state) use staged::Staged;
 
 /// An access/share barrier, not authority or an atomic target-name CAS. The
 /// caller's original writer exclusion and held/current checks still apply.

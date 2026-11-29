@@ -7,6 +7,9 @@ use std::fs::{File, OpenOptions};
 mod windows_publication;
 
 #[cfg(windows)]
+pub(in crate::state) use windows_publication::Staged as WindowsStaging;
+
+#[cfg(windows)]
 #[path = "directory/stop_capture.rs"]
 pub(in crate::state) mod stop_capture;
 

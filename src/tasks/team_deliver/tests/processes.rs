@@ -462,6 +462,23 @@ impl Fixture {
         barrier: bool,
         extra: &[(&str, &str)],
     ) -> (Child, PathBuf) {
+        let (mut cmd, reply) = self.command_with(mode, args, barrier, extra);
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        (child, reply)
+    }
+    fn command_with(
+        &self,
+        mode: &str,
+        args: &[String],
+        barrier: bool,
+        extra: &[(&str, &str)],
+    ) -> (Command, PathBuf) {
         let reply = self
             .config
             .state
@@ -508,14 +525,7 @@ impl Fixture {
             cmd.env("HGS_TEAM_DELIVER_BARRIER", "1");
         }
         cmd.envs(extra.iter().copied());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        (child, reply)
+        (cmd, reply)
     }
     fn finish(&self, child: Child, reply: PathBuf) -> Value {
         let result = self.wait(child);
@@ -1330,6 +1340,37 @@ impl Fixture {
         std::fs::remove_file(file("codex/deliver-m1")).unwrap();
         let terminal = Terminal::new(state.join("tmux"));
         assert!(terminal.socket().starts_with(&state));
+        // The real hook walks from its caller to the recorded agent. Keep the
+        // stand-in in the private pane and launch the CLI as its child.
+        let foreground = state.join("foreground");
+        std::fs::create_dir(&foreground).unwrap();
+        let script = foreground.join("claude");
+        std::fs::write(
+            &script,
+            r#"import json, pathlib, subprocess, time
+
+root = pathlib.Path(__file__).parent
+request = root / 'request.json'
+deadline = time.monotonic() + 30
+while not request.is_file():
+    if time.monotonic() >= deadline:
+        raise SystemExit('foreground hook was not released')
+    time.sleep(0.01)
+call = json.loads(request.read_text())
+result = subprocess.run(call['argv'], env=call['env'], input=call['event'],
+                        text=True, capture_output=True, timeout=15)
+complete = root / 'complete.tmp'
+complete.write_text(json.dumps([result.returncode, result.stdout, result.stderr]))
+complete.rename(root / 'complete.json')
+# Give the caller time to exercise the original pane after the hook.
+time.sleep(60)
+"#,
+        )
+        .unwrap();
+        let launch = format!(
+            "exec python3 {}",
+            crate::platform::quote(script.to_str().unwrap())
+        );
         terminal.tmux(&[
             "new-session",
             "-d",
@@ -1339,9 +1380,13 @@ impl Fixture {
             "80",
             "-y",
             "24",
-            "sleep 600",
+            &launch,
         ]);
         let pane = terminal.tmux(&["display-message", "-p", "-t", "deliver-m1", "#{pane_id}"]);
+        let pid: u32 = terminal
+            .tmux(&["display-message", "-p", "-t", &pane, "#{pane_pid}"])
+            .parse()
+            .unwrap();
         let run = record["run_id"].as_str().unwrap().to_owned();
         terminal.tmux(&["set-option", "-p", "-t", &pane, "@hgs_run", &run]);
         let before = uuid::Uuid::new_v4().to_string();
@@ -1350,6 +1395,8 @@ impl Fixture {
         record["conversation_id"] = json!(before);
         record["pane"] = json!(pane);
         record["terminal_name"] = json!("deliver-m1");
+        record["pid"] = json!(pid);
+        record["process_start"] = json!(crate::platform::process_start_time(pid).unwrap());
         std::fs::write(file("claude/deliver-m1"), record.to_string()).unwrap();
         assert_eq!(self.run("submitted", false)["reply"]["state"], "submitted");
         self.h.outcome(
@@ -1421,21 +1468,46 @@ impl Fixture {
             .join(format!("{after}.jsonl"));
         let event = json!({"hook_event_name":"SessionStart","source":"clear","session_id":after,
             "transcript_path":transcript,"cwd":state});
-        let claude = claude.display().to_string();
-        let (exit, stdout, error) = self.cli_with(
+        let (command, reply) = self.command_with(
+            "cli",
             &["__state".into(), "hook".into()],
-            &event.to_string(),
+            false,
             &[
                 ("HGS_SESSION", "claude/deliver-m1"),
                 ("HGS_RUN_ID", &run),
                 ("HGS_AGENT", "claude"),
-                ("CLAUDE_CONFIG_DIR", &claude),
+                ("CLAUDE_CONFIG_DIR", claude.to_str().unwrap()),
             ],
         );
-        assert_eq!((exit, error), (0, None), "{stdout}");
+        let argv: Vec<_> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        let env: std::collections::BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        let request = foreground.join("request.tmp");
+        std::fs::write(
+            &request,
+            json!({"argv":argv,"env":env,"event":event.to_string()}).to_string(),
+        )
+        .unwrap();
+        std::fs::rename(request, foreground.join("request.json")).unwrap();
+        let complete = foreground.join("complete.json");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !complete.is_file() {
+            assert!(Instant::now() < until, "private foreground hook timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result: Value = serde_json::from_slice(&std::fs::read(complete).unwrap()).unwrap();
+        assert_eq!(result[0], 0, "{result}");
+        let reply: Value = serde_json::from_slice(&std::fs::read(reply).unwrap()).unwrap();
+        assert_eq!(reply["reply"]["exit"], 0, "{reply}");
         let record: Value =
             serde_json::from_slice(&std::fs::read(file("claude/deliver-m1")).unwrap()).unwrap();
         assert_eq!(record["run_id"], json!(run), "the clear keeps the run");
+        assert_eq!(record["conversation_id"], json!(after));
         (
             terminal,
             before,

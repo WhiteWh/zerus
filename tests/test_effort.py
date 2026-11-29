@@ -70,10 +70,10 @@ class EffortTransport(unittest.TestCase):
     received = test_input.InputTransport.received
     tearDown = test_input.InputTransport.tearDown
 
-    def setUp(self):
+    def setUp(self, *, agent_name="agent.py"):
         original = test_input.FAKE_AGENT
         test_input.FAKE_AGENT = AGENT
-        try: test_input.InputTransport.setUp(self)
+        try: test_input.InputTransport.setUp(self, agent_name=agent_name)
         finally: test_input.FAKE_AGENT = original
         self.record['model']='gpt-6-astra'
         self.write_record()

@@ -315,10 +315,18 @@ class WatchStream(unittest.TestCase):
         self.write_record()
         row = self.upserted(lambda row: row.get('prompt') == 'Derived request', timeout=4)
         self.assertEqual(steady(row), steady(self.listed_row()))
-        # A journal row alone, such as a reply, changes the reply identity.
-        reply = self.journal('Stop', detail='Derived reply')
-        row = self.upserted(lambda row: str(row.get('reply_id', '')).startswith(f'{reply}:'), timeout=4)
-        self.assertEqual(steady(row), steady(self.listed_row()))
+        # The read-only listing leaves a missing journal alone. Its first
+        # commit must update the catalog, even if the watch opens the journal
+        # after that commit and observes no further version change.
+        self.assertFalse((self.state / 'events.sqlite3').exists())
+        for detail in ('First reply creates the journal', 'Next reply updates the open journal'):
+            with self.subTest(detail=detail):
+                reply = self.journal('Stop', detail=detail)
+                row = self.upserted(
+                    lambda row: str(row.get('reply_id', '')).startswith(f'{reply}:'),
+                    timeout=4,
+                )
+                self.assertEqual(steady(row), steady(self.listed_row()))
         self.assertEqual(self.stream.close(), 0)
 
     def test_a_session_killed_in_tmux_is_noticed_without_any_file_change(self):

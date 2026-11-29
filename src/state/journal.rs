@@ -6,6 +6,8 @@ use std::fs::OpenOptions;
 use std::sync::OnceLock;
 
 pub(super) mod codex_busy;
+mod listing_replies;
+pub(crate) use listing_replies::ListingReplies;
 
 /// Final replies are the conversation itself, not an excerpt: Activity reads
 /// them from the journal once the provider transcript window has moved on.
@@ -716,13 +718,21 @@ fn latest_reply_of(record: &Value, recurring_schedules: Option<u64>) -> Result<V
         return Ok(json!({}));
     }
     // Task 193: one read connection for every row of a listing.
-    let db = event_db_shared()?;
+    latest_reply_in(&*event_db_shared()?, record, recurring_schedules)
+}
+
+fn latest_reply_in(
+    db: &Connection,
+    record: &Value,
+    recurring_schedules: Option<u64>,
+) -> Result<Value> {
+    let conversation = string(record, "conversation_id");
     let reply = |seq: i64, at: Value, scheduled: bool| {
         json!({"reply_id":format!("{}:{}", seq, at), "reply_at":at, "reply_scheduled":scheduled})
     };
     if string(record, "agent") == "kimi" {
         let skip = recurring_schedules.is_some_and(|count| count > 0);
-        return Ok(kimi_reply(&db, record, skip)?
+        return Ok(kimi_reply(db, record, skip)?
             .map_or(json!({}), |(seq, at, scheduled)| reply(seq, at, scheduled)));
     }
     let result: Option<(i64, String)> = db
@@ -889,14 +899,27 @@ fn kimi_reply(db: &Connection, record: &Value, skip_scheduled: bool) -> Result<O
 /// A session's status. Its readers of the live pane (the effort footer and
 /// every terminal chooser) share one capture of it.
 pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
-    kimi_tui_choice::observing(|| observed_summary(record, live_pane, None, false))
+    kimi_tui_choice::observing(|| observed_summary(record, live_pane, None, false, None))
 }
 
-pub(super) fn archive_summary(record: &Value, name_taken: bool) -> Value {
-    kimi_tui_choice::observing(|| observed_summary(record, false, Some(name_taken), false))
+pub(super) fn listing_summary(
+    record: &Value,
+    live_pane: bool,
+    archive_name_taken: Option<bool>,
+    replies: &ListingReplies,
+) -> Value {
+    kimi_tui_choice::observing(|| {
+        observed_summary(record, live_pane, archive_name_taken, false, Some(replies))
+    })
 }
 
-fn observed_summary(record: &Value, live_pane: bool, archive_name_taken: Option<bool>, details: bool) -> Value {
+fn observed_summary(
+    record: &Value,
+    live_pane: bool,
+    archive_name_taken: Option<bool>,
+    details: bool,
+    replies: Option<&ListingReplies>,
+) -> Value {
     if record["backend"] == "agy" && !string(record, "archive_id").is_empty() {
         return retired_agy::row(record, None);
     }
@@ -916,7 +939,12 @@ fn observed_summary(record: &Value, live_pane: bool, archive_name_taken: Option<
     }
     #[cfg(test)]
     read_order::note("reply");
-    if let Ok(reply) = latest_reply(record, output["schedules"]["recurring"].as_u64()) {
+    let recurring = output["schedules"]["recurring"].as_u64();
+    let reply = match replies {
+        Some(replies) => replies.latest(record, recurring),
+        None => latest_reply(record, recurring),
+    };
+    if let Ok(reply) = reply {
         output
             .as_object_mut()
             .unwrap()
@@ -1545,7 +1573,8 @@ pub(super) fn inspection_with(
             output[key] = value.clone();
         }
     }
-    let summary = kimi_tui_choice::observing(|| observed_summary(&record, panes.is_some(), None, true));
+    let summary =
+        kimi_tui_choice::observing(|| observed_summary(&record, panes.is_some(), None, true, None));
     output
         .as_object_mut()
         .unwrap()

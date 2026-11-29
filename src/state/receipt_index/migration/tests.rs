@@ -297,22 +297,11 @@ fn an_explicit_question_step_waits_before_reading_while_another_writer_is_active
     assert!(complete);
 }
 
-#[test]
-// WhiteWh fork (upstream merge 2026-11-17): off Unix `unchanged` never reuses
-// a row, so zero-budget advances restart discovery and never converge here;
-// the detached worker keeps one migration and still completes.
-#[cfg_attr(windows, ignore)]
-fn bounded_advances_resume_discovery_instead_of_restarting_the_same_prefix() {
-    // Check durable continuation under the count bound. A descheduled test
-    // can exhaust a real 25 ms slice before its full count budget is spent;
-    // forty such slices do not promise forty full batches of progress.
-    // Only this thread's slice clock is held; BATCH and the outer zero-time
-    // advance bound remain real, as do original stamps and witness checks.
-    let _clock = CountOnlySlice::new();
+fn discovery_originals(count: u128) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("input_receipts");
     fs::create_dir(&directory).unwrap();
-    for n in 1..=384_u128 {
+    for n in 1..=count {
         let id = uuid::Uuid::from_u128(n).to_string();
         fs::write(
             directory.join(format!("{id}.json")),
@@ -332,30 +321,69 @@ fn bounded_advances_resume_discovery_instead_of_restarting_the_same_prefix() {
             )
             .unwrap();
     }
-    // Historical receipts are outside the native change-clock ambiguity
-    // window; the assertion still bounds every individual advance.
-    std::thread::sleep(Duration::from_millis(2100));
-    let mut complete = false;
-    for _ in 0..40 {
-        if advance(temp.path(), Duration::ZERO).unwrap() {
-            complete = true;
-            break;
-        }
-    }
-    assert!(
-        complete,
-        "bounded invocations must retain committed discovery and row-count progress"
-    );
-    let catalog = Catalog::open(temp.path(), false).unwrap();
-    let state: (i64, bool) = catalog
+    temp
+}
+
+fn terminal_coverage(state: &Path) -> (i64, bool) {
+    let catalog = Catalog::open(state, false).unwrap();
+    catalog
         .db
         .query_row(
             "SELECT indexed,complete FROM receipt_sources WHERE source='terminal'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .unwrap();
-    assert_eq!(state, (384, true));
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_advances_resume_discovery_instead_of_restarting_the_same_prefix() {
+    // Only the test's slice clock is held. The count limit, outer zero-time
+    // budget and original stamp/witness checks remain active.
+    let _clock = CountOnlySlice::new();
+    let temp = discovery_originals(384);
+    // Age the native change clock as well as the explicit historical mtime.
+    std::thread::sleep(Duration::from_millis(2100));
+    let complete = (0..40).any(|_| advance(temp.path(), Duration::ZERO).unwrap());
+    assert!(
+        complete,
+        "bounded invocations must retain committed discovery and row-count progress"
+    );
+    assert_eq!(terminal_coverage(temp.path()), (384, true));
+}
+
+#[test]
+fn windows_short_advances_handoff_incomplete_discovery_to_one_retained_walk() {
+    let _clock = CountOnlySlice::new();
+    let temp = discovery_originals(384);
+    let state = temp.path();
+    let wakeups = std::cell::Cell::new(0);
+    let wake = |requested: &Path| {
+        assert_eq!(requested, state);
+        assert!(try_guard(&state.join("receipt-index-worker.lock"))
+            .unwrap()
+            .is_some());
+        wakeups.set(wakeups.get() + 1);
+    };
+    assert!(!advance_with(state, Duration::ZERO, true, wake).unwrap());
+    let (first, complete) = terminal_coverage(state);
+    assert!(!complete);
+    assert!(first > 0 && first <= BATCH as i64);
+
+    for _ in 0..4 {
+        assert!(!advance_with(state, Duration::ZERO, true, wake).unwrap());
+        assert_eq!(
+            terminal_coverage(state),
+            (first, false),
+            "a short foreground call must leave the interrupted discovery to the retained worker"
+        );
+    }
+    assert_eq!(wakeups.get(), 5);
+    // The production worker holds the iterator under its normal exclusive
+    // lock. Each transaction still uses the real count bound and witnesses.
+    assert_eq!(run_worker(state).unwrap(), 0);
+    assert_eq!(terminal_coverage(state), (384, true));
 }
 
 #[test]

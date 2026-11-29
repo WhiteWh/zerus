@@ -3,6 +3,8 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 
+mod codex_wrapper;
+
 #[derive(Clone, Copy)]
 struct Caller {
     pid: u32,
@@ -29,7 +31,7 @@ fn native_caller(pid: u32, argv: &[String]) -> Option<Caller> {
     let provider = match name.as_str() {
         "codex" | "codex.exe" | "codex.js" => "codex",
         "claude" | "claude.exe" => "claude",
-        "kimi" => "kimi",
+        "kimi" | "kimi-code" => "kimi",
         _ => return None,
     };
     let mut args = argv.iter().skip(offset + 1);
@@ -78,6 +80,16 @@ pub(super) fn main_codex_hook(record: &Value) -> bool {
     // cannot speak for the original supervised process's clear transition.
     caller(record).is_some_and(|source| source.provider == "codex" && !source.headless
         && record["pid"].as_u64() == Some(u64::from(source.pid)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn background_claude_hook(pid: u32) -> bool {
+    ancestry(
+        pid,
+        crate::platform::parent_process_id(),
+        crate::platform::parent_and_argv,
+    )
+    .is_some_and(|source| source.pid == pid && source.provider == "claude")
 }
 
 // An inherited HGS token is not proof that a new same-provider conversation
@@ -140,8 +152,8 @@ fn provider(event: &Value) -> Option<&'static str> {
     None
 }
 
-/// An unidentified inherited SessionStart cannot replace an established parent.
-/// Keep legacy startup hooks and verified interactive /new and /clear events.
+/// Only the supervised native process can replace an established conversation.
+/// Initial binding and same-conversation hooks retain their startup behavior.
 pub(super) fn main_start(record: &Value, event: &Value) -> bool {
     if codex_metadata(event).as_ref().is_some_and(|meta| meta["id"] != event["session_id"] || codex_subagent(meta))
         || (record["agent"] == "codex" && record["subagents"].get(string(event, "session_id"))
@@ -157,10 +169,26 @@ pub(super) fn main_start(record: &Value, event: &Value) -> bool {
     {
         return false;
     }
-    match provider(event).or_else(|| caller(record).map(|source| source.provider)) {
-        Some(provider) => provider == string(record, "agent"),
-        None => string(record, "conversation_id").is_empty(),
+    let agent = string(record, "agent");
+    let event_provider = provider(event);
+    if string(record, "conversation_id").is_empty() {
+        return event_provider
+            .or_else(|| caller(record).map(|source| source.provider))
+            .is_none_or(|provider| provider == agent);
     }
+    event_provider.is_none_or(|provider| provider == agent)
+        && caller(record).is_some_and(|source| {
+            let root = record["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok());
+            source.provider == agent
+                && !source.headless
+                && root.is_some_and(|root| {
+                    root == source.pid
+                        || (source.provider == "codex" && codex_wrapper::owns(root, source.pid))
+                })
+                && process_alive(record)
+        })
 }
 
 fn original_process(record: &Value, source: Caller) -> Option<Value> {
@@ -479,7 +507,12 @@ mod tests {
             std::fs::write(&path, meta.to_string()+"\n").unwrap();
             let event = json!({"hook_event_name":"SessionStart","session_id":sid,"transcript_path":path});
             assert!(route(&mut parent.clone(), &event).is_none());
-            assert!(main_start(&parent, &event));
+            // Upstream 8dd63fc4b: only the supervised native process replaces an
+            // established conversation; the fork still binds a session that has none.
+            assert!(!main_start(&parent, &event));
+            let mut unbound = parent.clone();
+            unbound["conversation_id"] = Value::Null;
+            assert!(main_start(&unbound, &event));
         }
     }
     #[test]

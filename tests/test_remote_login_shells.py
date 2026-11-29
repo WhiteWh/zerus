@@ -21,6 +21,8 @@ import json, os, sys
 fixture = os.environ['REMOTE_FIXTURE']
 with open(os.path.join(fixture, 'ssh-args.json'), 'w') as file:
     json.dump(sys.argv[1:], file)
+if os.environ.get('REMOTE_ACCOUNT_REFUSAL') and '-t' in sys.argv[1:-2] and not os.isatty(0):
+    print('Pseudo-terminal will not be allocated because stdin is not a terminal.', file=sys.stderr)
 shell = os.environ['REMOTE_LOGIN_SHELL']
 env = dict(os.environ, HOME=os.path.join(fixture, 'peer'), SHELL=os.path.join(fixture, 'peer-shell'))
 os.execve(shell, [shell, '-c', sys.argv[-1]], env)
@@ -37,6 +39,10 @@ case "$1" in
 esac
 python3 -c 'import json, os, sys; json.dump(sys.argv[1:], open(os.path.expanduser("~/argv.json"), "w"))' "$@"
 cat > "$HOME/stdin"
+if [ -n "$REMOTE_ACCOUNT_REFUSAL" ]; then
+  printf '%s\n' "$REMOTE_ACCOUNT_REFUSAL" >&2
+  exit 7
+fi
 printf '{"ok":true,"services":{}}\n'
 '''
 
@@ -184,6 +190,31 @@ class RemoteLoginShells(unittest.TestCase):
                 self.assertEqual(self.received(),(['--expect-machine',identity,'--client','test-local','dirs',TRICKY],''))
                 options=json.loads((self.root/'ssh-args.json').read_text())
                 self.assertIn('BatchMode=yes',options);self.assertNotIn('-t',options)
+
+    def test_noninteractive_remote_account_calls_keep_the_peers_error(self):
+        machine = '11111111-1111-4111-8111-111111111111'
+        refusal = "hgs: The model is unavailable in this account's native catalog. Open the agent once and refresh."
+        self.env['REMOTE_ACCOUNT_REFUSAL'] = refusal
+        peer_hgs = self.peer / '.local/bin/hgs'
+        peer_hgs.write_text(PEER_HGS.replace("'hooks-health-v1'", "'hooks-health-v1' 'guarded-create-v1'"))
+
+        commands = (
+            ['account', 'models', 'native-opencode', '--json'],
+            ['account', 'favorite', 'native-opencode', '--model', 'example/missing', '--favorite', 'on',
+             '--request-id', '22222222-2222-4222-8222-222222222222'],
+            ['account'],
+        )
+        for command in commands:
+            for guarded in (False, True):
+                with self.subTest(command=command, guarded=guarded):
+                    route = ['--expect-machine', machine] if guarded else []
+                    client = ['--client', 'test-local'] if guarded else []
+                    result = self.hgs('/bin/sh', '@peer', *route, *command)
+                    self.assertEqual(self.received(), (route + client + command, ''))
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (7, '', refusal + '\n'))
+                    options = json.loads((self.root / 'ssh-args.json').read_text())[:-2]
+                    self.assertIn('BatchMode=yes', options)
+                    self.assertNotIn('-t', options)
 
     def test_a_session_id_reaches_only_a_peer_that_advertises_the_selector(self):
         # zerus-ucck P1: an older peer would read --session-id as a session name,

@@ -135,7 +135,7 @@ finally:
 
 
 class InputTransport(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, agent_name="agent.py"):
         self.temp = tempfile.TemporaryDirectory(prefix="hgs-input-")
         self.root = Path(self.temp.name)
         self.bin = self.root / ".local/bin"
@@ -154,13 +154,14 @@ class InputTransport(unittest.TestCase):
             self.env['NO_COLOR'] = '1'
         (self.bin / "hgs").symlink_to(HGS)
         self.script("tmux", '#!/bin/sh\nexec ' + TMUX + ' -S "' + str(self.socket) + '" -f /dev/null "$@"\n')
-        (self.root / "agent.py").write_text(FAKE_AGENT)
+        agent = self.root / agent_name
+        agent.write_text(FAKE_AGENT)
         self.name = "codex/input-test"
         self.run_id = str(uuid.uuid4())
         self.conversation_id = str(uuid.uuid4())
         self.addCleanup(lambda: subprocess.run([TMUX, "-S", str(self.socket), "kill-server"], capture_output=True))
         self.tmux("new-session", "-d", "-s", self.name, "-x", "100", "-y", "30",
-                  "python3", str(self.root / "agent.py"))
+                  "python3", str(agent))
         # The agent creates the file before writing its PID; wait for the content.
         self.wait_for(lambda: (self.root / "agent-pid").exists() and (self.root / "agent-pid").read_text().strip())
         pid = int((self.root / "agent-pid").read_text())

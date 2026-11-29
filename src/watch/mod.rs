@@ -1816,6 +1816,12 @@ impl<'a> Watch<'a> {
         if let Some(db) = &self.journal {
             self.data_version = source::data_version(db).ok();
             self.journal_max = source::bounds(db).map_or(0, |(_, max)| max);
+            // The initial cursor already includes rows committed before this
+            // open. A catalog published without this reader can have missed
+            // those replies, even if data_version never changes again.
+            if self.listed {
+                self.schedule(Instant::now());
+            }
             // A newly available or reopened journal may already contain a
             // file-changing call missed while it was unavailable. Recheck
             // only the existing Git subscriptions, without replaying history.

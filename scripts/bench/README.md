@@ -72,5 +72,15 @@ Cargo jobs. Agents must use their normal shared heavy lease for each step and
 retain source/binary seals alongside the output. No native agent, user tmux
 server, deployment, account or installed host is used.
 
+`watch-scale.py` applies the same private-fixture rules to `hgs watch --json`.
+It measures evicted-file and warm first catalogs, a quiet polling interval and
+one prompted record update at 20,000 and 50,000 saved bindings. The report
+contains row/page/cursor checks, process and main-thread logical/physical reads,
+read-call counts and peak RSS. Build the exact comparison source first, then run
+it with `--scratch-parent`, `--hgs`, `--source` and `--output`; `--small` checks
+the driver at 64/128 records. Each run needs the shared heavy lease. The
+[exact-main baseline JSON](../../docs/benchmarks/2026-11-29-watch-baseline.json)
+contains the 20,000/50,000 comparison rows for the later watch reader switch.
+
 Final enabled/disabled cold-file, warm, publication and pinned-reader results:
 [ordinary listing qualification](../../docs/benchmarks/2026-11-16-listing-reader.md).

@@ -231,6 +231,7 @@ fn read_catalog(schedule: bool) -> Result<Connection> {
     result
 }
 
+#[cfg(any(not(test), target_os = "linux", target_os = "macos"))]
 fn guard(name: &str) -> Result<Option<storage::Guard>> {
     guard_for(&RootPin::capture()?, name)
 }

@@ -2,6 +2,12 @@ use super::*;
 use fs2::FileExt;
 const WAL_LIMIT: u64 = 64 << 20;
 const WAL_QUOTA: &str = "Display WAL quota reached; background checkpoint required";
+#[cfg(target_os = "linux")]
+const CHANGE_ITEMS: usize = 32_768;
+#[cfg(target_os = "linux")]
+const CHANGE_BYTES: usize = 16 << 20;
+#[cfg(target_os = "linux")]
+const CHANGE_GC_ROWS: usize = 128;
 fn wal_budget(dir: &Directory) -> anyhow::Result<()> {
     if let Some(file) = checked(dir.read_private_optional("index.sqlite3-wal"))? {
         anyhow::ensure!(file.metadata()?.len() <= WAL_LIMIT, WAL_QUOTA);
@@ -57,6 +63,29 @@ impl std::fmt::Display for PublisherBusy {
     }
 }
 impl std::error::Error for PublisherBusy {}
+#[cfg(target_os = "linux")]
+fn migrate_changes(db: &mut Connection) -> anyhow::Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE source_change_state(id INTEGER PRIMARY KEY CHECK(id=1),floor INTEGER NOT NULL,items INTEGER NOT NULL,bytes INTEGER NOT NULL);
+         CREATE TABLE source_changes(revision INTEGER NOT NULL,source TEXT NOT NULL,seed TEXT,stamp TEXT,tombstone INTEGER NOT NULL CHECK(tombstone IN(0,1)),bytes INTEGER NOT NULL,PRIMARY KEY(revision,source));
+         CREATE TRIGGER source_change_insert AFTER INSERT ON source_changes BEGIN
+           UPDATE source_change_state SET items=items+1,bytes=bytes+new.bytes WHERE id=1;
+         END;
+         CREATE TRIGGER source_change_delete AFTER DELETE ON source_changes BEGIN
+           UPDATE source_change_state SET items=items-1,bytes=bytes-old.bytes WHERE id=1;
+         END;
+         ALTER TABLE generations ADD COLUMN epoch TEXT;
+         UPDATE generations SET epoch=(SELECT epoch FROM meta WHERE id=1);",
+    )?;
+    tx.execute(
+        "INSERT INTO source_change_state SELECT 1,revision,0,0 FROM meta WHERE id=1",
+        [],
+    )?;
+    tx.execute("PRAGMA user_version=4", [])?;
+    tx.commit()?;
+    Ok(())
+}
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         Self::open_index(path, Index::Shared)
@@ -99,7 +128,8 @@ impl Store {
                 (checked(dir.write_new_file("index.sqlite3", &[]))?, true)
             }
         };
-        let db = Connection::open_with_flags(
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut db = Connection::open_with_flags(
             dir.path.join("index.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -139,7 +169,7 @@ impl Store {
             !matches!(version, 1 | 2),
             "Display reader schema requires background rebuild"
         );
-        anyhow::ensure!(version == 3, "Unknown display cache version");
+        anyhow::ensure!(matches!(version, 3 | 4), "Unknown display cache version");
         let identity: String =
             db.query_row("SELECT root FROM meta WHERE id=1 AND version=1", [], |r| {
                 r.get(0)
@@ -148,6 +178,10 @@ impl Store {
             identity == serde_json::to_string(&checked(root.object())?)?,
             "Display root/store identity changed"
         );
+        #[cfg(target_os = "linux")]
+        if version == 3 {
+            migrate_changes(&mut db)?;
+        }
         if !new {
             db.execute_batch("PRAGMA synchronous=FULL; PRAGMA max_page_count=131072;")?;
         }
@@ -161,6 +195,8 @@ impl Store {
             _gate: Some(gate),
         };
         store.verify()?;
+        #[cfg(target_os = "linux")]
+        Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
         Ok(store)
     }
 
@@ -203,7 +239,7 @@ impl Store {
         if version == 0 {
             return Err(PublicationPending("Listing metadata is still rebuilding").into());
         }
-        anyhow::ensure!(version == 3, "Display snapshot requires metadata repair");
+        anyhow::ensure!(matches!(version, 3 | 4), "Display snapshot requires metadata repair");
         let identity: String =
             db.query_row("SELECT root FROM meta WHERE id=1 AND version=1", [], |r| {
                 r.get(0)
@@ -245,6 +281,64 @@ impl Store {
         let held = crate::platform::FileIdentity::of(&self.file)?;
         Ok((held.device, held.inode))
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn record_change(
+        db: &Connection,
+        key: &Key,
+        seed: Option<&str>,
+        stamp: Option<&str>,
+        tombstone: bool,
+    ) -> anyhow::Result<()> {
+        key.validate()?;
+        anyhow::ensure!(
+            seed.is_none_or(|seed| seed.len() <= model::SEED_BYTES)
+                && stamp.is_none_or(|stamp| stamp.len() <= 1024),
+            "Invalid display revision row"
+        );
+        let revision: i64 = db.query_row("SELECT revision FROM meta WHERE id=1", [], |row| row.get(0))?;
+        let seed = seed.filter(|_| !tombstone);
+        let bytes = key.0.len() + seed.map_or(0, str::len) + stamp.map_or(0, str::len) + 64;
+        db.execute(
+            "INSERT INTO source_changes(revision,source,seed,stamp,tombstone,bytes) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![revision, key.0, seed, stamp, tombstone, bytes as i64],
+        )?;
+        Self::trim_changes(db, CHANGE_ITEMS, CHANGE_BYTES)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn trim_changes(db: &Connection, max_items: usize, max_bytes: usize) -> anyhow::Result<()> {
+        let (items, bytes): (i64, i64) = db.query_row(
+            "SELECT items,bytes FROM source_change_state WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if items <= max_items as i64 && bytes <= max_bytes as i64 {
+            return Ok(());
+        }
+        let rows = db
+            .prepare("SELECT revision,bytes FROM source_changes ORDER BY revision,source LIMIT ?1")?
+            .query_map([CHANGE_GC_ROWS], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (mut items, mut bytes) = (items, bytes);
+        for (revision, row_bytes) in rows {
+            if items <= max_items as i64 && bytes <= max_bytes as i64 {
+                break;
+            }
+            db.execute(
+                "UPDATE source_change_state SET floor=max(floor,?1) WHERE id=1",
+                [revision],
+            )?;
+            db.execute("DELETE FROM source_changes WHERE revision=?1", [revision])?;
+            items -= 1;
+            bytes -= row_bytes;
+        }
+        anyhow::ensure!(
+            items <= max_items as i64 && bytes <= max_bytes as i64,
+            "Display revision retention exceeds its bound; repair is required"
+        );
+        Ok(())
+    }
+
     pub fn reserve(&mut self, key: &Key, seed: Option<&str>) -> anyhow::Result<String> {
         self.verify()?;
         key.validate()?;
@@ -275,6 +369,21 @@ impl Store {
         tx.execute("UPDATE meta SET revision=revision+1 WHERE id=1", [])?;
         tx.execute("INSERT INTO sources(source,seed,stamp,revision,tombstone,issue) VALUES(?1,?2,?3,(SELECT revision FROM meta WHERE id=1),?4,NULL)
           ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",params![source,seed,stamp,i64::from(stamp.is_none())])?;
+        #[cfg(target_os = "linux")]
+        {
+            let shadow = seed
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .is_some_and(|seed| seed["record"]["rename_shadow"] == true);
+            Self::record_change(
+                &tx,
+                &Key(source.clone()),
+                seed.as_deref(),
+                stamp,
+                stamp.is_none() || shadow,
+            )?;
+        }
         tx.execute("DELETE FROM intents WHERE id=?1", [id])?;
         tx.commit()?;
         self.verify()
@@ -404,7 +513,7 @@ impl Store {
                 if let Ok(version) = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 {
                     anyhow::ensure!(
-                        matches!(version, 0..=3),
+                        matches!(version, 0..=4),
                         "Unknown display cache version; rebuild refused"
                     );
                 }

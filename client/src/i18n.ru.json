@@ -7948,5 +7948,7 @@
   "Choose a session first.": "Сначала выберите сессию.",
   "Not a workflow request.": "Это не запрос сценария.",
   "Invalid workflow response.": "Неверный ответ сценария.",
-  "Update this computer's hgs to use Session Workflow.": "Обновите hgs на этом компьютере, чтобы пользоваться сценариями сессий."
+  "Update this computer's hgs to use Session Workflow.": "Обновите hgs на этом компьютере, чтобы пользоваться сценариями сессий.",
+  "default model": "модель по умолчанию",
+  "Reject…": "Отклонить…"
 }

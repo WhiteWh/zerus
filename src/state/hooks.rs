@@ -214,7 +214,8 @@ fn holds_program(content: &str, agent: &str, program: &str) -> bool {
                         .get("command")
                         .and_then(toml_edit::Item::as_str)
                         .is_some_and(|command| {
-                            owns_hook(command) && program_of(command).as_deref() == Some(program)
+                            kimi_tracking_command(command)
+                                && program_of(command).as_deref() == Some(program)
                         })
                 })
             });
@@ -647,28 +648,53 @@ fn names_hgs(program: &str) -> bool {
     name == "hgs" || name.eq_ignore_ascii_case("hgs.exe") || own_program(program)
 }
 
-/// The Kimi hook block's markers. On Windows each line may also end with CR LF
-/// (a `config.toml` that an editor saved with Windows line ends), so such a
-/// file never gets a second block.
 const KIMI_BEGIN: &str = "# BEGIN hgs session tracking";
 const KIMI_END: &str = "# END hgs session tracking";
 
-/// Where the first `marker` line of `text` starts, and its length with its
-/// line end: `\n`, or with `crlf` also `\r\n`.
-fn marker_line(text: &str, marker: &str, crlf: bool) -> Option<(usize, usize)> {
-    let mut from = 0;
-    while let Some(found) = text[from..].find(marker) {
-        let start = from + found;
-        let rest = &text[start + marker.len()..];
-        if rest.starts_with('\n') {
-            return Some((start, marker.len() + 1));
-        }
-        if crlf && rest.starts_with("\r\n") {
-            return Some((start, marker.len() + 2));
-        }
-        from = start + marker.len();
+/// A marker inside a multiline TOML value is content, even on its own line.
+struct KimiMarkerCheck {
+    marker: usize,
+    inside_value: bool,
+}
+
+impl<'doc> toml_edit::visit::Visit<'doc> for KimiMarkerCheck {
+    fn visit_value(&mut self, value: &'doc toml_edit::Value) {
+        self.inside_value |= value.span().is_some_and(|span| span.contains(&self.marker));
     }
-    None
+}
+
+fn kimi_block(
+    original: &str,
+    document: &toml_edit::Document<&str>,
+    path: &Path,
+) -> Result<Option<(std::ops::Range<usize>, std::ops::Range<usize>)>> {
+    use toml_edit::visit::Visit;
+    let mut markers = Vec::new();
+    let mut start = 0;
+    for line in original.split_inclusive('\n') {
+        let end = start + line.len();
+        let marker = line.trim();
+        if matches!(marker, KIMI_BEGIN | KIMI_END) {
+            let mut check = KimiMarkerCheck {
+                marker: start,
+                inside_value: false,
+            };
+            check.visit_table(document.as_table());
+            if !check.inside_value {
+                markers.push((marker, start..end));
+            }
+        }
+        start = end;
+    }
+    match markers.as_slice() {
+        [] => Ok(None),
+        [(KIMI_BEGIN, begin), (KIMI_END, end)] => Ok(Some((begin.clone(), end.clone()))),
+        [(KIMI_BEGIN, _)] => Err(format!("incomplete hgs hook block in {}", path.display())),
+        _ => Err(format!(
+            "Cannot refresh the Kimi hooks in {}: expected one BEGIN and END tracking marker in order. Review the markers before starting Kimi.",
+            path.display()
+        )),
+    }
 }
 
 /// Replace only parsed old timeout values, leaving all other bytes intact.
@@ -738,7 +764,7 @@ fn upgraded_kimi_timeouts(original: &str, path: &Path) -> Result<Option<String>>
             if !table
                 .get("command")
                 .and_then(toml_edit::Item::as_str)
-                .is_some_and(owns_hook)
+                .is_some_and(kimi_tracking_command)
             {
                 continue;
             }
@@ -755,103 +781,238 @@ fn upgraded_kimi_timeouts(original: &str, path: &Path) -> Result<Option<String>>
     Ok(upgraded_timeouts(original, spans))
 }
 
-/// The Kimi `config.toml` text `original` with hgs's block of hooks, or `None`
-/// when its block already has every event and no old own timeout remains.
-/// Timeout-only upgrades keep every other byte. A block
-/// that misses events is written again, with the hgs command it holds when it
-/// holds one and else the command `fresh` gives.
+/// Insert missing tracking tables into a Kimi block without serializing the
+/// user's TOML. Use the full document to account for legacy hooks outside it.
 fn merge_kimi(
     original: &str,
     path: &Path,
-    crlf: bool,
     fresh: &mut dyn FnMut() -> Result<String>,
 ) -> Result<Option<String>> {
     let upgraded = upgraded_kimi_timeouts(original, path)?;
     let original = upgraded.as_deref().unwrap_or(original);
-    let mut command = None;
-    let mut content_without = original.to_owned();
-    if let Some((start, begin)) = marker_line(original, KIMI_BEGIN, crlf) {
-        let rest = &original[start + begin..];
-        let (finish, end) = marker_line(rest, KIMI_END, crlf)
-            .ok_or_else(|| format!("incomplete hgs hook block in {}", path.display()))?;
-        let block = &rest[..finish];
-        let document = block
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| format!("cannot merge tracking hooks into {}: {e}", path.display()))?;
-        let without = format!("{}{}", &original[..start], &rest[finish + end..]);
-        // Older installations registered the compatibility shim outside this
-        // block. It executes the same Rust hook: adding a second complete set
-        // records every callback twice. Remove only an entirely redundant HGS
-        // block, retaining the original trusted commands and all personal bytes.
-        if let Ok(existing) = without.parse::<toml_edit::DocumentMut>() {
-            if kimi_complete(&existing)
-                && document.as_table().len() == 1
-                && document.get("hooks").and_then(toml_edit::Item::as_array_of_tables).is_some_and(|tables| {
-                    !tables.is_empty() && tables.iter().all(|table| {
-                        table.get("command").and_then(toml_edit::Item::as_str).is_some_and(owns_hook)
-                            && existing.get("hooks").and_then(toml_edit::Item::as_array_of_tables)
-                                .is_some_and(|registered| registered.iter().any(|other| {
-                                    other.get("command").and_then(toml_edit::Item::as_str).is_some_and(owns_hook)
-                                        && kimi_hook_fields(table) == kimi_hook_fields(other)
-                                }))
-                    })
-                })
-            {
-                return Ok(Some(without));
-            }
-        }
-        if let Some(tables) = document
-            .get("hooks")
-            .and_then(toml_edit::Item::as_array_of_tables)
-        {
-            command = tables
-                .iter()
-                .filter_map(|table| table.get("command").and_then(toml_edit::Item::as_str))
-                .find(|value| owns_hook(value))
-                .map(str::to_owned);
-            if events("kimi").iter().all(|event| {
-                tables.iter().any(|table| {
-                    table.get("event").and_then(toml_edit::Item::as_str) == Some(event)
-                        && table
-                            .get("command")
-                            .and_then(toml_edit::Item::as_str)
-                            .map(owns_hook)
-                            .unwrap_or(false)
-                })
-            }) {
-                // Validate the complete document but retain exact trusted
-                // hook bytes, comments, ordering and user settings.
-                original
-                    .parse::<toml_edit::DocumentMut>()
-                    .map_err(|e| e.to_string())?;
-                return Ok(upgraded);
-            }
-        }
-        content_without = format!("{}{}", &original[..start], &rest[finish + end..]);
+    let parse_error = |e| format!("cannot merge tracking hooks into {}: {e}", path.display());
+    let document = toml_edit::Document::parse(original).map_err(parse_error)?;
+    let hooks = document
+        .get("hooks")
+        .and_then(toml_edit::Item::as_array_of_tables);
+    let marked = kimi_block(original, &document, path)?;
+    let registered = |event| {
+        hooks
+            .into_iter()
+            .flat_map(|tables| tables.iter())
+            .filter(|table| kimi_tracks(table, event))
+            .count()
+    };
+    let missing: Vec<_> = events("kimi")
+        .iter()
+        .copied()
+        .filter(|event| registered(event) == 0)
+        .collect();
+    let ambiguous = |reason| {
+        format!(
+            "Cannot refresh the Kimi hooks in {}: {reason}. Review the tracking configuration before starting Kimi.",
+            path.display()
+        )
+    };
+    if hooks
+        .into_iter()
+        .flat_map(|tables| tables.iter())
+        .any(|table| {
+            table
+                .get("event")
+                .and_then(toml_edit::Item::as_str)
+                .is_some_and(|event| missing.contains(&event))
+                && table
+                    .get("command")
+                    .and_then(toml_edit::Item::as_str)
+                    .is_some_and(ambiguous_kimi_tracking_command)
+        })
+    {
+        return Err(ambiguous("ambiguous tracking commands for missing events"));
     }
-    let document = original.parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("cannot merge tracking hooks into {}: {e}", path.display()))?;
-    if kimi_complete(&document) {
+
+    if let Some((begin, end)) = marked {
+        let block_hooks: Vec<_> = hooks
+            .into_iter()
+            .flat_map(|tables| tables.iter())
+            .filter(|table| {
+                table
+                    .span()
+                    .is_some_and(|span| (begin.end..end.start).contains(&span.start))
+            })
+            .collect();
+        let newline = if original[begin.clone()].ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let block = &original[begin.end..end.start];
+        // A wholly generated and redundant block can still be dropped in favor
+        // of the legacy registrations. Exact generated text rules out personal
+        // comments, settings and fields that extend across the markers.
+        let generated: Option<String> = block_hooks
+            .iter()
+            .map(|table| {
+                let event = table.get("event")?.as_str()?;
+                let command = table.get("command")?.as_str()?;
+                let timeout = table.get("timeout")?.as_integer()?;
+                (table.len() == 3
+                    && timeout == HOOK_TIMEOUT as i64
+                    && kimi_tracking_command(command))
+                .then(|| kimi_hook_text(event, command, timeout, newline))
+            })
+            .collect();
+        if !block_hooks.is_empty()
+            && original[begin.clone()] == format!("{KIMI_BEGIN}{newline}")
+            && original[end.clone()] == format!("{KIMI_END}{newline}")
+            && generated.as_deref() == Some(block)
+        {
+            let without = format!("{}{}", &original[..begin.start], &original[end.end..]);
+            if let Ok(existing) = without.parse::<toml_edit::DocumentMut>() {
+                if kimi_complete(&existing)
+                    && existing
+                        .get("hooks")
+                        .and_then(toml_edit::Item::as_array_of_tables)
+                        .is_some_and(|tables| {
+                            block_hooks.iter().all(|table| {
+                                tables.iter().any(|other| {
+                                    other
+                                        .get("command")
+                                        .and_then(toml_edit::Item::as_str)
+                                        .is_some_and(kimi_tracking_command)
+                                        && kimi_hook_fields(table) == kimi_hook_fields(other)
+                                })
+                            })
+                        })
+                {
+                    return Ok(Some(without));
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(upgraded);
+        }
+
+        let mut owned_commands: Vec<_> = block_hooks
+            .iter()
+            .filter_map(|table| {
+                table
+                    .get("command")
+                    .and_then(toml_edit::Item::as_str)
+                    .filter(|command| owns_hook(command))
+            })
+            .collect();
+        owned_commands.sort_unstable();
+        owned_commands.dedup();
+        if owned_commands.len() > 1
+            || owned_commands
+                .iter()
+                .any(|command| !kimi_tracking_command(command))
+            || events("kimi").iter().any(|event| registered(event) > 1)
+        {
+            return Err(ambiguous("the block has ambiguous tracking commands"));
+        }
+        // Insert at a parsed table boundary, so a setting after END still
+        // belongs to the same table even when the marker splits a table.
+        let insertion = if let Some(first) = block_hooks.first().and_then(|table| table.span()) {
+            original[..first.start]
+                .rfind('\n')
+                .map_or(0, |offset| offset + 1)
+        } else if original[end.end..].lines().all(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#')
+        }) {
+            end.start
+        } else {
+            return Err(ambiguous("the block has no safe hook insertion point"));
+        };
+        let command = match owned_commands.first() {
+            Some(command) => (*command).to_owned(),
+            None => fresh()?,
+        };
+        let added: String = missing
+            .into_iter()
+            .map(|event| kimi_hook_text(event, &command, HOOK_TIMEOUT as i64, newline))
+            .collect();
+        let content = format!(
+            "{}{added}{}",
+            &original[..insertion],
+            &original[insertion..]
+        );
+        content
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(parse_error)?;
+        return Ok(Some(content));
+    }
+
+    if missing.is_empty() {
         return Ok(upgraded);
     }
-    let command = match command {
-        Some(command) => command,
-        None => fresh()?,
-    };
+    let command = fresh()?;
     let mut block = format!("{KIMI_BEGIN}\n");
-    for event in events("kimi") {
-        block.push_str(&format!(
-            "[[hooks]]\nevent = {}\ncommand = {}\ntimeout = {HOOK_TIMEOUT}\n",
-            json!(event),
-            json!(command)
-        ));
+    for event in missing {
+        block.push_str(&kimi_hook_text(event, &command, HOOK_TIMEOUT as i64, "\n"));
     }
     block.push_str(&format!("{KIMI_END}\n"));
-    let content = format!("{}\n\n{block}", content_without.trim_end_matches('\n'));
+    let content = format!("{}\n\n{block}", original.trim_end_matches('\n'));
     content
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("cannot merge tracking hooks into {}: {e}", path.display()))?;
+        .map_err(parse_error)?;
     Ok(Some(content))
+}
+
+/// Only an exact native command or Python compatibility shim proves that a
+/// Kimi callback actually tracks the session. Shell prefixes and arguments to
+/// other programs may resemble tracking commands and remain personal entries.
+fn kimi_tracking_command(command: &str) -> bool {
+    let Ok(argv) = shell_words::split(command) else {
+        return false;
+    };
+    let [program, target, action] = argv.as_slice() else {
+        return false;
+    };
+    // A leading shell assignment can have a value ending in /hgs or /python3.
+    if action != "hook"
+        || program.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+    {
+        return false;
+    }
+    if target == HOOK_ARGS[0] {
+        return names_hgs(program)
+            && (command == join_command(&argv)
+                || windows::shell_command(program).as_deref().ok() == Some(command));
+    }
+    matches!(
+        program.rsplit(['/', '\\']).next(),
+        Some("python" | "python3" | "python.exe" | "python3.exe")
+    ) && target.rsplit(['/', '\\']).next() == Some("hgs_state.py")
+        && command == join_command(&argv)
+}
+
+fn ambiguous_kimi_tracking_command(command: &str) -> bool {
+    (owns_hook(command) || unrecognised_program(command, None)) && !kimi_tracking_command(command)
+}
+
+fn kimi_tracks(table: &toml_edit::Table, event: &str) -> bool {
+    table.get("event").and_then(toml_edit::Item::as_str) == Some(event)
+        && table
+            .get("command")
+            .and_then(toml_edit::Item::as_str)
+            .is_some_and(kimi_tracking_command)
+        && !table.contains_key("matcher")
+}
+
+fn kimi_hook_text(event: &str, command: &str, timeout: i64, newline: &str) -> String {
+    format!(
+        "[[hooks]]{newline}event = {}{newline}command = {}{newline}timeout = {timeout}{newline}",
+        json!(event),
+        json!(command)
+    )
 }
 
 fn kimi_hook_fields(table: &toml_edit::Table) -> std::collections::BTreeMap<String, String> {
@@ -860,13 +1021,18 @@ fn kimi_hook_fields(table: &toml_edit::Table) -> std::collections::BTreeMap<Stri
 }
 
 fn kimi_complete(document: &toml_edit::DocumentMut) -> bool {
-    document.get("hooks").and_then(toml_edit::Item::as_array_of_tables).is_some_and(|tables| {
-        events("kimi").iter().all(|event| tables.iter().filter(|table| {
-            table.get("event").and_then(toml_edit::Item::as_str) == Some(event)
-                && table.get("command").and_then(toml_edit::Item::as_str).is_some_and(owns_hook)
-                && !table.contains_key("matcher")
-        }).count() == 1)
-    })
+    document
+        .get("hooks")
+        .and_then(toml_edit::Item::as_array_of_tables)
+        .is_some_and(|tables| {
+            events("kimi").iter().all(|event| {
+                tables
+                    .iter()
+                    .filter(|table| kimi_tracks(table, event))
+                    .count()
+                    == 1
+            })
+        })
 }
 
 /// The JSON hook configuration text `original` of `agent` with an hgs entry
@@ -1211,9 +1377,17 @@ fn install_hooks_at(path: PathBuf, agent: &str, program: &str) -> Result<()> {
     };
     let migrated = migrate_recorded(&original, &path, agent, &executable, cfg!(windows))?;
     let source = migrated.as_deref().unwrap_or(&original);
+    let backup = path.with_file_name(format!(
+        "{}.pre-hgs",
+        path.file_name().unwrap().to_string_lossy()
+    ));
     let merged = if agent == "kimi" {
-        merge_kimi(source, &path, cfg!(windows), &mut || {
-            fresh_command(&executable)
+        merge_kimi(source, &path, &mut || fresh_command(&executable)).map_err(|error| {
+            if backup.is_file() {
+                format!("{error} Existing backup: {}", backup.display())
+            } else {
+                error
+            }
         })?
     } else {
         // An older version run with this configuration later would stop at
@@ -1237,10 +1411,6 @@ fn install_hooks_at(path: PathBuf, agent: &str, program: &str) -> Result<()> {
         return Ok(());
     };
     if content != original {
-        let backup = path.with_file_name(format!(
-            "{}.pre-hgs",
-            path.file_name().unwrap().to_string_lossy()
-        ));
         if !original.is_empty() && !backup.exists() {
             atomic(&backup, &original)?;
         }
@@ -1363,7 +1533,7 @@ fn health_document_mode(original: &str, agent: &str, known: Option<Version>, win
             for table in tables {
                 let command = table.get("command").and_then(toml_edit::Item::as_str);
                 unrecognised |= command.is_some_and(|command| unrecognised_program(command, None));
-                if command.is_some_and(owns_hook) {
+                if command.is_some_and(kimi_tracking_command) {
                     if let Some(event) = table.get("event").and_then(toml_edit::Item::as_str) {
                         if events(agent).contains(&event) { present.insert(event.to_owned()); *counts.entry(event.to_owned()).or_default() += 1; }
                     }
@@ -1464,14 +1634,13 @@ fn repair_owned(
         }
         if health["state"]=="configured" {
             if health["duplicate_events"].as_array().is_none_or(Vec::is_empty) { return Ok(None); }
-            return merge_kimi(original, path, cfg!(windows), &mut || fresh_command(executable));
+            return merge_kimi(original, path, &mut || fresh_command(executable));
         }
-        // Rewriting an existing Kimi block can discard custom fields/personal
-        // entries within it. Explicit repair refuses that lossy transformation.
+        // Partial Kimi registrations use the supervised launch path.
         if health["state"]=="partial" || original.contains(KIMI_BEGIN) || original.contains(KIMI_END) {
             return Err("Partial Kimi hooks require a supervised launch or manual review; explicit repair preserved the existing block".into());
         }
-        return merge_kimi(original, path, cfg!(windows), &mut || fresh_command(executable));
+        return merge_kimi(original, path, &mut || fresh_command(executable));
     }
     // Trusted legacy commands and personal fields remain exact.
     // Version-incompatible registrations are not removed by explicit repair.
@@ -2123,12 +2292,13 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     let _guard = lock(None)?;
     let panes = live()?;
     let own = read_own_run(&name, &token)?;
-    let admitted = if continuations::foreign(own.as_ref(), sid) {
+    let background = continuations::foreign(own.as_ref(), sid);
+    let admitted = if background {
         continuations::owner(&event, sid, &panes)?
     } else {
         own.map(|record| hook_caller::admit(&record).map(|caller| (record, caller))).transpose()?
     };
-    let Some((mut record, caller)) = admitted else {
+    let Some((mut record, mut caller)) = admitted else {
         return Ok(0);
     };
     if !matches(&record, panes_of(&panes, &record)) {
@@ -2164,8 +2334,11 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
         write(&mut record)?;
         return Ok(0);
     }
-    if kind == "SessionStart" && string(&event, "agent_id").is_empty()
-        && !external_agents::main_start(&record, &event) {
+    if kind == "SessionStart"
+        && string(&event, "agent_id").is_empty()
+        && !(external_agents::main_start(&record, &event)
+            || background && clear_context::background_start(&record, &event, &mut caller))
+    {
         return Ok(0);
     }
     // Only an accepted main start may invalidate this record's proof. A
@@ -2740,14 +2913,12 @@ mod tests {
                 assert_eq!(group["hooks"][0]["timeout"], 86_400);
             }
         }
-        for crlf in [false, true] {
-            let written = kimi_merge("default_model = \"synthetic\"\n", crlf, UNIX).unwrap();
-            let document = written.parse::<toml_edit::DocumentMut>().unwrap();
-            let hooks = document["hooks"].as_array_of_tables().unwrap();
-            assert_eq!(hooks.len(), events("kimi").len());
-            for hook in hooks {
-                assert_eq!(hook["timeout"].as_integer(), Some(15));
-            }
+        let written = kimi_merge("default_model = \"synthetic\"\n", UNIX).unwrap();
+        let document = written.parse::<toml_edit::DocumentMut>().unwrap();
+        let hooks = document["hooks"].as_array_of_tables().unwrap();
+        assert_eq!(hooks.len(), events("kimi").len());
+        for hook in hooks {
+            assert_eq!(hook["timeout"].as_integer(), Some(15));
         }
     }
 
@@ -2867,7 +3038,6 @@ mod tests {
     fn tracking_timeout_kimi_refresh_changes_only_old_owned_values_and_keeps_bytes() {
         let seed = kimi_merge(
             "# Personal settings\ndefault_model = \"synthetic\"\n",
-            false,
             UNIX,
         )
         .unwrap();
@@ -2880,21 +3050,18 @@ mod tests {
         let expected = custom
             .replace("timeout = 5", "timeout = 15")
             .replace("timeout  =  5 #", "timeout  =  15 #");
-        for (crlf, newline) in [(false, "\n"), (true, "\r\n"), (false, "\r\n")] {
+        for newline in ["\n", "\r\n"] {
             let original = format!("{custom}{foreign}").replace('\n', newline);
             let expected = format!("{expected}{foreign}").replace('\n', newline);
             let refreshed =
-                kimi_merge(&original, crlf, "unused").expect("old owned timeouts need refresh");
+                kimi_merge(&original, "unused").expect("old owned timeouts need refresh");
             assert_eq!(refreshed, expected);
-            assert_eq!(kimi_merge(&refreshed, crlf, "unused"), None);
+            assert_eq!(kimi_merge(&refreshed, "unused"), None);
         }
         let custom = seed
             .replace("timeout = 15", "timeout = 6")
             .replace("timeout = 5", "timeout = 6");
-        assert_eq!(
-            kimi_merge(&format!("{custom}{foreign}"), false, "unused"),
-            None
-        );
+        assert_eq!(kimi_merge(&format!("{custom}{foreign}"), "unused"), None);
     }
 
     #[test]
@@ -3115,8 +3282,8 @@ mod tests {
         .unwrap()
     }
 
-    fn kimi_merge(original: &str, crlf: bool, fresh: &str) -> Option<String> {
-        merge_kimi(original, &path(), crlf, &mut || Ok(fresh.to_owned())).unwrap()
+    fn kimi_merge(original: &str, fresh: &str) -> Option<String> {
+        merge_kimi(original, &path(), &mut || Ok(fresh.to_owned())).unwrap()
     }
 
     /// zerus-s3wax: a wrapper-named HGS_EXECUTABLE writes entries hgs must own.
@@ -3206,10 +3373,10 @@ mod tests {
     #[test]
     fn a_wrapper_named_executable_owns_its_kimi_block_across_launches() {
         let _own = OwnProgram::scoped(WRAPPER);
-        let first = kimi_merge("model = \"k\"\n", false, &fresh_command(WRAPPER).unwrap()).unwrap();
+        let first = kimi_merge("model = \"k\"\n", &fresh_command(WRAPPER).unwrap()).unwrap();
         assert!(first.contains(WRAPPER));
         assert_eq!(
-            kimi_merge(&first, false, "unused"),
+            kimi_merge(&first, "unused"),
             None,
             "a later launch keeps every byte"
         );
@@ -3445,7 +3612,7 @@ mod tests {
         }
         let kimi = {
             let _own = OwnProgram::scoped(WRAPPER);
-            kimi_merge("model = \"k\"\n", false, &fresh_command(WRAPPER).unwrap()).unwrap()
+            kimi_merge("model = \"k\"\n", &fresh_command(WRAPPER).unwrap()).unwrap()
         };
         let plain = health_document_mode(&kimi, "kimi", None, false).unwrap();
         assert_eq!(plain["unrecognised_tracking"], true);
@@ -3510,7 +3677,7 @@ mod tests {
         let (text, _) = launches("claude", 1);
         let kimi = {
             let _own = OwnProgram::scoped(WRAPPER);
-            kimi_merge("", false, &fresh_command(WRAPPER).unwrap()).unwrap()
+            kimi_merge("", &fresh_command(WRAPPER).unwrap()).unwrap()
         };
         let personal = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": format!("{WRAPPER} --notify done")}]}]}}).to_string();
         let personal_kimi =
@@ -3650,21 +3817,17 @@ mod tests {
         let complete = reference_kimi("default_model = \"probe\"\n", UNIX)
             .unwrap()
             .unwrap();
-        let partial = complete.replace("event = \"SessionHeartbeat\"", "event = \"Other\"");
         let crlf = complete.replace('\n', "\r\n");
         let cases = [
             String::new(),
             "default_model = \"probe\"\n\n\n".into(),
             complete.clone(),
-            partial,
             format!("{complete}\n[loop_control]\nmax_attempts_per_step = 1\n"),
         ];
-        // Even without Unix marker recognition, a complete CRLF registration
-        // must not receive another set of tracking callbacks.
-        assert_eq!(kimi_merge(&crlf, false, UNIX), None);
+        assert_eq!(kimi_merge(&crlf, UNIX), None);
         for original in &cases {
             assert_eq!(
-                kimi_merge(original, false, UNIX),
+                kimi_merge(original, UNIX),
                 reference_kimi(original, UNIX).unwrap(),
                 "{original:?}"
             );
@@ -3672,11 +3835,129 @@ mod tests {
         let error = merge_kimi(
             "# BEGIN hgs session tracking\n[[hooks]]\n",
             &path(),
-            false,
             &mut || Ok(UNIX.into()),
         )
         .unwrap_err();
         assert_eq!(error, "incomplete hgs hook block in /config/file");
+    }
+
+    #[test]
+    fn partial_kimi_refresh_preserves_personal_bytes_and_adds_only_the_missing_hook() {
+        let block = reference_kimi("default_model = \"synthetic\"\n", UNIX)
+            .unwrap()
+            .unwrap();
+        let missing = format!(
+            "[[hooks]]\nevent = \"SessionHeartbeat\"\ncommand = {}\ntimeout = {HOOK_TIMEOUT}\n",
+            json!(UNIX)
+        );
+        let personal = "# My hook\n[[hooks]]\nevent = 'SessionHeartbeat'\ncommand = 'personal-hook'\ntimeout = 42 # keep me\n\n";
+        let original = block
+            .replace(&missing, personal)
+            .replace("timeout = 15", "timeout = 17 # my timeout");
+        assert_ne!(original, block);
+        let refreshed = merge_kimi(&original, &path(), &mut || {
+            panic!("a partial block should reuse the existing owned command")
+        })
+        .unwrap()
+        .unwrap();
+        assert!(refreshed.contains(&missing));
+        assert_eq!(refreshed.replacen(&missing, "", 1), original);
+        assert_eq!(kimi_merge(&refreshed, "unused"), None);
+    }
+
+    #[test]
+    fn partial_kimi_refresh_keeps_settings_on_their_original_hook() {
+        let original = format!(
+            "{KIMI_BEGIN}\n[[hooks]]\nevent = 'Stop'\ncommand = {}\n{KIMI_END}\ntimeout = 23\n",
+            json!(UNIX)
+        );
+        let refreshed = kimi_merge(&original, "unused").unwrap();
+        let document = refreshed.parse::<toml_edit::DocumentMut>().unwrap();
+        let hooks = document["hooks"].as_array_of_tables().unwrap();
+        assert_eq!(hooks.len(), events("kimi").len());
+        let stop = hooks
+            .iter()
+            .find(|table| kimi_tracks(table, "Stop"))
+            .unwrap();
+        assert_eq!(stop["timeout"].as_integer(), Some(23));
+        assert!(refreshed.ends_with(&original[original.find("[[hooks]]").unwrap()..]));
+    }
+
+    #[test]
+    fn partial_kimi_refresh_counts_legacy_hooks_outside_the_markers() {
+        let outer = kimi_hook_text("SessionHeartbeat", UNIX, 15, "\n");
+        let inner = kimi_hook_text("Stop", UNIX, 19, "\n");
+        let original = format!("{outer}{KIMI_BEGIN}\n{inner}# Keep this note\n{KIMI_END}\n");
+        let refreshed = kimi_merge(&original, "unused").unwrap();
+        assert_eq!(refreshed.matches(&outer).count(), 1);
+        assert_eq!(refreshed.matches(&inner).count(), 1);
+        assert!(refreshed.ends_with(&format!("{inner}# Keep this note\n{KIMI_END}\n")));
+        assert_eq!(kimi_merge(&refreshed, "unused"), None);
+    }
+
+    #[test]
+    fn kimi_marker_text_inside_values_is_preserved() {
+        let trap = format!(
+            "example = \"\"\"\n{KIMI_BEGIN}\n[[hooks]]\nevent = 'Stop'\n{KIMI_END}\n\"\"\"\n"
+        );
+        let original = format!(
+            "{trap}{KIMI_BEGIN}\n{}{KIMI_END}\n",
+            kimi_hook_text("Stop", UNIX, 15, "\n")
+        );
+        let refreshed = kimi_merge(&original, "unused").unwrap();
+        assert!(refreshed.starts_with(&trap));
+        let document = refreshed.parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(!document["example"]
+            .as_str()
+            .unwrap()
+            .contains("SessionHeartbeat"));
+        assert!(kimi_complete(&document));
+        assert_eq!(kimi_merge(&refreshed, "unused"), None);
+    }
+
+    #[test]
+    fn kimi_tracking_requires_a_standalone_runner_or_python_shim() {
+        for command in [
+            UNIX,
+            SHELL,
+            "hgs __state hook",
+            "/usr/bin/python3 /old/hgs_state.py hook",
+        ] {
+            assert!(kimi_tracking_command(command), "{command:?}");
+            assert!(!ambiguous_kimi_tracking_command(command), "{command:?}");
+        }
+        for command in [
+            "echo hgs __state hook",
+            "echo /old/hgs_state.py hook",
+            "HGS=/opt/bin/hgs __state hook",
+            "PYTHON=/usr/bin/python3 /old/hgs_state.py hook",
+            "hgs-unrecorded-wrapper __state hook",
+        ] {
+            assert!(!kimi_tracking_command(command), "{command:?}");
+            assert!(ambiguous_kimi_tracking_command(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_partial_kimi_refresh_refuses_to_guess() {
+        let hook = kimi_hook_text("Stop", UNIX, 15, "\n");
+        let wrapped = kimi_hook_text("SessionStart", &format!("env PERSONAL=1 {UNIX}"), 5, "\n");
+        let unknown = kimi_hook_text("SessionStart", "hgs-unrecorded __state hook", 5, "\n");
+        for original in [
+            format!("{KIMI_BEGIN}\n{KIMI_BEGIN}\n{hook}{KIMI_END}\n"),
+            format!("{KIMI_END}\n{hook}{KIMI_BEGIN}\n"),
+            format!("{KIMI_BEGIN}\n{hook}{hook}{KIMI_END}\n"),
+            format!("{KIMI_BEGIN}\n{hook}{wrapped}{KIMI_END}\n"),
+            format!("{KIMI_BEGIN}\n{hook}{unknown}{KIMI_END}\n"),
+        ] {
+            let error =
+                merge_kimi(&original, &path(), &mut || panic!("ambiguous block")).unwrap_err();
+            assert!(
+                error.contains("Cannot refresh the Kimi hooks in /config/file"),
+                "{error}"
+            );
+            assert!(error.contains("Review"), "{error}");
+        }
     }
 
     fn legacy_kimi_document() -> String {
@@ -3691,19 +3972,19 @@ mod tests {
     #[test]
     fn complete_legacy_kimi_hooks_do_not_receive_another_managed_block() {
         let original = legacy_kimi_document();
-        let upgraded = merge_kimi(&original, &path(), false, &mut || {
+        let upgraded = merge_kimi(&original, &path(), &mut || {
             panic!("existing hooks are complete")
         })
         .unwrap()
         .unwrap();
         assert_eq!(upgraded, original.replace("timeout = 5", "timeout = 15"));
         assert!(!upgraded.contains(KIMI_BEGIN));
-        assert_eq!(kimi_merge(&upgraded, false, "unused"), None);
+        assert_eq!(kimi_merge(&upgraded, "unused"), None);
         let conditional = original.replace(
             "event = \"TurnStarted\"",
             "event = \"TurnStarted\"\nmatcher = \"restricted-origin\"",
         );
-        assert!(kimi_merge(&conditional, false, UNIX).is_some());
+        assert!(kimi_merge(&conditional, UNIX).is_some());
     }
 
     #[test]
@@ -3711,17 +3992,25 @@ mod tests {
         let original = legacy_kimi_document();
         let block = reference_kimi("", UNIX).unwrap().unwrap();
         let duplicate = format!("{original}{block}");
-        let merged = kimi_merge(&duplicate, false, UNIX).unwrap();
+        let merged = kimi_merge(&duplicate, UNIX).unwrap();
         let upgraded = original.replace("timeout = 5", "timeout = 15");
         assert_eq!(merged, format!("{upgraded}\n\n"));
         let health = health_document(&merged, &path(), "kimi", Some((2, 3, 1))).unwrap();
         assert_eq!(health["duplicate_events"], json!([]));
         assert!(merged.contains("# Personal memory hook"));
-        assert_eq!(kimi_merge(&merged, false, UNIX), None);
+        assert_eq!(kimi_merge(&merged, UNIX), None);
         // A personal entry or different callback parameters forbid block removal.
-        for protected in [block.replace("timeout = 15", "timeout = 6"),
-            block.replace(KIMI_END, &format!("[[hooks]]\nevent = \"Stop\"\ncommand = \"personal-hook\"\n{KIMI_END}"))] {
-            assert_eq!(kimi_merge(&format!("{original}{protected}"), false, UNIX), Some(format!("{upgraded}{protected}")));
+        for protected in [
+            block.replace("timeout = 15", "timeout = 6"),
+            block.replace(
+                KIMI_END,
+                &format!("[[hooks]]\nevent = \"Stop\"\ncommand = \"personal-hook\"\n{KIMI_END}"),
+            ),
+        ] {
+            assert_eq!(
+                kimi_merge(&format!("{original}{protected}"), UNIX),
+                Some(format!("{upgraded}{protected}"))
+            );
         }
     }
 
@@ -3946,37 +4235,34 @@ mod tests {
 
     #[test]
     fn a_crlf_kimi_config_never_gets_a_second_block_on_windows() {
-        let lf = kimi_merge("default_model = \"probe\"\n", true, SHELL).unwrap();
+        let lf = kimi_merge("default_model = \"probe\"\n", SHELL).unwrap();
         assert!(lf.contains(&format!("command = {}\n", json!(SHELL))));
-        assert_eq!(kimi_merge(&lf, true, "unused"), None);
+        assert_eq!(kimi_merge(&lf, "unused"), None);
         // An editor saved the whole file with Windows line ends.
         let crlf = lf.replace('\n', "\r\n");
-        assert_eq!(kimi_merge(&crlf, true, "unused"), None);
-        // A block that misses events is replaced, keeping its command.
+        assert_eq!(kimi_merge(&crlf, "unused"), None);
+        // A block that misses an event keeps the original bytes and command.
         let partial = crlf.replace("event = \"SessionHeartbeat\"", "event = \"Other\"");
-        let merged = kimi_merge(&partial, true, "unused").unwrap();
+        let merged = kimi_merge(&partial, "unused").unwrap();
         assert_eq!(merged.matches(KIMI_BEGIN).count(), 1, "{merged}");
         assert_eq!(merged.matches(KIMI_END).count(), 1, "{merged}");
         assert!(
             merged.starts_with("default_model = \"probe\"\r\n"),
             "{merged}"
         );
-        assert_eq!(kimi_merge(&merged, true, "unused"), None);
+        assert_eq!(kimi_merge(&merged, "unused"), None);
         // Mixed line ends, and text around the block, are kept.
         let mixed = format!(
             "a = 1\r\n{}b = 2\r\n",
             &lf["default_model = \"probe\"\n".len()..]
         );
         let mixed = mixed.replacen(&format!("{KIMI_END}\n"), &format!("{KIMI_END}\r\n"), 1);
-        assert_eq!(kimi_merge(&mixed, true, "unused"), None);
+        assert_eq!(kimi_merge(&mixed, "unused"), None);
         // Only a marker line counts.
         let other = format!("{KIMI_BEGIN}X\r\nx = 1\n");
-        let merged = kimi_merge(&other, true, SHELL).unwrap();
+        let merged = kimi_merge(&other, SHELL).unwrap();
         assert!(merged.starts_with(&other), "{merged}");
         assert_eq!(merged.matches(&format!("{KIMI_BEGIN}\n")).count(), 1);
-        assert_eq!(marker_line("a\r\nb", "a", false), None);
-        assert_eq!(marker_line("a\r\nb", "a", true), Some((0, 3)));
-        assert_eq!(marker_line("ab\na\n", "a", false), Some((3, 2)));
     }
 
     /// A merge for an agent that reports `version`, which says how often it was asked.

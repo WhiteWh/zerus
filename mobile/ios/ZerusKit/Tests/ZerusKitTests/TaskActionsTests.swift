@@ -65,25 +65,108 @@ final class TaskActionsTests: XCTestCase {
         XCTAssertEqual(outcome, .uncertain(unrecorded))
     }
 
-    func testALostAnswerToTheSendIsUncertainAndHoldsTheTask() async throws {
-        let (computer, _, sync) = try world()
-        let task = try computer.store.filed("Add rate limiting")
-        // The relay may hold the request although its answer never arrived.
-        computer.update { $0.raw["task_send"] = { .failure(.networkConnectionLost) } }
-        let outcome = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: task.uuid, session: "codex/api")
-        guard case .uncertain = outcome else { return XCTFail("\(outcome)") }
-        let held = await sync.held(task.uuid)
-        XCTAssertTrue(held)
+    private static func receipt(_ id: String, state: String) -> StubProtocol.Reply {
+        let result: JSON = ["request_id": .string(id), "state": .string(state)]
+        return StubProtocol.json(200, result.compact)
     }
 
-    func testARelayRefusalBeforeTheSendIsRefused() async throws {
-        let (computer, _, sync) = try world()
-        let task = try computer.store.filed("Add rate limiting")
-        computer.update { $0.raw["task_send"] = { StubProtocol.json(400, #"{"error":"invalid task_send payload"}"#) } }
-        let outcome = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: task.uuid, session: "codex/api")
-        XCTAssertEqual(outcome, .refused("invalid task_send payload"))
-        let held = await sync.held(task.uuid)
-        XCTAssertFalse(held)
+    private var receiptPaths: [String] { StubProtocol.requests.filter { $0.method == "GET" }.map { $0.url.path } }
+
+    func testALostInvalidOrForeignPostAcknowledgementHoldsTheOriginalSend() async throws {
+        let acknowledgements: [StubProtocol.Reply] = [
+            .failure(.networkConnectionLost),
+            StubProtocol.json(200, "invalid JSON"),
+            Self.receipt("foreign", state: "queued")
+        ]
+        for acknowledgement in acknowledgements {
+            let (computer, _, sync) = try world()
+            let taskId = try computer.store.filed("Original task").uuid
+            computer.update {
+                $0.raw["task_send"] = { acknowledgement }
+                $0.readReceipt = { Self.receipt($0, state: "queued") }
+            }
+            let outcome = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: taskId, session: "codex/api")
+            guard case .uncertain = outcome else { return XCTFail("\(outcome)") }
+            let original = try XCTUnwrap(computer.envelopes.first { $0.string("operation") == "task_send" }).string("request_id")
+            try await sync.exchangeNow(connection, key, name: "orchard", computerId: "computer-1", fetch: [taskId])
+            let beforeCheck = computer.operations
+            await sync.settleSends(connection) { _ in "orchard" }
+            let held = await sync.held(taskId)
+            XCTAssertTrue(held, "A clean task exchange cannot settle a possibly accepted original")
+            let repeated = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: taskId, session: "codex/api")
+            guard case .uncertain = repeated else { return XCTFail("\(repeated)") }
+            XCTAssertEqual(receiptPaths, ["/v1/requests/\(original)"])
+            XCTAssertEqual(computer.operations, beforeCheck)
+            XCTAssertEqual(computer.operations.filter { $0 == "task_send" }, ["task_send"])
+        }
+    }
+
+    func testADefinitePostRefusalDoesNotHoldTheTask() async throws {
+        for status in [400, 403, 404] {
+            let (computer, _, sync) = try world()
+            let task = try computer.store.filed("Original task")
+            computer.update { $0.raw["task_send"] = { StubProtocol.json(status, #"{"error":"request not admitted"}"#) } }
+            let outcome = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: task.uuid, session: "codex/api")
+            XCTAssertEqual(outcome, .refused("request not admitted"))
+            let held = await sync.held(task.uuid)
+            XCTAssertFalse(held)
+            XCTAssertTrue(receiptPaths.isEmpty)
+            XCTAssertEqual(computer.operations.filter { $0 == "task_send" }, ["task_send"])
+        }
+    }
+
+    func testAReceiptReadFailureHoldsTheOriginalQueuedSend() async throws {
+        for (status, initialState) in [(403, "queued"), (404, "queued"), (404, "claimed")] {
+            let (computer, _, sync) = try world()
+            let taskId = try computer.store.filed("Original task").uuid
+            computer.update {
+                $0.receipts["task_send"] = { _ in (initialState, .null, .null) }
+                $0.readReceipt = { _ in StubProtocol.json(status, #"{"error":"receipt cannot be read"}"#) }
+            }
+            let outcome = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: taskId, session: "codex/api")
+            guard case .uncertain = outcome else { return XCTFail("\(outcome)") }
+            let original = try XCTUnwrap(computer.envelopes.first { $0.string("operation") == "task_send" }).string("request_id")
+            let receiptPath = "/v1/requests/\(original)"
+            XCTAssertEqual(receiptPaths, [receiptPath])
+
+            let beforeCheck = computer.operations
+            await sync.settleSends(connection) { _ in "orchard" }
+            var held = await sync.held(taskId)
+            XCTAssertTrue(held, "A clean task exchange cannot settle a queued original")
+            let repeated = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: taskId, session: "codex/api")
+            guard case .uncertain = repeated else { return XCTFail("\(repeated)") }
+            XCTAssertEqual(receiptPaths, [receiptPath, receiptPath])
+            XCTAssertEqual(computer.operations, beforeCheck)
+
+            computer.update { $0.readReceipt = { _ in Self.receipt("foreign", state: "completed") } }
+            await sync.settleSends(connection) { _ in "orchard" }
+            held = await sync.held(taskId)
+            XCTAssertTrue(held, "A terminal receipt for another request cannot settle this one")
+
+            computer.update { $0.readReceipt = { Self.receipt($0, state: "queued") } }
+            await sync.settleSends(connection) { _ in "orchard" }
+            held = await sync.held(taskId)
+            XCTAssertTrue(held, "A queued receipt cannot settle this send")
+            XCTAssertEqual(computer.operations, beforeCheck)
+
+            let terminalState = status == 403 ? "completed" : "failed"
+            computer.update {
+                $0.readReceipt = { Self.receipt($0, state: terminalState) }
+                $0.refusal = "The tasks could not be refreshed."
+            }
+            await sync.settleSends(connection) { _ in "orchard" }
+            held = await sync.held(taskId)
+            XCTAssertTrue(held, "The task still needs a clean exchange")
+            computer.update {
+                $0.refusal = nil
+                $0.readReceipt = { _ in StubProtocol.json(404, "{}") }
+            }
+            await sync.settleSends(connection) { _ in "orchard" }
+            held = await sync.held(taskId)
+            XCTAssertFalse(held)
+            XCTAssertEqual(receiptPaths, Array(repeating: receiptPath, count: 5))
+            XCTAssertEqual(computer.operations.filter { $0 == "task_send" }, ["task_send"])
+        }
     }
 
     func testAnUncertainSendHoldsUntilAnExchangeWithThatComputerEnds() async throws {
@@ -307,7 +390,7 @@ final class TaskActionsTests: XCTestCase {
         XCTAssertTrue(started); original.cancel(); release.signal(); _ = await original.value
         let held = await sync.held(task.uuid); XCTAssertTrue(held)
         let repeated = await sync.send(connection, key, name: "orchard", computerId: "computer-1", task: task.uuid, session: "codex/api")
-        guard case .refused = repeated else { return XCTFail("A cancelled posted original is not new Send authority") }
+        guard case .uncertain = repeated else { return XCTFail("A cancelled posted original stays unconfirmed") }
         XCTAssertEqual(computer.operations.filter { $0 == "task_send" }.count, 1)
     }
     func testBoundedUnknownSettlementAdvancesWhileNewHoldsArrive() async throws {

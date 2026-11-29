@@ -521,15 +521,14 @@ fn sessions_of(
     records: &[Value],
     marks: Option<&Value>,
     name_taken: Option<&dyn Fn(&str) -> bool>,
+    replies: &ListingReplies,
 ) -> Result<Vec<Value>> {
     let preferences = notifications::load();
     let mut summaries = Vec::new();
     for ((id, name, at), record) in rows.iter().zip(records) {
         let parts: Vec<_> = name.splitn(3, '/').collect();
-        let mut row = match name_taken {
-            Some(taken) => journal::archive_summary(record, taken(name)),
-            None => journal::summary(record, false),
-        };
+        let mut row =
+            journal::listing_summary(record, false, name_taken.map(|taken| taken(name)), replies);
         row.as_object_mut().ok_or("invalid archive summary")?.extend(json!({"name":name,"cmd":record["agent"],"project":parts.get(1),"tag":parts.get(2),"attached":0,"clients":[],"created":record["created"],"state":"archived","archive_id":id,"archived_at":at}).as_object().unwrap().clone());
         if record["backend"] != "agy" {
             row["resumable"] = json!(!string(record, "conversation_id").is_empty());
@@ -567,12 +566,23 @@ fn sessions_of(
 /// One archive page; `bounded` (zerus-080n8) caps its counts and scans, and
 /// without it the page is exactly what older clients read.
 pub(crate) fn page_with(value: &Value, bounded: bool) -> Result<Value> {
-    page_with_bounds(value, bounded.then_some(BOUNDS), None, None, true)
+    page_with_bounds(
+        value,
+        bounded.then_some(BOUNDS),
+        None,
+        None,
+        true,
+        &ListingReplies::default(),
+    )
 }
 
 /// Plain `ls` retains a recent archive window. Even its count reads only one
 /// row past that window; older rows are reached through the ordinary cursor.
-pub(super) fn preview(marks: &Value, name_taken: Option<&dyn Fn(&str) -> bool>) -> Result<Value> {
+pub(super) fn preview(
+    marks: &Value,
+    name_taken: Option<&dyn Fn(&str) -> bool>,
+    replies: &ListingReplies,
+) -> Result<Value> {
     let mut page = match page_with_bounds(
         &json!({}),
         Some(Bounds {
@@ -582,6 +592,7 @@ pub(super) fn preview(marks: &Value, name_taken: Option<&dyn Fn(&str) -> bool>) 
         Some(marks),
         name_taken,
         true,
+        replies,
     ) {
         Ok(page) => page,
         Err(error) => {
@@ -630,6 +641,7 @@ fn page_with_bounds(
     marks: Option<&Value>,
     name_taken: Option<&dyn Fn(&str) -> bool>,
     include_native: bool,
+    replies: &ListingReplies,
 ) -> Result<Value> {
     let q = validate(value)?;
     let _guard = lock(None)?;
@@ -667,7 +679,7 @@ fn page_with_bounds(
         let records = records_of(&nearest, q.limit)?;
         drop(db);
         drop(_guard); // Journal summaries never block live hooks or lifecycle writers.
-        let mut sessions = sessions_of(&nearest, &records, marks, name_taken)?;
+        let mut sessions = sessions_of(&nearest, &records, marks, name_taken, replies)?;
         let encode = |at: f64, id: &str, newer: bool| encode_cursor(&q, &catalog, at, id, newer);
         let (mut next, mut previous, mut position) =
             (w.next.clone(), w.previous.clone(), w.position);
@@ -744,7 +756,7 @@ fn page_with_bounds(
     let records = records_of(&rows, q.limit)?;
     drop(db);
     drop(_guard); // Journal summaries never block live hooks or lifecycle writers.
-    let sessions = sessions_of(&rows, &records, marks, name_taken)?;
+    let sessions = sessions_of(&rows, &records, marks, name_taken, replies)?;
     let encode = |at: f64, id: &str, newer: bool| -> Result<String> {
         Ok(URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&Cursor {
@@ -795,7 +807,7 @@ fn supported_provider(provider: &Value) -> bool {
 /// Refuse an inconsistent page instead of guessing a filtered total.
 pub(crate) fn page_scoped(value: &Value, windows_mobile: bool) -> Result<Value> {
     let result = if windows_mobile {
-        page_with_bounds(value, None, None, None, false)?
+        page_with_bounds(value, None, None, None, false, &ListingReplies::default())?
     } else {
         page(value)?
     };

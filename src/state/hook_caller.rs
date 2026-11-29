@@ -242,6 +242,29 @@ impl Caller {
         { true }
     }
 
+    pub(super) fn proves_background_clear(&mut self, record: &Value, job: &str, sid: &str) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let Authority::Native {
+                pin: Some(_),
+                pid,
+                background: true,
+                ..
+            } = self.authority
+            else {
+                return false;
+            };
+            external_agents::background_claude_hook(pid)
+                && self.recheck_for_claim(record).is_ok()
+                && continuations::job_conversation(record, pid, job, sid)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (record, job, sid);
+            false
+        }
+    }
+
     pub(super) fn bind_owner(&mut self, record: &Value) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Authority::Native {

@@ -135,6 +135,21 @@ fn damaged_display_evidence_cannot_decode_as_a_binding_or_drive_reconciliation()
     )
     .unwrap()
     .complete));
+    let page = pages::Reader::open_index(root.path(), store::Index::Certified)
+        .unwrap()
+        .revisions(0, None)
+        .unwrap();
+    let changed = page
+        .items
+        .iter()
+        .find(|item| item.source == key.0)
+        .unwrap();
+    assert!(!changed.tombstone && changed.stamp.is_some());
+    assert_eq!(
+        changed.value.as_ref().unwrap()["damaged"]["file"],
+        key.0.as_str()
+    );
+    assert!(changed.value.as_ref().unwrap().get("record").is_none());
     let mut worker = reconcile::Reconcile::default();
     worker.step(root.path()).unwrap();
     assert_eq!(fs::read(bad).unwrap(), original);

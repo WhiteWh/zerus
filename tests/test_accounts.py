@@ -331,10 +331,10 @@ class Accounts(unittest.TestCase):
             return line
         # The desktop's guarded, interactive sign-in and the plain CLI one.
         self.assertIn('-t',ssh_line('@peer','--expect-machine',machine,'account','login','work','--revision','r1',sign_in=True).split())
-        ssh_line('@peer','account','login','work',sign_in=True)
+        self.assertIn('-t',ssh_line('@peer','account','login','work',sign_in=True).split())
         ssh_line('@peer','account','ls',sign_in=False)
         ssh_line('@peer','--expect-machine',machine,'account','ls',sign_in=False)
-        ssh_line('@peer','--expect-machine',machine,'account','install','codex','--revision','r1',sign_in=False)
+        self.assertIn('-t',ssh_line('@peer','--expect-machine',machine,'account','install','codex','--revision','r1',sign_in=False).split())
 
     def test_permission_scope_is_shared_by_default_and_kept_beside_the_catalog(self):
         # zerus-f0uz8: an account's permission mode is shared by all its

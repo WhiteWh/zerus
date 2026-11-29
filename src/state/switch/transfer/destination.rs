@@ -3,6 +3,9 @@ use super::*;
 use crate::state::repositories::directory::Directory;
 use std::fs::File;
 
+#[cfg(windows)]
+pub(super) use crate::state::repositories::directory::WindowsStaging as Staging;
+
 pub(super) struct Destination {
     anchor: Directory,
     selected: PathBuf,
@@ -156,12 +159,14 @@ pub(super) fn exists(directory: &Directory, name: &str) -> Result<bool> {
 
 // This field drops after the staged file handle. On Windows an unlinked
 // open file can stay delete-pending until that handle closes.
+#[cfg(unix)]
 struct PrivateStage<'a> {
     original: Option<Directory>,
     parent: &'a Directory,
     name: String,
     retire: bool,
 }
+#[cfg(unix)]
 impl Drop for PrivateStage<'_> {
     fn drop(&mut self) {
         if !self.retire {
@@ -192,12 +197,14 @@ impl Drop for PrivateStage<'_> {
     }
 }
 
+#[cfg(unix)]
 pub(super) struct Staging<'a> {
     directory: &'a Directory,
     pub file: File,
     staging: std::cell::RefCell<PrivateStage<'a>>,
     pending: std::cell::Cell<bool>,
 }
+#[cfg(unix)]
 impl<'a> Staging<'a> {
     pub(super) fn create(directory: &'a Directory) -> Result<Self> {
         let name = format!(".zerus-conversation-{}", uuid::Uuid::new_v4());
@@ -335,6 +342,11 @@ impl<'a> Staging<'a> {
         Ok(())
     }
     #[cfg(test)]
+    fn private_for_test(&self) -> Result<bool> {
+        self.staging.borrow().original.as_ref().unwrap().private()
+    }
+
+    #[cfg(test)]
     pub(super) fn substitute_for_test(&self) -> PathBuf {
         let held = self.staging.borrow();
         let path = held
@@ -348,6 +360,7 @@ impl<'a> Staging<'a> {
         path
     }
 }
+#[cfg(unix)]
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
         let _ = self.cleanup();
@@ -414,10 +427,14 @@ mod tests {
             b"original"
         );
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign staging bytes");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::read(foreign.with_extension("retained")).unwrap(),
             b"original"
         );
+        #[cfg(windows)]
+        assert!(!foreign.with_extension("retained").exists(),
+            "same-parent publication consumed the original staging name; no fabricated second original");
     }
 
     #[test]
@@ -425,14 +442,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let parent = Directory::open(&crate::platform::canonical(root.path()).unwrap()).unwrap();
         let mut staging = Staging::create(&parent).unwrap();
-        let private = staging
-            .staging
-            .borrow()
-            .original
-            .as_ref()
-            .unwrap()
-            .private()
-            .unwrap();
+        let private = staging.private_for_test().unwrap();
         assert!(private);
         staging.file.write_all(b"original").unwrap();
         staging.file.sync_all().unwrap();
