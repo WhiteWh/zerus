@@ -224,6 +224,10 @@ fn execute_runs_a_command_and_delivers_an_agent_step_once() {
         let started = run("start", json!({"request": "Faster", "heads": on["heads"]})).unwrap();
         let id = started["run"].as_str().unwrap().to_owned();
 
+        let shown = run("show", json!({})).unwrap();
+        let off = run("enable", json!({"enabled": false, "heads": shown["attachment"]["heads"]})).unwrap();
+        assert!(run("execute", json!({"run": id, "heads": started["heads"]})).unwrap_err().to_string().contains("off"));
+        run("enable", json!({"enabled": true, "heads": off["heads"]})).unwrap();
         let measured = run("execute", json!({"run": id, "heads": started["heads"]})).unwrap();
         assert_eq!((measured["outcome"].clone(), measured["next"]["node"].clone()), (json!("ok"), json!("fix")), "{measured}");
         let shown = run("show", json!({})).unwrap();

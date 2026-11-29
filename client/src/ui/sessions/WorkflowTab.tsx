@@ -148,7 +148,7 @@ export function WorkflowTab(props: { session: Session }) {
   const canExecute = () => {
     const kind = waitingNode()?.kind.type;
     const delivery = currentVisit()?.visit.delivery ?? "";
-    return (kind === "agent" || kind === "command") && (!delivery || delivery.startsWith("refused"));
+    return !!attachment()?.enabled && (kind === "agent" || kind === "command") && (!delivery || delivery.startsWith("refused"));
   };
   const runPreview = () => act(async () => {
     let parsed: unknown;

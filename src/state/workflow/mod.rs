@@ -365,6 +365,10 @@ fn execute(input: &Value) -> anyhow::Result<Value> {
     let run = string(input, "run").to_owned();
     let (entry, def, node, visit_key, attempt) = {
         let _guard = workflow_lock()?;
+        // Execution off (a new revision applied) performs nothing.
+        if place.attachment()?.and_then(|entry| entry.set.get("enabled").cloned()) != Some(json!(true)) {
+            bail!("The workflow is off for this session; turn it on to run a step");
+        }
         let entry = place.run_entry(&run)?;
         if entry.heads != heads(&input["heads"]) {
             bail!("The run moved on meanwhile; read it again");
