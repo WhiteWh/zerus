@@ -155,6 +155,15 @@ fn a_session_runs_its_attached_workflow_through_the_journal() {
         // The run is over: a new one may start.
         let attachment = run("show", json!({}))["attachment"]["heads"].clone();
         run("start", json!({"request": "Again", "heads": attachment}));
+
+        // The local store is a private repository: every write is committed.
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&place.ledger.store).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert!(place.ledger.store.join(".git").exists(), "the local store is its own repository");
+        assert_eq!(git(&["status", "--porcelain", "--", "ledger", "lore"]), "", "nothing left uncommitted");
+        assert!(git(&["log", "--format=%s"]).contains("lore: Session Workflow report"));
     });
     std::env::remove_var("LORE_CACHE");
 }

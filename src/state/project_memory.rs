@@ -342,6 +342,23 @@ pub(crate) fn commit_config(dir: &Path, subject: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Commits `paths` (relative to `dir`) in a private Zerus store, as
+/// commit_config does lore.toml; nothing when they did not change, and never
+/// in a project's own working tree.
+pub(crate) fn commit_paths(dir: &Path, paths: &[&str], subject: &str) -> anyhow::Result<()> {
+    let Some(top) = working_tree(dir) else { return Ok(()) };
+    if !is_private(&top) {
+        return Ok(());
+    }
+    let status = git(dir, &[&["status", "--porcelain", "--"][..], paths].concat())?;
+    if status.is_empty() {
+        return Ok(());
+    }
+    git(dir, &[&["add", "--"][..], paths].concat())?;
+    git(dir, &[&["commit", "-q", "-m", subject, "--"][..], paths].concat())?;
+    Ok(())
+}
+
 /// Makes `dir` a lore root unless it is one; never overwrites a store.
 /// Outside any working tree it becomes a private repository (it must be new
 /// or empty); inside a Zerus store it is a plain workspace committed there;

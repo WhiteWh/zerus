@@ -189,6 +189,24 @@ pub(crate) fn ensure_kinds(store: &Path) -> Result<()> {
     crate::state::project_memory::commit_config(store, "lore: Session Workflow ledger kinds")
 }
 
+/// Commits the store's ledger journals and records after a workflow write,
+/// in a private Zerus store (a project's shared tree commits its own way).
+pub(crate) fn commit_journal(store: &Path, subject: &str) -> Result<()> {
+    let text = std::fs::read_to_string(store.join("lore.toml")).unwrap_or_default();
+    let document = text.parse::<toml_edit::DocumentMut>().ok();
+    let dir = |table: &str, default: &str| {
+        document.as_ref().and_then(|doc| doc.get(table)).and_then(|item| if table == "ledger" { item.get("dir") } else { Some(item) })
+            .and_then(|item| item.as_str()).unwrap_or(default).to_owned()
+    };
+    let journals = dir("ledger", "ledger");
+    let records = dir("dir", "lore");
+    let paths: Vec<&str> = [journals.as_str(), records.as_str()].into_iter().filter(|path| store.join(path).exists()).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    crate::state::project_memory::commit_paths(store, &paths, subject)
+}
+
 /// `text` with the workflow kinds declared; unchanged when they all are.
 pub(crate) fn with_kinds(text: &str) -> Result<String> {
     let mut document = text.parse::<toml_edit::DocumentMut>().context("lore.toml does not parse")?;

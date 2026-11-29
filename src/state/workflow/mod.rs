@@ -51,16 +51,24 @@ pub(crate) fn run(op: &str, input: &Value) -> anyhow::Result<Value> {
         _ => {
             let place = Place::of(input)?;
             let _guard = lock(None).map_err(|error| anyhow!(error))?;
-            match op {
-                "draft-get" => place.draft_get(),
+            let result = match op {
+                "draft-get" => return place.draft_get(),
+                "show" => return place.show(),
                 "draft-save" => place.draft_save(input),
                 "apply" => place.apply(input),
                 "enable" => place.enable(input),
                 "start" => place.start(input),
                 "report" => place.report(input),
-                "show" => place.show(),
                 _ => bail!("unknown workflow operation {op}"),
+            };
+            // A refused write may still have written its first lines (a
+            // report's visit): the journal is committed either way.
+            let committed = ledger::commit_journal(&place.ledger.store, &format!("lore: Session Workflow {op}"));
+            let mut value = result?;
+            if let Err(error) = committed {
+                value["journal_note"] = json!(format!("The journal is written but not committed: {error:#}"));
             }
+            Ok(value)
         }
     }
 }
