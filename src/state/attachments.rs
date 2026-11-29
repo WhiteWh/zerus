@@ -272,7 +272,7 @@ pub(super) fn page_dispatch(args:&[String])->Result<i32> {
     if flag!="--json" {return Err("Expected receipt-index-page SESSION --json".into());}
     let mut bytes=Vec::new();io::stdin().take(8193).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     if bytes.len()>8192 {return Err("Receipt page request is too large".into());}
-    let request:Request=serde_json::from_slice(&bytes).map_err(|_|"Invalid receipt page request")?;
+    let request:Request=serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|_|"Invalid receipt page request")?;
     if request.expected_run_id.is_empty() || request.expected_run_id.len()>128 || request.expected_conversation_id.len()>512 || request.agent_id.len()>512 || request.archive_id.len()>128 {
         return Err("Invalid receipt target identity".into());
     }
@@ -482,7 +482,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         let mut bytes = Vec::new();
         io::stdin().take(30 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() > 30 * 1024 * 1024 { return Err("Attachment request is too large".into()); }
-        let request: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let request: Value = serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|e| e.to_string())?;
         let native = dsh::exists(name);
         if let (false, Some(created)) = (native, untracked_request(&request)) {
             let _guard = lock(None)?;

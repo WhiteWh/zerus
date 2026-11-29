@@ -540,7 +540,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if bytes.len() > 8192 {
         return Err("parent request exceeds limits".into());
     }
-    let request: Request = serde_json::from_slice(&bytes).map_err(|_| USAGE.to_owned())?;
+    let request: Request = serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|_| USAGE.to_owned())?;
     if project != request.project.is_some() {
         return Err(USAGE.into());
     }

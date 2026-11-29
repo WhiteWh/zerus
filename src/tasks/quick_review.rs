@@ -32,7 +32,7 @@ pub(super) fn read() -> Result<Request> {
     if bytes.len() as u64 > LIMIT {
         return Err(fail("Quick review request exceeds 8192 bytes."));
     }
-    let request = serde_json::from_slice::<Request>(&bytes).map_err(fail)?;
+    let request = serde_json::from_slice::<Request>(crate::state::without_bom(&bytes)).map_err(fail)?;
     let (revision, report) = request.guard();
     validate_guard(revision, report)?;
     Ok(request)

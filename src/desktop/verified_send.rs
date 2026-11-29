@@ -20,7 +20,7 @@ pub(crate) fn dispatch() -> Result<i32> {
     let config = Config::load()?;
     let location = Location::new(&config)?;
     let scope = ui_authority::Scope::new(&config, &location);
-    let permit = Permit(ui_authority::authenticate_verified_send(&scope, serde_json::from_slice(&bytes)?)?);
+    let permit = Permit(ui_authority::authenticate_verified_send(&scope, serde_json::from_slice(crate::state::without_bom(&bytes))?)?);
     let intent = permit.0.verified_send()?;
     let status = super::status(&location)?;
     ensure!(

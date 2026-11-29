@@ -130,7 +130,7 @@ fn stdin_content(args: &[String]) -> Result<Content> {
     let mut bytes = Vec::new();
     std::io::stdin().take(29 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(fail)?;
     if bytes.len() > 29 * 1024 * 1024 { return Err(fail("task content exceeds 29 MiB")); }
-    serde_json::from_slice(&bytes).map_err(fail)
+    serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(fail)
 }
 
 /// Refuses an agent's empty text with where it goes: agents tend to pass texts

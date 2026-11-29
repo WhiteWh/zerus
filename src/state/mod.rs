@@ -2,6 +2,8 @@
 //!
 //! Version-one manifests and journal rows deliberately remain compatible with
 //! the original helper: an upgrade must never orphan a saved conversation.
+#[cfg(test)]
+mod stdin_bom_tests;
 mod answer_channel;
 mod agent_hint;
 pub(crate) mod retired_agy;
@@ -403,12 +405,18 @@ pub(super) fn now() -> f64 {
         .as_secs_f64()
 }
 
+/// JSON piped from Windows PowerShell 5.1 starts with a UTF-8 BOM, which
+/// serde refuses; every stdin JSON reader parses the bytes after it.
+pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
 pub(super) fn stdin_json() -> Result<Value> {
-    let mut input = String::new();
+    let mut input = Vec::new();
     io::stdin()
-        .read_to_string(&mut input)
+        .read_to_end(&mut input)
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(&input).map_err(|e| e.to_string())
+    serde_json::from_slice(without_bom(&input)).map_err(|e| e.to_string())
 }
 
 pub(super) fn nonempty_env(name: &str) -> Option<String> {

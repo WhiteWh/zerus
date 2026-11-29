@@ -2333,7 +2333,7 @@ fn forwarded_answer_input(command: &str, args: &[String]) -> Result<Option<fs::F
     if bytes.len() > 128 * 1024 {
         return Err(Error::new(1, "answer payload exceeds128 KiB"));
     }
-    if let Some(reason) = serde_json::from_slice::<Value>(&bytes)
+    if let Some(reason) = serde_json::from_slice::<Value>(crate::state::without_bom(&bytes))
         .ok()
         .and_then(|answer| {
             let id = answer["question_id"].as_str()?;

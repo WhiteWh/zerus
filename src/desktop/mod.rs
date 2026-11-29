@@ -443,7 +443,7 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
                     "ownership query limit"
                 );
                 let query: zerus_client_core::desktop::ownership::Query =
-                    serde_json::from_slice(&bytes)?;
+                    serde_json::from_slice(crate::state::without_bom(&bytes))?;
                 ensure!(query.valid(), "invalid ownership query");
                 let value =
                     match exchange(&location, "request", Some(serde_json::to_value(&query)?))? {
@@ -535,7 +535,7 @@ pub fn dispatch(config: &Config, target: &str, args: &[String], dry: bool) -> cl
                     "desktop request exceeds its limit"
                 );
                 let request: Value =
-                    serde_json::from_slice(&bytes).context("invalid desktop request")?;
+                    serde_json::from_slice(crate::state::without_bom(&bytes)).context("invalid desktop request")?;
                 let value = match exchange(
                     &location,
                     if args[0] == "frontend-request" {

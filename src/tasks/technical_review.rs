@@ -133,7 +133,7 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
         ));
     };
     let req: Configure =
-        serde_json::from_slice(&bounded(std::io::stdin().lock())?).map_err(fail)?;
+        serde_json::from_slice(crate::state::without_bom(&bounded(std::io::stdin().lock())?)).map_err(fail)?;
     let (project, _) = super::project(config, project)?;
     if zerus_replica::command_word(&project).as_deref() != Some(project.as_str()) {
         return Err(fail(

@@ -1413,7 +1413,7 @@ fn read_request_bytes() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn parse_request(bytes: &[u8]) -> Result<Value> {
-    let request: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let request: Value = serde_json::from_slice(crate::state::without_bom(bytes)).map_err(|e| e.to_string())?;
     let id =
         uuid::Uuid::parse_str(string(&request, "request_id")).map_err(|_| "Invalid request ID")?;
     if id.is_nil() || id.to_string() != string(&request, "request_id") {

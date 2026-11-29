@@ -39,7 +39,7 @@ fn request_value(schemas: &[u64]) -> Result<Value> {
         return Err(fail("the request exceeds 64 KiB"));
     }
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|e| fail(format!("invalid request: {e}")))?;
+        serde_json::from_slice(crate::state::without_bom(&bytes)).map_err(|e| fail(format!("invalid request: {e}")))?;
     match value.get("schema").and_then(Value::as_u64) {
         Some(schema) if schemas.contains(&schema) => {}
         Some(other) => return Err(fail(format!("unknown request schema {other}"))),
