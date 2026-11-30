@@ -877,7 +877,11 @@ func serveView(configPath, address string, ready func(string)) error {
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return err
+		// Another account of this computer may hold the port: a page of
+		// one's own takes a free one instead (web-address.txt names it).
+		if listener, err = net.Listen("tcp", net.JoinHostPort(host, "0")); err != nil {
+			return err
+		}
 	}
 	token, err := newIdentity()
 	if err != nil {
@@ -890,6 +894,8 @@ func serveView(configPath, address string, ready func(string)) error {
 	s := &webServer{path: configPath, launch: launch, token: token, cfg: cfg, clients: map[string]*brokerClient{}, catalog: map[string][]BrokerEntry{}}
 	s.origin = "http://" + listener.Addr().String()
 	open := s.origin + "/open?k=" + launch
+	// Where this account's page runs, for shortcuts that open it later.
+	_ = os.WriteFile(filepath.Join(filepath.Dir(configPath), "web-address.txt"), []byte(s.origin+"\n"), 0600)
 	fmt.Fprintln(os.Stderr, "broker view: "+open+" (Ctrl+C to stop)")
 	if ready != nil {
 		ready(open)
