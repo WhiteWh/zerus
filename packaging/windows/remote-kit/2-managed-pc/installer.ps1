@@ -64,6 +64,15 @@ function Test-AdminMember([string]$sid) {
         # shows membership through a domain group, which sshd counts as administrator.
         if ((& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv | Out-String) -match 'S-1-5-32-544') { return $true }
     }
+    # A domain account may be an administrator through a domain group: ask for its
+    # logon token (Kerberos S4U), which lists that membership as sshd sees it.
+    try {
+        $upn = ([ADSI]"LDAP://<SID=$sid>").Properties['userPrincipalName'].Value
+        if ($upn) {
+            $token = New-Object Security.Principal.WindowsIdentity($upn)
+            return [bool]($token.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' })
+        }
+    } catch { }
     try {
         $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
         return $members -contains $sid
@@ -435,7 +444,8 @@ if ($Stage -eq 'User') {
     Step 'executor-autostart' {
         # the account name from its SID: over SSH USERDOMAIN can read WORKGROUP
         $me = (Me).Name
-        $action = New-ScheduledTaskAction -Execute $exe -Argument "executor-serve `"$config`"" -WorkingDirectory $ExecutorRoot
+        # No console window: a visible one gets closed as clutter, which stops the executor
+        $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument "--headless `"$exe`" executor-serve `"$config`"" -WorkingDirectory $ExecutorRoot
         $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $me), (New-ScheduledTaskTrigger -Daily -At 6am))
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
