@@ -149,9 +149,9 @@ function renderWelcome(d) {
     <h2>Connect to your first broker</h2>
     <p class="muted">A broker is a computer that publishes what it builds. You fetch from it with your own key.</p>
     <ol>
-      <li>Send your key's fingerprint to the broker's operator: <button class="link" data-action="key">show my key</button>.</li>
-      <li>Ask the operator for the broker's connection (the output of <code>hgs-executor broker-connection</code>).</li>
+      <li>Ask the broker's operator for its connection (the output of <code>hgs-executor broker-connection</code>).</li>
       <li>Add the broker here with that connection.</li>
+      <li>Press <b>Ask for access</b> on its page; the operator admits this computer from theirs.</li>
     </ol>
     <button class="btn" data-action="add">Add broker</button></div></div>`;
 }
