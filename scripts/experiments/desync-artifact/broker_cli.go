@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -377,6 +378,14 @@ func jobCommand(cfg *BrokerConfig, args []string) error {
 		id, err := newGenerationID(time.Now())
 		if err != nil {
 			return err
+		}
+		// The expected end comes from earlier successful runs of the same job.
+		if fields["expected_end"] == "" {
+			if m, err := strconv.Atoi(fields["expected_minutes"]); err == nil && m > 0 {
+				fields["expected_end"] = time.Now().Add(time.Duration(m) * time.Minute).UTC().Format(time.RFC3339)
+			} else if d := expectedDuration(cfg, args[1]); d > 0 {
+				fields["expected_end"] = time.Now().Add(d).UTC().Format(time.RFC3339)
+			}
 		}
 		j := BrokerJob{ID: id, Name: args[1], State: "running", Started: now, Updated: now, Fields: fields}
 		if err := writeJSONFile(filepath.Join(jobsDir(cfg), id+".json"), j); err != nil {

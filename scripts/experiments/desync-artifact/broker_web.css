@@ -347,3 +347,40 @@ details.card.failing { border-color: var(--danger); }
 .how-row select { flex: 1; min-width: 0; height: 26px; }
 .how-note { color: var(--muted); font-size: 12px; padding-left: 88px; }
 .how-list pre { margin: 0 0 0 88px; max-height: 220px; }
+
+/* sections as tables */
+.none { color: var(--dim); font-style: italic; margin: 4px 0 2px; }
+.table-wrap { overflow-x: auto; }
+table.builds { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.builds th { text-align: left; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--label);
+  padding: 4px 10px 6px; border-bottom: 1px solid var(--divider); white-space: nowrap; }
+table.builds td { padding: 7px 10px; border-top: 1px solid var(--divider); vertical-align: middle; }
+table.builds tr.first:first-child td { border-top: none; }
+table.builds tr.more td, table.builds tr.older td { border-top: 1px dashed var(--divider); }
+table.builds tr.older td { padding-top: 3px; padding-bottom: 3px; }
+table.builds td.name { font-weight: 600; font-size: 13px; white-space: nowrap; }
+table.builds td.br { font-weight: 600; color: var(--text); }
+table.builds tr:hover td { background: var(--card-hover); }
+.small { font-size: 11px; font-weight: 400; }
+.sub-src { color: var(--muted); font-size: 11px; margin-top: 2px; white-space: nowrap; }
+.row-actions { display: flex; flex-wrap: nowrap; gap: 4px; justify-content: flex-end; }
+/* jobs */
+.job { padding: 8px 0; border-top: 1px solid var(--divider); }
+.job:first-child { border-top: none; }
+.job-top { display: flex; gap: 10px; align-items: baseline; margin-bottom: 5px; flex-wrap: wrap; }
+.job-top .title { font-weight: 600; }
+.job-top .br { font-weight: 600; font-size: 12px; }
+.job-msg { color: var(--text-2); margin-top: 2px; }
+.grow { flex: 1; }
+.busy-bar > i { width: 30% !important; animation: slide 1.4s ease-in-out infinite; }
+@keyframes slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+/* variants */
+.seg.wide { margin-bottom: 10px; }
+.seg.wide button { padding: 4px 12px; }
+.how-actions { display: flex; gap: 6px; }
+.how-list .how-note { padding-left: 0; }
+.how-list pre { margin: 0; }
+
+.dev-row .dev-ident { display: inline-flex; gap: 8px; align-items: center; flex: none; white-space: nowrap; }
+
+.ask-first { font-size: 11px; font-weight: 600; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 7px; white-space: nowrap; }

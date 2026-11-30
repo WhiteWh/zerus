@@ -586,8 +586,14 @@ counts automation results in a log. The page shows passed, failed and skipped
 counts, the failed tests, and the latest result on the build it tested.
 
 Devices: `"devices": [{"name": "...", "kind": "console|computer|mobile|other",
-"label": "...", "note": "..."}]` in the broker configuration lists what tests
-run on. A device is free, busy (holder, purpose, since, expected end, overdue),
+"label": "...", "serial": "...", "address": "...", "owner": "...", "note":
+"..."}]` in the broker configuration lists what tests run on. `serial`,
+`address` and `owner` say which physical device it is and whose, since alike
+devices often share a network; the page marks a device without them.
+`"restricted": true` marks a device "ask first": agents use it only with a
+person's permission (a job or reservation names `allowed_by=PERSON`), while a
+person may still reserve it from the page after a warning. An admin lifts or
+restores the mark from the page; that choice is kept apart from reservations. A device is free, busy (holder, purpose, since, expected end, overdue),
 in maintenance or offline. A person reserves one from the page or with
 `broker-device CONFIG reserve NAME holder= purpose= minutes=`; only the holder
 or an admin releases it. A job started with `device=NAME` holds the device

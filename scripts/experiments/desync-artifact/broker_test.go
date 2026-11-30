@@ -1239,3 +1239,54 @@ func TestDevicesAreHeldByPeopleAndTestJobs(t *testing.T) {
 		t.Fatalf("the holder's release: %d", code)
 	}
 }
+
+func TestAskFirstDevicesNeedAPersonsPermission(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Devices = []BrokerDevice{{Name: "kit-1", Kind: "console", Serial: "SN-1", Address: "10.0.0.7", Owner: "alex", Restricted: true}}
+	f.cfg.Listen = []string{"127.0.0.1:7450"}
+	if err := f.cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Listen = []string{"127.0.0.1:0"}
+	d, _ := f.cfg.device("kit-1")
+	if s := readDevice(f.cfg, d); !s.Restricted || s.Serial != "SN-1" || s.Owner != "alex" {
+		t.Fatalf("state %+v", s)
+	}
+	// An agent's job without a person's permission is refused; with it, it runs.
+	id, _ := startJob(f.cfg, "smoke", nil)
+	if err := jobTakesDevice(f.cfg, id, "smoke", map[string]string{"device": "kit-1"}); err == nil || !strings.Contains(err.Error(), "ask first") {
+		t.Fatalf("an agent took an ask-first device: %v", err)
+	}
+	if err := jobTakesDevice(f.cfg, id, "smoke", map[string]string{"device": "kit-1", "allowed_by": "alex"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := changeDevice(f.cfg, "kit-1", deviceChange{Action: "release", Holder: "job smoke"}); err != nil {
+		t.Fatal(err)
+	}
+	// A person may reserve it from the page.
+	if _, err := changeDevice(f.cfg, "kit-1", deviceChange{Action: "reserve", Holder: "sam", Person: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := changeDevice(f.cfg, "kit-1", deviceChange{Action: "release", Holder: "sam"}); err != nil {
+		t.Fatal(err)
+	}
+	// Only an admin lifts the mark; it survives reservations; then agents need no permission.
+	if _, err := changeDevice(f.cfg, "kit-1", deviceChange{Action: "allow", Holder: "sam"}); err == nil {
+		t.Fatal("a plain client lifted the mark")
+	}
+	if s, err := changeDevice(f.cfg, "kit-1", deviceChange{Action: "allow", Holder: "alex", Force: true}); err != nil || s.Restricted || s.PolicyBy != "alex" {
+		t.Fatalf("allow %+v %v", s, err)
+	}
+	if err := jobTakesDevice(f.cfg, id, "smoke", map[string]string{"device": "kit-1"}); err != nil {
+		t.Fatalf("an allowed device refused an agent: %v", err)
+	}
+	if s := readDevice(f.cfg, d); s.Restricted || s.State != "busy" {
+		t.Fatalf("after allow %+v", s)
+	}
+	if _, err := changeDevice(f.cfg, "kit-1", deviceChange{Action: "release", Holder: "job smoke"}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := changeDevice(f.cfg, "kit-1", deviceChange{Action: "restrict", Holder: "alex", Force: true}); !s.Restricted {
+		t.Fatal("the mark did not come back")
+	}
+}

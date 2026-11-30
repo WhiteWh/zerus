@@ -26,24 +26,45 @@ type BrokerDevice struct {
 	Label   string `json:"label,omitempty"` // free text, e.g. the platform or model
 	Project string `json:"project,omitempty"`
 	Note    string `json:"note,omitempty"`
+	// Serial, Address and Owner tell which physical device this is and whose:
+	// several alike devices may share a network.
+	Serial  string `json:"serial,omitempty"`
+	Address string `json:"address,omitempty"`
+	Owner   string `json:"owner,omitempty"`
+	// Restricted ("ask first"): agents may use the device only with a
+	// person's permission. A person lifts or restores it from the page.
+	Restricted bool `json:"restricted,omitempty"`
+}
+
+// devicePolicy is a person's override of a device's restriction.
+type devicePolicy struct {
+	Restricted bool   `json:"restricted"`
+	By         string `json:"by"`
+	At         string `json:"at"`
 }
 
 // DeviceState is a device's current state.
 type DeviceState struct {
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Label    string `json:"label,omitempty"`
-	Note     string `json:"note,omitempty"`
-	State    string `json:"state"` // free, busy, maintenance, offline
-	Holder   string `json:"holder,omitempty"`
-	Purpose  string `json:"purpose,omitempty"`
-	Job      string `json:"job,omitempty"`
-	Since    string `json:"since,omitempty"`
-	Expected string `json:"expected_end,omitempty"`
-	Overdue  bool   `json:"overdue,omitempty"`
-	Progress string `json:"progress,omitempty"`
-	Manage   bool   `json:"manage,omitempty"`
-	Reserve  bool   `json:"reserve,omitempty"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Label   string `json:"label,omitempty"`
+	Note    string `json:"note,omitempty"`
+	Serial  string `json:"serial,omitempty"`
+	Address string `json:"address,omitempty"`
+	Owner   string `json:"owner,omitempty"`
+	// Restricted is the device's effective "ask first" mark.
+	Restricted bool   `json:"restricted,omitempty"`
+	PolicyBy   string `json:"policy_by,omitempty"`
+	State      string `json:"state"` // free, busy, maintenance, offline
+	Holder     string `json:"holder,omitempty"`
+	Purpose    string `json:"purpose,omitempty"`
+	Job        string `json:"job,omitempty"`
+	Since      string `json:"since,omitempty"`
+	Expected   string `json:"expected_end,omitempty"`
+	Overdue    bool   `json:"overdue,omitempty"`
+	Progress   string `json:"progress,omitempty"`
+	Manage     bool   `json:"manage,omitempty"`
+	Reserve    bool   `json:"reserve,omitempty"`
 }
 
 var deviceKinds = map[string]bool{"console": true, "computer": true, "mobile": true, "other": true}
@@ -59,7 +80,7 @@ func validateDevices(c *BrokerConfig) error {
 		if d.Kind == "" {
 			d.Kind = "other"
 		}
-		if !deviceKinds[d.Kind] || len(d.Label) > 80 || len(d.Note) > 200 {
+		if !deviceKinds[d.Kind] || len(d.Label) > 80 || len(d.Note) > 200 || len(d.Serial) > 80 || len(d.Address) > 80 || len(d.Owner) > 80 {
 			return fmt.Errorf("device %s: kind is console, computer, mobile or other", d.Name)
 		}
 		if c.Access != nil && d.Project != "" && !accessName(d.Project) {
@@ -82,10 +103,20 @@ func devicePath(cfg *BrokerConfig, name string) string {
 	return filepath.Join(cfg.State, "devices", name+".json")
 }
 
+func policyPath(cfg *BrokerConfig, name string) string {
+	return filepath.Join(cfg.State, "devices", name+".policy.json")
+}
+
 func readDevice(cfg *BrokerConfig, d *BrokerDevice) DeviceState {
 	s := DeviceState{State: "free"}
 	_ = readJSONFile(devicePath(cfg, d.Name), 64*1024, &s)
 	s.Name, s.Kind, s.Label, s.Note = d.Name, d.Kind, d.Label, d.Note
+	s.Serial, s.Address, s.Owner = d.Serial, d.Address, d.Owner
+	s.Restricted, s.PolicyBy = d.Restricted, ""
+	var policy devicePolicy
+	if readJSONFile(policyPath(cfg, d.Name), 4096, &policy) == nil {
+		s.Restricted, s.PolicyBy = policy.Restricted, policy.By
+	}
 	if s.State == "" {
 		s.State = "free"
 	}
@@ -118,7 +149,9 @@ func shortLock(path string) (func(), error) {
 }
 
 type deviceChange struct {
-	Action   string // reserve, release, maintenance, offline, free
+	Action   string // reserve, release, maintenance, offline, free, restrict, allow
+	Person   bool   // a person acting from the page (may use an ask-first device)
+	Allowed  string // the person who allowed an agent to use an ask-first device
 	Holder   string
 	Purpose  string
 	Job      string
@@ -146,7 +179,23 @@ func changeDevice(cfg *BrokerConfig, name string, c deviceChange) (DeviceState, 
 	s := readDevice(cfg, d)
 	now := time.Now().UTC()
 	switch c.Action {
+	case "restrict", "allow":
+		if !c.Force {
+			return s, errors.New("only an admin changes whether agents must ask first")
+		}
+		policy := devicePolicy{Restricted: c.Action == "restrict", By: c.Holder, At: now.Format(time.RFC3339)}
+		if err := writeJSONFile(policyPath(cfg, d.Name), policy); err != nil {
+			return s, err
+		}
+		fields := map[string]string{"kind": "device", "device": d.Name, "action": c.Action, "by": c.Holder}
+		if id, err := startJob(cfg, "device", fields); err == nil {
+			_ = updateJob(cfg, id, "succeeded", nil)
+		}
+		return readDevice(cfg, d), nil
 	case "reserve":
+		if s.Restricted && !c.Person && c.Allowed == "" {
+			return s, fmt.Errorf("%s is marked ask first: an agent uses it only with a person's permission; name who allowed it with allowed_by=NAME", d.Name)
+		}
 		if s.State == "busy" && s.Holder != c.Holder {
 			msg := fmt.Sprintf("%s: held by %s", errDeviceBusy, s.Holder)
 			if s.Purpose != "" {
@@ -193,6 +242,9 @@ func changeDevice(cfg *BrokerConfig, name string, c deviceChange) (DeviceState, 
 	fields := map[string]string{"kind": "device", "device": d.Name, "action": c.Action, "by": c.Holder}
 	if c.Purpose != "" {
 		fields["purpose"] = c.Purpose
+	}
+	if c.Allowed != "" {
+		fields["allowed_by"] = c.Allowed
 	}
 	if id, err := startJob(cfg, "device", fields); err == nil {
 		_ = updateJob(cfg, id, "succeeded", nil)
@@ -261,7 +313,7 @@ func deviceCommand(cfg *BrokerConfig, args []string) error {
 	if holder == "" {
 		holder = "operator"
 	}
-	c := deviceChange{Action: args[0], Holder: holder, Purpose: opts["purpose"], Minutes: minutes, Force: true}
+	c := deviceChange{Action: args[0], Holder: holder, Purpose: opts["purpose"], Minutes: minutes, Force: true, Allowed: opts["allowed_by"]}
 	if args[0] == "reserve" {
 		c.Force = false
 	}
@@ -299,14 +351,22 @@ func jobTakesDevice(cfg *BrokerConfig, id, name string, fields map[string]string
 	if fields["output"] != "" {
 		purpose += " on " + fields["output"]
 	}
-	_, err := changeDevice(cfg, device, deviceChange{Action: "reserve", Holder: holder, Purpose: purpose, Job: id, Expected: expected})
+	_, err := changeDevice(cfg, device, deviceChange{Action: "reserve", Holder: holder, Purpose: purpose, Job: id, Expected: expected, Allowed: fields["allowed_by"]})
 	return err
 }
 
 // jobFreesDevice releases the device a finished job holds.
 func jobFreesDevice(cfg *BrokerConfig, j BrokerJob) {
+	if j.Fields["kind"] == "device" || j.Fields["kind"] == "delete" {
+		return
+	}
+	if j.State == "succeeded" {
+		if started, err := time.Parse(time.RFC3339, j.Started); err == nil {
+			recordDuration(cfg, j.Name, time.Since(started).Seconds())
+		}
+	}
 	device := j.Fields["device"]
-	if device == "" || j.Fields["kind"] == "device" {
+	if device == "" {
 		return
 	}
 	d, err := cfg.device(device)
@@ -316,9 +376,6 @@ func jobFreesDevice(cfg *BrokerConfig, j BrokerJob) {
 	s := readDevice(cfg, d)
 	if s.State == "busy" && s.Job == j.ID {
 		_, _ = changeDevice(cfg, device, deviceChange{Action: "release", Holder: s.Holder})
-	}
-	if started, err := time.Parse(time.RFC3339, j.Started); err == nil {
-		recordDuration(cfg, j.Name, time.Since(started).Seconds())
 	}
 }
 
@@ -363,8 +420,10 @@ func (s *brokerServer) deviceAction(w http.ResponseWriter, r *http.Request, name
 	}
 	who := s.gate.caller(r)
 	admin := s.gate.manageDevice(r, d)
-	c := deviceChange{Action: req.Action, Holder: who, Purpose: req.Purpose, Minutes: req.Minutes, Force: admin}
+	// The page acts for a person, who may use an ask-first device.
+	c := deviceChange{Action: req.Action, Holder: who, Purpose: req.Purpose, Minutes: req.Minutes, Force: admin, Person: true}
 	switch req.Action {
+	case "restrict", "allow":
 	case "reserve":
 		if !s.gate.mayReserve(r, d) {
 			brokerFail(w, 403, "this client may not reserve the device")

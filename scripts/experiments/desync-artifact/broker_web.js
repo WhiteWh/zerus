@@ -3,6 +3,8 @@
 // which reaches each broker over the client's pinned connection.
 
 const TOKEN = document.querySelector('meta[name="broker-token"]').content;
+const MAIN_KINDS = ["build", "binaries", "cooked"];
+const KIND_TITLE = { build: "Builds", binaries: "Binaries", cooked: "Cooked content", other: "Other" };
 const KIND_TEXT = {
   build: "Builds made on this computer, ready to run or install.",
   binaries: "Compiled binaries of a project or its engine, so you do not have to compile.",
@@ -200,11 +202,12 @@ function renderFilesTab(b, d) {
   const finished = jobs.filter((j) => j.state !== "running");
   let html = "";
   if (pulls.length) html += renderPulls(b, pulls);
-  if (running.length) html += card(b.name + ":running", `<div class="card-title"><h3>Running on the broker</h3><p>Jobs the broker reports while it builds.</p></div>`,
-    running.map(renderJob).join(""));
-  if (!(b.groups || []).length) html += card(b.name + ":nothing", `<div class="card-title"><h3>Nothing published yet</h3>
-    <p>The operator adds outputs to the broker's configuration; they appear after their first publication.</p></div>`, "");
-  for (const grp of b.groups || []) html += renderGroup(b, grp);
+  html += card(b.name + ":running", `<div class="card-title"><h3>Running on the broker <span class="kind-badge ${running.length ? "kind-cooked" : "kind-other"}">${running.length}</span></h3>
+    <p>Jobs the broker reports while it builds.</p></div>`, running.length ? running.map(renderJob).join("") : `<p class="none">none</p>`);
+  // Every main kind has its section, empty ones say so.
+  const byKind = new Map((b.groups || []).map((g) => [g.kind, g]));
+  const kinds = [...MAIN_KINDS, ...[...byKind.keys()].filter((k) => !MAIN_KINDS.includes(k))];
+  for (const kind of kinds) html += renderGroup(b, byKind.get(kind) || { kind, title: KIND_TITLE[kind] || kind, outputs: [] });
   if (finished.length) html += card(b.name + ":jobs", `<div class="card-title"><h3>Recent jobs</h3><p>${finished.length} finished</p></div>`,
     finished.map(renderJob).join(""), "", true);
   return html + renderHow(b, d);
@@ -233,18 +236,38 @@ function renderPulls(b, pulls) {
 
 function renderJob(j) {
   const f = j.fields || {};
-  const pct = Number(f.progress || (j.state === "succeeded" ? 100 : 0));
-  const detail = [f.output, f.branch && `branch ${f.branch}`, f.stage, f.part && `part ${f.part}`,
-    f.total && `${f.cooked || 0} of ${f.total} packages`, f.exit_code && `exit ${f.exit_code}`, f.by && `by ${f.by}`, f.message].filter(Boolean).join(", ");
-  return `<div class="row"><div><div class="title">${esc(j.name)}</div><div class="sub">${esc((j.updated || "").replace("T", " ").replace("Z", ""))}</div></div>
-    <div><div class="progress${j.state === "failed" ? " fail" : ""}"><i data-pct="${Math.min(100, pct)}"></i></div>
-    <div class="progress-text"><span class="status-word status-${esc(j.state)}">${esc(j.state)}</span> ${esc(detail)}</div></div><div></div></div>`;
+  const started = j.started ? new Date(j.started) : null;
+  const end = f.expected_end ? new Date(f.expected_end) : null;
+  const running = j.state === "running";
+  const elapsed = started ? Math.max(0, Math.round((Date.now() - started) / 60000)) : null;
+  let pct = f.progress !== undefined && f.progress !== "" ? Number(f.progress) : null;
+  if (pct === null && running && started && end && end > started) pct = Math.min(99, (Date.now() - started) / (end - started) * 100);
+  if (!running && j.state === "succeeded") pct = 100;
+  const left = running && end ? Math.round((end - Date.now()) / 60000) : null;
+  const updated = j.updated ? Math.max(0, Math.round((Date.now() - new Date(j.updated)) / 1000)) : null;
+  const facts = [
+    pct !== null ? `${Math.round(pct)}%` : "",
+    running && elapsed !== null ? `${span(elapsed)} running` : "",
+    left !== null ? (left >= 0 ? `about ${span(left)} left` : `${span(left)} over the usual time`) : "",
+    f.stage, f.part && `part ${f.part}`, f.total && `${f.cooked || 0} of ${f.total} packages`,
+    f.exit_code && `exit ${f.exit_code}`, f.by && `by ${f.by}`,
+  ].filter(Boolean).join(", ");
+  const bar = pct === null && running ? `<div class="progress busy-bar"><i></i></div>`
+    : `<div class="progress${j.state === "failed" ? " fail" : ""}"><i data-pct="${Math.max(2, Math.min(100, pct || 0)).toFixed(1)}"></i></div>`;
+  return `<div class="job"><div class="job-top"><span class="title">${esc(j.name)}</span>
+      ${f.branch ? `<span class="br">${esc(f.branch)}</span>` : ""}${f.output ? `<span class="dim">${esc(f.output)}</span>` : ""}
+      <span class="status-word status-${esc(j.state)}">${esc(j.state)}</span><span class="grow"></span>
+      <span class="dim">${updated !== null && running ? `updated ${updated < 90 ? updated + " s" : span(Math.round(updated / 60))} ago` : esc((j.updated || "").replace("T", " ").replace("Z", ""))}</span></div>
+    ${bar}<div class="progress-text">${esc(facts)}${f.message ? `<div class="job-msg">${esc(f.message)}</div>` : ""}</div></div>`;
 }
 
 function renderGroup(b, grp) {
-  const n = (grp.outputs || []).length;
-  return card(b.name + ":kind:" + grp.kind, `<div class="card-title"><h3>${esc(grp.title)} <span class="kind-badge kind-${esc(grp.kind)}">${n}</span></h3><p>${esc(KIND_TEXT[grp.kind] || "")}</p></div>`,
-    (grp.outputs || []).map((o) => renderOutput(b, o)).join(""), "kind");
+  const outs = grp.outputs || [];
+  const rows = outs.map((o) => renderOutputRows(b, o)).join("");
+  const body = outs.length ? `<div class="table-wrap"><table class="builds"><thead><tr><th>Output</th><th>Branch</th><th>Commit</th><th>Built</th><th>Size</th><th>Tests</th><th></th></tr></thead>
+    <tbody>${rows}</tbody></table></div>` : `<p class="none">none</p>`;
+  return card(b.name + ":kind:" + grp.kind, `<div class="card-title"><h3>${esc(grp.title || KIND_TITLE[grp.kind] || grp.kind)} <span class="kind-badge kind-${esc(grp.kind)}">${outs.length}</span></h3><p>${esc(KIND_TEXT[grp.kind] || "")}</p></div>`,
+    body, "kind");
 }
 
 function testOf(b, o, g) {
@@ -258,44 +281,41 @@ function testBadge(j) {
   return failed ? `<span class="test-badge bad">Tests: ${failed} failed of ${esc(f.total)}</span>` : `<span class="test-badge ok">Tests: ${esc(f.passed)} passed</span>`;
 }
 
-function renderOutput(b, o) {
+function builtAt(id) {
+  const d = genTime(id);
+  return d ? d.toLocaleString([], { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+}
+
+function renderOutputRows(b, o) {
   const gens = o.generations || [];
-  const key = b.name + "/" + o.name;
-  if (!gens.length) return `<div class="card output flat"><div class="out-head"><span class="output-name">${esc(o.name)}</span><span class="muted">not published yet</span></div></div>`;
+  if (!gens.length) return `<tr><td class="name">${esc(o.name)}</td><td colspan="6" class="dim">not published yet</td></tr>`;
   const byBranch = branchesOf(o);
-  let sel = state.branch[key];
-  if (!byBranch.has(sel)) sel = byBranch.keys().next().value;
-  const list = byBranch.get(sel);
-  const g = list[0];
-  const prev = list[1];
-  const ready = g.state === "ready";
-  const srcs = sourcesOf(o, g);
-  const primary = srcs[0];
-  const branchView = byBranch.size > 1
-    ? `<span class="seg">${[...byBranch.keys()].map((br) => `<button class="${br === sel ? "on" : ""}" data-action="branch" data-key="${esc(key)}" data-branch="${esc(br)}">${esc(br)}</button>`).join("")}</span>`
-    : `<span class="br">${esc(sel)}</span>`;
-  const test = testOf(b, o, g);
-  const tools = `<span class="tools">
+  const parts = Object.keys(gens[0].parts || {}).sort();
+  let first = true, html = "";
+  for (const [branch, list] of byBranch) {
+    const g = list[0], prev = list[1];
+    const ready = g.state === "ready";
+    const srcs = sourcesOf(o, g);
+    const others = srcs.slice(1).map((s) => `<div class="sub-src">${esc(s.name)} ${esc(s.branch)}${s.commit ? ` <span class="commit">${esc(short(s.commit))}</span>` : ""}</div>`).join("");
+    const test = testOf(b, o, g);
+    const actions = `<div class="row-actions">
       ${iconBtn("fetch", "Fetch to a folder", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}"${ready ? "" : " disabled"}`, "primary")}
       ${iconBtn("browse", "Browse files", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}"${ready ? "" : " disabled"}`)}
-      ${iconBtn("copyconfig", "Copy pull.json", `data-output="${esc(o.name)}" data-branch="${esc(sel)}"`)}
-      ${o.manage ? iconBtn("delete", "Delete", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(sel)}"`, "danger") : ""}</span>`;
-  const head = `<div class="out-head"><span class="output-name">${esc(o.name)}</span>${branchView}
-      ${primary.commit ? `<span class="commit">${esc(short(primary.commit))}</span>` : ""}${primary.dirty ? `<span class="changed">local changes</span>` : ""}
-      <span class="dim" title="${esc(when(g.id))}">${esc(ago(g.id))}</span>
-      <span class="dim">${bytes(g.bytes)}, ${g.files} files</span>
-      ${test ? testBadge(test) : ""}${ready ? "" : `<span class="test-badge bad">no longer available</span>`}
-      <span class="grow"></span>${tools}</div>`;
-  // The body only holds what the header does not show.
-  const extra = [];
-  for (const s of srcs.slice(1)) extra.push(`<div class="kv-line"><span class="k">${esc(s.name)}</span><span class="br">${esc(s.branch)}</span>${s.commit ? `<span class="commit">${esc(short(s.commit))}</span>` : ""}${s.dirty ? `<span class="changed">local changes</span>` : ""}</div>`);
-  const parts = Object.keys(g.parts || {}).sort();
-  if (parts.length) extra.push(`<div class="kv-line"><span class="k">parts</span><span class="chips">${parts.map((x) => `<span class="chip" title="${g.parts[x].files} files, ${bytes(g.parts[x].bytes)}">${esc(x)}</span>`).join("")}</span></div>`);
-  if (!ready) extra.push(`<div class="kv-line state-stale">${esc(g.stale_reason || "its files changed")}; the next publication replaces it.</div>`);
-  if (prev) extra.push(`<div class="kv-line"><span class="k">previous</span><span class="dim" title="${esc(when(prev.id))}">${esc(ago(prev.id))}</span>${prev.source && prev.source.commit ? `<span class="commit">${esc(short(prev.source.commit))}</span>` : ""}<span class="dim">${bytes(prev.bytes)}</span>
-      ${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div>`);
-  if (!extra.length) return `<div class="card output flat">${head}</div>`;
-  return card("out:" + key, head, extra.join(""), "output", true);
+      ${iconBtn("copyconfig", "Copy pull.json", `data-output="${esc(o.name)}" data-branch="${esc(branch)}"`)}
+      ${o.manage ? iconBtn("delete", "Delete", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(branch)}"`, "danger") : ""}</div>`;
+    html += `<tr class="${first ? "first" : "more"}"><td class="name">${first ? `${esc(o.name)}${parts.length ? `<div class="dim small">parts: ${parts.map(esc).join(", ")}</div>` : ""}` : ""}</td>
+      <td class="br">${esc(branch)}</td>
+      <td>${srcs[0].commit ? `<span class="commit">${esc(short(srcs[0].commit))}</span>` : `<span class="dim">none</span>`}${srcs[0].dirty ? ` <span class="changed">local changes</span>` : ""}${others}</td>
+      <td title="${esc(ago(g.id))}">${esc(builtAt(g.id))}</td>
+      <td>${bytes(g.bytes)}<div class="dim small">${g.files} files</div></td>
+      <td>${test ? testBadge(test) : `<span class="dim">none</span>`}${ready ? "" : `<div class="state-stale small">${esc(g.stale_reason || "no longer available")}</div>`}</td>
+      <td>${actions}</td></tr>`;
+    if (prev) html += `<tr class="older"><td></td><td class="dim">previous</td><td>${prev.source && prev.source.commit ? `<span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</td>
+      <td class="dim">${esc(builtAt(prev.id))}</td><td class="dim">${bytes(prev.bytes)}</td><td></td>
+      <td><div class="row-actions">${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div></td></tr>`;
+    first = false;
+  }
+  return html;
 }
 
 function clock(iso) {
@@ -337,9 +357,17 @@ function renderDevices(b) {
     if (d.state === "free" && d.reserve) actions.push(`<button class="mini accent" data-action="reserve" data-device="${esc(d.name)}">Reserve</button>`);
     if (d.state === "busy") actions.push(`<button class="mini" data-action="devact" data-act="release" data-device="${esc(d.name)}">Release</button>`);
     if (d.manage && d.state !== "maintenance" && d.state !== "busy") actions.push(`<button class="mini" data-action="devact" data-act="maintenance" data-device="${esc(d.name)}" title="Take out of use">Service</button>`);
+    if (d.manage) actions.push(d.restricted
+      ? `<button class="mini" data-action="devact" data-act="allow" data-device="${esc(d.name)}" title="Let agents use it without asking">Allow agents</button>`
+      : `<button class="mini" data-action="devact" data-act="restrict" data-device="${esc(d.name)}" title="Agents must ask a person first">Ask first</button>`);
     if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(`<button class="mini" data-action="devact" data-act="free" data-device="${esc(d.name)}">Make free</button>`);
     return `<div class="dev-row ${cls}" title="${esc(d.note || "")}"><span class="dot ${cls === "free" ? "on" : cls === "busy" || cls === "overdue" ? "busy" : ""}"></span>
-      <span class="dev-name">${esc(d.name)}</span><span class="dim dev-kind">${esc([d.kind, d.label].filter(Boolean).join(", "))}</span>
+      <span class="dev-name">${esc(d.name)}</span>
+      <span class="dev-ident">${d.serial ? (d.name.toLowerCase().includes(d.serial.toLowerCase()) ? "" : `<span class="commit" title="Serial number">${esc(d.serial)}</span>`) : `<span class="changed">serial not set</span>`}
+        ${d.address ? `<span class="dim" title="Address">${esc(d.address)}</span>` : `<span class="changed">address not set</span>`}
+        ${d.owner ? `<span title="Owner">owner <b>${esc(d.owner)}</b></span>` : `<span class="changed">owner not set</span>`}</span>
+      <span class="dim dev-kind">${esc([d.kind, d.label].filter(Boolean).join(", "))}</span>
+      ${d.restricted ? `<span class="ask-first" title="Agents use it only with a person's permission">ask first</span>` : ""}
       <span class="dev-state ${cls}">${esc(status)}</span><span class="dev-who">${who}</span>${bar}<span class="dev-actions">${actions.join("")}</span></div>`;
   }).join("");
   return card(b.name + ":devices", `<div class="card-title"><h3>Devices <span class="kind-badge ${busy ? "kind-cooked" : "kind-other"}">${busy} of ${list.length} busy</span></h3>
@@ -347,8 +375,11 @@ function renderDevices(b) {
 }
 
 function reserveDialog(b, name) {
+  const d = (b.devices || []).find((x) => x.name === name) || {};
+  const who = [d.serial, d.address, d.owner && "owner " + d.owner].filter(Boolean).join(", ");
   openModal(`<form id="reserve-form" data-device="${esc(name)}"><div class="dlg-head"><h3>Reserve ${esc(name)}</h3>
-    <p>Others see that you hold it, for what and until when. Release it when you are done.</p></div>
+    <p>${who ? esc(who) + ". " : ""}Others see that you hold it, for what and until when. Release it when you are done.</p>
+    ${d.restricted ? `<div class="error">This device is marked ask first${d.owner ? "; it belongs to " + esc(d.owner) : ""}. Make sure you may use it.</div>` : ""}</div>
     <div class="dlg-body">
       <div class="field"><label for="rpurpose">For</label><input type="text" id="rpurpose" class="full" placeholder="manual check of the new build" maxlength="200"></div>
       <div class="field"><label for="rminutes">For about</label><select id="rminutes">
@@ -411,6 +442,33 @@ function pullConfig(b, output, branch) {
   }, null, 2);
 }
 
+function fetchScript(b, output, branch) {
+  const q = (v) => "'" + String(v).replace(/'/g, "''") + "'";
+  return `# Fetch ${output} (branch ${branch}) from ${b.name}.
+# Needs hgs-executor.exe: it comes with every Zerus release, beside hgs.exe.
+$exe  = 'hgs-executor.exe'                      # or its full path
+$dir  = Join-Path $env:LOCALAPPDATA 'BrokerClient'
+$dest = ${q("D:\\Pulled\\" + output)}           # where the files go
+
+New-Item -ItemType Directory -Force $dir | Out-Null
+if (-not (Test-Path "$dir\\identity")) {
+    Set-Content "$dir\\identity-init.json" '{}'
+    & $exe identity-init "$dir\\identity-init.json" | Out-Null
+}
+$key = (Get-Content "$dir\\identity\\public.json" -Raw | ConvertFrom-Json).fingerprint
+$config = "$dir\\pull-${output}.json"
+[ordered]@{
+    identity = "$dir\\identity"; endpoint = ${q(b.endpoint)}; broker_fingerprint = ${q(b.fingerprint)}
+    output = ${q(output)}; branch = ${q(branch)}; destination = $dest; state = "$dir\\state-${output}"
+} | ConvertTo-Json | Set-Content $config
+& $exe broker-pull $config
+if ($LASTEXITCODE -ne 0) {
+    "If the broker refused this computer, send this key to its operator and run the script again:"
+    $key
+}
+`;
+}
+
 function renderHow(b, d) {
   const outs = outputsOf(b);
   const options = [];
@@ -418,27 +476,35 @@ function renderHow(b, d) {
   const pick = state.howOutput && options.find(([o, br]) => o + "|" + br === state.howOutput) ? state.howOutput : options.length ? options[0][0] + "|" + options[0][1] : "";
   const [po, pb] = pick ? pick.split("|") : ["OUTPUT", "BRANCH"];
   const fp = (d.client && d.client.fingerprint) || "";
-  const cfg = pullConfig(b, po, pb);
+  const way = state.howWay || "script";
   const line = (label, value, what) => `<div class="how-row"><span class="k">${label}</span><code>${esc(value)}</code>
     <button class="mini" data-action="copy" data-text="${esc(value)}" data-what="${what}">Copy</button></div>`;
+  const pickRow = options.length ? `<div class="how-row"><span class="k">What</span><select data-action="howpick">${options.map(([o, br]) => `<option value="${esc(o + "|" + br)}"${o + "|" + br === pick ? " selected" : ""}>${esc(o)}, branch ${esc(br)}</option>`).join("")}</select></div>` : "";
+  let body = "";
+  if (way === "script") {
+    const script = fetchScript(b, po, pb);
+    body = `${pickRow}<p class="how-note">One PowerShell script does everything: makes this computer's key if it has none, writes the configuration and fetches. Run it again to update the folder; only what changed travels.</p>
+      <div class="how-actions"><button class="mini accent" data-action="copy" data-text="${esc(script)}" data-what="Script">Copy script</button>
+      <button class="mini" data-action="download" data-name="fetch-${esc(po)}.ps1" data-text="${esc(script)}">Download fetch-${esc(po)}.ps1</button></div>
+      <pre>${esc(script)}</pre>`;
+  } else if (way === "config") {
+    const cfg = pullConfig(b, po, pb);
+    body = `${pickRow}<p class="how-note">For a script or an agent that already has a key: save this as pull.json, set destination and state to your folders, run <code>hgs-executor broker-pull pull.json</code>.</p>
+      <div class="how-actions"><button class="mini accent" data-action="copy" data-text="${esc(cfg)}" data-what="pull.json">Copy pull.json</button>
+      <button class="mini" data-action="copy" data-text="hgs-executor broker-pull pull.json" data-what="Command">Copy command</button></div>
+      <pre>${esc(cfg)}</pre>
+      <p class="how-note">"parts": ["NAME"] fetches parts only; "remove_extra": true deletes local files the build does not have; "generation" pins one build.</p>`;
+  } else {
+    body = `<p class="how-note">What a new client needs. The operator admits your key with <code>hgs-executor broker-access CONFIG add YOUR-NAME FINGERPRINT</code>.</p>
+      ${line("Your key", fp || "no key yet", "Fingerprint")}${line("Address", b.endpoint, "Address")}${line("Broker key", b.fingerprint, "Fingerprint")}`;
+  }
+  const tab = (id, label) => `<button class="${way === id ? "on" : ""}" data-action="howway" data-way="${id}">${label}</button>`;
   return card(b.name + ":how", `<div class="card-title"><h3>Fetch by hand or from a script</h3>
-      <p>Access, connection details, commands and a ready configuration for scripts and agents.</p></div>`, `<div class="how-list">
-    ${line("Your key", fp || "no key yet", "Fingerprint")}
-    <div class="how-note">Send it to the broker's operator, who admits it with <code>hgs-executor broker-access CONFIG add YOUR-NAME FINGERPRINT</code>.</div>
-    ${line("Address", b.endpoint, "Address")}
-    ${line("Broker key", b.fingerprint, "Fingerprint")}
-    <div class="how-row"><span class="k">Commands</span><code>hgs-executor broker-pull pull.json</code><button class="mini" data-action="copy" data-text="hgs-executor broker-pull pull.json" data-what="Command">Copy</button></div>
-    <div class="how-note"><code>broker-status pull.json watch</code> in a terminal, <code>broker-web pull.json</code> for this page. hgs-executor.exe comes with every Zerus release, beside hgs.exe. A repeated pull brings only what changed and resumes an interrupted one.</div>
-    <div class="how-row"><span class="k">pull.json</span>${options.length ? `<select data-action="howpick">${options.map(([o, br]) => `<option value="${esc(o + "|" + br)}"${o + "|" + br === pick ? " selected" : ""}>${esc(o)}, ${esc(br)}</option>`).join("")}</select>` : ""}
-      <button class="mini" data-action="copy" data-text="${esc(cfg)}" data-what="pull.json">Copy</button></div>
-    <pre>${esc(cfg)}</pre>
-    <div class="how-note">Change destination and state to your folders; "parts" picks parts; "remove_extra": true deletes local files the build does not have.</div>
-  </div>`, "", true);
+      <p>Three ways: a ready script, a configuration for your own tools, or the connection details.</p></div>`,
+    `<div class="seg wide">${tab("script", "Script (recommended)")}${tab("config", "pull.json and command")}${tab("details", "Connection details")}</div>
+    <div class="how-list">${body}</div>`, "", true);
 }
 
-// ---------- dialogs ----------
-
-const modal = $("#modal");
 function openModal(html, wide) {
   $("#modal-body").innerHTML = html;
   modal.className = wide ? "wide" : "";
@@ -576,6 +642,13 @@ document.addEventListener("click", async (ev) => {
     if (el.closest("summary")) ev.preventDefault();
     if (a === "select") { state.broker = el.dataset.broker; save(); render(); }
     else if (a === "tab") { state.tab = el.dataset.tab; save(); render(); window.scrollTo(0, 0); }
+    else if (a === "howway") { state.howWay = el.dataset.way; render(); }
+    else if (a === "download") {
+      const url = URL.createObjectURL(new Blob([el.dataset.text], { type: "text/plain" }));
+      const link = document.createElement("a");
+      link.href = url; link.download = el.dataset.name; document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    }
     else if (a === "branch") { state.branch[el.dataset.key] = el.dataset.branch; save(); render(); }
     else if (a === "fetch") fetchDialog(b, el.dataset.output, el.dataset.gen, d);
     else if (a === "browse") browseDialog(el.dataset.output, el.dataset.gen);
