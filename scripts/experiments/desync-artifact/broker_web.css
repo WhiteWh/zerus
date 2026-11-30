@@ -312,11 +312,16 @@ details.card.failing { border-color: var(--danger); }
 
 /* compact device rows */
 .dev-list { display: flex; flex-direction: column; }
-.dev-row { display: grid; grid-template-columns: 10px minmax(110px, auto) minmax(90px, 1fr) auto minmax(160px, 2fr) 90px auto; gap: 10px;
-  align-items: center; padding: 6px 4px; border-top: 1px solid var(--divider); font-size: 12px; }
+/* One line: the descriptive parts shrink, the state and actions never wrap. */
+.dev-row { display: flex; gap: 10px; align-items: center; padding: 6px 4px; border-top: 1px solid var(--divider); font-size: 12px; min-width: 0; }
+.dev-row > * { flex: none; }
+.dev-row .dev-kind { flex: 0 1 auto; min-width: 0; max-width: 220px; }
+.dev-row .dev-who { flex: 1 1 auto; min-width: 0; }
+.dev-row .progress.mini { width: 80px; }
+.dev-row .mini { white-space: nowrap; }
 .dev-row:first-child { border-top: none; }
 .dev-row .dev-name { font-weight: 600; font-size: 13px; }
 .dev-row .dev-kind, .dev-row .dev-who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dev-row .dev-actions { display: flex; gap: 4px; justify-content: flex-end; }
+.dev-row .dev-actions { display: flex; flex-wrap: nowrap; gap: 4px; margin-left: auto; }
 .dot.busy { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
 .progress.mini { height: 5px; }

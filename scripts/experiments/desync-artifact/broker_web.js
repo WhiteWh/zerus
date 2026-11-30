@@ -336,7 +336,7 @@ function renderDevices(b) {
     if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(`<button class="mini" data-action="devact" data-act="free" data-device="${esc(d.name)}">Make free</button>`);
     return `<div class="dev-row ${cls}" title="${esc(d.note || "")}"><span class="dot ${cls === "free" ? "on" : cls === "busy" || cls === "overdue" ? "busy" : ""}"></span>
       <span class="dev-name">${esc(d.name)}</span><span class="dim dev-kind">${esc([d.kind, d.label].filter(Boolean).join(", "))}</span>
-      <span class="dev-state ${cls}">${esc(status)}</span><span class="dev-who">${who}</span>${bar || "<span></span>"}<span class="dev-actions">${actions.join("")}</span></div>`;
+      <span class="dev-state ${cls}">${esc(status)}</span><span class="dev-who">${who}</span>${bar}<span class="dev-actions">${actions.join("")}</span></div>`;
   }).join("");
   return card(b.name + ":devices", `<div class="card-title"><h3>Devices <span class="kind-badge ${busy ? "kind-cooked" : "kind-other"}">${busy} of ${list.length} busy</span></h3>
     <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="dev-list">${rows}</div>`);
