@@ -30,6 +30,8 @@ type BrokerClient struct {
 	Name        string `json:"name"`
 	Fingerprint string `json:"fingerprint"`
 	Added       string `json:"added"`
+	// Admin may also delete published generations.
+	Admin bool `json:"admin,omitempty"`
 }
 
 type brokerClients struct {
@@ -122,6 +124,8 @@ func (s *brokerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case len(parts) == 3 && parts[2] == "status" && r.Method == http.MethodGet:
 		s.status(w, r)
+	case len(parts) == 5 && parts[2] == "outputs" && parts[4] == "delete" && r.Method == http.MethodPost:
+		s.deleteGenerations(w, r, parts[3])
 	case len(parts) == 5 && parts[2] == "outputs" && parts[4] == "generations" && r.Method == http.MethodGet:
 		list, err := s.store.generations(parts[3])
 		if err != nil {
@@ -147,6 +151,7 @@ func (s *brokerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 	type outputStatus struct {
 		Name        string             `json:"name"`
+		Manage      bool               `json:"manage"`
 		Kind        string             `json:"kind"`
 		Sources     []string           `json:"sources"`
 		Parts       []string           `json:"parts,omitempty"`
@@ -170,7 +175,7 @@ func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 		for _, ref := range o.sourceRefs() {
 			sources = append(sources, ref.Name)
 		}
-		outputs = append(outputs, outputStatus{Name: o.Name, Kind: o.Kind, Sources: sources, Parts: parts, Generations: list})
+		outputs = append(outputs, outputStatus{Name: o.Name, Manage: s.gate.manageable(r, o), Kind: o.Kind, Sources: sources, Parts: parts, Generations: list})
 	}
 	brokerWriteJSON(w, 200, map[string]any{"protocol": brokerProtocol, "product": "hgs-broker", "source_sha256": executorSourceIdentity,
 		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB})

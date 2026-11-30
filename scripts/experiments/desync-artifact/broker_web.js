@@ -1,0 +1,546 @@
+"use strict";
+// Build brokers web face. Talks only to its own local server (/api/...),
+// which reaches each broker over the client's pinned connection.
+
+const TOKEN = document.querySelector('meta[name="broker-token"]').content;
+const KIND_TEXT = {
+  build: "Builds made on this computer, ready to run or install.",
+  binaries: "Compiled binaries of a project or its engine, so you do not have to compile.",
+  cooked: "Cooked content for making a build.",
+  other: "Other published folders.",
+};
+const state = {
+  data: null,
+  broker: localStorage.getItem("broker") || "",
+  branch: JSON.parse(localStorage.getItem("branches") || "{}"),
+  open: JSON.parse(localStorage.getItem("open") || "{}"),
+  howOutput: "",
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function bytes(n) {
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, f = Number(n) || 0;
+  while (f >= 1000 && i < u.length - 1) { f /= 1000; i++; }
+  return i === 0 ? `${f} B` : `${f.toFixed(f >= 100 ? 0 : 1)} ${u[i]}`;
+}
+function genTime(id) {
+  try { return new Date(Number(BigInt("0x" + id.slice(0, 16)) / 1000000n)); } catch { return null; }
+}
+function when(id) {
+  const d = genTime(id);
+  if (!d) return "";
+  return d.toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function ago(id) {
+  const d = genTime(id);
+  if (!d) return "";
+  const s = (Date.now() - d.getTime()) / 1000;
+  if (s < 90) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400 * 2) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+const short = (c) => (c || "").slice(0, 10);
+const branchOf = (g) => (g.source && g.source.branch) || "unknown";
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Broker-Token": TOKEN }, body: JSON.stringify(body) };
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+function toast(text, bad) {
+  const t = $("#toast");
+  t.textContent = text;
+  t.className = "toast" + (bad ? " bad" : "");
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), 4000);
+}
+async function copy(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`${what} copied`); }
+  catch { toast("Copying is blocked here; select the text and copy it", true); }
+}
+function save() {
+  localStorage.setItem("broker", state.broker);
+  localStorage.setItem("branches", JSON.stringify(state.branch));
+  localStorage.setItem("open", JSON.stringify(state.open));
+}
+
+// ---------- data shaping ----------
+
+function currentBroker() {
+  const list = state.data ? state.data.brokers : [];
+  return list.find((b) => b.name === state.broker) || list[0] || null;
+}
+function branchesOf(o) {
+  const seen = new Map();
+  for (const g of o.generations || []) {
+    const b = branchOf(g);
+    if (!seen.has(b)) seen.set(b, []);
+    seen.get(b).push(g);
+  }
+  return seen;
+}
+function sourcesOf(o, g) {
+  const names = o.sources && o.sources.length ? o.sources : ["source"];
+  return names.map((n, i) => {
+    const s = (g.sources && g.sources[n]) || (i === 0 ? g.source : null) || {};
+    return { name: names.length > 1 ? n : "", branch: s.branch || "unknown", commit: s.commit || "", dirty: !!s.dirty };
+  });
+}
+function outputsOf(b) {
+  const out = [];
+  for (const grp of b.groups || []) for (const o of grp.outputs || []) out.push(o);
+  return out;
+}
+function counts(b) {
+  const c = {};
+  for (const grp of b.groups || []) c[grp.kind] = (grp.outputs || []).length;
+  return c;
+}
+
+// ---------- rendering ----------
+
+function render() {
+  const d = state.data;
+  if (!d) return;
+  const b = currentBroker();
+  if (b && b.name !== state.broker) state.broker = b.name;
+  renderSide(d, b);
+  $("#main").innerHTML = d.brokers.length ? renderBroker(b, d) : renderWelcome(d);
+  applyWidths(document);
+}
+function applyWidths(root) {
+  for (const el of root.querySelectorAll("[data-pct]")) el.style.width = Math.max(0, Math.min(100, Number(el.dataset.pct) || 0)) + "%";
+}
+
+function renderSide(d, sel) {
+  const items = d.brokers.map((b) => {
+    const running = (b.jobs || []).filter((j) => j.state === "running").length;
+    const fetching = (d.pulls || []).filter((p) => p.broker === b.name && p.state === "running").length;
+    const n = outputsOf(b).length;
+    const sub = b.online ? `${n} output${n === 1 ? "" : "s"}${running ? `, ${running} running` : ""}` : "unavailable";
+    return `<button class="broker-item${sel && sel.name === b.name ? " selected" : ""}" data-action="select" data-broker="${esc(b.name)}">
+      <span class="dot ${b.online ? "on" : "off"}"></span><span class="name">${esc(b.name)}</span>
+      ${fetching ? `<span class="count busy">${fetching} fetching</span>` : running ? `<span class="count busy">${running}</span>` : `<span class="count">${n}</span>`}
+      <span class="sub">${esc(sub)}</span></button>`;
+  }).join("");
+  $("#side").innerHTML = `<div class="side-title"><span>Brokers</span><span class="tools">
+      <button class="mini accent" data-action="add" title="Add a broker">Add</button>
+      <button class="mini" data-action="key" title="Your key for every broker">My key</button></span></div>
+    ${items || `<p class="muted side-note">None yet</p>`}`;
+}
+
+function renderWelcome(d) {
+  return `<div class="empty"><div class="card">
+    <h2>Connect to your first broker</h2>
+    <p class="muted">A broker is a computer that publishes what it builds. You fetch from it with your own key.</p>
+    <ol>
+      <li>Send your key's fingerprint to the broker's operator: <button class="link" data-action="key">show my key</button>.</li>
+      <li>Ask the operator for the broker's connection (the output of <code>hgs-executor broker-connection</code>).</li>
+      <li>Add the broker here with that connection.</li>
+    </ol>
+    <button class="btn" data-action="add">Add broker</button></div></div>`;
+}
+
+function renderBroker(b, d) {
+  const store = b.store || {};
+  const limit = store.limit_gb ? store.limit_gb * 1e9 : 0;
+  const head = `<div class="broker-head"><div>
+      <h2>${esc(b.name)} <span class="pill ${b.online ? "on" : "off"}"><span class="dot ${b.online ? "on" : "off"}"></span>${b.online ? "Online" : "Unavailable"}</span></h2>
+      <div class="meta"><span>${esc(b.endpoint)}</span><span>Updated ${esc(d.now)}</span>
+      <button class="link" data-action="remove" data-broker="${esc(b.name)}">Remove</button></div></div>
+      ${b.online && store.bytes ? `<div class="storage"><div class="label"><span>Kept on the broker</span><span>${bytes(store.bytes)}${limit ? ` of ${store.limit_gb} GB` : ""}</span></div>
+        <div class="meter"><i data-pct="${limit ? Math.max(0.5, (store.bytes / limit) * 100).toFixed(1) : 0}"></i></div></div>` : ""}
+    </div>`;
+  if (!b.online) {
+    return head + `<section class="block"><div class="block-head"><div><h3>The broker does not answer</h3>
+      <p>${esc(b.error || "")}</p></div></div><div class="block-body"><ol class="muted">
+      <li>Is the computer on, and is the network you share with it up (LAN, Nebula, Firezone, Tailscale)?</li>
+      <li>Has the operator admitted your key? <button class="link" data-action="key">Show my key</button></li>
+      <li>Is the broker's service running on that computer?</li></ol></div></section>` + renderHow(b, d);
+  }
+  const pulls = (d.pulls || []).filter((p) => p.broker === b.name);
+  const isTest = (j) => (j.fields || {}).kind === "test";
+  const tests = (b.jobs || []).filter(isTest);
+  const running = (b.jobs || []).filter((j) => !isTest(j) && j.state === "running");
+  const finished = (b.jobs || []).filter((j) => !isTest(j) && j.state !== "running");
+  let html = head;
+  if (pulls.length) html += renderPulls(pulls);
+  if (running.length) html += `<section class="block"><div class="block-head"><div><h3>Running on the broker</h3><p>Jobs the broker reports while it builds.</p></div></div>
+    <div class="block-body">${running.map(renderJob).join("")}</div></section>`;
+  if (!(b.groups || []).length) html += `<section class="block"><div class="block-head"><div><h3>Nothing published yet</h3>
+    <p>The operator adds outputs to the broker's configuration; they appear here after their first publication.</p></div></div></section>`;
+  for (const grp of b.groups || []) html += renderGroup(b, grp);
+  html += renderTests(tests);
+  if (finished.length) {
+    const open = state.open["jobs"] ? " open" : "";
+    html += `<details class="block" data-open="jobs"${open}><summary><div><h3>Recent jobs</h3><p>${finished.length} finished</p></div></summary>
+      <div class="block-body">${finished.map(renderJob).join("")}</div></details>`;
+  }
+  return html + renderHow(b, d);
+}
+
+function renderPulls(pulls) {
+  const rows = pulls.map((p) => {
+    const pct = p.total ? Math.min(100, (p.done / p.total) * 100) : p.state === "done" ? 100 : 0;
+    let text = `${p.done} of ${p.total || "?"} files, ${bytes(p.received)} received`;
+    if (p.state === "done" && p.result) {
+      const r = p.result;
+      text = `${r.files} files: ${r.same} already there, ${r.delta} updated by delta, ${r.full} fetched whole; ${bytes(r.received_bytes)} received`;
+    }
+    if (p.state === "failed") text = p.error;
+    if (p.state === "cancelled") text = `Stopped after ${p.done} files; fetch again to continue`;
+    const actions = p.state === "running"
+      ? `<button class="btn ghost small" data-action="cancel" data-id="${esc(p.id)}">Stop</button>`
+      : `<button class="btn ghost small" data-action="open" data-id="${esc(p.id)}">Open folder</button>`;
+    return `<div class="row"><div><div class="title">${esc(p.output)}</div><div class="sub">${esc(p.branch || "")} into ${esc(p.destination)}</div></div>
+      <div><div class="progress${p.state === "failed" ? " fail" : ""}"><i data-pct="${pct.toFixed(1)}"></i></div>
+      <div class="progress-text"><span class="status-word status-${esc(p.state)}">${esc(p.state === "done" ? "Done" : p.state === "running" ? "Fetching" : p.state === "failed" ? "Failed" : "Stopped")}</span> ${esc(text)}</div></div>
+      <div>${actions}</div></div>`;
+  }).join("");
+  return `<section class="block"><div class="block-head"><div><h3>My fetches</h3><p>Fetches from this computer. A repeated fetch brings only what changed.</p></div></div>
+    <div class="block-body">${rows}</div></section>`;
+}
+
+function renderJob(j) {
+  const f = j.fields || {};
+  const pct = Number(f.progress || (j.state === "succeeded" ? 100 : 0));
+  const detail = [f.output, f.branch && `branch ${f.branch}`, f.stage, f.part && `part ${f.part}`,
+    f.total && `${f.cooked || 0} of ${f.total} packages`, f.exit_code && `exit ${f.exit_code}`, f.message].filter(Boolean).join(", ");
+  return `<div class="row"><div><div class="title">${esc(j.name)}</div><div class="sub">${esc((j.updated || "").replace("T", " ").replace("Z", ""))}</div></div>
+    <div><div class="progress${j.state === "failed" ? " fail" : ""}"><i data-pct="${Math.min(100, pct)}"></i></div>
+    <div class="progress-text"><span class="status-word status-${esc(j.state)}">${esc(j.state)}</span> ${esc(detail)}</div></div><div></div></div>`;
+}
+
+function renderGroup(b, grp) {
+  return `<section class="block"><div class="block-head"><div><h3>${esc(grp.title)}</h3><p>${esc(KIND_TEXT[grp.kind] || "")}</p></div>
+    <span class="kind-badge kind-${esc(grp.kind)}">${(grp.outputs || []).length} output${(grp.outputs || []).length === 1 ? "" : "s"}</span></div>
+    <div class="block-body">${(grp.outputs || []).map((o) => renderOutput(b, o, grp.kind)).join("")}</div></section>`;
+}
+
+function testOf(b, o, g) {
+  return (b.jobs || []).find((j) => (j.fields || {}).kind === "test" && j.fields.output === o.name && j.fields.generation === g.id);
+}
+function testBadge(j) {
+  if (!j) return "";
+  const f = j.fields || {};
+  if (j.state === "running") return `<span class="test-badge run">Tests running</span>`;
+  const failed = Number(f.failed || 0);
+  return failed ? `<span class="test-badge bad">Tests: ${failed} failed of ${esc(f.total)}</span>` : `<span class="test-badge ok">Tests: ${esc(f.passed)} passed</span>`;
+}
+
+function renderTests(tests) {
+  const open = state.open["tests"] !== false ? " open" : "";
+  const body = tests.length ? tests.map((j) => {
+    const f = j.fields || {};
+    const total = Number(f.total || 0), failed = Number(f.failed || 0), passed = Number(f.passed || 0), skipped = Number(f.skipped || 0);
+    const target = [f.output, f.branch && `branch ${f.branch}`, f.generation && `build ${when(f.generation)}`].filter(Boolean).join(", ");
+    const fails = (j.failures || []).length ? `<details class="fails"><summary>${(j.failures || []).length} failed test${j.failures.length === 1 ? "" : "s"}</summary>
+      <ul>${j.failures.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}</ul></details>` : "";
+    return `<div class="row"><div><div class="title">${esc(j.name)}</div><div class="sub">${esc(target || "no build named")}</div></div>
+      <div><div class="test-counts">${j.state === "running" ? `<span class="status-word status-running">running</span>` : ""}
+        <span class="count-pill ok">${passed} passed</span>${failed ? `<span class="count-pill bad">${failed} failed</span>` : ""}${skipped ? `<span class="count-pill">${skipped} skipped</span>` : ""}
+        ${total ? `<div class="stack"><i class="ok" data-pct="${(passed / total * 100).toFixed(1)}"></i><i class="bad" data-pct="${(failed / total * 100).toFixed(1)}"></i></div>` : ""}</div>${fails}</div>
+      <div class="sub">${esc((j.updated || "").replace("T", " ").replace("Z", ""))}</div></div>`;
+  }).join("") : `<p class="muted">No test runs reported yet. A test step reports with <code>hgs-executor broker-test CONFIG JOB REPORT</code> (JUnit XML or an automation report), naming the build it tested.</p>`;
+  return `<details class="block" data-open="tests"${open}><summary><div><h3>Tests</h3><p>Test runs the broker reports, and the build each one tested.</p></div></summary>
+    <div class="block-body">${body}</div></details>`;
+}
+
+function renderOutput(b, o, kind) {
+  const gens = o.generations || [];
+  if (!gens.length) return `<div class="output"><div class="output-name">${esc(o.name)}</div><p class="muted">Not published yet.</p></div>`;
+  const byBranch = branchesOf(o);
+  const key = b.name + "/" + o.name;
+  let sel = state.branch[key];
+  if (!byBranch.has(sel)) sel = byBranch.keys().next().value;
+  const list = byBranch.get(sel);
+  const g = list[0];
+  const prev = list[1];
+  const tabs = [...byBranch.keys()].map((br) => `<button class="branch-tab${br === sel ? " selected" : ""}" data-action="branch" data-key="${esc(key)}" data-branch="${esc(br)}"><span class="branch-glyph"></span>${esc(br)}</button>`).join("");
+  const sources = sourcesOf(o, g).map((s) => `<div class="source-line">${s.name ? `<span class="src">${esc(s.name)}</span>` : ""}<span class="br">${esc(s.branch)}</span>${s.commit ? `<span class="commit">${esc(short(s.commit))}</span>` : ""}${s.dirty ? `<span class="changed">with local changes</span>` : ""}</div>`).join("");
+  const parts = Object.keys(g.parts || {}).sort().map((p) => `<span class="chip">${esc(p)}</span>`).join("");
+  const stale = g.state !== "ready" ? `<p class="state-stale">This build is no longer available: ${esc(g.stale_reason || "its files changed")}. The next publication replaces it.</p>` : "";
+  return `<div class="output"><div class="output-top"><span class="output-name">${esc(o.name)}</span>
+      <span class="muted">${byBranch.size} branch${byBranch.size === 1 ? "" : "es"}</span></div>
+    <div class="branches">${tabs}</div>
+    <div class="facts">
+      <div class="fact"><div class="k">Built from</div><div class="v">${sources}</div></div>
+      <div class="fact"><div class="k">Published</div><div class="v">${esc(when(g.id))} <span class="dim">${esc(ago(g.id))}</span></div></div>
+      <div class="fact"><div class="k">Size</div><div class="v">${bytes(g.bytes)} <span class="dim">${g.files} files</span></div></div>
+      ${testOf(b, o, g) ? `<div class="fact"><div class="k">Tests</div><div class="v">${testBadge(testOf(b, o, g))}</div></div>` : ""}
+      ${parts ? `<div class="fact"><div class="k">Parts</div><div class="v chips">${parts}</div></div>` : ""}
+    </div>${stale}
+    <div class="actions">
+      <button class="btn" data-action="fetch" data-output="${esc(o.name)}" data-gen="${esc(g.id)}" ${g.state !== "ready" ? "disabled" : ""}>Fetch to a folder</button>
+      <button class="btn ghost" data-action="browse" data-output="${esc(o.name)}" data-gen="${esc(g.id)}" ${g.state !== "ready" ? "disabled" : ""}>Browse files</button>
+      <button class="btn ghost" data-action="copyconfig" data-output="${esc(o.name)}" data-branch="${esc(sel)}">Copy pull.json</button>
+      ${o.manage ? `<span class="spacer"></span><button class="btn danger small" data-action="delete" data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(sel)}">Delete</button>` : ""}
+    </div>
+    ${prev ? `<div class="previous"><span>Previous build of ${esc(sel)}: ${esc(when(prev.id))}${prev.source && prev.source.commit ? `, <span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</span>
+      <button class="link" data-action="fetch" data-output="${esc(o.name)}" data-gen="${esc(prev.id)}">Fetch this one</button></div>` : ""}
+  </div>`;
+}
+
+function pullConfig(b, output, branch) {
+  return JSON.stringify({
+    identity: "C:\\BrokerClient\\identity", endpoint: b.endpoint, broker_fingerprint: b.fingerprint,
+    output, branch, parts: [], destination: "D:\\Pulled\\" + output, state: "D:\\Pulled\\.state-" + output,
+  }, null, 2);
+}
+
+function renderHow(b, d) {
+  const outs = outputsOf(b);
+  const options = [];
+  for (const o of outs) for (const br of branchesOf(o).keys()) options.push([o.name, br]);
+  const pick = state.howOutput && options.find(([o, br]) => o + "|" + br === state.howOutput) ? state.howOutput : options.length ? options[0][0] + "|" + options[0][1] : "";
+  const [po, pb] = pick ? pick.split("|") : ["OUTPUT", "BRANCH"];
+  const open = state.open["how"] ? " open" : "";
+  const fp = (d.client && d.client.fingerprint) || "";
+  return `<details class="block" data-open="how"${open}><summary><div><h3>Fetch by hand or from a script</h3>
+      <p>Access, connection details, commands and a ready configuration for scripts and agents.</p></div></summary>
+    <div class="how">
+      <div class="how-card"><h4><span class="step">1</span>Your access</h4>
+        <ol><li>Send your key's fingerprint to the broker's operator:</li></ol>
+        <div class="copyline"><code>${esc(fp || "no key yet")}</code><button class="btn ghost small" data-action="copy" data-text="${esc(fp)}" data-what="Fingerprint">Copy</button></div>
+        <ol start="2"><li>The operator admits it on the broker with <code>hgs-executor broker-access CONFIG add YOUR-NAME FINGERPRINT</code>.</li>
+        <li>Your computer reaches the broker over the network you share.</li></ol></div>
+      <div class="how-card"><h4><span class="step">2</span>This broker</h4>
+        <div class="muted">Address</div>
+        <div class="copyline"><code>${esc(b.endpoint)}</code><button class="btn ghost small" data-action="copy" data-text="${esc(b.endpoint)}" data-what="Address">Copy</button></div>
+        <div class="muted">Broker fingerprint, to compare with what the operator told you</div>
+        <div class="copyline"><code>${esc(b.fingerprint)}</code><button class="btn ghost small" data-action="copy" data-text="${esc(b.fingerprint)}" data-what="Fingerprint">Copy</button></div></div>
+      <div class="how-card"><h4><span class="step">3</span>Command line</h4>
+        <p class="muted" class="tight-bottom">hgs-executor.exe comes with every Zerus release, beside hgs.exe, and as a standalone zip.</p>
+        <pre>hgs-executor broker-pull pull.json
+hgs-executor broker-status pull.json watch
+hgs-executor broker-web pull.json</pre>
+        <p class="muted" class="tight-top">A repeated pull brings only what changed and resumes an interrupted one.</p></div>
+      <div class="how-card"><h4><span class="step">4</span>pull.json</h4>
+        ${options.length ? `<select data-action="howpick">${options.map(([o, br]) => `<option value="${esc(o + "|" + br)}"${o + "|" + br === pick ? " selected" : ""}>${esc(o)}, ${esc(br)}</option>`).join("")}</select>` : ""}
+        <pre>${esc(pullConfig(b, po, pb))}</pre>
+        <div class="actions"><button class="btn ghost small" data-action="copy" data-text="${esc(pullConfig(b, po, pb))}" data-what="pull.json">Copy</button>
+        <span class="muted">Change destination and state to your folders. "parts" picks parts; "remove_extra": true deletes local files the build does not have.</span></div></div>
+    </div></details>`;
+}
+
+// ---------- dialogs ----------
+
+const modal = $("#modal");
+function openModal(html, wide) {
+  $("#modal-body").innerHTML = html;
+  modal.className = wide ? "wide" : "";
+  if (!modal.open) modal.showModal();
+}
+function closeModal() { if (modal.open) modal.close(); }
+
+function findOutput(b, name) { return outputsOf(b).find((o) => o.name === name); }
+
+function fetchDialog(b, outputName, genId, d) {
+  const o = findOutput(b, outputName);
+  const g = (o.generations || []).find((x) => x.id === genId);
+  const parts = Object.keys(g.parts || {}).sort();
+  const dest = (d.prefs && d.prefs.destinations && d.prefs.destinations[b.name + "/" + outputName]) || "";
+  const sources = sourcesOf(o, g).map((s) => `${s.name ? s.name + " " : ""}${s.branch}${s.commit ? " " + short(s.commit) : ""}`).join(", ");
+  openModal(`<form id="fetch-form" data-output="${esc(outputName)}" data-gen="${esc(genId)}" data-branch="${esc(branchOf(g))}">
+    <div class="dlg-head"><h3>Fetch ${esc(outputName)}</h3><p>${esc(sources)}, published ${esc(when(g.id))}, ${bytes(g.bytes)} in ${g.files} files</p></div>
+    <div class="dlg-body">
+      <div class="field"><label for="dest">Into folder</label>
+        <div class="inline"><input type="text" id="dest" value="${esc(dest)}" placeholder="D:\\Builds\\${esc(outputName)}" required>
+        <button type="button" class="btn ghost" data-action="pick">Choose</button></div>
+        <div class="hint">Files already in the folder are kept; only what differs travels. Use the same folder next time to update it.</div></div>
+      ${parts.length ? `<div class="field"><label>Parts</label>
+        ${parts.map((p) => `<label class="check"><input type="checkbox" name="part" value="${esc(p)}" checked><span>${esc(p)} <span class="dim">${g.parts[p].files} files, ${bytes(g.parts[p].bytes)}</span></span></label>`).join("")}</div>` : ""}
+      <div class="field"><label>Options</label>
+        <label class="check"><input type="checkbox" id="remove"><span>Delete files in the folder that this build does not have <span class="dim">(whole output only)</span></span></label>
+        <label class="check"><input type="checkbox" id="full"><span>Fetch whole files instead of differences</span></label></div>
+      <div id="fetch-error"></div>
+    </div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" data-action="close">Cancel</button><button class="btn" type="submit">Start fetching</button></div></form>`);
+}
+
+async function submitFetch(form) {
+  const b = currentBroker();
+  const all = [...form.querySelectorAll('input[name="part"]')];
+  const chosen = all.filter((c) => c.checked).map((c) => c.value);
+  const parts = all.length && chosen.length < all.length ? chosen : [];
+  if (all.length && !chosen.length) { $("#fetch-error").innerHTML = `<div class="error">Pick at least one part.</div>`; return; }
+  try {
+    await api("/api/pull", {
+      broker: b.name, output: form.dataset.output, branch: form.dataset.branch, generation: form.dataset.gen, parts,
+      destination: $("#dest").value.trim(), remove_extra: $("#remove").checked, full: $("#full").checked,
+    });
+    closeModal();
+    toast("Fetching started");
+    refresh();
+  } catch (e) { $("#fetch-error").innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+const browse = { output: "", gen: "", dir: "", find: "" };
+async function browseDialog(outputName, genId) {
+  Object.assign(browse, { output: outputName, gen: genId, dir: "", find: "" });
+  openModal(`<div class="dlg-head"><h3>${esc(outputName)}</h3><p>Browse the files of this build and download single ones.</p></div>
+    <div class="dlg-body"><input type="text" id="find" placeholder="Find files by name" class="full">
+    <div id="browse" class="gap-top"><p class="muted">Loading</p></div></div>
+    <div class="dlg-foot"><button class="btn ghost" data-action="close">Close</button></div>`, true);
+  loadBrowse();
+}
+async function loadBrowse() {
+  const b = currentBroker();
+  const q = new URLSearchParams({ broker: b.name, output: browse.output, generation: browse.gen, dir: browse.dir, find: browse.find });
+  const box = $("#browse");
+  try {
+    const r = await api("/api/browse?" + q);
+    const crumbs = [`<button data-action="dir" data-dir="">${esc(browse.output)}</button>`];
+    let acc = "";
+    if (!browse.find) for (const seg of r.dir ? r.dir.split("/") : []) { acc = acc ? acc + "/" + seg : seg; crumbs.push(`<span class="dim">/</span><button data-action="dir" data-dir="${esc(acc)}">${esc(seg)}</button>`); }
+    const file = (f) => {
+      const href = "/api/file?" + new URLSearchParams({ broker: b.name, output: browse.output, generation: browse.gen, key: f.key, name: f.name, token: TOKEN });
+      return `<div class="file-row"><span class="file-glyph"></span><span class="n" title="${esc(f.path)}">${esc(browse.find ? f.path : f.name)}</span>
+        <span class="s">${bytes(f.size)}</span><span class="s"><a href="${esc(href)}" download>Download</a></span></div>`;
+    };
+    const dirs = (r.dirs || []).map((x) => `<div class="file-row"><span class="folder-glyph"></span>
+      <button class="dir-btn n" data-action="dir" data-dir="${esc(r.dir ? r.dir + "/" + x.name : x.name)}">${esc(x.name)}</button>
+      <span class="s">${bytes(x.bytes)}</span><span class="s">${x.files} files</span></div>`).join("");
+    const note = browse.find ? `<p class="muted">${r.matches} found${r.matches > 300 ? ", showing 300" : ""}</p>` : r.more ? `<p class="muted">${r.more} more files here; use Find</p>` : "";
+    box.innerHTML = `${browse.find ? "" : `<div class="crumbs">${crumbs.join("")}</div>`}${note}
+      <div class="files">${dirs}${(r.files || []).map(file).join("") || (dirs ? "" : `<p class="muted" class="pad">Nothing here</p>`)}</div>`;
+  } catch (e) { box.innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+function addDialog(d) {
+  const fp = (d.client && d.client.fingerprint) || "";
+  openModal(`<form id="add-form"><div class="dlg-head"><h3>Add a broker</h3><p>You need the broker's connection from its operator, and the operator needs your key.</p></div>
+    <div class="dlg-body">
+      <div class="field"><label>Your key's fingerprint</label><div class="copyline"><code>${esc(fp)}</code>
+        <button type="button" class="btn ghost small" data-action="copy" data-text="${esc(fp)}" data-what="Fingerprint">Copy</button></div>
+        <div class="hint">The operator admits it with <code>hgs-executor broker-access CONFIG add YOUR-NAME FINGERPRINT</code>.</div></div>
+      <div class="field"><label for="bname">Name</label><input type="text" id="bname" placeholder="build-pc-1" class="full" required>
+        <div class="hint">How this broker is listed here, usually the computer's name.</div></div>
+      <div class="field"><label for="bconn">Connection</label>
+        <textarea id="bconn" placeholder='{"endpoints": ["https://10.0.0.5:7450"], "broker_fingerprint": "..."}' required></textarea>
+        <div class="hint">What <code>hgs-executor broker-connection CONFIG</code> prints on the broker.</div></div>
+      <div id="add-error"></div></div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" data-action="close">Cancel</button><button class="btn" type="submit">Add broker</button></div></form>`);
+}
+
+function keyDialog(d) {
+  const fp = (d.client && d.client.fingerprint) || "";
+  openModal(`<div class="dlg-head"><h3>My key</h3><p>One key for this computer, used with every broker. It never leaves this computer; only its fingerprint is shared.</p></div>
+    <div class="dlg-body"><div class="copyline"><code>${esc(fp || "no key yet")}</code>
+      <button class="btn ghost small" data-action="copy" data-text="${esc(fp)}" data-what="Fingerprint">Copy</button></div>
+      <p class="muted">Send it to a broker's operator. Once admitted, that broker shows as Online here.</p></div>
+    <div class="dlg-foot"><button class="btn" data-action="close">Done</button></div>`);
+}
+
+function deleteDialog(b, outputName, genId, branch) {
+  const o = findOutput(b, outputName);
+  const all = (o.generations || []).filter((g) => branchOf(g) === branch);
+  const g = all.find((x) => x.id === genId) || all[0];
+  openModal(`<form id="delete-form" data-output="${esc(outputName)}"><div class="dlg-head"><h3>Delete from ${esc(b.name)}</h3>
+    <p>Deleted builds disappear for everyone and cannot be fetched again; the next publication makes new ones.</p></div>
+    <div class="dlg-body">
+      <label class="check"><input type="radio" name="what" value="gen:${esc(g.id)}" checked><span>This build of <b>${esc(outputName)}</b>, branch ${esc(branch)}, published ${esc(when(g.id))}, ${bytes(g.bytes)}</span></label>
+      ${all.length > 1 ? `<label class="check"><input type="radio" name="what" value="branch:${esc(branch)}"><span>All ${all.length} builds of branch ${esc(branch)}</span></label>` : ""}
+      <p class="muted">Folders people already fetched stay as they are. The broker frees the space once no other build uses the same data.</p>
+      <div id="delete-error"></div></div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" data-action="close">Keep</button><button class="btn danger" type="submit">Delete</button></div></form>`);
+}
+
+function removeDialog(name) {
+  openModal(`<div class="dlg-head"><h3>Remove ${esc(name)}?</h3><p>The broker disappears from this list. Folders you fetched stay as they are, and you can add the broker again.</p></div>
+    <div class="dlg-foot"><button class="btn ghost" data-action="close">Keep</button><button class="btn danger" data-action="confirm-remove" data-broker="${esc(name)}">Remove</button></div>`);
+}
+
+// ---------- events ----------
+
+document.addEventListener("click", async (ev) => {
+  const el = ev.target.closest("[data-action]");
+  if (!el || el.tagName === "SELECT") return;
+  const a = el.dataset.action;
+  const d = state.data;
+  const b = currentBroker();
+  try {
+    if (a === "select") { state.broker = el.dataset.broker; save(); render(); }
+    else if (a === "branch") { state.branch[el.dataset.key] = el.dataset.branch; save(); render(); }
+    else if (a === "fetch") fetchDialog(b, el.dataset.output, el.dataset.gen, d);
+    else if (a === "browse") browseDialog(el.dataset.output, el.dataset.gen);
+    else if (a === "copyconfig") copy(pullConfig(b, el.dataset.output, el.dataset.branch), "pull.json");
+    else if (a === "copy") copy(el.dataset.text, el.dataset.what || "Text");
+    else if (a === "close") closeModal();
+    else if (a === "add") addDialog(d);
+    else if (a === "key") keyDialog(d);
+    else if (a === "remove") removeDialog(el.dataset.broker);
+    else if (a === "delete") deleteDialog(b, el.dataset.output, el.dataset.gen, el.dataset.branch);
+    else if (a === "confirm-remove") { await api("/api/brokers/remove", { name: el.dataset.broker }); closeModal(); refresh(); }
+    else if (a === "cancel") { await api("/api/cancel", { id: el.dataset.id }); refresh(); }
+    else if (a === "open") await api("/api/open", { id: el.dataset.id });
+    else if (a === "dir") { browse.dir = el.dataset.dir; browse.find = ""; $("#find").value = ""; loadBrowse(); }
+    else if (a === "pick") {
+      el.disabled = true;
+      const r = await api("/api/pick", { start: $("#dest").value });
+      el.disabled = false;
+      if (r.path) $("#dest").value = r.path;
+    }
+  } catch (e) { el.disabled = false; toast(e.message, true); }
+});
+document.addEventListener("change", (ev) => {
+  if (ev.target.dataset.action === "howpick") { state.howOutput = ev.target.value; render(); }
+});
+document.addEventListener("toggle", (ev) => {
+  const key = ev.target.dataset && ev.target.dataset.open;
+  if (key) { state.open[key] = ev.target.open; save(); }
+}, true);
+document.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (ev.target.id === "fetch-form") submitFetch(ev.target);
+  if (ev.target.id === "delete-form") {
+    const [kind, value] = ev.target.querySelector('input[name="what"]:checked').value.split(/:(.*)/s);
+    const body = { broker: currentBroker().name, output: ev.target.dataset.output };
+    if (kind === "gen") body.generation = value; else body.branch = value;
+    try { await api("/api/delete", body); closeModal(); toast("Deleting on the broker"); refresh(); }
+    catch (e) { $("#delete-error").innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+  }
+  if (ev.target.id === "add-form") {
+    try {
+      await api("/api/brokers/add", { name: $("#bname").value, connection: $("#bconn").value });
+      state.broker = $("#bname").value.trim(); save(); closeModal(); toast("Broker added"); refresh();
+    } catch (e) { $("#add-error").innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+  }
+});
+let findTimer;
+document.addEventListener("input", (ev) => {
+  if (ev.target.id === "find") {
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => { browse.find = ev.target.value.trim(); loadBrowse(); }, 250);
+  }
+});
+
+let linked = false;
+// Deep links: #broker=NAME&fetch=OUTPUT or &browse=OUTPUT (Zerus opens the page this way).
+function followLink() {
+  if (linked || !state.data) return;
+  linked = true;
+  const q = new URLSearchParams(location.hash.slice(1));
+  if (q.get("broker")) { state.broker = q.get("broker"); save(); render(); }
+  const b = currentBroker();
+  const name = q.get("fetch") || q.get("browse");
+  const o = b && name ? findOutput(b, name) : null;
+  if (!o || !(o.generations || []).length) return;
+  const g = o.generations[0];
+  if (q.get("fetch")) fetchDialog(b, o.name, g.id, state.data);
+  else browseDialog(o.name, g.id);
+}
+
+async function refresh() {
+  try { state.data = await api("/api/status"); render(); followLink(); }
+  catch (e) { $("#main").innerHTML = `<div class="empty"><div class="card"><h2>The page lost its local service</h2><p class="muted">${esc(e.message)}. Start it again with hgs-executor broker-web.</p></div></div>`; }
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);

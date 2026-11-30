@@ -201,7 +201,20 @@ func hashLocal(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// PullHooks lets a caller (the web view) follow and stop a pull.
+type PullHooks struct {
+	// Progress receives the files done of the total and the bytes received.
+	Progress func(done, total int, received int64, generation BrokerGeneration)
+	// Cancel stops the pull at the next file when it returns true.
+	Cancel func() bool
+}
+
+var errCancelled = errors.New("cancelled")
+
 type puller struct {
+	hooks   PullHooks
+	done    int
+	total   int
 	mu      sync.Mutex
 	jobs    chan func() error
 	failed  error
@@ -217,6 +230,10 @@ type puller struct {
 }
 
 func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
+	return pullOutputWith(cfg, log, PullHooks{})
+}
+
+func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (BrokerPulled, error) {
 	started := time.Now()
 	d.Digest = d.SHA256{}
 	if err := localPath(cfg.Destination); err != nil {
@@ -235,7 +252,7 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 	if err != nil {
 		return BrokerPulled{}, err
 	}
-	p := &puller{cfg: cfg, client: client, log: log, state: localState{Files: map[string]localRecord{}}}
+	p := &puller{cfg: cfg, client: client, log: log, hooks: hooks, state: localState{Files: map[string]localRecord{}}}
 	var list struct {
 		Generations []BrokerGeneration `json:"generations"`
 	}
@@ -264,6 +281,14 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 	p.prefix = "/broker/v1/generations/" + cfg.Output + "/" + p.gen.ID
 	p.result.Output, p.result.Generation = cfg.Output, p.gen.ID
 	p.result.Branch, p.result.Commit = branchOf(p.gen), p.gen.Source.Commit
+	p.total = p.gen.Files
+	if len(cfg.Parts) > 0 {
+		p.total = 0
+		for _, part := range cfg.Parts {
+			p.total += p.gen.Parts[part].Files
+		}
+	}
+	p.report()
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return p.result, err
 	}
@@ -286,6 +311,9 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 		go func() {
 			defer workers.Done()
 			for job := range p.jobs {
+				if p.hooks.Cancel != nil && p.hooks.Cancel() {
+					p.fail(errCancelled)
+				}
 				if p.err() != nil {
 					continue
 				}
@@ -322,8 +350,14 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 			}
 			wanted[strings.ToLower(e.Path)] = true
 			p.result.Files++
+			if p.hooks.Cancel != nil && p.hooks.Cancel() {
+				p.fail(errCancelled)
+			}
 			if err := p.err(); err != nil {
 				finish()
+				if errors.Is(err, errCancelled) {
+					return p.result, err
+				}
 				return p.result, p.retired(err)
 			}
 			if err := p.file(e); err != nil {
@@ -338,6 +372,9 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 	}
 	p.flushBundle()
 	if err := finish(); err != nil {
+		if errors.Is(err, errCancelled) {
+			return p.result, err
+		}
 		return p.result, p.retired(err)
 	}
 	if cfg.RemoveExtra {
@@ -462,8 +499,20 @@ func (p *puller) remember(e BrokerEntry, path string) error {
 	}
 	p.mu.Lock()
 	p.state.Files[e.Path] = localRecord{Size: info.Size(), Written: info.ModTime().UnixNano(), SHA256: e.SHA256}
+	p.done++
 	p.mu.Unlock()
+	p.report()
 	return nil
+}
+
+func (p *puller) report() {
+	if p.hooks.Progress == nil {
+		return
+	}
+	p.mu.Lock()
+	done, total, received := p.done, p.total, p.result.ReceivedBytes
+	p.mu.Unlock()
+	p.hooks.Progress(done, total, received, p.gen)
 }
 
 // full fetches a whole file: small ones ride in a bundle.

@@ -95,13 +95,14 @@ def main():
     patch_null_seed_lifetime(source)
     here = Path(__file__).resolve().parent
     source_hash=hashlib.sha256()
-    for path in sorted([*here.glob("*.go"),*here.glob("*.go.txt"),here/"build.py",here/"collect_notices.py",here/"reviewed-licenses.json"]):
+    assets = sorted([*here.glob("broker_web.html"), *here.glob("broker_web.js"), *here.glob("broker_web.css")])
+    for path in sorted([*here.glob("*.go"),*here.glob("*.go.txt"),*assets,here/"build.py",here/"collect_notices.py",here/"reviewed-licenses.json"]):
         source_hash.update(path.name.encode()+b"\0"+path.read_bytes()+b"\0")
     source_identity=source_hash.hexdigest()
     shutil.copyfile(here / "planner_probe.go.txt", source / "zerus_memory_probe.go")
     shutil.copyfile(here / "nullseed_windows.go.txt", source / "zerus_nullseed_windows.go")
     files = [p for p in here.glob("*.go") if args.test or not p.name.endswith("_test.go")]
-    for path in files:
+    for path in [*files, *assets]:  # the web face's page, script and style are embedded
         shutil.copyfile(path, work / path.name)
     if args.test:
         # zerus-un7n: the host access contract's shared fixtures (also read by

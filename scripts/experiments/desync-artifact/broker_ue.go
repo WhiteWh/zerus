@@ -30,6 +30,7 @@ var (
 	ueSummary  = regexp.MustCompile(`\b(Success|Failure) - (\d+) error\(s\), (\d+) warning\(s\)`)
 	ueBuildOK  = regexp.MustCompile(`\bBUILD SUCCESSFUL\b`)
 	ueErrorTag = regexp.MustCompile(`(?i)\berror\b:`)
+	ueTest     = regexp.MustCompile(`Test Completed\. Result=\{(\w+)\} Name=\{([^}]*)\} Path=\{([^}]*)\}`)
 )
 
 // ueProgress is what a log has shown so far.
@@ -42,6 +43,7 @@ type ueProgress struct {
 	ExitCode *int
 	Success  *bool
 	LastLine string
+	Tests    TestSummary
 }
 
 // feed reads one log line.
@@ -71,6 +73,16 @@ func (p *ueProgress) feed(line string) {
 		ok := m[1] == "Success"
 		p.Success = &ok
 	}
+	if m := ueTest.FindStringSubmatch(line); m != nil {
+		switch strings.ToLower(m[1]) {
+		case "success", "succeeded", "successwithwarnings":
+			p.Tests.Passed++
+		case "fail", "failed":
+			p.Tests.fail(m[3])
+		default:
+			p.Tests.Skipped++
+		}
+	}
 	if ueErrorTag.MatchString(line) {
 		p.Errors++
 	}
@@ -92,6 +104,11 @@ func (p *ueProgress) fields() map[string]string {
 	}
 	if p.ExitCode != nil {
 		f["exit_code"] = strconv.Itoa(*p.ExitCode)
+	}
+	if p.Tests.Passed+p.Tests.Failed+p.Tests.Skipped > 0 {
+		for k, v := range p.Tests.fields() {
+			f[k] = v
+		}
 	}
 	return f
 }
@@ -169,8 +186,16 @@ func followLog(cfg *BrokerConfig, id, path string, idle time.Duration, stop <-ch
 			}
 			fields := progress.fields()
 			fields["last_line"] = progress.LastLine
+			if progress.Tests.Failed > 0 {
+				state = "failed"
+			}
 			if err := updateJob(cfg, id, state, fields); err != nil {
 				return "", err
+			}
+			if len(progress.Tests.Failures) > 0 {
+				if err := setFailures(cfg, id, progress.Tests.Failures); err != nil {
+					return "", err
+				}
 			}
 			return state, nil
 		}

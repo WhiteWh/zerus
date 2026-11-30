@@ -23,7 +23,8 @@ import (
 const brokerUsage = `hgs-executor broker commands (see services/artifact-executor/README.md):
   broker-serve CONFIG                         serve admitted clients until stopped
   broker-publish CONFIG OUTPUT [LABEL=VALUE]  publish the output folder as a new generation
-  broker-access CONFIG add NAME FINGERPRINT   admit a client key
+  broker-access CONFIG add NAME FINGERPRINT [admin]
+                                              admit a client key (admin: may also delete published builds)
   broker-access CONFIG revoke NAME            remove a client
   broker-access CONFIG list                   list admitted clients
   broker-connection CONFIG                    print what a client needs to connect
@@ -32,12 +33,16 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
   broker-job CONFIG start NAME [KEY=VALUE]    register an outside job; prints its id
   broker-job CONFIG update ID KEY=VALUE...    report stage, part, progress or message
   broker-job CONFIG finish ID succeeded|failed [KEY=VALUE]
+  broker-test CONFIG ID REPORT                finish a test job (kind=test output=... branch=...
+                                              generation=...) from a JUnit XML or automation JSON report
   broker-ue CONFIG detect ROOT                module ue: suggest outputs for projects below ROOT
   broker-ue CONFIG follow ID LOG [idle=MIN] [publish=OUTPUT]
                                               module ue: follow a cook or automation log into a job
   broker-pull PULLCONFIG                      fetch an output into a local folder
   broker-status PULLCONFIG [watch]            print the broker's status (watch: redraw every 5 s)
-  broker-web PULLCONFIG [127.0.0.1:PORT]      status page on this computer's loopback`
+  broker-web CLIENTCONFIG [127.0.0.1:PORT]    web page for every broker of a client configuration
+                                              ({"identity", "state", "brokers": [{"name", "endpoint",
+                                              "broker_fingerprint"}]}) or of one pull configuration`
 
 func setMemoryLimit(bytes int64) { debug.SetMemoryLimit(bytes) }
 
@@ -156,19 +161,11 @@ func brokerCommand(args []string) error {
 		return nil
 	}
 	if command == "broker-web" {
-		cfg, err := loadPullConfig(config)
-		if err != nil {
-			return err
-		}
-		client, err := newBrokerClient(cfg)
-		if err != nil {
-			return err
-		}
 		address := "127.0.0.1:7451"
 		if len(rest) == 1 {
 			address = rest[0]
 		}
-		return serveView(client, cfg, address)
+		return serveView(config, address, nil)
 	}
 	cfg, err := loadBrokerConfig(config)
 	if err != nil {
@@ -253,6 +250,8 @@ func brokerCommand(args []string) error {
 		return nil
 	case "broker-job":
 		return jobCommand(cfg, rest)
+	case "broker-test":
+		return testCommand(cfg, rest)
 	}
 	return errors.New(brokerUsage)
 }
@@ -272,8 +271,9 @@ func accessCommand(cfg *BrokerConfig, args []string) (brokerClients, error) {
 		return clients, err
 	}
 	switch {
-	case len(args) == 3 && args[0] == "add":
+	case (len(args) == 3 || (len(args) == 4 && args[3] == "admin")) && args[0] == "add":
 		name, fingerprint := args[1], strings.ToLower(args[2])
+		admin := len(args) == 4
 		if !brokerName.MatchString(name) || !validHex(fingerprint, 32) {
 			return clients, errors.New("add takes a NAME and a 64-hex certificate fingerprint")
 		}
@@ -283,7 +283,7 @@ func accessCommand(cfg *BrokerConfig, args []string) (brokerClients, error) {
 				kept = append(kept, c)
 			}
 		}
-		clients.Clients = append(kept, BrokerClient{Name: name, Fingerprint: fingerprint, Added: time.Now().UTC().Format(time.RFC3339)})
+		clients.Clients = append(kept, BrokerClient{Name: name, Fingerprint: fingerprint, Added: time.Now().UTC().Format(time.RFC3339), Admin: admin})
 	case len(args) == 2 && args[0] == "revoke":
 		kept := clients.Clients[:0]
 		found := false
@@ -317,6 +317,8 @@ type BrokerJob struct {
 	Updated  string            `json:"updated"`
 	Finished string            `json:"finished,omitempty"`
 	Fields   map[string]string `json:"fields,omitempty"`
+	// Failures names failed tests of a test run (at most 50).
+	Failures []string `json:"failures,omitempty"`
 }
 
 var jobID = regexp.MustCompile(`^[0-9a-f]{16}-[0-9a-f]{8}$`)

@@ -890,8 +890,262 @@ func TestBinariesRecordProjectAndEngineBranches(t *testing.T) {
 	if !strings.Contains(text, "Binaries\n") || !strings.Contains(text, "project main") || !strings.Contains(text, "engine release-y") {
 		t.Fatalf("terminal view:\n%s", text)
 	}
-	examples := pullExamples(f.pullConfig("x"), s)
-	if len(examples) != 1 || examples[0].Kind != "Binaries" || !strings.Contains(examples[0].JSON, `"branch": "main"`) {
-		t.Fatalf("examples %+v", examples)
+}
+
+func TestWebFaceServesSeveralBrokersAndFetchesForAPerson(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	writeFile(t, filepath.Join(f.source, "maps", "first", "a.umap"), []byte("first map"))
+	writeFile(t, filepath.Join(f.source, "big.bin"), randomBytes(t, int(MiB)+3))
+	pub, err := publishOutput(f.cfg, "game", map[string]string{"branch": "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	clientPath := filepath.Join(f.root, "client", "brokers.json")
+	writeFile(t, clientPath, []byte("{}"))
+	cfg := &BrokerClientConfig{Identity: f.client, State: filepath.Join(f.root, "client", "state"),
+		Brokers: []BrokerRef{{Name: "first", Endpoint: f.endpoint, Broker: f.broker}, {Name: "gone", Endpoint: "https://127.0.0.1:9", Broker: f.broker}}}
+	s := &webServer{path: clientPath, launch: "launch", token: "secret", origin: "http://127.0.0.1:7451", cfg: cfg, clients: map[string]*brokerClient{}, catalog: map[string][]BrokerEntry{}}
+	call := func(method, target string, body any, headers map[string]string) (int, []byte) {
+		var reader io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, "http://127.0.0.1:7451"+target, reader)
+		req.Host = "127.0.0.1:7451"
+		req.AddCookie(&http.Cookie{Name: launchCookie, Value: "launch"})
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := &recorder{header: http.Header{}, code: 200}
+		s.ServeHTTP(rec, req)
+		return rec.code, rec.body.Bytes()
+	}
+	token := map[string]string{"X-Broker-Token": "secret", "Origin": "http://127.0.0.1:7451"}
+	code, body := call("GET", "/api/status", nil, nil)
+	var status struct {
+		Brokers []webBroker `json:"brokers"`
+		Client  struct {
+			Fingerprint string `json:"fingerprint"`
+		} `json:"client"`
+	}
+	json.Unmarshal(body, &status)
+	if code != 200 || len(status.Brokers) != 2 || !status.Brokers[0].Online || status.Brokers[1].Online || status.Client.Fingerprint != f.clientFP {
+		t.Fatalf("status %d %s", code, body)
+	}
+	if len(status.Brokers[0].Groups) != 1 || status.Brokers[0].Groups[0].Outputs[0].Name != "game" {
+		t.Fatalf("groups %+v", status.Brokers[0].Groups)
+	}
+	dest := filepath.Join(f.root, "fetched")
+	request := map[string]any{"broker": "first", "output": "game", "branch": "main", "generation": pub.Generation, "destination": dest}
+	if code, _ := call("POST", "/api/pull", request, nil); code != 403 {
+		t.Fatalf("a pull without the page's token: %d", code)
+	}
+	if code, _ := call("POST", "/api/pull", request, map[string]string{"X-Broker-Token": "secret", "Origin": "http://evil.example"}); code != 403 {
+		t.Fatalf("a pull from another origin: %d", code)
+	}
+	if code, body := call("POST", "/api/pull", request, token); code != 200 {
+		t.Fatalf("pull %d %s", code, body)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		s.mu.Lock()
+		pull := s.pulls[0]
+		state, done, total, result, failure := pull.State, pull.Done, pull.Total, pull.Result, pull.Error
+		s.mu.Unlock()
+		if state == "done" {
+			if done != 2 || total != 2 || result == nil || result.Full != 2 {
+				t.Fatalf("finished pull %d of %d %+v", done, total, result)
+			}
+			break
+		}
+		if state == "failed" || time.Now().After(deadline) {
+			t.Fatalf("pull %s %s", state, failure)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	sameTree(t, f.source, dest, "scratch")
+	code, body = call("GET", "/api/browse?broker=first&output=game&generation="+pub.Generation+"&dir=maps", nil, nil)
+	if code != 200 || !strings.Contains(string(body), `"name":"first"`) {
+		t.Fatalf("browse %d %s", code, body)
+	}
+	code, body = call("GET", "/api/browse?broker=first&output=game&generation="+pub.Generation+"&find=a.umap", nil, nil)
+	if code != 200 || !strings.Contains(string(body), "maps/first/a.umap") {
+		t.Fatalf("find %d %s", code, body)
+	}
+	key := entryKey("maps/first/a.umap")
+	file := "/api/file?broker=first&output=game&generation=" + pub.Generation + "&key=" + key + "&name=a.umap"
+	if code, _ := call("GET", file, nil, nil); code != 403 {
+		t.Fatalf("a download without the token: %d", code)
+	}
+	if code, body := call("GET", file+"&token=secret", nil, nil); code != 200 || string(body) != "first map" {
+		t.Fatalf("download %d %q", code, body)
+	}
+	conn := fmt.Sprintf(`{"endpoints":["%s"],"broker_fingerprint":"%s"}`, f.endpoint, f.broker)
+	if code, body := call("POST", "/api/brokers/add", map[string]string{"name": "second", "connection": conn}, token); code != 200 {
+		t.Fatalf("add %d %s", code, body)
+	}
+	if code, _ := call("POST", "/api/brokers/remove", map[string]string{"name": "gone"}, token); code != 200 {
+		t.Fatal("remove")
+	}
+	saved, _ := loadClientConfig(clientPath)
+	if len(saved.Brokers) != 2 || saved.Brokers[0].Name != "first" || saved.Brokers[1].Name != "second" {
+		t.Fatalf("saved %+v", saved.Brokers)
+	}
+	if code, _ := call("GET", "/api/status", nil, map[string]string{}); code != 200 {
+		t.Fatal("status after edits")
+	}
+	req, _ := http.NewRequest("GET", "http://evil.example/api/status", nil)
+	req.AddCookie(&http.Cookie{Name: launchCookie, Value: "launch"})
+	rec := &recorder{header: http.Header{}, code: 200}
+	s.ServeHTTP(rec, req)
+	if rec.code != 403 {
+		t.Fatal("a foreign Host was served")
+	}
+	// Without the launch secret nothing is served, not even the status.
+	req, _ = http.NewRequest("GET", "http://127.0.0.1:7451/api/status", nil)
+	req.Host = "127.0.0.1:7451"
+	rec = &recorder{header: http.Header{}, code: 200}
+	s.ServeHTTP(rec, req)
+	if rec.code != 403 {
+		t.Fatal("the status was served without the launch secret")
+	}
+	for _, k := range []string{"wrong", ""} {
+		req, _ = http.NewRequest("GET", "http://127.0.0.1:7451/open?k="+k, nil)
+		req.Host = "127.0.0.1:7451"
+		rec = &recorder{header: http.Header{}, code: 200}
+		s.ServeHTTP(rec, req)
+		if rec.code != 403 {
+			t.Fatal("a wrong launch secret opened the page")
+		}
+	}
+	req, _ = http.NewRequest("GET", "http://127.0.0.1:7451/open?k=launch", nil)
+	req.Host = "127.0.0.1:7451"
+	rec = &recorder{header: http.Header{}, code: 200}
+	s.ServeHTTP(rec, req)
+	if rec.code != http.StatusSeeOther || !strings.Contains(rec.header.Get("Set-Cookie"), "HttpOnly") {
+		t.Fatalf("the launch address did not set the cookie: %d %v", rec.code, rec.header)
+	}
+}
+
+type recorder struct {
+	header http.Header
+	body   bytes.Buffer
+	code   int
+}
+
+func (r *recorder) Header() http.Header         { return r.header }
+func (r *recorder) Write(b []byte) (int, error) { return r.body.Write(b) }
+func (r *recorder) WriteHeader(code int)        { r.code = code }
+
+func TestTestReportsBecomeTestRuns(t *testing.T) {
+	junit := []byte(`<?xml version="1.0"?><testsuites><testsuite name="a">
+<testcase classname="Game.Math" name="adds"/><testcase classname="Game.Math" name="divides"><failure message="x"/></testcase>
+<testcase name="later"><skipped/></testcase></testsuite><testsuite name="b"><testcase name="io"><error/></testcase></testsuite></testsuites>`)
+	s, err := parseTestReport(junit)
+	if err != nil || s.Passed != 1 || s.Failed != 2 || s.Skipped != 1 || s.Failures[0] != "Game.Math.divides" {
+		t.Fatalf("junit %+v %v", s, err)
+	}
+	automation := []byte(`{"succeeded":1,"failed":1,"tests":[{"testDisplayName":"A","fullTestPath":"Project.A","state":"Success"},
+{"testDisplayName":"B","fullTestPath":"Project.B","state":"Fail"},{"testDisplayName":"C","fullTestPath":"Project.C","state":"NotRun"}]}`)
+	s, err = parseTestReport(automation)
+	if err != nil || s.Passed != 1 || s.Failed != 1 || s.Skipped != 1 || s.Failures[0] != "Project.B" {
+		t.Fatalf("automation %+v %v", s, err)
+	}
+	if _, err := parseTestReport([]byte("plain text")); err == nil {
+		t.Fatal("a non-report was accepted")
+	}
+	var log ueProgress
+	log.feed("LogAutomationController: Display: Test Completed. Result={Success} Name={A} Path={Project.A}")
+	log.feed("LogAutomationController: Error: Test Completed. Result={Fail} Name={B} Path={Project.B}")
+	if f := log.fields(); f["kind"] != "test" || f["passed"] != "1" || f["failed"] != "1" || log.Tests.Failures[0] != "Project.B" {
+		t.Fatalf("log tests %v %+v", f, log.Tests)
+	}
+
+	f := newBrokerFixture(t, "store")
+	id, err := startJob(f.cfg, "unit", map[string]string{"kind": "test", "output": "game", "generation": "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(f.root, "report.xml")
+	writeFile(t, report, junit)
+	if err := testCommand(f.cfg, []string{id, report}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := readJobs(f.cfg, 1)
+	if jobs[0].State != "failed" || jobs[0].Fields["failed"] != "2" || jobs[0].Fields["output"] != "game" || len(jobs[0].Failures) != 2 {
+		t.Fatalf("test run %+v", jobs[0])
+	}
+}
+
+func TestOnlyAdminClientsDeleteBuilds(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	writeFile(t, filepath.Join(f.source, "a.bin"), randomBytes(t, 64*1024))
+	first, err := publishOutput(f.cfg, "game", map[string]string{"branch": "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.source, "a.bin"), randomBytes(t, 64*1024))
+	if _, err := publishOutput(f.cfg, "game", map[string]string{"branch": "main"}); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	client, _ := newBrokerClient(f.pullConfig(filepath.Join(f.root, "x")))
+	del := func(body string) (int, string) {
+		resp, err := client.do("POST", "/broker/v1/outputs/game/delete", strings.NewReader(body), map[string]string{"Content-Type": "application/json"})
+		if err != nil {
+			return 0, err.Error()
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	var status struct {
+		Outputs []struct {
+			Manage bool `json:"manage"`
+		} `json:"outputs"`
+	}
+	client.getJSON("/broker/v1/status", &status)
+	if status.Outputs[0].Manage {
+		t.Fatal("a plain client may manage")
+	}
+	if _, msg := del(`{"generation":"` + first.Generation + `"}`); !strings.Contains(msg, "403") {
+		t.Fatalf("a plain client deleted: %s", msg)
+	}
+	if _, err := accessCommand(f.cfg, []string{"add", "tester", f.clientFP, "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	client.getJSON("/broker/v1/status", &status)
+	if !status.Outputs[0].Manage {
+		t.Fatal("an admin client may not manage")
+	}
+	if code, msg := del(`{"generation":"` + first.Generation + `"}`); code != 202 {
+		t.Fatalf("admin delete %d %s", code, msg)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		list, _ := (brokerStore{root: f.cfg.State}).generations("game")
+		if len(list) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d generations left", len(list))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	jobs := readJobs(f.cfg, 1)
+	for jobs[0].State == "running" && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		jobs = readJobs(f.cfg, 1)
+	}
+	if jobs[0].Name != "delete" || jobs[0].State != "succeeded" || jobs[0].Fields["by"] != "tester" || jobs[0].Fields["removed"] != "1" {
+		t.Fatalf("delete job %+v", jobs[0])
+	}
+	if code, _ := del(`{"branch":"main"}`); code != 202 {
+		t.Fatal("branch delete")
+	}
+	if code, msg := del(`{}`); code != 0 || !strings.Contains(msg, "400") {
+		t.Fatalf("an empty delete: %d %s", code, msg)
 	}
 }

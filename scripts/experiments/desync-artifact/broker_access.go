@@ -170,6 +170,47 @@ func (a *admission) readable(r *http.Request, o *BrokerOutput) bool {
 	return err == nil
 }
 
+// manageable reports whether the request's device may delete an output's
+// generations: an admin client, or a contributor of the output's project.
+func (a *admission) manageable(r *http.Request, o *BrokerOutput) bool {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) != 1 {
+		return false
+	}
+	h := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	device := hex.EncodeToString(h[:])
+	if a.cfg.Access == nil {
+		c, err := loadClients(a.cfg)
+		if err != nil {
+			return false
+		}
+		for _, client := range c.Clients {
+			if client.Fingerprint == device {
+				return client.Admin
+			}
+		}
+		return false
+	}
+	policy, err := a.currentPolicy()
+	if err != nil {
+		return false
+	}
+	_, err = authorizeAccess(policy, device, uint64(a.now().Unix()), "jobs.control", o.Project)
+	return err == nil
+}
+
+// caller names the request's client for the broker's journal.
+func (a *admission) caller(r *http.Request) string {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) != 1 {
+		return "unknown"
+	}
+	h := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
+	device := hex.EncodeToString(h[:])
+	if name, ok := a.name(device); ok {
+		return name
+	}
+	return "device " + device[:12]
+}
+
 // connected reports whether the request's device is still admitted at all.
 func (a *admission) connected(r *http.Request) bool {
 	if r.TLS == nil {

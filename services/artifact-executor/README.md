@@ -553,11 +553,37 @@ hgs-executor broker-pull C:\Pull\pull.json            # prints same/delta/full c
 hgs-executor broker-web C:\Pull\pull.json             # status page on http://127.0.0.1:7451/
 ```
 
-The status page lists every output by branch and commit, the jobs, and at the
-bottom "How to fetch": access steps, the broker's address and fingerprint, and
-a ready pull configuration for the newest generation of each output and
-branch.
+`broker-web` is the face for people. It takes a pull configuration or a client
+configuration listing several brokers with one key:
 
+```json
+{"identity": "C:\\BrokerClient\\identity", "state": "C:\\BrokerClient\\state",
+ "brokers": [{"name": "build-pc-1", "endpoint": "https://10.0.0.5:7450", "broker_fingerprint": "BROKER-FINGERPRINT"}]}
+```
+
+It creates the key when missing, listens on this computer's loopback only and
+opens the default browser with a one-time launch address; without that
+address's secret (kept as an HttpOnly cookie) the page serves nothing, so
+another account or program on the computer cannot use the key, and actions
+also need the page's own token and origin. The page lists the brokers with
+their state; for the selected one: builds, binaries and cooked content with
+their branches and sources, test runs, jobs, and "Fetch by hand or from a
+script". A person fetches an output into a folder (with parts, progress and
+stop), browses a build's files and downloads single files, adds or removes
+brokers, and copies a pull configuration. `#broker=NAME&fetch=OUTPUT` (or
+`&browse=OUTPUT`) opens a dialog directly.
+
+Deleting published builds: `broker-access CONFIG add NAME FINGERPRINT admin`
+lets that client delete a build or all builds of a branch from the page (under
+an access policy: the contributor role of the output's project). The broker
+runs the deletion under the publication lock and records it as a job naming
+the client.
+
+Test runs: a job with `kind=test` naming the build it tested (`output`,
+`branch`, `generation`) is finished from a report with `broker-test CONFIG JOB
+REPORT` (JUnit XML, or an automation `index.json`); `broker-ue follow` also
+counts automation results in a log. The page shows passed, failed and skipped
+counts, the failed tests, and the latest result on the build it tested.
 
 `generation` pins a generation instead of the newest ready one; `parts` limits a
 pull to named parts; `remove_extra` (whole outputs only) deletes local files the
