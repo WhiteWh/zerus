@@ -5,7 +5,7 @@ import { tr } from "../../../i18n";
 import { Icon } from "../../lib/icons";
 import { TextArea, TextInput } from "../../lib/TextField";
 import {
-  isContainer, outcomesOf, produces, splitList, target, updateNode, setEdge, within,
+  isContainer, outcomesOf, produces, sentToAgent, splitList, target, updateNode, setEdge, within,
   type Condition, type Definition, type NodeKind, type Op, type Problem, type Rule, type WorkflowNode,
 } from "../../../store/sessionWorkflow";
 import type { RunView, Visit } from "../../../store/workflowStatus";
@@ -36,6 +36,8 @@ export function Inspector(props: {
   def: Definition; selected: string; problems: Problem[]; readOnly: boolean;
   run: RunView | null; runDef: Definition | null; enabled: boolean; actions: RunActions;
   onEdit(def: Definition): void; onRemove(id: string): void; onSelect(id: string): void;
+  /** How a role is performed, edited here as in Executors. */
+  roleSetup?: (role: string) => JSX.Element;
 }) {
   const node = () => props.def.nodes.find((n) => n.id === props.selected);
   const [confirmRemove, setConfirmRemove] = createSignal("");
@@ -104,7 +106,7 @@ export function Inspector(props: {
     return <Switch>
       <Match when={k.type === "start"}><Section title={tr("Start")}><p class="hint">{tr("Receives the run request and records who asked, in which session and on which computer.")}</p></Section></Match>
       <Match when={k.type === "finish"}><Section title={tr("Finish")}><p class="hint">{tr("Ends the run with its result and the evidence of its steps. Accepting a project task stays a separate decision.")}</p></Section></Match>
-      <Match when={k.type === "agent" && k}>{(a) => <Section title={tr("Agent")}>
+      <Match when={k.type === "agent" && k}>{(a) => <><Section title={tr("Agent")}>
         <div class="wf-fields">
           <label>{tr("Role")}</label>
           <TextInput class="field" list="wf-roles" value={a().role} disabled={props.readOnly} onChange={(e) => setKind((x) => ({ ...x, role: e.currentTarget.value.trim() }) as NodeKind)} />
@@ -114,7 +116,9 @@ export function Inspector(props: {
         </div>
         <datalist id="wf-roles"><For each={roles()}>{(r) => <option value={r} />}</For></datalist>
         <p class="hint">{tr("The step goes to the role's executor as one message; the agent reports one outcome with its result as JSON.")}</p>
-      </Section>}</Match>
+      </Section>
+      <Show when={props.roleSetup && a().role}><Section title={tr("Performed by")}>{props.roleSetup!(a().role)}</Section></Show>
+      </>}</Match>
       <Match when={k.type === "command" && k}>{(c) => <Section title={tr("Command")}>
         <div class="wf-fields">
           <label>{tr("Command")}</label>
@@ -127,7 +131,7 @@ export function Inspector(props: {
         <p class="hint">{tr("Exit 0 gives the first outcome; any other exit or the time limit gives the last.")}</p>
       </Section>}</Match>
       <Match when={k.type === "decision" && k}>{(d) => <Section title={tr("Rules")}>{rulesEditor(d())}</Section>}</Match>
-      <Match when={k.type === "review" && k}>{(r) => <Section title={tr("Review")}>
+      <Match when={k.type === "review" && k}>{(r) => <><Section title={tr("Review")}>
         <div class="wf-fields">
           <label>{tr("Reviewer")}</label>
           <select class="field" value={r().reviewer.type} disabled={props.readOnly}
@@ -143,7 +147,10 @@ export function Inspector(props: {
         </div>
         <datalist id="wf-roles"><For each={roles()}>{(role) => <option value={role} />}</For></datalist>
         <p class="hint">{tr("The verdict is bound to the reviewed attempt and recorded in CodeLore as a decision. Every outcome after the first needs a reason.")}</p>
-      </Section>}</Match>
+      </Section>
+      <Show when={props.roleSetup && r().reviewer.type === "role" && (r().reviewer as { role: string }).role}>{(role) =>
+        <Section title={tr("Performed by")}>{props.roleSetup!(role())}</Section>}</Show>
+      </>}</Match>
       <Match when={k.type === "loop" && k}>{(l) => <Section title={tr("Loop")}>
         <div class="wf-fields">
           <label>{tr("At most")}</label>
@@ -203,6 +210,12 @@ export function Inspector(props: {
                 <button class="btn small primary" disabled={props.actions.busy} onClick={props.actions.resume}>{n.kind.type === "for_each" ? tr("Walk the first items") : tr("Run another round")}</button>
                 <button class="btn small danger" disabled={props.actions.busy} onClick={props.actions.stop}>{tr("Stop the run")}</button>
               </div></div></div>}</Match>
+          <Match when={n.kind.type === "review" && sentToAgent(n.kind)}>
+            {stepState(n, current(), props.enabled, props.actions)}
+            <details class="wf-report"><summary class="hint">{tr("Give the verdict yourself")}</summary>
+              <ReviewCard def={props.runDef ?? props.def} run={run()} node={n} busy={props.actions.busy} onDecide={(outcome, result) => props.actions.report(n.id, outcome, result)} />
+            </details>
+          </Match>
           <Match when={n.kind.type === "review"}>
             <ReviewCard def={props.runDef ?? props.def} run={run()} node={n} busy={props.actions.busy} onDecide={(outcome, result) => props.actions.report(n.id, outcome, result)} />
           </Match>

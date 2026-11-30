@@ -268,6 +268,12 @@
   .wf-fields > label { color: var(--z-color-label); font-size: var(--fs-xs); }
   .wf-fields > label.top { align-self: start; padding-top: 6px; }
   .wf-fields .field, .wf-fields select, .wf-fields input { width: 100%; min-width: 0; }
+  /* One role's way of being performed: four ways in a wrapping switch, the
+     way's own fields, then the persona. */
+  .wf-role { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .wf-role-modes { display: flex; flex-wrap: wrap; align-self: stretch; }
+  .wf-role-modes button { flex: 1 1 auto; justify-content: center; }
+  .wf-role .hint { margin: 0; }
   .wf-fields textarea { min-height: 72px; }
   .wf-fields .ro { min-height: 26px; display: flex; align-items: center; gap: 6px; color: var(--z-color-text-2); font-size: var(--fs-xs); }
   .wf-fields .hint { grid-column: 2; margin-top: -3px; }

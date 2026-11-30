@@ -428,3 +428,119 @@ fn reads_before_the_first_write_create_nothing() {
     });
     std::env::remove_var("LORE_CACHE");
 }
+
+#[test]
+fn a_role_binding_is_one_of_four_ways_and_is_checked() {
+    use super::roles::{launch_args, parse, validate, Mode, Spec};
+    assert_eq!(parse(None).mode, Mode::Chat);
+    assert_eq!(parse(Some(&json!("codex/example/helper"))).mode, Mode::Session("codex/example/helper".into()));
+    assert_eq!(parse(Some(&json!({"mode": "chat-clean", "persona": " Careful "}))).persona, "Careful");
+    let fresh = parse(Some(&json!({"mode": "new", "agent": "claude", "model": "opus", "effort": "high"})));
+    assert_eq!(fresh.mode, Mode::New(Spec { agent: "claude".into(), account: String::new(), model: "opus".into(), effort: "high".into() }));
+    assert!(validate("auditor", &json!({"mode": "new", "agent": "codex", "persona": "Strict."})).is_ok());
+    for refused in [json!({"mode": "new"}), json!({"mode": "session"}), json!({"mode": "bogus"}), json!({"mode": "chat", "colour": "red"}),
+        json!({"mode": "new", "agent": "rm -rf"}), json!({"mode": "chat", "persona": "x".repeat(4001)}), json!(5)] {
+        assert!(validate("auditor", &refused).is_err(), "{refused}");
+    }
+    let spec = Spec { agent: "codex".into(), account: "work".into(), model: "gpt-x".into(), effort: "high".into() };
+    let args = launch_args(&spec, "/srv/example", "wf-auditor", "L1", "Ready?");
+    assert_eq!(args, ["codex", "/srv/example", "--new", "-n", "wf-auditor", "--launch-id", "L1", "-d", "--account", "work",
+        "--", "--model", "gpt-x", "-c", "model_reasoning_effort=\"high\"", "Ready?"]);
+    let open = Spec { agent: "opencode".into(), account: String::new(), model: "local/qwen".into(), effort: "max".into() };
+    assert_eq!(launch_args(&open, "/srv/example", "wf-dev", "L2", "Ready?"),
+        ["opencode", "/srv/example", "--new", "-n", "wf-dev", "--launch-id", "L2", "--model", "local/qwen", "--effort", "max"]);
+}
+
+#[test]
+fn roles_run_in_a_cleared_chat_or_their_own_new_session_and_a_role_reviews() {
+    if lore().is_none() {
+        eprintln!("skipped: no lore binary on this computer");
+        return;
+    }
+    use super::super::teams::dispatcher::{fake_output, set_fake_hgs};
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LORE_CACHE", dir.path().join("cache"));
+    let folder = dir.path().join("work");
+    std::fs::create_dir_all(&folder).unwrap();
+    super::super::with_test_state_root(dir.path(), || {
+        let name = "claude/example/roles";
+        let auditor = "codex/example/wf-auditor";
+        let mut record = json!({"version":1,"name":name,"agent":"claude","run_id":"run-5","cwd":folder.display().to_string(),
+            "session_id":"55555555-5555-4555-8555-555555555555","conversation_id":"conv-5","state":"running"});
+        super::super::write(&mut record).unwrap();
+        let run = |op: &str, extra: Value| {
+            let mut input = json!({"session": name});
+            input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            super::run(op, &input)
+        };
+        let definition = json!({"schema":1,"revision":0,"nodes":[
+            {"id":"start","label":"","kind":{"type":"start"}},
+            {"id":"work","label":"Work","kind":{"type":"agent","role":"engineer","outcomes":["done"]}},
+            {"id":"check","label":"Check","kind":{"type":"review","reviewer":{"type":"role","role":"auditor"},"outcomes":["accept","return"]}},
+            {"id":"finish","label":"","kind":{"type":"finish"}}],
+            "edges":[{"from":"start","outcome":"next","to":"work"},{"from":"work","outcome":"done","to":"check"},
+            {"from":"check","outcome":"accept","to":"finish"},{"from":"check","outcome":"return","to":"work"}]});
+        let executors = json!({"engineer": {"mode": "chat-clean", "persona": "Careful engineer."},
+            "auditor": {"mode": "new", "agent": "codex", "model": "gpt-x", "effort": "high", "persona": "Strict auditor."}});
+        assert!(run("draft-save", json!({"definition": definition, "executors": {"auditor": {"mode": "new"}}, "heads": []})).is_err());
+        let saved = run("draft-save", json!({"definition": definition, "executors": executors, "heads": []})).unwrap();
+        let applied = run("apply", json!({"draft_heads": saved["heads"]})).unwrap();
+        let on = run("enable", json!({"enabled": true, "heads": applied["heads"]})).unwrap();
+        let started = run("start", json!({"request": "Make it right", "heads": on["heads"]})).unwrap();
+        let id = started["run"].as_str().unwrap().to_owned();
+
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(Vec<String>, Value)>::new()));
+        let seen = calls.clone();
+        let launched = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let launch = launched.clone();
+        set_fake_hgs(Some(Box::new(move |_, args: &[&str], input: Option<&Value>| {
+            seen.borrow_mut().push((args.iter().map(|arg| arg.to_string()).collect(), input.cloned().unwrap_or_default()));
+            Ok(match args[0] {
+                "clear-context" => fake_output(0, r#"{"status":"confirmed"}"#, ""),
+                "send" => fake_output(0, r#"{"status":"submitted"}"#, ""),
+                "codex" => {
+                    *launch.borrow_mut() = args[args.iter().position(|arg| *arg == "--launch-id").unwrap() + 1].to_owned();
+                    fake_output(0, "", "")
+                }
+                "ls" => fake_output(0, &json!([{"sessions": [{"name": auditor, "launch_id": launch.borrow().clone(), "run_id": "run-6",
+                    "conversation_id": "conv-6", "state": "running", "activity": "idle", "phase": "idle"}]}]).to_string(), ""),
+                other => panic!("unexpected hgs {other}"),
+            })
+        })));
+        // The engineer: the chat's context is cleared, then the step arrives with the persona.
+        let sent = run("execute", json!({"run": id, "heads": started["heads"]})).unwrap();
+        assert_eq!(sent["delivery"], "delivered", "{sent}");
+        {
+            let calls = calls.borrow();
+            assert_eq!((calls[0].0[0].as_str(), calls[0].0[1].as_str(), calls[0].1["expected_conversation_id"].clone()), ("clear-context", name, json!("conv-5")));
+            assert_eq!(calls[1].0, ["send", name, "--json"]);
+            assert!(calls[1].1["text"].as_str().unwrap().contains("You are engineer: Careful engineer."));
+        }
+        let done = run("report", json!({"run": id, "node": "work", "outcome": "done", "result": {"patch": "p1"}, "heads": started["heads"]})).unwrap();
+        assert_eq!(done["next"]["node"], "check");
+
+        // The auditor: its own session is started once, then judges the work it is shown.
+        let mut started_record = json!({"version":1,"name":auditor,"agent":"codex","run_id":"run-6","cwd":folder.display().to_string(),
+            "session_id":"66666666-6666-4666-8666-666666666666","conversation_id":"conv-6","state":"running"});
+        super::super::write(&mut started_record).unwrap();
+        let reviewed = run("execute", json!({"run": id, "heads": done["heads"]})).unwrap();
+        assert_eq!(reviewed["delivery"], "delivered", "{reviewed}");
+        {
+            let calls = calls.borrow();
+            let start = calls.iter().find(|(args, _)| args[0] == "codex").expect("the auditor's session started");
+            assert_eq!(&start.0[..7], ["codex", folder.display().to_string().as_str(), "--new", "-n", "wf-auditor", "--launch-id", launched.borrow().as_str()]);
+            assert!(start.0.contains(&"gpt-x".to_owned()) && start.0.contains(&"model_reasoning_effort=\"high\"".to_owned()), "{:?}", start.0);
+            let (args, body) = calls.last().unwrap();
+            assert_eq!(args, &["send", auditor, "--json"]);
+            let text = body["text"].as_str().unwrap();
+            assert!(text.contains("Strict auditor.") && text.contains("Judge the work of step \"Work\"") && text.contains(r#""patch":"p1""#)
+                && text.contains("Results so far") && text.contains("return"), "{text}");
+        }
+        let shown = run("show", json!({})).unwrap();
+        assert_eq!(shown["roles"]["auditor"], auditor);
+        set_fake_hgs(None);
+        let verdict = run("report", json!({"run": id, "node": "check", "outcome": "accept", "result": {"reason": "Fine", "by": "auditor"}, "heads": done["heads"]})).unwrap();
+        assert_eq!(verdict["next"]["next"], "finished");
+    });
+    std::env::remove_var("LORE_CACHE");
+}

@@ -8,6 +8,7 @@
 //! run's only writer: every write names the heads it read.
 
 mod ledger;
+mod roles;
 #[cfg(test)]
 mod tests;
 
@@ -604,9 +605,13 @@ impl Place {
                 "definition": self.revision(run_revision).ok()})
         };
         let revision = attachment.set.get("revision").and_then(Value::as_u64).unwrap_or(0);
+        // The sessions Zerus started for this workflow's roles, by role.
+        let started: Map<String, Value> = self.ledger.find_all("workflow-executor", &[("session", &self.session)]).unwrap_or_default().into_iter()
+            .filter_map(|(_, set)| Some((set.get("role")?.as_str()?.to_owned(), set.get("name").cloned().unwrap_or(json!("")))))
+            .collect();
         Ok(json!({"attachment": {"revision": revision, "enabled": attachment.set.get("enabled"), "heads": attachment.heads,
             "executors": attachment.set.get("executors").cloned().unwrap_or(json!({})), "definition": self.revision(revision).ok()},
-            "run": run_view, "store": self.ledger.store.display().to_string()}))
+            "run": run_view, "roles": started, "store": self.ledger.store.display().to_string()}))
     }
 }
 
@@ -641,8 +646,13 @@ fn execute(input: &Value) -> anyhow::Result<Value> {
         let Next::Wait { node, visit } = next else { bail!("Run {run} waits at no step") };
         let def = place.revision(entry.set.get("revision").and_then(Value::as_u64).unwrap_or(0))?;
         let step = def.node(&node).ok_or_else(|| anyhow!("Step {node} is not in the revision"))?;
-        if !matches!(step.kind, NodeKind::Agent { .. } | NodeKind::Command { .. }) {
-            bail!("A review waits for its reviewer; report its decision instead");
+        let performed = match &step.kind {
+            NodeKind::Agent { .. } | NodeKind::Command { .. } => true,
+            NodeKind::Review { reviewer, .. } => matches!(reviewer, zerus_workflow::model::Reviewer::Role { .. }),
+            _ => false,
+        };
+        if !performed {
+            bail!("This step waits for the person; report the decision instead");
         }
         let visit_key = format!("{run}/v{visit:06}");
         let current = place.ledger.get("workflow-visit", &visit_key)?.ok_or_else(|| anyhow!("Visit {visit_key} is not in the journal"))?;
@@ -668,12 +678,31 @@ fn execute(input: &Value) -> anyhow::Result<Value> {
     };
     match &step.kind {
         NodeKind::Agent { role, instructions, outcomes } => {
-            let text = agent_message(&place, &entry, &def, &run, &node, &label, role, instructions, outcomes);
-            let session = match executor_of(&place, role)? {
-                Some(record) => session_ref(&record),
-                None => session_ref(&place.record),
-            };
-            let delivery = delivery_of(super::teams::dispatcher::send(&session, &attempt, &text));
+            let message = roles::of(&place, role)
+                .map(|executor| (agent_message(&place, &entry, &def, &run, &node, &label, role, &executor, instructions, outcomes), executor));
+            let delivery = deliver(&place, role, message, &attempt, delivery_of);
+            let _guard = workflow_lock()?;
+            place.settle_attempt(&visit_key, &attempt, &delivery)?;
+            Ok(json!({"run": run, "node": node, "attempt": attempt, "delivery": delivery, "heads": entry.heads}))
+        }
+        NodeKind::Review { reviewer: zerus_workflow::model::Reviewer::Role { role }, outcomes } => {
+            let message = roles::of(&place, role).map(|executor| {
+                let request = entry.set.get("request").and_then(Value::as_str).unwrap_or_default();
+                let visit = visit_key.rsplit("/v").next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+                let reviewed = (visit > 1).then(|| place.ledger.get("workflow-visit", &format!("{run}/v{:06}", visit - 1)).ok().flatten()).flatten().map(|before| {
+                    let node = before.set.get("node").and_then(Value::as_str).unwrap_or_default();
+                    let shown = def.node(node).map(|n| if n.label.trim().is_empty() { n.id.clone() } else { n.label.trim().to_owned() }).unwrap_or_else(|| node.to_owned());
+                    (shown, before.set.get("outcome").and_then(Value::as_str).unwrap_or_default().to_owned(), before.set.get("result").cloned().unwrap_or(Value::Null))
+                });
+                let example = json!({"session": string(&place.record, "name"), "run": run, "node": node, "outcome": outcomes.first().cloned().unwrap_or_default(),
+                    "result": {"reason": "...", "by": role}, "heads": entry.heads});
+                let mut text = roles::review_message(&label, &run, role, &executor, request, reviewed, outcomes, &example);
+                if executor.outside() {
+                    text.push_str(&roles::earlier(&def, &entry.set["state"]["results"], &node));
+                }
+                (text, executor)
+            });
+            let delivery = deliver(&place, role, message, &attempt, delivery_of);
             let _guard = workflow_lock()?;
             place.settle_attempt(&visit_key, &attempt, &delivery)?;
             Ok(json!({"run": run, "node": node, "attempt": attempt, "delivery": delivery, "heads": entry.heads}))
@@ -694,6 +723,22 @@ fn execute(input: &Value) -> anyhow::Result<Value> {
     }
 }
 
+/// Sends a role's step to the session that performs it. Anything that fails
+/// before the message is sent (the binding, a session that is gone, a start
+/// or a context clear that did not finish) is a refusal: nothing reached
+/// the agent, so the step may be run again.
+fn deliver(place: &Place, role: &str, message: anyhow::Result<(String, roles::Executor)>, attempt: &str, delivery_of: impl Fn(Sent) -> String) -> String {
+    let refused = |error: anyhow::Error| format!("refused: {}", clip(&error.to_string(), 300));
+    let (text, executor) = match message {
+        Ok(found) => found,
+        Err(error) => return refused(error),
+    };
+    match roles::target(place, role, &executor) {
+        Ok(record) => delivery_of(super::teams::dispatcher::send(&session_ref(&record), attempt, &text)),
+        Err(error) => refused(error),
+    }
+}
+
 fn session_ref(record: &Value) -> super::teams::model::SessionRef {
     super::teams::model::SessionRef {
         host: String::new(),
@@ -703,29 +748,18 @@ fn session_ref(record: &Value) -> super::teams::model::SessionRef {
     }
 }
 
-/// The session a role is bound to on this computer, when it is not the
-/// workflow's own chat. A binding to a session that is gone is refused
-/// before anything is sent.
-fn executor_of(place: &Place, role: &str) -> anyhow::Result<Option<Value>> {
-    let attachment = place.attachment()?.ok_or_else(|| anyhow!("No workflow is attached to this session"))?;
-    let bound = attachment.set.get("executors").and_then(|executors| executors.get(role)).and_then(Value::as_str).unwrap_or_default();
-    if bound.is_empty() || bound == string(&place.record, "name") {
-        return Ok(None);
-    }
-    let record = read(bound).map_err(|error| anyhow!("Role {role} is bound to {bound}, which cannot be used: {error}"))?;
-    if string(&record, "run_id").is_empty() {
-        bail!("Role {role} is bound to {bound}, which is not running; resume it or bind the role again");
-    }
-    Ok(Some(record))
-}
-
 #[allow(clippy::too_many_arguments)]
-fn agent_message(place: &Place, entry: &ledger::Entry, def: &Definition, run: &str, node: &str, label: &str, role: &str, instructions: &str, outcomes: &[String]) -> String {
+fn agent_message(place: &Place, entry: &ledger::Entry, def: &Definition, run: &str, node: &str, label: &str, role: &str, executor: &roles::Executor,
+    instructions: &str, outcomes: &[String]) -> String {
     let request = entry.set.get("request").and_then(Value::as_str).unwrap_or_default();
     let name = string(&place.record, "name");
     let example = json!({"session": name, "run": run, "node": node, "outcome": outcomes.first().cloned().unwrap_or_default(),
         "result": {}, "heads": entry.heads});
-    let mut text = format!("[Session Workflow] Step \"{label}\" of run {run}, as {role}.\n\nRequest: {request}\n");
+    let mut text = format!("[Session Workflow] Step \"{label}\" of run {run}, as {role}.\n{}\nRequest: {request}\n", roles::persona(role, executor));
+    // A step outside the chat's own context learns what earlier steps found.
+    if executor.outside() {
+        text.push_str(&roles::earlier(def, &entry.set["state"]["results"], node));
+    }
     // The item of every list the step is inside, innermost first.
     for list in def.loops_of(node) {
         let current = &entry.set["state"]["results"][list];
@@ -926,14 +960,11 @@ fn bounded_object(value: &Value, what: &str) -> anyhow::Result<Value> {
     }
 }
 
-/// Role bindings: role name to a session name on this computer, "" for the
-/// workflow's own chat.
+/// Role bindings: how each role is performed (`roles`), by role name.
 fn executors_of(value: &Value) -> anyhow::Result<Value> {
     let value = bounded_object(value, "executors")?;
     for (role, bound) in value.as_object().into_iter().flatten() {
-        if role.is_empty() || role.len() > 64 || !bound.is_string() || bound.as_str().unwrap_or_default().len() > 400 {
-            bail!("A role is bound to the name of a session");
-        }
+        roles::validate(role, bound)?;
     }
     Ok(value)
 }

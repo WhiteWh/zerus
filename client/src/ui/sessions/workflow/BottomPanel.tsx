@@ -6,7 +6,7 @@ import { For, Match, Show, Switch, createMemo, createSignal } from "solid-js";
 import { tr } from "../../../i18n";
 import { Icon } from "../../lib/icons";
 import { TextArea } from "../../lib/TextField";
-import { outcomesOf, type Definition } from "../../../store/sessionWorkflow";
+import { outcomesOf, sentToAgent, type Definition } from "../../../store/sessionWorkflow";
 import type { Visit } from "../../../store/workflowStatus";
 import { KIND } from "./kinds";
 import { currentVisit, itemText, nextText, waitText } from "./marks";
@@ -85,7 +85,7 @@ function RunView(props: { w: Workflow }) {
   const visit = () => currentVisit(run());
   const delivery = () => visit()?.visit.delivery ?? "";
   const unknown = () => delivery().startsWith("uncertain") || delivery() === "reserved" && node()?.kind.type === "agent";
-  const canExecute = () => run().next.next === "wait" && !!w.attachment()?.enabled && (node()?.kind.type === "agent" || node()?.kind.type === "command") && (!delivery() || delivery().startsWith("refused"));
+  const canExecute = () => run().next.next === "wait" && !!w.attachment()?.enabled && (sentToAgent(node()?.kind) || node()?.kind.type === "command") && (!delivery() || delivery().startsWith("refused"));
   const finished = () => run().next.next === "finished" || run().next.next === "stopped";
   const reviews = createMemo(() => run().visits.filter((v) => def().nodes.find((n) => n.id === v.visit.node)?.kind.type === "review" && v.visit.outcome));
   const cls = (v: Visit) => v.visit.outcome ? "" : unknown() ? "hold" : node()?.kind.type === "review" ? "wait" : "cur";
@@ -110,7 +110,7 @@ function RunView(props: { w: Workflow }) {
           <Show when={canExecute()}>
             <button class="btn small primary" disabled={w.busy()} onClick={w.execute}><Icon name={node()?.kind.type === "command" ? "play" : "send"} size={12} />
               {node()?.kind.type === "command" ? tr("Run the command") : tr("Send to the agent")}</button></Show>
-          <Show when={node()?.kind.type === "review" && run().next.next === "wait"}>
+          <Show when={node()?.kind.type === "review" && !sentToAgent(node()?.kind) && run().next.next === "wait"}>
             <button class="btn small primary" onClick={() => { w.setSelection([node()!.id]); w.setReveal({ id: node()!.id, at: Date.now() }); w.setView({ right: "inspector" }); }}>
               <Icon name="user-check" size={12} />{tr("Open the review")}</button></Show>
           <Show when={unknown() && visit()}>

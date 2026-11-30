@@ -36,6 +36,9 @@ pub(crate) const KINDS: &[(&str, &[(&str, &str)])] = &[
     ("workflow-design", &[("session", "string"), ("thread", "object")]),
     // A project's saved workflows, by name.
     ("workflow-template", &[("name", "string"), ("description", "string"), ("definition", "object"), ("layout", "object")]),
+    // The session Zerus started for a role of a chat's workflow: its start
+    // (written before it happens), its name once seen, and what it runs.
+    ("workflow-executor", &[("session", "string"), ("role", "string"), ("name", "string"), ("launch", "string"), ("spec", "object")]),
 ];
 
 /// One entry as `lore ledger get` folds it.
