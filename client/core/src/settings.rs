@@ -364,6 +364,24 @@ pub const KEYS: &[Key] = &[
             max: 85,
         },
     ),
+    // Session Workflow: the side panel's width beside the canvas and the
+    // designer's composer height, both moved by the person's drag.
+    client(
+        "client/workflowSideWidth",
+        Kind::Whole {
+            default: 360,
+            min: 280,
+            max: 900,
+        },
+    ),
+    client(
+        "client/workflowComposerHeight",
+        Kind::Whole {
+            default: 56,
+            min: 40,
+            max: 600,
+        },
+    ),
     // Task #8 (team ede724c4): New team's how-to, folded by the owner.
     // Task #31 (team ede724c4): the New team how-to starts collapsed, as the
     // web client's defaults (settings-defaults.json) already say.

@@ -9,6 +9,7 @@ import { Icon } from "../../lib/icons";
 import { TextArea } from "../../lib/TextField";
 import type { Definition } from "../../../store/sessionWorkflow";
 import type { DiffItem } from "../../../store/workflowDiff";
+import { num, setSetting } from "../../../store/settings";
 
 export interface ThreadItem {
   id: string; who: "person" | "agent"; at?: string; text: string; selection?: string[]; delivery?: string; request?: string;
@@ -21,6 +22,9 @@ export interface ProposalView {
   items: DiffItem[];
   chosen: Set<string>;
 }
+
+const HEIGHT_KEY = "client/workflowComposerHeight";
+const MIN_HEIGHT = 40;
 
 const SUGGESTIONS = [
   trNoop("Build a loop that measures, finds the slowest part, tries one fix at a time and asks for my review"),
@@ -36,6 +40,31 @@ export function Designer(props: {
 }) {
   const [text, setText] = createSignal("");
   let scroller!: HTMLDivElement;
+  let root!: HTMLDivElement;
+  // The composer's height: dragging the line above it shows live and is
+  // stored when the pointer lets go; the conversation keeps some room.
+  const [dragHeight, setDragHeight] = createSignal<number | undefined>();
+  const most = () => Math.max(MIN_HEIGHT, Math.min(600, (root?.clientHeight ?? 600) - 200));
+  const height = () => dragHeight() ?? Math.max(MIN_HEIGHT, Math.min(600, num(HEIGHT_KEY) || 56));
+  const resize = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget as HTMLElement;
+    handle.setPointerCapture(event.pointerId);
+    const start = event.clientY, from = height();
+    const move = (e: PointerEvent) => setDragHeight(Math.max(MIN_HEIGHT, Math.min(most(), Math.round(from + start - e.clientY))));
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      const next = dragHeight();
+      if (next !== undefined && next !== from) void setSetting(HEIGHT_KEY, next).finally(() => setDragHeight(undefined));
+      else setDragHeight(undefined);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  };
   const label = (def: Definition | null | undefined, id: string) => { const n = def?.nodes.find((x) => x.id === id); return n ? n.label || n.id : id; };
   const send = (value = text()) => {
     if (!value.trim() || props.busy) return;
@@ -61,7 +90,7 @@ export function Designer(props: {
   const conflicts = () => props.view?.items.filter((i) => i.conflict).length ?? 0;
 
   return (
-    <div class="dz">
+    <div class="dz" ref={root}>
       <div class="dz-head">
         <div class="row"><Icon name="sparkles" size={16} /><b>{tr("Workflow designer")}</b><span class="grow" />
           <Show when={props.view}><span class="wf-pill t-wait">{tr("Needs your decision")}</span></Show></div>
@@ -118,12 +147,19 @@ export function Designer(props: {
         <Show when={props.waiting}><div class="dz-typing"><span class="typing"><i /><i /><i /></span>{tr("The agent is working on it…")}</div></Show>
       </div>
       <div class="dz-foot">
-        <Show when={!props.thread.length}>
+        <div class="dz-grip" classList={{ on: dragHeight() !== undefined }} onPointerDown={resize} title={tr("Drag to resize")} />
+        <Show when={!props.thread.length && !text().trim()}>
           <div class="dz-sugg"><For each={SUGGESTIONS}>{(s) => <button onClick={() => setText(tr(s))}>{tr(s)}</button>}</For></div>
         </Show>
         <div class="dz-cmp">
-          <TextArea value={text()} placeholder={tr("Describe the workflow or a change…")} onInput={(e) => setText(e.currentTarget.value)}
-            onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } }} />
+          <TextArea style={{ height: `${height()}px` }} value={text()} placeholder={tr("Describe the workflow or a change…")} onInput={(e) => setText(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              // As the chat's composer: Enter sends, Shift+Enter starts a new line; an
+              // input method's Enter confirms its text instead.
+              if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
+              send();
+            }} />
           <div class="row">
             <Show when={props.selection.length}><span class="chip"><Icon name="box-select" size={11} />{tr("Selection: %1 steps", props.selection.length)}</span></Show>
             <span class="grow" />

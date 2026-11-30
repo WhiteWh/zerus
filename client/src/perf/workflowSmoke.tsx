@@ -87,10 +87,12 @@ const replies: Record<string, unknown> = {
 };
 
 const native = window as unknown as { __TAURI_INTERNALS__?: unknown };
+let settingsRevision = 0;
 native.__TAURI_INTERNALS__ = {
   transformCallback: () => 1,
-  invoke: async (command: string, args?: { call?: { op: string } }) => {
+  invoke: async (command: string, args?: { call?: { op: string }; value?: unknown }) => {
     if (command === "settings_get") return { values: {}, revision: 0 };
+    if (command === "settings_set") return { value: args?.value ?? null, revision: ++settingsRevision };
     if (command.startsWith("plugin:event|")) return 1;
     if (command === "session_workflow") return { outcome: "done", reply: replies[args?.call?.op ?? ""] ?? {} };
     throw new Error(`synthetic smoke refuses ${command}`);

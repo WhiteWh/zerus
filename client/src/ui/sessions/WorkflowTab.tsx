@@ -12,6 +12,7 @@ import type { Session } from "./types";
 import { emptyDefinition, isContainer, measurementLoop } from "../../store/sessionWorkflow";
 import { applyItems } from "../../store/workflowDiff";
 import { stepFocus } from "../../store/workflowStatus";
+import { num, setSetting } from "../../store/settings";
 import { Canvas, PALETTE_MIME } from "./workflow/Canvas";
 import { StepList } from "./workflow/StepList";
 import { Inspector } from "./workflow/Inspector";
@@ -36,7 +37,12 @@ function WorkflowView(props: { session: Session }) {
   createEffect(on(stepFocus, () => w.takeFocus()));
   createEffect(on(w.proposalView, () => w.syncChoice()));
 
-  const [rw, setRw] = createSignal(360);
+  // The side panel's width: the person's drag shows live and is stored once,
+  // when the pointer lets go; the canvas keeps at least a third of the tab.
+  const SIDE_KEY = "client/workflowSideWidth";
+  const [dragWidth, setDragWidth] = createSignal<number | undefined>();
+  const rw = () => dragWidth() ?? Math.max(280, Math.min(900, num(SIDE_KEY) || 360));
+  let body: HTMLDivElement | undefined;
   const diffShown = () => w.ui().right === "designer" && !!w.proposalView() && w.showDiff();
   const shownDef = createMemo(() => {
     const view = diffShown() ? w.proposalView() : null;
@@ -70,17 +76,30 @@ function WorkflowView(props: { session: Session }) {
     onCleanup(() => window.removeEventListener("keydown", key));
   });
   const resizeRight = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const handle = event.currentTarget as HTMLElement;
+    handle.setPointerCapture(event.pointerId);
     const start = event.clientX, from = rw();
-    const move = (e: PointerEvent) => setRw(Math.max(280, Math.min(720, from + start - e.clientX)));
-    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
+    const most = () => Math.max(280, Math.min(900, Math.round((body?.clientWidth ?? 1200) * 2 / 3)));
+    const move = (e: PointerEvent) => setDragWidth(Math.max(280, Math.min(most(), Math.round(from + start - e.clientX))));
+    const up = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      const width = dragWidth();
+      if (width !== undefined && width !== from) void setSetting(SIDE_KEY, width).finally(() => setDragWidth(undefined));
+      else setDragWidth(undefined);
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
   };
 
   return (
     <div class="wf" style={{ "--wf-rw": `${rw()}px` }}>
       <Header w={w} empty={empty()} draftDiffers={draftDiffers()} loops={loops()} />
-      <div class="wf-body">
+      <div class="wf-body" ref={body}>
         <Show when={!empty()} fallback={<div class="wf-center"><EmptyState w={w} /></div>}>
           <Show when={w.ui().view === "canvas"}><Palette w={w} readOnly={readOnly()} /></Show>
           <div class="wf-center">
@@ -100,7 +119,7 @@ function WorkflowView(props: { session: Session }) {
         </Show>
         <Show when={!empty() || w.ui().right === "designer"}>
           <aside class="wf-right" aria-label={tr("Side panel")}>
-            <div class="wf-rresize" onPointerDown={resizeRight} title={tr("Drag to resize")} />
+            <div class="wf-rresize" classList={{ on: dragWidth() !== undefined }} onPointerDown={resizeRight} title={tr("Drag to resize")} />
             <Switch>
               <Match when={w.ui().right === "designer"}>
                 <div class="wf-rbody chat">

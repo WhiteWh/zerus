@@ -201,6 +201,7 @@
   .wf-legend { position: absolute; left: 172px; bottom: 12px; display: flex; align-items: center; gap: 12px; height: 28px; padding: 0 10px; border-radius: var(--z-radius-lg); background: var(--z-color-raised); border: 1px solid var(--z-color-border); font-size: var(--fs-2xs); color: var(--z-color-muted); }
   .wf-legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--c); vertical-align: middle; margin-right: 5px; }
   .wf-legend i.dash { border-top-style: dashed; }
+  .wf-legend span { white-space: nowrap; }
   .wf-canvas-note { position: absolute; left: 12px; top: 10px; display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 10px; border-radius: 13px; background: var(--z-color-raised); border: 1px solid var(--z-color-border); font-size: var(--fs-xs); color: var(--z-color-text-2); }
   .wf-canvas-note.path { border-color: var(--z-color-accent-muted); color: var(--z-color-accent); }
   .wf-canvas-note.diff { border-color: var(--z-color-warn); }
@@ -250,8 +251,10 @@
   .wf-tr .tstate { font-size: var(--fs-xs); }
 
   /* Right panel */
-  .wf-right { position: relative; flex: none; width: var(--wf-rw); min-width: 280px; max-width: 60%; display: flex; flex-direction: column; border-left: 1px solid var(--z-color-divider); background: var(--z-color-surface); }
-  .wf-rresize { position: absolute; z-index: 6; top: 0; bottom: 0; left: -5px; width: 8px; cursor: col-resize; }
+  .wf-right { position: relative; flex: none; width: var(--wf-rw); min-width: 280px; max-width: 67%; display: flex; flex-direction: column; border-left: 1px solid var(--z-color-divider); background: var(--z-color-surface); }
+  .wf-rresize { position: absolute; z-index: 6; top: 0; bottom: 0; left: -5px; width: 9px; cursor: col-resize; touch-action: none; }
+  .wf-rresize::after { content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 3px; border-radius: 2px; background: var(--z-color-accent); opacity: 0; transition: opacity var(--z-motion-fast); }
+  .wf-rresize:hover::after, .wf-rresize.on::after { opacity: .7; }
   .wf-rbody { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 18px; display: flex; flex-direction: column; gap: 14px; }
   .wf-rbody.chat { padding: 0; gap: 0; overflow: hidden; }
   .wf-insp-title { display: flex; align-items: center; gap: 8px; }
@@ -325,9 +328,13 @@
   .wf-dtag.rem { color: var(--z-color-danger); }
   .wf-dtag.conf { color: var(--z-color-warn); }
   .wf-prop footer { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .dz-foot { padding: 10px 12px 12px; border-top: 1px solid var(--z-color-divider); }
+  .dz-foot { position: relative; padding: 10px 12px 12px; border-top: 1px solid var(--z-color-divider); }
+  /* The line above the composer sizes it. */
+  .dz-grip { position: absolute; left: 0; right: 0; top: -5px; height: 9px; cursor: row-resize; touch-action: none; z-index: 2; }
+  .dz-grip::after { content: ""; position: absolute; left: 50%; top: 3px; width: 36px; height: 3px; margin-left: -18px; border-radius: 2px; background: var(--z-color-grip); opacity: .6; transition: opacity var(--z-motion-fast), background var(--z-motion-fast); }
+  .dz-grip:hover::after, .dz-grip.on::after { opacity: 1; background: var(--z-color-accent); left: 0; width: 100%; margin-left: 0; }
   .dz-cmp { border: 1px solid var(--z-color-border); border-radius: var(--z-radius-lg); background: var(--z-color-field); }
-  .dz-cmp textarea { display: block; width: 100%; height: 56px; padding: 8px 10px 0; border: 0; background: transparent; resize: none; outline: none; color: var(--z-color-text); font-size: var(--fs-sm); }
+  .dz-cmp textarea { display: block; width: 100%; min-height: 40px; max-height: 50vh; padding: 8px 10px 0; border: 0; background: transparent; resize: none; outline: none; color: var(--z-color-text); font-size: var(--fs-sm); }
   .dz-cmp .row { padding: 4px 6px 6px 8px; }
   .dz-sugg { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
   .dz-sugg button { height: 22px; padding: 0 8px; border-radius: 11px; border: 1px solid var(--z-color-border); font-size: var(--fs-2xs); color: var(--z-color-text-2); }

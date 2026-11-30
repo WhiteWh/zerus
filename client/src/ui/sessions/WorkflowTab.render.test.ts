@@ -19,6 +19,7 @@ vi.mock("../../bridge", () => ({
 import { measurementLoop } from "../../store/sessionWorkflow";
 import { WorkflowTab } from "./WorkflowTab";
 import { WorkflowChatPanel } from "./workflow/ChatPanel";
+import { Designer } from "./workflow/Designer";
 import { rememberShow } from "../../store/workflowStatus";
 import type { Session } from "./types";
 
@@ -97,4 +98,25 @@ it("shows the run in the chat and reports the person's verdict with its reason",
   await settle(); await settle();
   const report = calls.find((c) => c.op === "report")!;
   expect(report.input).toMatchObject({ run: "r1", node: "review", outcome: "again", result: { reason: "Still slow", by: "person" }, heads: ["h"] });
+});
+
+it("sends the designer request on Enter and keeps Shift+Enter for a new line", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const sent: string[] = [];
+  dispose = render(() => createComponent(Designer, {
+    thread: [], busy: false, waiting: false, empty: false, agentName: "Claude", def: measurementLoop(), selection: [], view: null, showDiff: false,
+    onSend: (text: string) => sent.push(text), onToggle() {}, onAccept() {}, onReject() {}, onRevise() {}, onShowDiff() {},
+  }), host);
+  const area = host.querySelector<HTMLTextAreaElement>(".dz-cmp textarea")!;
+  area.value = "Wrap the fix in a loop";
+  area.dispatchEvent(new Event("input", { bubbles: true }));
+  const shift = new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true });
+  area.dispatchEvent(shift);
+  expect(shift.defaultPrevented).toBe(false);
+  expect(sent).toEqual([]);
+  const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  area.dispatchEvent(enter);
+  expect(enter.defaultPrevented).toBe(true);
+  expect(sent).toEqual(["Wrap the fix in a loop"]);
 });
