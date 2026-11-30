@@ -269,6 +269,7 @@ type webBroker struct {
 	Groups      []kindGroup   `json:"groups"`
 	Jobs        []BrokerJob   `json:"jobs"`
 	Devices     []DeviceState `json:"devices"`
+	DevGroups   []string      `json:"device_groups"`
 	Store       storeSummary  `json:"store"`
 }
 
@@ -308,6 +309,7 @@ func (s *webServer) status(w http.ResponseWriter) {
 				if st.Devices != nil {
 					out.Devices = st.Devices
 				}
+				out.DevGroups = st.Groups
 				out.Store = storeSummary{st.StoreBytes, st.StoreLimit}
 			}
 			brokers[i] = out

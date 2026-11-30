@@ -155,10 +155,16 @@ const ICON = {
   fetch: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>',
   browse: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M9 13h6"/></svg>',
   copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>',
+  unlock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="10.5" width="13" height="9" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 6.8-1.2"/></svg>',
+  service: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5a4 4 0 0 0-5 5l-5 5 3 3 5-5a4 4 0 0 0 5-5l-2.5 2.5-2.5-.5-.5-2.5z"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 5.5 6v5.5c0 4 2.8 7.3 6.5 9 3.7-1.7 6.5-5 6.5-9V6z"/><path d="M12 9v4m0 3h.01"/></svg>',
+  shieldoff: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 5.5 6v5.5c0 4 2.8 7.3 6.5 9 3.7-1.7 6.5-5 6.5-9V6z"/><path d="m9 12 2 2 4-4"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4"/></svg>',
   delete: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 7h15M10 7V4.5h4V7M6.5 7l1 12.5h9l1-12.5M10 11v5m4-5v5"/></svg>',
 };
-function iconBtn(action, title, attrs, kind) {
-  return `<button class="icon-btn${kind ? " " + kind : ""}" data-action="${action}" title="${esc(title)}" aria-label="${esc(title)}" ${attrs}>${ICON[action === "copyconfig" ? "copy" : action]}</button>`;
+function iconBtn(action, title, attrs, kind, icon) {
+  return `<button class="icon-btn${kind ? " " + kind : ""}" data-action="${action}" title="${esc(title)}" aria-label="${esc(title)}" ${attrs}>${ICON[icon || (action === "copyconfig" ? "copy" : action)]}</button>`;
 }
 // A collapsible card; its open state is remembered per key (open by default).
 function card(key, head, body, cls, closedByDefault) {
@@ -257,7 +263,9 @@ function renderJob(j) {
   return `<div class="job"><div class="job-top"><span class="title">${esc(j.name)}</span>
       ${f.branch ? `<span class="br">${esc(f.branch)}</span>` : ""}${f.output ? `<span class="dim">${esc(f.output)}</span>` : ""}
       <span class="status-word status-${esc(j.state)}">${esc(j.state)}</span><span class="grow"></span>
-      <span class="dim">${updated !== null && running ? `updated ${updated < 90 ? updated + " s" : span(Math.round(updated / 60))} ago` : esc((j.updated || "").replace("T", " ").replace("Z", ""))}</span></div>
+      ${running && updated !== null && updated > 15 * 60 ? `<span class="stale-note" title="The job reports its own progress; it has said nothing for a while">no report for ${span(Math.round(updated / 60))}</span>`
+        : `<span class="dim">${updated !== null && running ? `updated ${updated < 90 ? updated + " s" : span(Math.round(updated / 60))} ago` : esc((j.updated || "").replace("T", " ").replace("Z", ""))}</span>`}
+      ${running ? iconBtn("refresh", "Refresh the status now", "", "small") : ""}</div>
     ${bar}<div class="progress-text">${esc(facts)}${f.message ? `<div class="job-msg">${esc(f.message)}</div>` : ""}</div></div>`;
 }
 
@@ -336,7 +344,7 @@ function renderDevices(b) {
   if (!list.length) return card(b.name + ":devices", `<div class="card-title"><h3>Devices</h3><p>No devices are configured on this broker.</p></div>`,
     `<p class="muted">The operator lists consoles, test computers and phones under "devices" in the broker's configuration. A test job with <code>device=NAME</code> then holds its device until it finishes.</p>`, "", true);
   const busy = list.filter((d) => d.state === "busy").length;
-  const rows = list.map((d) => {
+  const rowList = list.map((d) => {
     const left = minutesFrom(d.expected_end);
     let status = "Free", cls = "free";
     if (d.state === "busy") { status = d.overdue ? "Overdue" : "Busy"; cls = d.overdue ? "overdue" : "busy"; }
@@ -354,13 +362,14 @@ function renderDevices(b) {
       who = `<span class="dim">${esc(d.purpose || "")}</span>`;
     }
     const actions = [];
-    if (d.state === "free" && d.reserve) actions.push(`<button class="mini accent" data-action="reserve" data-device="${esc(d.name)}">Reserve</button>`);
-    if (d.state === "busy") actions.push(`<button class="mini" data-action="devact" data-act="release" data-device="${esc(d.name)}">Release</button>`);
-    if (d.manage && d.state !== "maintenance" && d.state !== "busy") actions.push(`<button class="mini" data-action="devact" data-act="maintenance" data-device="${esc(d.name)}" title="Take out of use">Service</button>`);
+    const dv = `data-device="${esc(d.name)}"`;
+    if (d.state === "free" && d.reserve) actions.push(iconBtn("reserve", "Reserve", dv, "small primary", "lock"));
+    if (d.state === "busy") actions.push(iconBtn("devact", "Release", dv + ' data-act="release"', "small", "unlock"));
+    if (d.manage && d.state !== "maintenance" && d.state !== "busy") actions.push(iconBtn("devact", "Take out of use (service)", dv + ' data-act="maintenance"', "small", "service"));
+    if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(iconBtn("devact", "Back in use", dv + ' data-act="free"', "small primary", "service"));
     if (d.manage) actions.push(d.restricted
-      ? `<button class="mini" data-action="devact" data-act="allow" data-device="${esc(d.name)}" title="Let agents use it without asking">Allow agents</button>`
-      : `<button class="mini" data-action="devact" data-act="restrict" data-device="${esc(d.name)}" title="Agents must ask a person first">Ask first</button>`);
-    if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(`<button class="mini" data-action="devact" data-act="free" data-device="${esc(d.name)}">Make free</button>`);
+      ? iconBtn("devact", "Ask first is on: let agents use it without asking", dv + ' data-act="allow"', "small warn", "shield")
+      : iconBtn("devact", "Agents may use it: make them ask a person first", dv + ' data-act="restrict"', "small", "shieldoff"));
     return `<div class="dev-row ${cls}" title="${esc(d.note || "")}"><span class="dot ${cls === "free" ? "on" : cls === "busy" || cls === "overdue" ? "busy" : ""}"></span>
       <span class="dev-name">${esc(d.name)}</span>
       <span class="dev-ident">${d.serial ? (d.name.toLowerCase().includes(d.serial.toLowerCase()) ? "" : `<span class="commit" title="Serial number">${esc(d.serial)}</span>`) : `<span class="changed">serial not set</span>`}
@@ -369,9 +378,18 @@ function renderDevices(b) {
       <span class="dim dev-kind">${esc([d.kind, d.label].filter(Boolean).join(", "))}</span>
       ${d.restricted ? `<span class="ask-first" title="Agents use it only with a person's permission">ask first</span>` : ""}
       <span class="dev-state ${cls}">${esc(status)}</span><span class="dev-who">${who}</span>${bar}<span class="dev-actions">${actions.join("")}</span></div>`;
+  });
+  // Rows grouped by family; configured groups show even when empty.
+  const rowOf = new Map(list.map((d, i) => [d.name, rowList[i]]));
+  const groupNames = [...new Set([...list.map((d) => d.group || d.kind || "other"), ...(b.device_groups || [])])];
+  const grouped = groupNames.map((g) => {
+    const members = list.filter((d) => (d.group || d.kind || "other") === g);
+    const busyHere = members.filter((d) => d.state === "busy").length;
+    return `<div class="dev-group"><div class="dev-group-head">${esc(g)} <span class="dim">${members.length ? `${members.length}, ${busyHere} busy` : ""}</span></div>
+      ${members.length ? members.map((d) => rowOf.get(d.name)).join("") : `<p class="none">none</p>`}</div>`;
   }).join("");
   return card(b.name + ":devices", `<div class="card-title"><h3>Devices <span class="kind-badge ${busy ? "kind-cooked" : "kind-other"}">${busy} of ${list.length} busy</span></h3>
-    <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="dev-list">${rows}</div>`);
+    <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="dev-list">${grouped}</div>`);
 }
 
 function reserveDialog(b, name) {
@@ -643,6 +661,11 @@ document.addEventListener("click", async (ev) => {
     if (a === "select") { state.broker = el.dataset.broker; save(); render(); }
     else if (a === "tab") { state.tab = el.dataset.tab; save(); render(); window.scrollTo(0, 0); }
     else if (a === "howway") { state.howWay = el.dataset.way; render(); }
+    else if (a === "refresh") {
+      for (const b of document.querySelectorAll('[data-action="refresh"]')) b.classList.add("spinning");
+      await refresh();
+      toast("Status refreshed");
+    }
     else if (a === "download") {
       const url = URL.createObjectURL(new Blob([el.dataset.text], { type: "text/plain" }));
       const link = document.createElement("a");

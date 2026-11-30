@@ -593,7 +593,9 @@ devices often share a network; the page marks a device without them.
 `"restricted": true` marks a device "ask first": agents use it only with a
 person's permission (a job or reservation names `allowed_by=PERSON`), while a
 person may still reserve it from the page after a warning. An admin lifts or
-restores the mark from the page; that choice is kept apart from reservations. A device is free, busy (holder, purpose, since, expected end, overdue),
+restores the mark from the page; that choice is kept apart from reservations.
+`"group"` lists alike devices together (a console family); `"device_groups"` in
+the configuration names groups the page shows even while they are empty. A device is free, busy (holder, purpose, since, expected end, overdue),
 in maintenance or offline. A person reserves one from the page or with
 `broker-device CONFIG reserve NAME holder= purpose= minutes=`; only the holder
 or an admin releases it. A job started with `device=NAME` holds the device

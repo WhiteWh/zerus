@@ -34,6 +34,8 @@ type BrokerDevice struct {
 	// Restricted ("ask first"): agents may use the device only with a
 	// person's permission. A person lifts or restores it from the page.
 	Restricted bool `json:"restricted,omitempty"`
+	// Group lists alike devices together on the page (a console family).
+	Group string `json:"group,omitempty"`
 }
 
 // devicePolicy is a person's override of a device's restriction.
@@ -55,6 +57,7 @@ type DeviceState struct {
 	// Restricted is the device's effective "ask first" mark.
 	Restricted bool   `json:"restricted,omitempty"`
 	PolicyBy   string `json:"policy_by,omitempty"`
+	Group      string `json:"group,omitempty"`
 	State      string `json:"state"` // free, busy, maintenance, offline
 	Holder     string `json:"holder,omitempty"`
 	Purpose    string `json:"purpose,omitempty"`
@@ -80,7 +83,7 @@ func validateDevices(c *BrokerConfig) error {
 		if d.Kind == "" {
 			d.Kind = "other"
 		}
-		if !deviceKinds[d.Kind] || len(d.Label) > 80 || len(d.Note) > 200 || len(d.Serial) > 80 || len(d.Address) > 80 || len(d.Owner) > 80 {
+		if !deviceKinds[d.Kind] || len(d.Group) > 60 || len(d.Label) > 80 || len(d.Note) > 200 || len(d.Serial) > 80 || len(d.Address) > 80 || len(d.Owner) > 80 {
 			return fmt.Errorf("device %s: kind is console, computer, mobile or other", d.Name)
 		}
 		if c.Access != nil && d.Project != "" && !accessName(d.Project) {
@@ -111,7 +114,7 @@ func readDevice(cfg *BrokerConfig, d *BrokerDevice) DeviceState {
 	s := DeviceState{State: "free"}
 	_ = readJSONFile(devicePath(cfg, d.Name), 64*1024, &s)
 	s.Name, s.Kind, s.Label, s.Note = d.Name, d.Kind, d.Label, d.Note
-	s.Serial, s.Address, s.Owner = d.Serial, d.Address, d.Owner
+	s.Serial, s.Address, s.Owner, s.Group = d.Serial, d.Address, d.Owner, d.Group
 	s.Restricted, s.PolicyBy = d.Restricted, ""
 	var policy devicePolicy
 	if readJSONFile(policyPath(cfg, d.Name), 4096, &policy) == nil {

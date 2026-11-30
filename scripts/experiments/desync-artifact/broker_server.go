@@ -180,7 +180,7 @@ func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 		outputs = append(outputs, outputStatus{Name: o.Name, Manage: s.gate.manageable(r, o), Kind: o.Kind, Sources: sources, Parts: parts, Generations: list})
 	}
 	brokerWriteJSON(w, 200, map[string]any{"protocol": brokerProtocol, "product": "hgs-broker", "source_sha256": executorSourceIdentity,
-		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "devices": s.devicesFor(r), "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB})
+		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "devices": s.devicesFor(r), "device_groups": s.cfg.DeviceGroups, "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB})
 }
 
 func (s *brokerServer) generation(w http.ResponseWriter, r *http.Request, g *brokerGen, rest []string) {

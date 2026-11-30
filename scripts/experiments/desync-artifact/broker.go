@@ -109,6 +109,8 @@ type BrokerConfig struct {
 	// Devices tests run on (consoles, test computers, phones), reserved
 	// while a test or a person uses them.
 	Devices []BrokerDevice `json:"devices,omitempty"`
+	// DeviceGroups lists device groups the page shows even when empty.
+	DeviceGroups []string `json:"device_groups,omitempty"`
 }
 
 // BrokerEntry is one published file as clients see it.

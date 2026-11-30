@@ -384,3 +384,18 @@ table.builds tr:hover td { background: var(--card-hover); }
 .dev-row .dev-ident { display: inline-flex; gap: 8px; align-items: center; flex: none; white-space: nowrap; }
 
 .ask-first { font-size: 11px; font-weight: 600; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 7px; white-space: nowrap; }
+
+.icon-btn.small { width: 24px; height: 24px; }
+.icon-btn.small svg { width: 14px; height: 14px; }
+.icon-btn.spinning svg { animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.stale-note { color: var(--warn); font-size: 12px; }
+.job-top { align-items: center; }
+
+.dev-group + .dev-group { margin-top: 10px; }
+.dev-group-head { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--label); padding: 2px 4px 4px;
+  border-bottom: 1px solid var(--divider); }
+.dev-group .dev-row:first-of-type { border-top: none; }
+.icon-btn.warn { color: var(--warn); border-color: var(--warn); }
+.icon-btn.warn:hover { background: var(--warn-bg); }
+.icon-btn.small.primary { background: var(--accent-bg); }
