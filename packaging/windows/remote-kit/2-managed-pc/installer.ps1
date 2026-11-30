@@ -60,7 +60,9 @@ function Resolve-Account([string]$name) {
 }
 function Test-AdminMember([string]$sid) {
     if ($sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-        if ([Security.Principal.WindowsIdentity]::GetCurrent().Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }) { return $true }
+        # Under UAC the group is deny-only and missing from .NET's list; whoami also
+        # shows membership through a domain group, which sshd counts as administrator.
+        if ((& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv | Out-String) -match 'S-1-5-32-544') { return $true }
     }
     try {
         $members = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { $_.SID.Value })
