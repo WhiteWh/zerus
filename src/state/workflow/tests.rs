@@ -277,3 +277,154 @@ fn show_reads_only_the_pages_of_the_last_visits() {
         assert_eq!(total.saturating_sub(got_first) + 1, total.min(50).max(1));
     }
 }
+
+/// The canvas layout and role bindings ride with the draft; the designer
+/// asks the chat's agent and keeps its proposal for the person; a project
+/// keeps named templates; a run can be stopped, a held list resumed and an
+/// unknown delivery settled by the person.
+#[test]
+fn designer_templates_bindings_and_run_control_go_through_the_journal() {
+    if lore().is_none() {
+        eprintln!("skipped: no lore binary on this computer");
+        return;
+    }
+    use super::super::teams::dispatcher::{fake_output, set_fake_hgs};
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LORE_CACHE", dir.path().join("cache"));
+    super::super::with_test_state_root(dir.path(), || {
+        let name = "claude/example/design";
+        let helper = "codex/example/helper";
+        for (session, id, run) in [(name, "33333333-3333-4333-8333-333333333333", "run-3"), (helper, "44444444-4444-4444-8444-444444444444", "run-4")] {
+            let mut record = json!({"version":1,"name":session,"agent":"claude","run_id":run,
+                "session_id":id,"conversation_id":format!("conv-{run}"),"state":"running"});
+            super::super::write(&mut record).unwrap();
+        }
+        let run = |op: &str, extra: Value| {
+            let mut input = json!({"session": name});
+            input.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            super::run(op, &input)
+        };
+        let definition = json!({"schema":1,"revision":0,"nodes":[
+            {"id":"start","label":"","kind":{"type":"start"}},
+            {"id":"analyse","label":"Analyse","kind":{"type":"agent","role":"analyst","outcomes":["listed"]}},
+            {"id":"each","label":"Each","kind":{"type":"for_each","input":"analyse","field":"list","max_items":1}},
+            {"id":"try","label":"Try","parent":"each","kind":{"type":"agent","role":"engineer","outcomes":["done"]}},
+            {"id":"finish","label":"","kind":{"type":"finish"}}],
+            "edges":[{"from":"start","outcome":"next","to":"analyse"},{"from":"analyse","outcome":"listed","to":"each"},
+            {"from":"each","outcome":"enter","to":"try"},{"from":"each","outcome":"done","to":"finish"},{"from":"try","outcome":"done","to":"each"}]});
+        let layout = json!({"try": {"x": 40, "y": 80}});
+        let saved = run("draft-save", json!({"definition": definition, "layout": layout, "executors": {"engineer": helper}, "heads": []})).unwrap();
+        assert_eq!(saved["problems"], json!([]));
+        let draft = run("draft-get", json!({})).unwrap();
+        assert_eq!((draft["layout"].clone(), draft["executors"]["engineer"].clone()), (layout, json!(helper)));
+        assert!(run("draft-save", json!({"definition": definition, "executors": {"engineer": 5}, "heads": draft["heads"]})).is_err());
+
+        // Templates: by name in the session's store, a second save of the name refused.
+        let tpl = run("template-save", json!({"name": "Try each idea", "description": "One at a time", "definition": definition})).unwrap();
+        assert_eq!(tpl["key"], "try-each-idea");
+        assert!(run("template-save", json!({"name": "Try each idea", "definition": definition})).unwrap_err().to_string().contains("exists"));
+        let listed = run("template-list", json!({})).unwrap();
+        assert_eq!((listed["templates"][0]["key"].clone(), listed["templates"][0]["steps"].clone()), (json!("try-each-idea"), json!(5)));
+        assert_eq!(run("template-get", json!({"key": "try-each-idea"})).unwrap()["definition"]["nodes"][2]["kind"]["type"], "for_each");
+
+        // The designer: the request goes to the chat's agent once, the answer is a proposal.
+        let sends = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Value)>::new()));
+        let seen = sends.clone();
+        set_fake_hgs(Some(Box::new(move |_, args: &[&str], input: Option<&Value>| {
+            seen.borrow_mut().push((args[1].to_owned(), input.cloned().unwrap_or_default()));
+            Ok(fake_output(0, r#"{"status":"submitted"}"#, ""))
+        })));
+        let asked = run("design", json!({"text": "Try each idea twice", "selection": ["try"]})).unwrap();
+        assert_eq!(asked["delivery"], "delivered");
+        {
+            let sends = sends.borrow();
+            let text = sends[0].1["text"].as_str().unwrap();
+            assert_eq!(sends[0].0, name);
+            assert!(text.contains("Try each idea twice") && text.contains("Selected steps: try") && text.contains("propose --json") && text.contains("for_each"), "{text}");
+        }
+        let request = asked["id"].as_str().unwrap().to_owned();
+        let mut proposed = definition.clone();
+        proposed["nodes"][3]["label"] = json!("Try twice");
+        let answer = super::run("propose", &json!({"session": name, "request": request, "summary": "Renamed the step", "definition": proposed})).unwrap();
+        assert_eq!(answer["problems"], json!([]));
+        let thread = run("design-get", json!({})).unwrap();
+        let items = thread["items"].as_array().unwrap();
+        assert_eq!((items.len(), items[0]["who"].clone(), items[1]["proposal"]["status"].clone()), (2, json!("person"), json!("open")));
+        assert_eq!(items[1]["proposal"]["base"]["nodes"][3]["label"], "Try", "the base is the draft the request saw");
+        let decided = run("proposal-decide", json!({"proposal": answer["id"], "decision": "accepted", "heads": thread["heads"]})).unwrap();
+        assert!(run("proposal-decide", json!({"proposal": answer["id"], "decision": "rejected", "heads": decided["heads"]})).unwrap_err().to_string().contains("accepted already"));
+        assert!(super::run("propose", &json!({"session": name, "summary": ""})).is_err(), "a proposal says what it changes");
+
+        // A run: the engineer role goes to the bound session; a list too long holds.
+        let applied = run("apply", json!({"draft_heads": draft["heads"]})).unwrap();
+        let on = run("enable", json!({"enabled": true, "heads": applied["heads"]})).unwrap();
+        let started = run("start", json!({"request": "Try ideas", "heads": on["heads"]})).unwrap();
+        let id = started["run"].as_str().unwrap().to_owned();
+        let listed = run("report", json!({"run": id, "node": "analyse", "outcome": "listed", "result": {"list": [{"idea": "a"}, {"idea": "b"}]}, "heads": started["heads"]})).unwrap();
+        assert_eq!(listed["next"]["next"], "ask_person");
+        let resumed = run("resume", json!({"run": id, "heads": listed["heads"]})).unwrap();
+        assert_eq!(resumed["next"]["node"], "try");
+        let shown = run("show", json!({})).unwrap();
+        assert_eq!((shown["run"]["lists"]["each"]["count"].clone(), shown["run"]["lists"]["each"]["item"]["idea"].clone()), (json!(1), json!("a")));
+        assert_eq!(shown["attachment"]["definition"]["nodes"].as_array().unwrap().len(), 5);
+        let sent = run("execute", json!({"run": id, "heads": resumed["heads"]})).unwrap();
+        assert_eq!(sent["delivery"], "delivered");
+        {
+            let sends = sends.borrow();
+            let (target, body) = sends.last().unwrap();
+            assert_eq!((target.as_str(), body["expected_run_id"].clone()), (helper, json!("run-4")), "the engineer's bound session");
+            let text = body["text"].as_str().unwrap();
+            assert!(text.contains("Item 1 of 1 in each") && text.contains(r#""idea":"a""#) && text.contains(name), "{text}");
+        }
+        set_fake_hgs(None);
+
+        // The person settles a delivery whose outcome is unknown.
+        let place = super::Place::of(&json!({"session": name})).unwrap();
+        let key = format!("{id}/v000002");
+        let visit = place.ledger.get("workflow-visit", &key).unwrap().unwrap();
+        let attempt = visit.set["attempt"].as_str().unwrap().to_owned();
+        assert!(run("delivery", json!({"run": id, "visit": 2, "attempt": attempt, "arrived": false})).unwrap_err().to_string().contains("already known"));
+        let mut unsure = visit.set.clone();
+        unsure.insert("delivery".into(), json!("uncertain: timed out"));
+        place.ledger.write("workflow-visit", &key, unsure, &visit.heads).unwrap();
+        let lost = run("delivery", json!({"run": id, "visit": 2, "attempt": attempt, "arrived": false})).unwrap();
+        assert!(lost["delivery"].as_str().unwrap().starts_with("refused"));
+
+        // Stopped: no report moves it, and a new run may start.
+        let stopped = run("stop", json!({"run": id, "heads": resumed["heads"]})).unwrap();
+        assert_eq!(stopped["next"]["next"], "stopped");
+        assert!(run("report", json!({"run": id, "node": "try", "outcome": "done", "heads": stopped["heads"]})).is_err());
+        let attachment = run("show", json!({})).unwrap()["attachment"]["heads"].clone();
+        run("start", json!({"request": "Again", "heads": attachment})).unwrap();
+    });
+    std::env::remove_var("LORE_CACHE");
+}
+
+/// Reading a chat's workflow (the chat's status panel does it on every
+/// selection) creates no store and declares nothing; the first write does.
+#[test]
+fn reads_before_the_first_write_create_nothing() {
+    if lore().is_none() {
+        eprintln!("skipped: no lore binary on this computer");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("LORE_CACHE", dir.path().join("cache"));
+    super::super::with_test_state_root(dir.path(), || {
+        let name = "claude/example/reader";
+        let mut record = json!({"version":1,"name":name,"agent":"claude","run_id":"run-5",
+            "session_id":"55555555-5555-4555-8555-555555555555","conversation_id":"","state":"running"});
+        super::super::write(&mut record).unwrap();
+        for op in ["show", "draft-get", "design-get", "template-list"] {
+            let reply = super::run(op, &json!({"session": name})).unwrap_or_else(|error| panic!("{op}: {error:#}"));
+            assert!(reply.get("attachment").map_or(true, Value::is_null), "{op}: {reply}");
+        }
+        assert!(super::run("template-get", &json!({"session": name, "key": "x"})).is_err());
+        assert!(!super::local_store().exists(), "a read created the local workflow store");
+        let fixture: Value = serde_json::from_str(include_str!("../../../crates/workflow/fixtures/measurement-loop.json")).unwrap();
+        super::run("draft-save", &json!({"session": name, "definition": fixture, "heads": []})).unwrap();
+        assert!(super::local_store().join("lore.toml").is_file());
+        assert_eq!(super::run("draft-get", &json!({"session": name})).unwrap()["definition"]["nodes"][1]["id"], "measure-loop");
+    });
+    std::env::remove_var("LORE_CACHE");
+}

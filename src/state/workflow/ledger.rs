@@ -26,11 +26,16 @@ pub(crate) const BY: &str = "zerus-workflow";
 /// their fields (plan section 4). Fields are only ever added; a field no
 /// longer written is retired, never removed (FORMAT.md section 8).
 pub(crate) const KINDS: &[(&str, &[(&str, &str)])] = &[
-    ("workflow-draft", &[("session", "string"), ("definition", "object"), ("base", "number")]),
+    ("workflow-draft", &[("session", "string"), ("definition", "object"), ("base", "number"), ("layout", "object"), ("executors", "object")]),
     ("workflow-revision", &[("session", "string"), ("revision", "number"), ("definition", "object")]),
-    ("workflow-attachment", &[("session", "string"), ("revision", "number"), ("enabled", "bool"), ("run", "string")]),
+    ("workflow-attachment", &[("session", "string"), ("revision", "number"), ("enabled", "bool"), ("run", "string"), ("executors", "object")]),
     ("workflow-run", &[("session", "string"), ("revision", "number"), ("request", "string"), ("state", "object"), ("next", "object")]),
     ("workflow-visit", &[("run", "string"), ("visit", "number"), ("page", "number"), ("node", "string"), ("outcome", "string"), ("result", "object"), ("record", "string"), ("attempt", "string"), ("delivery", "string")]),
+    // The designer conversation of a session: the person's requests and the
+    // agent's answers and proposed drafts, newest last and bounded.
+    ("workflow-design", &[("session", "string"), ("thread", "object")]),
+    // A project's saved workflows, by name.
+    ("workflow-template", &[("name", "string"), ("description", "string"), ("definition", "object"), ("layout", "object")]),
 ];
 
 /// One entry as `lore ledger get` folds it.

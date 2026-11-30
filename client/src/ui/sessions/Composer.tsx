@@ -37,6 +37,7 @@ import { tr } from "../../i18n";
 import { CacheChip } from "./CacheChip";
 import { trText } from "../../text";
 import { machineCards } from "../../store/machines";
+import { RunWithWorkflow } from "./workflow/ChatPanel";
 import type { ReferenceTarget } from "./FileReferenceDialog";
 import { sameDraft, styleOfPlatform, withReference, type DraftBinding } from "./file-reference";
 
@@ -390,6 +391,7 @@ export function Composer() {
           <button type="button" class="btn" aria-label={tr("Stop current turn")} title={act().stop.hint ?? USUAL_STOP()} disabled={act().stop.disabled}
             onClick={() => { stopTurn(); }}><Icon name="square" size={12} />{tr("Stop")}</button>
         </Show>
+        <Show when={!child()}><RunWithWorkflow session={s()} text={composer.text()} editor={() => editor} /></Show>
         <button type="button" class="btn primary" aria-label={tr("Send")} disabled={!composer.sendEnabled()}
           title={v()?.waiting ?? (v()?.ordinary_send_block || status().multiline ? status().text : undefined)}
           onClick={() => { void composer.send(); }}>{v()?.sending || v()?.waiting ? trText(v()!.send_label) : tr("Send")}<Icon name="arrow-up" size={13} /></button>

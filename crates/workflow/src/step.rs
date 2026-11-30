@@ -19,10 +19,14 @@ pub struct RunState {
     /// The step the run waits at, or holds at, or finished at.
     pub at: String,
     pub status: Status,
-    /// The current iteration of each active loop frame. Entering a loop from
+    /// The current iteration of each active loop frame, and the current
+    /// item (from 1) of each active list. Entering a loop or a list from
     /// outside starts at 1 and clears the frames nested inside it.
     #[serde(default)]
     pub iterations: BTreeMap<String, u32>,
+    /// The list each active For each walks, as it was on entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub items: BTreeMap<String, Vec<Value>>,
     /// The latest result each step reported, for decisions and inputs.
     #[serde(default)]
     pub results: BTreeMap<String, Value>,
@@ -36,9 +40,12 @@ pub struct RunState {
 pub enum Status {
     #[default]
     Waiting,
-    /// A loop ran out of iterations and asks the person.
+    /// A loop ran out of iterations, or a list is longer than its limit:
+    /// the person decides.
     Held,
     Finished,
+    /// The person stopped the run before it finished.
+    Stopped,
 }
 
 /// The step a transition stopped at.
@@ -56,6 +63,10 @@ pub enum Next {
         reason: String,
     },
     Finished {
+        node: String,
+    },
+    /// The person stopped the run while it stood at `node`.
+    Stopped {
         node: String,
     },
 }
@@ -125,6 +136,53 @@ pub fn advance(
     Ok((next_state, next))
 }
 
+/// Goes on from a held loop or list the way the person chose: a loop starts
+/// a fresh round of its iterations, a list too long for its limit walks its
+/// first `max_items` items.
+pub fn resume(def: &Definition, state: &RunState) -> Result<(RunState, Next), Problem> {
+    if state.status != Status::Held {
+        return Err(Problem::new(code::NOT_WAITING, "The run is not held.").at(&state.at));
+    }
+    let node = def.node(&state.at).ok_or_else(|| {
+        Problem::new(code::UNKNOWN_NODE, "The step is not in this revision.").at(&state.at)
+    })?;
+    let mut next = state.clone();
+    next.status = Status::Waiting;
+    let at = state.at.clone();
+    clear_inner(def, &mut next, &at);
+    match &node.kind {
+        NodeKind::Loop { .. } => {
+            next.iterations.insert(at.clone(), 1);
+        }
+        NodeKind::ForEach { input, field, max_items } => {
+            let mut list = list_of(&next.results, input, field);
+            list.truncate(*max_items as usize);
+            if list.is_empty() {
+                let target = route(def, &at, model::DONE)?.to_owned();
+                let moved = settle(def, &mut next, &at, &target)?;
+                return Ok((next, moved));
+            }
+            enter_item(&mut next, &at, list, 1);
+        }
+        _ => {
+            return Err(Problem::new(code::NOT_WAITING, "Only a loop or a list holds a run.").at(&at));
+        }
+    }
+    let target = route(def, &at, model::ENTER)?.to_owned();
+    let moved = settle(def, &mut next, &at, &target)?;
+    Ok((next, moved))
+}
+
+/// Ends a run that has not finished, where it stands. Nothing else changes.
+pub fn stop(state: &RunState) -> Result<(RunState, Next), Problem> {
+    if matches!(state.status, Status::Finished | Status::Stopped) {
+        return Err(Problem::new(code::NOT_WAITING, "The run has already ended.").at(&state.at));
+    }
+    let mut next = state.clone();
+    next.status = Status::Stopped;
+    Ok((next.clone(), Next::Stopped { node: next.at }))
+}
+
 /// Moves a waiting or held run to `def`, a later revision of its workflow,
 /// so a step not reached yet can change while the run goes on. The step the
 /// run stands at and every loop frame it is inside must keep their kind and
@@ -135,8 +193,8 @@ pub fn rebase(def: &Definition, state: &RunState) -> Result<RunState, Vec<Proble
         return Err(problems);
     }
     let refuse = |message: String| Err(vec![Problem::new(code::REBASE, message).at(&state.at)]);
-    if state.status == Status::Finished {
-        return refuse("A finished run stays on its revision.".into());
+    if matches!(state.status, Status::Finished | Status::Stopped) {
+        return refuse("A run that ended stays on its revision.".into());
     }
     if def.revision <= state.revision {
         return refuse(format!(
@@ -152,8 +210,8 @@ pub fn rebase(def: &Definition, state: &RunState) -> Result<RunState, Vec<Proble
     };
     let stands = match state.status {
         Status::Waiting => node.kind.waits(),
-        Status::Held => matches!(node.kind, NodeKind::Loop { .. }),
-        Status::Finished => false,
+        Status::Held => node.kind.contains(),
+        Status::Finished | Status::Stopped => false,
     };
     if !stands {
         return refuse(format!(
@@ -177,6 +235,7 @@ pub fn rebase(def: &Definition, state: &RunState) -> Result<RunState, Vec<Proble
     let mut next = state.clone();
     next.revision = def.revision;
     next.results.retain(|id, _| def.node(id).is_some());
+    next.items.retain(|id, _| def.node(id).is_some());
     Ok(next)
 }
 
@@ -213,6 +272,7 @@ fn settle(
             .collect();
         for id in leaving {
             state.iterations.remove(&id);
+            state.items.remove(&id);
         }
         match &node.kind {
             NodeKind::Finish => {
@@ -279,15 +339,47 @@ fn settle(
                 }
                 state.iterations.insert(target.clone(), iteration);
                 // Steps inside this loop restart within the new iteration.
-                let inner: Vec<String> = state
-                    .iterations
-                    .keys()
-                    .filter(|id| **id != target && def.within(id, &target))
-                    .cloned()
-                    .collect();
-                for id in inner {
-                    state.iterations.remove(&id);
+                clear_inner(def, state, &target);
+                from = target.clone();
+                target = route(def, &from, model::ENTER)?.to_owned();
+            }
+            NodeKind::ForEach {
+                input,
+                field,
+                max_items,
+            } => {
+                let returning = from != target && def.within(&from, &target);
+                let (list, cursor) = if returning {
+                    let list = state.items.get(&target).cloned().unwrap_or_default();
+                    (list, state.iterations.get(&target).copied().unwrap_or(0) + 1)
+                } else {
+                    state
+                        .iterations
+                        .retain(|id, _| !def.within(id, &target) || *id == target);
+                    let list = list_of(&state.results, input, field);
+                    if list.len() > *max_items as usize {
+                        state.at = target.clone();
+                        state.status = Status::Held;
+                        return Ok(Next::AskPerson {
+                            reason: format!(
+                                "The list has {} items, more than its limit of {max_items}.",
+                                list.len()
+                            ),
+                            node: target,
+                        });
+                    }
+                    (list, 1)
+                };
+                clear_inner(def, state, &target);
+                if cursor as usize > list.len() {
+                    // After the last item the frame ends and the list is done.
+                    state.iterations.remove(&target);
+                    state.items.remove(&target);
+                    from = target.clone();
+                    target = route(def, &from, model::DONE)?.to_owned();
+                    continue;
                 }
+                enter_item(state, &target, list, cursor);
                 from = target.clone();
                 target = route(def, &from, model::ENTER)?.to_owned();
             }
@@ -301,17 +393,53 @@ fn settle(
     .at(&target))
 }
 
-fn holds(condition: &Condition, results: &BTreeMap<String, Value>) -> bool {
-    let Some(mut value) = results.get(&condition.input) else {
-        return false;
-    };
-    for key in condition.field.split('.') {
-        match value.get(key) {
-            Some(inner) => value = inner,
-            None => return false,
-        }
+/// The frames nested inside `container` end: a new iteration or item
+/// starts them afresh.
+fn clear_inner(def: &Definition, state: &mut RunState, container: &str) {
+    let inner: Vec<String> = state
+        .iterations
+        .keys()
+        .chain(state.items.keys())
+        .filter(|id| id.as_str() != container && def.within(id, container))
+        .cloned()
+        .collect();
+    for id in inner {
+        state.iterations.remove(&id);
+        state.items.remove(&id);
     }
-    value
-        .as_f64()
+}
+
+/// Item `cursor` (from 1) of `list` becomes the list's current result, so
+/// steps and decisions read it as `<list>.item`.
+fn enter_item(state: &mut RunState, list_id: &str, list: Vec<Value>, cursor: u32) {
+    let item = list.get(cursor as usize - 1).cloned().unwrap_or(Value::Null);
+    state.results.insert(
+        list_id.to_owned(),
+        serde_json::json!({"item": item, "index": cursor, "count": list.len()}),
+    );
+    state.iterations.insert(list_id.to_owned(), cursor);
+    state.items.insert(list_id.to_owned(), list);
+}
+
+/// The value at the dotted `field` of `input`'s latest result.
+fn lookup<'a>(results: &'a BTreeMap<String, Value>, input: &str, field: &str) -> Option<&'a Value> {
+    let mut value = results.get(input)?;
+    for key in field.split('.') {
+        value = value.get(key)?;
+    }
+    Some(value)
+}
+
+/// The array a list walks; anything else is an empty list.
+fn list_of(results: &BTreeMap<String, Value>, input: &str, field: &str) -> Vec<Value> {
+    lookup(results, input, field)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn holds(condition: &Condition, results: &BTreeMap<String, Value>) -> bool {
+    lookup(results, &condition.input, &condition.field)
+        .and_then(Value::as_f64)
         .is_some_and(|number| condition.op.holds(number, condition.value))
 }

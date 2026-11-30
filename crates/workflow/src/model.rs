@@ -12,6 +12,8 @@ pub const NEXT: &str = "next";
 pub const ENTER: &str = "enter";
 /// A loop's edge taken when its iterations run out and it exits.
 pub const EXIT: &str = "exit";
+/// A list's edge taken after its last item.
+pub const DONE: &str = "done";
 
 /// Bounds a definition must stay within (plan section 6).
 pub const MAX_NODES: usize = 500;
@@ -20,6 +22,8 @@ pub const MAX_LOOP_DEPTH: usize = 8;
 pub const MAX_ID_BYTES: usize = 64;
 pub const MAX_ITERATIONS: u32 = 1000;
 pub const MAX_RULES: usize = 32;
+/// The most items one For each walks.
+pub const MAX_ITEMS: u32 = 1000;
 
 /// One immutable semantic revision of a workflow.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,7 +45,7 @@ pub struct Node {
     pub id: String,
     #[serde(default)]
     pub label: String,
-    /// The loop that owns this node, when it is inside one.
+    /// The loop or list that owns this node, when it is inside one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub kind: NodeKind,
@@ -79,6 +83,16 @@ pub enum NodeKind {
         max_iterations: u32,
         #[serde(default)]
         on_exhausted: OnExhausted,
+    },
+    /// A container that walks an ordered list, one item an iteration. The
+    /// list is the array at `field` of `input`'s latest result, snapshotted
+    /// on entry; `enter` starts the body with the next item, an edge from
+    /// the body back to it moves on, and `done` leaves after the last item.
+    ForEach {
+        input: String,
+        /// A path of object keys to the array, separated by `.`.
+        field: String,
+        max_items: u32,
     },
 }
 
@@ -177,7 +191,19 @@ impl NodeKind {
                 OnExhausted::Exit => vec![ENTER, EXIT],
                 OnExhausted::AskPerson => vec![ENTER],
             },
+            NodeKind::ForEach { .. } => vec![ENTER, DONE],
         }
+    }
+
+    /// Loops and lists: they own a body of steps.
+    pub fn contains(&self) -> bool {
+        matches!(self, NodeKind::Loop { .. } | NodeKind::ForEach { .. })
+    }
+
+    /// Steps whose latest result a decision or a list may read: the steps
+    /// that report, and a list's current item.
+    pub fn produces(&self) -> bool {
+        self.waits() || matches!(self, NodeKind::ForEach { .. })
     }
 
     /// Steps an executor or a person performs; the engine stops at them.

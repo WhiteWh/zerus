@@ -13,7 +13,8 @@ export type NodeKind =
   | { type: "command"; command: string; outcomes: string[] }
   | { type: "decision"; rules: Rule[]; otherwise: string }
   | { type: "review"; reviewer: { type: "person" } | { type: "role"; role: string }; outcomes: string[] }
-  | { type: "loop"; max_iterations: number; on_exhausted?: "ask_person" | "exit" };
+  | { type: "loop"; max_iterations: number; on_exhausted?: "ask_person" | "exit" }
+  | { type: "for_each"; input: string; field: string; max_items: number };
 export type KindName = NodeKind["type"];
 export interface WorkflowNode { id: string; label: string; parent?: string; kind: NodeKind }
 export interface Edge { from: string; outcome: string; to: string }
@@ -22,7 +23,8 @@ export interface Problem { code: string; message: string; node?: string }
 export type Next =
   | { next: "wait"; node: string; visit: number }
   | { next: "ask_person"; node: string; reason: string }
-  | { next: "finished"; node: string };
+  | { next: "finished"; node: string }
+  | { next: "stopped"; node: string };
 export interface PreviewStep { next: Next; iterations: Record<string, number> }
 export interface Sample { node: string; outcome: string; result?: unknown }
 
@@ -31,7 +33,9 @@ export function outcomesOf(kind: NodeKind): string[] {
   switch (kind.type) {
     case "start": return ["next"];
     case "finish": return [];
-    case "loop": return ["enter", "exit"];
+    // As the kernel: a loop that asks the person when it runs out has no exit edge.
+    case "loop": return kind.on_exhausted === "exit" ? ["enter", "exit"] : ["enter"];
+    case "for_each": return ["enter", "done"];
     case "decision": return [...new Set([...kind.rules.map((rule) => rule.outcome), kind.otherwise])].filter(Boolean);
     default: return kind.outcomes;
   }
@@ -39,6 +43,12 @@ export function outcomesOf(kind: NodeKind): string[] {
 
 /** Steps that wait for an executor or a person; only they are reported. */
 export const waits = (kind: NodeKind) => kind.type === "agent" || kind.type === "command" || kind.type === "review";
+/** Loops and lists own a body of steps. */
+export const isContainer = (kind: NodeKind) => kind.type === "loop" || kind.type === "for_each";
+/** Steps a decision or a list may read: those that report, and a list's current item. */
+export const produces = (kind: NodeKind) => waits(kind) || kind.type === "for_each";
+/** Whether a run has ended: finished, or stopped by the person. */
+export const ended = (next: Next | undefined) => next?.next === "finished" || next?.next === "stopped";
 
 export function emptyDefinition(): Definition {
   return { schema: 1, revision: 0, nodes: [
@@ -73,12 +83,14 @@ export function measurementLoop(): Definition {
   ] };
 }
 
-const KIND_DEFAULTS: Record<Exclude<KindName, "start" | "finish">, () => NodeKind> = {
+const KIND_DEFAULTS: Record<Exclude<KindName, "start">, () => NodeKind> = {
   agent: () => ({ type: "agent", role: "worker", outcomes: ["done", "blocked"] }),
   command: () => ({ type: "command", command: "", outcomes: ["ok", "failed"] }),
   decision: () => ({ type: "decision", rules: [], otherwise: "no" }),
   review: () => ({ type: "review", reviewer: { type: "person" }, outcomes: ["accept", "again"] }),
-  loop: () => ({ type: "loop", max_iterations: 3, on_exhausted: "ask_person" }),
+  loop: () => ({ type: "loop", max_iterations: 3, on_exhausted: "exit" }),
+  for_each: () => ({ type: "for_each", input: "", field: "items", max_items: 8 }),
+  finish: () => ({ type: "finish" }),
 };
 export const PALETTE = Object.keys(KIND_DEFAULTS) as (keyof typeof KIND_DEFAULTS)[];
 
@@ -90,10 +102,30 @@ export function freshId(def: Definition, base: string): string {
 }
 
 export function addNode(def: Definition, kind: keyof typeof KIND_DEFAULTS, parent?: string): [Definition, string] {
-  const id = freshId(def, kind);
+  const id = freshId(def, kind.replace("_", "-"));
   const node: WorkflowNode = { id, label: id, kind: KIND_DEFAULTS[kind]() };
   if (parent) node.parent = parent;
   return [{ ...def, nodes: [...def.nodes, node] }, id];
+}
+
+/** The loop or list a step added next to `selected` belongs to: inside a
+ * selected container, else beside the selected step. */
+export function parentFor(def: Definition, selected: string): string | undefined {
+  const node = def.nodes.find((n) => n.id === selected);
+  if (!node) return undefined;
+  return isContainer(node.kind) ? node.id : node.parent;
+}
+
+/** Whether `id` is `container` or nested anywhere inside it. */
+export function within(def: Definition, id: string, container: string): boolean {
+  const seen = new Set<string>();
+  let current: string | undefined = id;
+  while (current && !seen.has(current)) {
+    if (current === container) return true;
+    seen.add(current);
+    current = def.nodes.find((n) => n.id === current)?.parent;
+  }
+  return false;
 }
 
 /** Removes a node, its edges and its place as a parent (children move up). */

@@ -32,6 +32,9 @@ import { markEntry } from "./mark-entries";
 import { followViewedReplies } from "./viewed-reply";
 import { Composer } from "./Composer";
 import { QueuePanel } from "./QueuePanel";
+import { WorkflowChatPanel, useWorkflowWatch } from "./workflow/ChatPanel";
+import { workflowShow } from "../../store/workflowStatus";
+import { workflowTabDot } from "./workflow/tab-dot";
 import { PendingZerusSubmission } from "./PendingZerusSubmission";
 import { HeldInputBar, HeldMessage, TerminalDraftBar } from "./HeldMessage";
 import { onCommand } from "../../store/shortcuts";
@@ -350,6 +353,8 @@ createRoot(() => createEffect(() => {
 
 export function SessionDetail() {
   followProjectTasks();
+  // Session Workflow: the selected chat's attachment and run for its chat panel and tab.
+  useWorkflowWatch(selected);
   // WhiteWh fork: the selected session's computer, which a New team form is made on.
   const selectedComputer = createMemo(() => selected()?.computer ?? "");
   // Owner, 2026-11-09: Start planning / Create team give the session its team
@@ -443,6 +448,7 @@ export function SessionDetail() {
                           <div class="qcard-actions"><button class="btn small" onClick={() => nativeRoute(selected())()}>{tr("Sign in to DeepSeek…")}</button></div>
                         </div></div></Show>
                         <HeldMessage /><PendingZerusSubmission /><QueuePanel /><LeadProposals /><QuestionSlot /><HeldInputBar /><TerminalDraftBar />
+                        <WorkflowChatPanel session={selected()} />
                       </Show>
                       <div class="cmp-col"><Composer /></div>
                     </div>
@@ -487,6 +493,7 @@ export function SessionTabRow() {
           <button class="tab" role="tab" data-tab={id} data-tab-id={id} hidden={!tab()?.show} classList={{ on: detailTab() === id }}
             aria-selected={detailTab() === id} onClick={() => { if (id === "terminal") terminal.opened(); setDetailTab(id); }}>
             <span class="tab-label">{tab()?.label}</span>
+            <Show when={id === "workflow" && workflowTabDot(workflowShow(selected()?.key))}>{(dot) => <span class={`tab-dot ${dot().cls}`} title={dot().title} />}</Show>
             <Show when={id === "team" && teamAnswers(selectedTeam()) > 0}><span class="tab-count" data-tip={tr("Needs your answer")}>?{teamAnswers(selectedTeam())}</span></Show>
           </button>
         );

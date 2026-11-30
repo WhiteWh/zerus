@@ -1,339 +1,316 @@
-// Session Workflow tab (docs/superpowers/plans/2026-11-28-session-workflow.md,
-// milestone 1): draw the selected chat's workflow from a palette, edit a
-// step in the inspector, preview a return path without effects, apply it
-// (execution off), turn it on, start a run and report the waiting step.
-// hgs validates, moves the run and keeps the journal in CodeLore; every
-// write names the heads it read and a refusal reads again.
-import { For, Match, Show, Switch, createEffect, createSignal, on, onCleanup } from "solid-js";
-import { tr, trNoop } from "../../i18n";
-import * as bridge from "../../bridge";
-import { trText } from "../../text";
+// Session Workflow tab (docs/superpowers/plans/2026-11-28-session-workflow.md;
+// design: the Session Workflow mockup). Draw the chat's workflow on a node
+// canvas or in a list, or ask the chat's agent to design it; preview a path
+// with no effects; apply it (execution off), turn it on, run it and follow the
+// run here and in the chat. hgs validates, moves the run and keeps the journal
+// in CodeLore; every write names the heads it read and a refusal reads again.
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { tr } from "../../i18n";
+import { AGENT_LABEL, Icon } from "../lib/icons";
+import { TextInput } from "../lib/TextField";
 import type { Session } from "./types";
-import {
-  PALETTE, addNode, depth, emptyDefinition, measurementLoop, ordered, outcomesOf, removeNode, setEdge, splitList, target, updateNode, waits,
-  type Definition, type KindName, type Next, type NodeKind, type PreviewStep, type Problem, type WorkflowNode,
-} from "../../store/sessionWorkflow";
-import { TextArea, TextInput } from "../lib/TextField";
+import { emptyDefinition, isContainer, measurementLoop } from "../../store/sessionWorkflow";
+import { applyItems } from "../../store/workflowDiff";
+import { stepFocus } from "../../store/workflowStatus";
+import { Canvas, PALETTE_MIME } from "./workflow/Canvas";
+import { StepList } from "./workflow/StepList";
+import { Inspector } from "./workflow/Inspector";
+import { Designer } from "./workflow/Designer";
+import { Executors } from "./workflow/Executors";
+import { BottomPanel } from "./workflow/BottomPanel";
+import { KIND, PALETTE_ORDER } from "./workflow/kinds";
+import { diffMarks, emptyMarks, previewMarks, problemMarks, runMarks } from "./workflow/marks";
+import { createWorkflow, type Workflow } from "./workflow/state";
 import "../styles/session-workflow.css";
 
-interface Attachment { revision: number; enabled: boolean; heads: string[] }
-interface Visit { key: string; visit: { visit: number; node: string; outcome?: string; result?: unknown; record?: string; attempt?: string; delivery?: string } }
-interface RunView { id: string; request: string; revision: number; next: Next; iterations: Record<string, number>; heads: string[]; visits: Visit[]; visit_total: number }
-
-const KIND_LABEL: Record<KindName, string> = {
-  start: trNoop("Start"), finish: trNoop("Finish"), agent: trNoop("Agent"), command: trNoop("Command"),
-  decision: trNoop("Decision"), review: trNoop("Review"), loop: trNoop("Loop"),
-};
-
-class Uncertain extends Error {}
-
 export function WorkflowTab(props: { session: Session }) {
-  const [def, setDef] = createSignal<Definition>(emptyDefinition());
-  const [draftHeads, setDraftHeads] = createSignal<string[]>([]);
-  const [dirty, setDirty] = createSignal(false);
-  const [problems, setProblems] = createSignal<Problem[]>([]);
-  const [attachment, setAttachment] = createSignal<Attachment | null>(null);
-  const [run, setRun] = createSignal<RunView | null>(null);
-  const [selectedNode, setSelectedNode] = createSignal("");
-  const [message, setMessage] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
-  const [request, setRequest] = createSignal("");
-  const [outcome, setOutcome] = createSignal("");
-  const [result, setResult] = createSignal("{}");
-  const [samples, setSamples] = createSignal("[]");
-  const [preview, setPreview] = createSignal<PreviewStep[] | null>(null);
-  const [store, setStore] = createSignal("");
+  return <Show when={props.session.key} keyed>{(_key: string) => <WorkflowView session={props.session} />}</Show>;
+}
 
-  const call = async (op: string, input: Record<string, unknown> = {}) => {
-    const reply = await bridge.sessionWorkflow({ session: props.session.name, project: props.session.project, op, input });
-    if (reply.outcome === "done") return reply.reply;
-    if (reply.outcome === "uncertain") throw new Uncertain(trText(reply.detail));
-    throw new Error(trText(reply.detail));
+/** The draft without its revision, to tell whether it differs from the attached one. */
+const semantic = (value: unknown) => JSON.stringify({ ...(value as object), revision: 0 });
+
+function WorkflowView(props: { session: Session }) {
+  const w = createWorkflow(() => ({ key: props.session.key, name: props.session.name, project: props.session.project }));
+  void w.act(w.load);
+  createEffect(on(stepFocus, () => w.takeFocus()));
+  createEffect(on(w.proposalView, () => w.syncChoice()));
+
+  const [rw, setRw] = createSignal(360);
+  const diffShown = () => w.ui().right === "designer" && !!w.proposalView() && w.showDiff();
+  const shownDef = createMemo(() => {
+    const view = diffShown() ? w.proposalView() : null;
+    return view ? applyItems(w.def(), view.proposal, view.items, view.chosen) : w.def();
+  });
+  const previewing = () => w.ui().tab === "preview" && w.ui().bottom && !!w.steps();
+  const marks = createMemo(() => {
+    const m = emptyMarks();
+    const view = diffShown() ? w.proposalView() : null;
+    if (view) diffMarks(m, w.def(), view.items, view.chosen);
+    else if (previewing()) previewMarks(m, w.steps()!, w.samples());
+    else if (w.run()) runMarks(m, shownDef(), w.run()!);
+    if (!view) problemMarks(m, w.problems());
+    return m;
+  });
+  const attached = () => w.attachment();
+  const draftDiffers = () => !!attached()?.definition && semantic(attached()!.definition) !== semantic(w.def());
+  const empty = () => w.loaded() && !w.hasDraft() && !attached();
+  const loops = () => w.def().nodes.filter((n) => isContainer(n.kind)).length;
+  const readOnly = () => diffShown();
+
+  // Undo and redo while focus is not in a text field.
+  onMount(() => {
+    const key = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement;
+      if (!target.closest?.(".wf") || target.closest("input, textarea, select, [contenteditable]")) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") { event.preventDefault(); if (event.shiftKey) w.redoOnce(); else w.undoOnce(); }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") { event.preventDefault(); w.redoOnce(); }
+    };
+    window.addEventListener("keydown", key);
+    onCleanup(() => window.removeEventListener("keydown", key));
+  });
+  const resizeRight = (event: PointerEvent) => {
+    const start = event.clientX, from = rw();
+    const move = (e: PointerEvent) => setRw(Math.max(280, Math.min(720, from + start - e.clientX)));
+    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
   };
-
-  const load = async () => {
-    const [shown, draft] = await Promise.all([call("show"), call("draft-get")]);
-    setAttachment((shown.attachment as Attachment | null) ?? null);
-    setRun((shown.run as RunView | null) ?? null);
-    setStore(typeof shown.store === "string" ? shown.store : "");
-    const saved = draft.definition as Definition | null;
-    setDef(saved ?? emptyDefinition());
-    setDraftHeads((draft.heads as string[]) ?? []);
-    setDirty(false);
-    setPreview(null);
-  };
-
-  /** One guarded action; a refusal or an uncertain write reads the tab again. */
-  const act = async (work: () => Promise<string | void>) => {
-    if (busy()) return;
-    setBusy(true);
-    try {
-      const done = await work();
-      setMessage(done ?? "");
-    } catch (error) {
-      const text = error instanceof Error ? error.message : String(error);
-      setMessage(error instanceof Uncertain ? tr("The change may have been saved: %1. Reading the workflow again.", text) : text);
-      await load().catch(() => {});
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  createEffect(on(() => props.session.key, () => { setSelectedNode(""); setMessage(""); void act(load); }));
-
-  // Validation runs in hgs as the draft changes.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  createEffect(on(def, (current) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      call("validate", { definition: current }).then((reply) => setProblems((reply.problems as Problem[]) ?? [])).catch(() => {});
-    }, 300);
-  }));
-  onCleanup(() => clearTimeout(timer));
-
-  const edit = (next: Definition) => { setDef(next); setDirty(true); setPreview(null); };
-  const node = () => def().nodes.find((n) => n.id === selectedNode());
-  const loops = () => def().nodes.filter((n) => n.kind.type === "loop" && n.id !== selectedNode());
-  const problemsAt = (id: string) => problems().filter((p) => p.node === id);
-  const waitingAt = () => { const next = run()?.next; return next?.next === "wait" ? next.node : ""; };
-  const waitingNode = () => def().nodes.find((n) => n.id === waitingAt());
-  const runActive = () => !!run() && run()!.next.next !== "finished";
-
-  const save = () => act(async () => {
-    const reply = await call("draft-save", { definition: def(), heads: draftHeads() });
-    setDraftHeads(reply.heads as string[]);
-    setProblems((reply.problems as Problem[]) ?? []);
-    setDirty(false);
-    return tr("Draft saved.");
-  });
-  const apply = () => act(async () => {
-    const reply = await call("apply", { draft_heads: draftHeads() });
-    if (Array.isArray(reply.problems) && reply.problems.length) {
-      setProblems(reply.problems as Problem[]);
-      return tr("Fix the problems before applying.");
-    }
-    await load();
-    return tr("Applied as revision %1 with execution off.", String(reply.revision));
-  });
-  const enable = (enabled: boolean) => act(async () => {
-    await call("enable", { enabled, heads: attachment()?.heads ?? [] });
-    await load();
-  });
-  const start = () => act(async () => {
-    await call("start", { request: request(), heads: attachment()?.heads ?? [] });
-    setRequest("");
-    await load();
-    return tr("Run started.");
-  });
-  const report = () => act(async () => {
-    let parsed: unknown;
-    try { parsed = JSON.parse(result() || "{}"); } catch { return tr("The result is not JSON."); }
-    const reply = await call("report", { run: run()!.id, node: waitingAt(), outcome: outcome(), result: parsed, heads: run()!.heads });
-    setResult("{}");
-    setOutcome("");
-    await load();
-    return typeof reply.note === "string" && reply.note ? reply.note : reply.record ? tr("Recorded in CodeLore as %1.", String(reply.record)) : undefined;
-  });
-  /** Runs the waiting command, or delivers the waiting agent step to this chat. */
-  const execute = () => act(async () => {
-    const reply = await call("execute", { run: run()!.id, heads: run()!.heads });
-    await load();
-    if (typeof reply.delivery === "string") return reply.delivery === "delivered" ? tr("Sent to the agent; it reports the outcome.") : tr("Not sent: %1", reply.delivery);
-    return tr("The command reported %1.", String(reply.outcome));
-  });
-  const rebase = () => act(async () => {
-    const reply = await call("rebase", { run: run()!.id, heads: run()!.heads });
-    await load();
-    return tr("The run goes on with revision %1.", String(reply.revision));
-  });
-  const behind = () => runActive() && (attachment()?.revision ?? 0) > (run()?.revision ?? 0);
-  const currentVisit = () => run()?.visits.find((v) => v.visit.node === waitingAt() && !v.visit.outcome);
-  const canExecute = () => {
-    const kind = waitingNode()?.kind.type;
-    const delivery = currentVisit()?.visit.delivery ?? "";
-    return !!attachment()?.enabled && (kind === "agent" || kind === "command") && (!delivery || delivery.startsWith("refused"));
-  };
-  const runPreview = () => act(async () => {
-    let parsed: unknown;
-    try { parsed = JSON.parse(samples() || "[]"); } catch { return tr("The samples are not JSON."); }
-    const reply = await call("preview", { definition: def(), samples: parsed });
-    if (Array.isArray(reply.problems)) { setProblems(reply.problems as Problem[]); setPreview(null); return tr("Fix the problems before previewing."); }
-    setPreview((reply.steps as PreviewStep[]) ?? []);
-  });
-
-  const nextText = (next: Next) => next.next === "wait" ? tr("Waiting at %1 (visit %2)", next.node, String(next.visit))
-    : next.next === "ask_person" ? tr("Loop %1 needs you: %2", next.node, next.reason) : tr("Finished at %1", next.node);
-
-  const setKind = (change: (kind: NodeKind) => NodeKind) => edit(updateNode(def(), selectedNode(), (n) => ({ ...n, kind: change(n.kind) })));
 
   return (
-    <div class="wf">
-      <div class="wf-bar">
-        <span class="wf-state">
-          <Show when={attachment()} fallback={tr("No workflow is attached to this chat.")}>{(a) =>
-            a().enabled ? tr("Revision %1 attached, execution on", String(a().revision)) : tr("Revision %1 attached, execution off", String(a().revision))}</Show>
-          <Show when={dirty()}>{" "}{tr("(unsaved changes)")}</Show>
-        </span>
-        <button class="btn small" disabled={busy()} onClick={() => edit(measurementLoop())}>{tr("Measurement loop template")}</button>
-        <button class="btn small" disabled={busy() || !dirty()} onClick={() => void save()}>{tr("Save draft")}</button>
-        <button class="btn small" disabled={busy() || dirty() || !draftHeads().length || problems().length > 0} onClick={() => void apply()}>{tr("Apply")}</button>
-        <Show when={attachment()}>{(a) =>
-          <button class="btn small" disabled={busy()} onClick={() => void enable(!a().enabled)}>{a().enabled ? tr("Turn off") : tr("Turn on")}</button>}</Show>
-        <button class="btn small" disabled={busy()} onClick={() => void act(load)}>{tr("Reload")}</button>
-      </div>
-      <Show when={store()}><p class="wf-note" title={store()}>{tr("Journal in CodeLore store %1", store())}</p></Show>
-      <Show when={message()}><div class="notice">{message()}</div></Show>
-
-      <div class="wf-main">
-        <section class="wf-card">
-          <h3>{tr("Steps")}</h3>
-          <div class="wf-palette">
-            <For each={PALETTE}>{(kind) =>
-              <button class="btn small" title={tr("Add a step")} onClick={() => {
-                const parent = node()?.kind.type === "loop" ? node()!.id : node()?.parent;
-                const [next, id] = addNode(def(), kind, parent);
-                edit(next);
-                setSelectedNode(id);
-              }}>{"+ "}{tr(KIND_LABEL[kind])}</button>}</For>
-          </div>
-          <ul class="wf-nodes">
-            <For each={ordered(def())}>{(n: WorkflowNode) =>
-              <li class="wf-node" classList={{ selected: n.id === selectedNode(), current: n.id === waitingAt() }}
-                style={{ "padding-left": `${6 + depth(def(), n) * 16}px` }} onClick={() => setSelectedNode(n.id)}>
-                <span>{n.label || n.id}</span>
-                <span class="wf-kind">{tr(KIND_LABEL[n.kind.type])}</span>
-                <Show when={problemsAt(n.id).length}><span class="wf-problem">{problemsAt(n.id)[0].message}</span></Show>
-              </li>}</For>
-          </ul>
-          <Show when={problems().some((p) => !p.node)}>
-            <ul class="wf-problems"><For each={problems().filter((p) => !p.node)}>{(p) => <li>{p.message}</li>}</For></ul>
-          </Show>
-        </section>
-
-        <section class="wf-card">
-          <Show when={node()} fallback={<p class="wf-note">{tr("Select a step to edit it.")}</p>}>{(n) =>
-            <>
-              <h3>{tr(KIND_LABEL[n().kind.type])}{": "}<code>{n().id}</code></h3>
-              <div class="wf-fields">
-                <label>{tr("Label")}</label>
-                <TextInput value={n().label} onChange={(e) => edit(updateNode(def(), n().id, (x) => ({ ...x, label: e.currentTarget.value })))} />
-                <Show when={n().kind.type !== "start"}>
-                  <label>{tr("Inside loop")}</label>
-                  <select value={n().parent ?? ""} onChange={(e) => edit(updateNode(def(), n().id, (x) => {
-                    const { parent: _old, ...rest } = x;
-                    return e.currentTarget.value ? { ...rest, parent: e.currentTarget.value } : rest;
-                  }))}>
-                    <option value="">{tr("None")}</option>
-                    <For each={loops()}>{(l) => <option value={l.id}>{l.label || l.id}</option>}</For>
-                  </select>
-                </Show>
-                <Switch>
-                  <Match when={n().kind.type === "agent" && n().kind as Extract<NodeKind, { type: "agent" }>}>{(k) => <>
-                    <label>{tr("Role")}</label>
-                    <TextInput value={k().role} onChange={(e) => setKind((x) => ({ ...x, role: e.currentTarget.value }) as NodeKind)} />
-                    <label>{tr("Instructions")}</label>
-                    <TextArea value={k().instructions ?? ""} onChange={(e) => setKind((x) => ({ ...x, instructions: e.currentTarget.value }) as NodeKind)} />
-                  </>}</Match>
-                  <Match when={n().kind.type === "command" && n().kind as Extract<NodeKind, { type: "command" }>}>{(k) => <>
-                    <label>{tr("Command")}</label>
-                    <TextInput class="mono" value={k().command} onChange={(e) => setKind((x) => ({ ...x, command: e.currentTarget.value }) as NodeKind)} />
-                  </>}</Match>
-                  <Match when={n().kind.type === "review" && n().kind as Extract<NodeKind, { type: "review" }>}>{(k) => <>
-                    <label>{tr("Reviewer")}</label>
-                    <TextInput value={(() => { const reviewer = k().reviewer; return reviewer.type === "role" ? reviewer.role : ""; })()} placeholder={tr("The person")}
-                      onChange={(e) => setKind((x) => ({ ...x, reviewer: e.currentTarget.value.trim() ? { type: "role", role: e.currentTarget.value.trim() } : { type: "person" } }) as NodeKind)} />
-                  </>}</Match>
-                  <Match when={n().kind.type === "loop" && n().kind as Extract<NodeKind, { type: "loop" }>}>{(k) => <>
-                    <label>{tr("At most")}</label>
-                    <TextInput type="number" min="1" max="1000" value={k().max_iterations}
-                      onChange={(e) => setKind((x) => ({ ...x, max_iterations: Math.max(1, Number(e.currentTarget.value) || 1) }) as NodeKind)} />
-                    <label>{tr("When exhausted")}</label>
-                    <select value={k().on_exhausted ?? "ask_person"} onChange={(e) => setKind((x) => ({ ...x, on_exhausted: e.currentTarget.value as "exit" | "ask_person" }) as NodeKind)}>
-                      <option value="ask_person">{tr("Ask the person")}</option>
-                      <option value="exit">{tr("Leave the loop")}</option>
-                    </select>
-                  </>}</Match>
-                  <Match when={n().kind.type === "decision" && n().kind as Extract<NodeKind, { type: "decision" }>}>{(k) => <>
-                    <label>{tr("Rules")}</label>
-                    <TextArea value={JSON.stringify(k().rules, null, 1)} onChange={(e) => {
-                      try { const rules = JSON.parse(e.currentTarget.value); setKind((x) => ({ ...x, rules }) as NodeKind); } catch { setMessage(tr("The rules are not JSON.")); }
-                    }} />
-                    <label>{tr("Otherwise")}</label>
-                    <TextInput value={k().otherwise} onChange={(e) => setKind((x) => ({ ...x, otherwise: e.currentTarget.value.trim() }) as NodeKind)} />
-                  </>}</Match>
-                </Switch>
-                <Show when={"outcomes" in n().kind}>
-                  <label>{tr("Outcomes")}</label>
-                  <TextInput value={("outcomes" in n().kind ? (n().kind as { outcomes: string[] }).outcomes : []).join(", ")}
-                    onChange={(e) => setKind((x) => ({ ...x, outcomes: splitList(e.currentTarget.value) }) as NodeKind)} />
-                </Show>
-                <For each={outcomesOf(n().kind)}>{(o) => <>
-                  <label>{tr("On %1", o)}</label>
-                  <select value={target(def(), n().id, o)} onChange={(e) => edit(setEdge(def(), n().id, o, e.currentTarget.value))}>
-                    <option value="">{tr("Not routed")}</option>
-                    <For each={def().nodes.filter((x) => x.kind.type !== "start")}>{(x) => <option value={x.id}>{x.label || x.id}</option>}</For>
-                  </select>
-                </>}</For>
-              </div>
-              <Show when={problemsAt(n().id).length}><ul class="wf-problems"><For each={problemsAt(n().id)}>{(p) => <li>{p.message}</li>}</For></ul></Show>
-              <Show when={n().kind.type !== "start"}>
-                <p><button class="btn small" onClick={() => { edit(removeNode(def(), n().id)); setSelectedNode(""); }}>{tr("Remove step")}</button></p>
-              </Show>
-            </>}</Show>
-        </section>
-      </div>
-
-      <section class="wf-card">
-        <h3>{tr("Preview")}</h3>
-        <p class="wf-note">{tr("Walks sample outcomes through this draft; nothing runs and nothing is written.")}</p>
-        <div class="wf-fields">
-          <label>{tr("Samples")}</label>
-          <TextArea value={samples()} placeholder='[{"node": "measure", "outcome": "ok", "result": {"share": 0.2}}]' onInput={(e) => setSamples(e.currentTarget.value)} />
-        </div>
-        <p><button class="btn small" disabled={busy()} onClick={() => void runPreview()}>{tr("Preview")}</button></p>
-        <Show when={preview()}>{(steps) =>
-          <ol class="wf-visits"><For each={steps()}>{(step) => <li><span>{nextText(step.next)}</span><code>{JSON.stringify(step.iterations)}</code></li>}</For></ol>}</Show>
-      </section>
-
-      <section class="wf-card">
-        <h3>{tr("Run")}</h3>
-        <Show when={run()} fallback={<p class="wf-note">{tr("No run yet.")}</p>}>{(r) => <>
-          <p>{r().request}</p>
-          <p class="wf-note">{tr("Revision %1", String(r().revision))}{", "}{nextText(r().next)}</p>
-          <ul class="wf-visits"><For each={r().visits}>{(v) =>
-            <li><span>{v.visit.visit}</span><span>{v.visit.node}</span><span>{v.visit.outcome ?? tr("waiting")}</span>
-              <Show when={v.visit.result && Object.keys(v.visit.result as object).length}><code>{JSON.stringify(v.visit.result)}</code></Show>
-              <Show when={v.visit.delivery}><span class="wf-note">{v.visit.delivery}</span></Show>
-              <Show when={v.visit.record}><code>{v.visit.record}</code></Show></li>}</For></ul>
-          <Show when={r().visit_total > r().visits.length}><p class="wf-note">{tr("Showing the last %1 of %2 visits.", String(r().visits.length), String(r().visit_total))}</p></Show>
-          <Show when={behind()}>
-            <p class="wf-note">{tr("Revision %1 is attached; this run still follows revision %2.", String(attachment()?.revision), String(run()?.revision))}{" "}
-              <button class="btn small" disabled={busy()} onClick={() => void rebase()}>{tr("Move the run to revision %1", String(attachment()?.revision))}</button></p>
-          </Show>
-          <Show when={canExecute()}>
-            <p><button class="btn small" disabled={busy()} onClick={() => void execute()}>
-              {waitingNode()?.kind.type === "command" ? tr("Run the command") : tr("Send to the agent")}</button></p>
-          </Show>
-          <Show when={waitingNode() && waits(waitingNode()!.kind)}>
-            <div class="wf-fields">
-              <label>{tr("Outcome")}</label>
-              <select value={outcome()} onChange={(e) => setOutcome(e.currentTarget.value)}>
-                <option value="">{tr("Choose")}</option>
-                <For each={outcomesOf(waitingNode()!.kind)}>{(o) => <option value={o}>{o}</option>}</For>
-              </select>
-              <label>{tr("Result")}</label>
-              <TextArea value={result()} onInput={(e) => setResult(e.currentTarget.value)} />
-            </div>
-            <p><button class="btn small" disabled={busy() || !outcome()} onClick={() => void report()}>{tr("Report")}</button></p>
-          </Show>
-        </>}</Show>
-        <Show when={attachment()?.enabled && !runActive()}>
-          <div class="wf-bar">
-            <TextInput placeholder={tr("What should this run do?")} value={request()} onInput={(e) => setRequest(e.currentTarget.value)} />
-            <button class="btn small" disabled={busy() || !request().trim()} onClick={() => void start()}>{tr("Start run")}</button>
+    <div class="wf" style={{ "--wf-rw": `${rw()}px` }}>
+      <Header w={w} empty={empty()} draftDiffers={draftDiffers()} loops={loops()} />
+      <div class="wf-body">
+        <Show when={!empty()} fallback={<div class="wf-center"><EmptyState w={w} /></div>}>
+          <Show when={w.ui().view === "canvas"}><Palette w={w} readOnly={readOnly()} /></Show>
+          <div class="wf-center">
+            <Switch>
+              <Match when={w.ui().view === "list"}>
+                <StepList def={shownDef()} marks={marks()} selection={w.selection()} readOnly={readOnly()} onSelect={w.setSelection} onAdd={(k) => w.add(k)} />
+              </Match>
+              <Match when={true}>
+                <Canvas def={shownDef()} layout={w.layout()} marks={marks()} selection={w.selection()} readOnly={readOnly()} reveal={w.reveal()}
+                  legend={{ diff: diffShown(), run: !!w.run() && !diffShown() && !previewing() }}
+                  note={<CanvasNote w={w} diff={diffShown()} previewing={previewing()} />}
+                  onSelect={w.setSelection} onLayout={(layout) => w.change({ layout })} onParent={w.reparent} onConnect={w.connect}
+                  onAdd={(kind, at, parent) => w.add(kind, at, parent)} onDelete={() => w.remove(w.selection())} />
+              </Match>
+            </Switch>
           </div>
         </Show>
-      </section>
+        <Show when={!empty() || w.ui().right === "designer"}>
+          <aside class="wf-right" aria-label={tr("Side panel")}>
+            <div class="wf-rresize" onPointerDown={resizeRight} title={tr("Drag to resize")} />
+            <Switch>
+              <Match when={w.ui().right === "designer"}>
+                <div class="wf-rbody chat">
+                  <Designer thread={w.thread()} busy={w.busy()} waiting={w.waitingForDesigner()} empty={!w.hasDraft()} agentName={tr("%1 in this chat", AGENT_LABEL[props.session.agent] ?? props.session.agent)}
+                    def={w.def()} selection={w.selection()} view={w.proposalView()} showDiff={w.showDiff()}
+                    onSend={(text) => void w.design(text)} onToggle={w.toggle} onAccept={() => void w.decide(true)} onReject={() => void w.decide(false)}
+                    onRevise={() => void w.design(tr("Revise the proposal: keep what I checked and explain the rest again."))} onShowDiff={w.setShowDiff} />
+                </div>
+              </Match>
+              <Match when={w.ui().right === "executors"}>
+                <div class="wf-rbody"><Executors def={w.def()} executors={w.executors()} pinned={attached()?.executors} self={{ key: props.session.key, name: props.session.name }}
+                  readOnly={readOnly()} onChange={w.setExecutorsDraft} /></div>
+              </Match>
+              <Match when={true}>
+                <div class="wf-rbody">
+                  <Inspector def={shownDef()} selected={w.selected()} problems={w.problems()} readOnly={readOnly()} run={w.run()} runDef={w.run()?.definition ?? null}
+                    enabled={!!attached()?.enabled} onEdit={(def) => w.change({ def })} onRemove={(id) => w.remove([id])} onSelect={(id) => w.setSelection([id])}
+                    actions={{ busy: w.busy(), execute: () => void w.execute(), report: (node, outcome, result) => void w.report(node, outcome, result),
+                      delivery: (visit, attempt, arrived) => void w.delivery(visit, attempt, arrived), resume: () => void w.resume(), stop: () => void w.stop() }} />
+                </div>
+              </Match>
+            </Switch>
+          </aside>
+        </Show>
+      </div>
+      <Show when={!empty()}><BottomPanel w={w} /></Show>
     </div>
   );
+}
+
+function Header(props: { w: Workflow; empty: boolean; draftDiffers: boolean; loops: number }) {
+  const w = props.w;
+  const attached = () => w.attachment();
+  const run = () => w.run();
+  const [menu, setMenu] = createSignal<"" | "templates" | "save">("");
+  const [name, setName] = createSignal("");
+  const [description, setDescription] = createSignal("");
+  const [replaceExisting, setReplaceExisting] = createSignal(false);
+  const runPill = () => {
+    const r = run();
+    if (!r) return null;
+    switch (r.next.next) {
+      case "finished": return <span class="wf-pill t-done"><Icon name="check" size={11} />{tr("Run finished")}</span>;
+      case "stopped": return <span class="wf-pill t-off">{tr("Run stopped")}</span>;
+      case "ask_person": return <span class="wf-pill t-hold">{tr("Needs you")}</span>;
+      default: {
+        const node = (r.definition ?? w.def()).nodes.find((n) => n.id === r.next.node);
+        return node?.kind.type === "review" ? <span class="wf-pill t-wait">{tr("Waiting for you")}</span> : <span class="wf-pill t-on">{tr("Run active")}</span>;
+      }
+    }
+  };
+  const saved = () => {
+    switch (w.saveState()) {
+      case "saving": return <span class="wf-saved unsaved">{tr("Saving…")}</span>;
+      case "unsaved": return <span class="wf-saved unsaved"><Icon name="pencil" size={12} />{tr("Edited")}</span>;
+      case "failed": return <span class="wf-saved failed"><Icon name="triangle-alert" size={12} />{tr("Not saved")}</span>;
+      default: return w.hasDraft() ? <span class="wf-saved"><Icon name="check" size={12} />{tr("Draft saved")}</span> : null;
+    }
+  };
+  const applyBlocked = () => w.problems().length ? tr("Fix the problems before applying.") : attached() && !props.draftDiffers ? tr("No changes since revision %1", attached()!.revision) : "";
+  const exists = () => w.templates().some((t) => t.name.toLowerCase() === name().trim().toLowerCase());
+  const ask = () => w.run()?.next.next === "ask_person" ? w.run()!.next : null;
+  return (
+    <div class="wf-head">
+      <div class="wf-row">
+        <span class="wf-bind ell">
+          <Switch>
+            <Match when={!attached() && !w.hasDraft()}><span class="wf-pill t-off">{tr("No workflow attached")}</span><span class="muted ell">{tr("Opening this tab creates nothing and runs nothing.")}</span></Match>
+            <Match when={!attached()}><span class="wf-pill t-draft"><Icon name="git-pull-request-draft" size={11} />{tr("Draft")}</span><span class="muted">{tr("not attached to this chat")}</span></Match>
+            <Match when={attached()}>{(a) => <>
+              <b>{tr("Revision %1 attached", a().revision)}</b>
+              {a().enabled ? <span class="wf-pill t-on"><span class="dot" />{tr("Execution on")}</span> : <span class="wf-pill t-off"><Icon name="power" size={11} />{tr("Execution off")}</span>}
+              {runPill()}
+              <Show when={props.draftDiffers}><span class="wf-pill t-draft">{tr("Draft has changes")}</span></Show>
+            </>}</Match>
+          </Switch>
+        </span>
+        {saved()}
+        <span class="grow" />
+        <Show when={!props.empty}>
+          <button class="icon-btn" title={tr("Undo (Ctrl+Z)")} disabled={!w.undo().length} onClick={w.undoOnce}><Icon name="undo-2" size={15} /></button>
+          <button class="icon-btn" title={tr("Redo (Ctrl+Shift+Z)")} disabled={!w.redo().length} onClick={w.redoOnce}><Icon name="redo-2" size={15} /></button>
+          <span class="wf-sep" />
+        </Show>
+        <span class="wf-menu-wrap">
+          <button class="btn" onClick={() => setMenu(menu() === "templates" ? "" : "templates")}><Icon name="layers" size={13} />{tr("Templates")}<Icon name="chevron-down" size={12} /></button>
+          <Show when={menu() === "templates"}>
+            <div class="wf-menu right" onMouseLeave={() => setMenu("")}>
+              <button onClick={() => { setMenu(""); w.replace(emptyDefinition()); }}><span>{tr("Blank workflow")}</span><small>{tr("Start and Finish only")}</small></button>
+              <button onClick={() => { setMenu(""); w.replace(measurementLoop()); }}><span>{tr("Measurement loop")}</span><small>{tr("Measure, find a hotspot, try a fix, review")}</small></button>
+              <For each={w.templates()}>{(t) => <button onClick={() => { setMenu(""); void w.useTemplate(t.key); }}><span>{t.name}</span><small>{t.description || tr("%1 steps", t.steps ?? 0)}</small></button>}</For>
+            </div>
+          </Show>
+        </span>
+        <Show when={!props.empty}>
+          <button class="btn" classList={{ "on-state": w.ui().tab === "preview" && w.ui().bottom }} disabled={w.busy() || w.problems().length > 0}
+            title={w.problems().length ? tr("Fix the problems before previewing.") : ""} onClick={() => void w.preview()}><Icon name="play" size={12} />{tr("Preview")}</button>
+          <button class="btn" classList={{ primary: !applyBlocked() }} disabled={w.busy() || !!applyBlocked()} title={applyBlocked() || w.session().name} onClick={() => void w.apply()}>
+            <Icon name="check" size={13} />{tr("Apply to this session")}</button>
+          <Show when={attached()}>{(a) => a().enabled
+            ? <button class="btn" disabled={w.busy()} onClick={() => void w.enable(false)}><Icon name="power" size={13} />{tr("Turn off")}</button>
+            : <button class="btn primary" disabled={w.busy()} onClick={() => void w.enable(true)}><Icon name="power" size={13} />{tr("Turn on")}</button>}</Show>
+          <span class="wf-menu-wrap">
+            <button class="btn ghost" onClick={() => setMenu(menu() === "save" ? "" : "save")}><Icon name="save" size={13} />{tr("Save as template")}</button>
+            <Show when={menu() === "save"}>
+              <div class="wf-menu right"><div class="wf-menu-form">
+                <TextInput class="field" placeholder={tr("Template name")} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
+                <TextInput class="field" placeholder={tr("What it is for (optional)")} value={description()} onInput={(e) => setDescription(e.currentTarget.value)} />
+                <Show when={exists()}><label class="check"><input type="checkbox" checked={replaceExisting()} onChange={(e) => setReplaceExisting(e.currentTarget.checked)} />{tr("Replace the template with this name")}</label></Show>
+                <div class="row"><span class="hint grow">{tr("Saved in this project's store for every chat.")}</span>
+                  <button class="btn small" onClick={() => setMenu("")}>{tr("Cancel")}</button>
+                  <button class="btn small primary" disabled={!name().trim() || exists() && !replaceExisting() || w.busy()}
+                    onClick={() => { void w.saveTemplate(name().trim(), description().trim(), replaceExisting()); setMenu(""); setName(""); setDescription(""); setReplaceExisting(false); }}>{tr("Save")}</button></div>
+              </div></div>
+            </Show>
+          </span>
+        </Show>
+      </div>
+      <Show when={!props.empty}>
+        <div class="wf-row">
+          <div class="wf-seg" role="tablist" aria-label={tr("View")}>
+            <button class={w.ui().view === "canvas" ? "on" : ""} onClick={() => w.setView({ view: "canvas" })}><Icon name="workflow" size={13} />{tr("Canvas")}</button>
+            <button class={w.ui().view === "list" ? "on" : ""} onClick={() => w.setView({ view: "list" })}><Icon name="list-tree" size={13} />{tr("List")}</button>
+          </div>
+          <Show when={w.selection().length > 1} fallback={<><span class="hint">{tr("%1 steps", w.def().nodes.length)}</span><span class="hint">{tr("%1 loops and lists", props.loops)}</span></>}>
+            <span class="chip"><Icon name="box-select" size={12} />{tr("Selection: %1 steps", w.selection().length)}</span>
+          </Show>
+          <Show when={w.ui().view === "canvas"}><button class="btn small ghost" disabled={w.busy()} onClick={w.tidy} title={tr("Lay every step out again")}>{tr("Tidy up")}</button></Show>
+          <span class="grow" />
+          <div class="wf-seg" aria-label={tr("Side panel")}>
+            <button class={w.ui().right === "inspector" ? "on" : ""} onClick={() => w.setView({ right: "inspector" })}><Icon name="panel-right" size={13} />{tr("Inspector")}</button>
+            <button class={w.ui().right === "designer" ? "on" : ""} onClick={() => w.setView({ right: "designer" })}><Icon name="sparkles" size={13} />{tr("Designer")}
+              <Show when={w.proposalView()}><span class="count accent">1</span></Show></button>
+            <button class={w.ui().right === "executors" ? "on" : ""} onClick={() => w.setView({ right: "executors" })}><Icon name="users" size={13} />{tr("Executors")}</button>
+          </div>
+        </div>
+      </Show>
+      <Show when={w.message()}>{(m) => <div class={`wf-banner ${m().tone === "info" ? "" : m().tone}`}><Icon name={m().tone === "info" ? "info" : "triangle-alert"} size={15} />
+        <span class="grow">{m().text}</span><button class="icon-btn small" title={tr("Dismiss")} onClick={() => w.notify("")}><Icon name="x" size={12} /></button></div>}</Show>
+      <Show when={w.problems().length && !props.empty}>
+        <div class="wf-problems" role="alert"><header><Icon name="triangle-alert" size={14} />{tr("%1 problems", w.problems().length)}<span class="grow" />
+          <span class="hint">{tr("Apply and Preview stay off until they are fixed.")}</span></header>
+          <ul><For each={w.problems().slice(0, 8)}>{(p) => <li>
+            <button onClick={() => { if (p.node) { w.setSelection([p.node]); w.setReveal({ id: p.node, at: Date.now() }); w.setView({ right: "inspector" }); } }}>{p.node ? w.label(p.node) : tr("Workflow")}</button>
+            <span>{p.message}</span></li>}</For></ul></div>
+      </Show>
+      <Show when={w.behind()}>
+        <div class="wf-banner"><Icon name="git-merge" size={15} /><span class="grow"><b>{tr("Revision %1 is attached; this run still follows revision %2.", attached()?.revision ?? 0, w.run()?.revision ?? 0)}</b></span>
+          <button class="btn small" onClick={() => w.setView({ bottom: true, tab: "run" })}>{tr("See what changes")}</button></div>
+      </Show>
+      <Show when={ask()}>{(next) => <div class="wf-banner danger"><Icon name="circle-alert" size={15} /><span class="grow"><b>{tr("The run holds at %1.", w.label(next().node))}</b>{" "}{(next() as { reason: string }).reason}</span>
+        <button class="btn small" onClick={() => { w.setSelection([next().node]); w.setReveal({ id: next().node, at: Date.now() }); w.setView({ right: "inspector" }); }}>{tr("Open the step")}</button></div>}</Show>
+      <Show when={attached() && !attached()!.enabled && !w.runActive()}>
+        <div class="wf-banner"><Icon name="power" size={15} /><span class="grow"><b>{tr("Revision %1 is attached with execution off.", attached()!.revision)}</b>{" "}
+          {tr("Turn it on to start runs from this tab or with Run with workflow in the chat. Ordinary messages work as before.")}</span></div>
+      </Show>
+    </div>
+  );
+}
+
+function Palette(props: { w: Workflow; readOnly: boolean }) {
+  return (
+    <aside class="wf-pal" aria-label={tr("Step palette")}>
+      <div class="eyebrow">{tr("Add a step")}</div>
+      <For each={PALETTE_ORDER}>{(k) =>
+        <button class={`pal-item k-${k}`} draggable={!props.readOnly} disabled={props.readOnly} title={tr("Drag to the canvas, or click to add next to the selection")}
+          onClick={() => props.w.add(k)} onDragStart={(e) => { e.dataTransfer?.setData(PALETTE_MIME, k); if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy"; }}>
+          <span class="kico"><Icon name={KIND[k].icon} size={13} /></span>{tr(KIND[k].label)}</button>}</For>
+      <p class="pal-hint">{props.readOnly ? tr("A proposal is shown: accept or reject it to edit again.") : props.w.runActive() ? tr("Edits go to the draft. The run keeps its revision until you apply and move it.") : tr("A step dropped on a loop or list goes inside it.")}</p>
+      <div class="eyebrow pal-gap">{tr("Canvas")}</div>
+      <p class="pal-hint">{tr("Drag from a port to a step to connect. Shift-drag selects several. Ctrl+wheel zooms. Delete removes the selection.")}</p>
+    </aside>
+  );
+}
+
+function CanvasNote(props: { w: Workflow; diff: boolean; previewing: boolean }) {
+  const w = props.w;
+  const counts = () => {
+    const view = w.proposalView();
+    const items = view ? view.items.filter((i) => view.chosen.has(i.key)) : [];
+    return { add: items.filter((i) => i.change === "add").length, chg: items.filter((i) => i.change === "chg").length, rem: items.filter((i) => i.change === "rem").length, conf: view?.items.filter((i) => i.conflict).length ?? 0 };
+  };
+  return <Switch>
+    <Match when={props.diff}><div class="wf-canvas-note diff"><Icon name="sparkles" size={12} />{tr("Designer proposal on the draft")}
+      <span class="chip add">{tr("%1 new", counts().add)}</span><span class="chip chg">{tr("%1 changed", counts().chg)}</span><span class="chip rem">{tr("%1 removed", counts().rem)}</span>
+      <Show when={counts().conf}><span class="chip chg">{tr("%1 conflicts", counts().conf)}</span></Show></div></Match>
+    <Match when={props.previewing}><div class="wf-canvas-note path"><Icon name="play" size={12} />{tr("Preview path: %1 steps walked", Math.max(0, (w.steps()?.length ?? 1) - 1))}</div></Match>
+    <Match when={w.behind()}><div class="wf-canvas-note"><Icon name="git-merge" size={12} />{tr("Showing the draft; the run marks follow revision %1", w.run()?.revision ?? 0)}</div></Match>
+  </Switch>;
+}
+
+function EmptyState(props: { w: Workflow }) {
+  const w = props.w;
+  return <div class="wf-empty"><div class="wf-empty-card">
+    <h2>{tr("Attach a workflow to this chat")}</h2>
+    <p>{tr("A workflow runs a task step by step: agent steps, commands, decisions, reviews, loops and lists. Nothing is created until you choose how to start.")}</p>
+    <div class="wf-start-grid">
+      <button class="wf-start" onClick={() => w.replace(emptyDefinition())}><span class="kico"><Icon name="plus" size={16} /></span><b>{tr("Blank workflow")}</b>
+        <span>{tr("Start and Finish only. Build it on the canvas, in the list or with the designer.")}</span></button>
+      <button class="wf-start" onClick={() => w.setView({ right: "designer" })}><span class="kico"><Icon name="sparkles" size={16} /></span><b>{tr("Describe it to the designer")}</b>
+        <span>{tr("Say what the run should do; this chat's agent proposes a graph you accept or reject.")}</span></button>
+    </div>
+    <div class="eyebrow">{tr("Templates")}</div>
+    <div class="wf-tpls">
+      <button class="wf-tpl" onClick={() => w.replace(measurementLoop())}><span class="kico"><Icon name="repeat" size={16} /></span>
+        <span class="col"><span class="t-name">{tr("Measurement loop")}</span><span class="t-meta">{tr("Measure, find a hotspot, try a fix, review")}</span></span><span class="hint">{tr("%1 steps", measurementLoop().nodes.length)}</span></button>
+      <For each={w.templates()}>{(t) => <button class="wf-tpl" onClick={() => void w.useTemplate(t.key)}><span class="kico"><Icon name="layers" size={16} /></span>
+        <span class="col"><span class="t-name">{t.name}</span><span class="t-meta">{t.description}</span></span><span class="hint">{tr("%1 steps", t.steps ?? 0)}</span></button>}</For>
+    </div>
+    <div class="wf-hintline"><Icon name="sparkles" size={16} /><span class="grow">{tr("Try the designer: “build a performance loop with my review after each experiment”.")}</span>
+      <button class="btn small" onClick={() => w.setView({ right: "designer" })}>{tr("Open designer")}</button></div>
+  </div></div>;
 }

@@ -105,14 +105,12 @@ fn kinds(def: &Definition, pick: impl Fn(&NodeKind) -> bool) -> Vec<&str> {
 fn parents(def: &Definition, problems: &mut Vec<Problem>) {
     for node in &def.nodes {
         let Some(parent) = &node.parent else { continue };
-        match def.node(parent).map(|parent| &parent.kind) {
-            Some(NodeKind::Loop { .. }) => {}
-            _ => {
-                problems.push(
-                    Problem::new(code::PARENT, "A step can only be inside a loop.").at(&node.id),
-                );
-                continue;
-            }
+        if !def.node(parent).is_some_and(|parent| parent.kind.contains()) {
+            problems.push(
+                Problem::new(code::PARENT, "A step can only be inside a loop or a list.")
+                    .at(&node.id),
+            );
+            continue;
         }
         if matches!(node.kind, NodeKind::Start | NodeKind::Finish) {
             problems.push(
@@ -215,7 +213,7 @@ fn node_rules(def: &Definition, node: &model::Node, problems: &mut Vec<Problem>)
                     );
                 }
                 for condition in &rule.when {
-                    let producer = def.node(&condition.input).map(|input| input.kind.waits());
+                    let producer = def.node(&condition.input).map(|input| input.kind.produces());
                     if producer != Some(true)
                         || condition.field.is_empty()
                         || !condition.value.is_finite()
@@ -244,28 +242,62 @@ fn node_rules(def: &Definition, node: &model::Node, problems: &mut Vec<Problem>)
                     .at(&node.id),
                 );
             }
-            if let Some(first) = def.route(&node.id, model::ENTER) {
-                if def.node(first).and_then(|first| first.parent.as_deref())
-                    != Some(node.id.as_str())
-                {
-                    problems.push(
-                        Problem::new(code::LOOP_EDGE, "A loop enters a step of its own body.")
-                            .at(&node.id),
-                    );
-                }
-            }
+            enters_its_body(def, node, problems);
             if *on_exhausted == OnExhausted::Exit {
-                if let Some(after) = def.route(&node.id, model::EXIT) {
-                    if def.within(after, &node.id) {
-                        problems.push(
-                            Problem::new(code::LOOP_EDGE, "A loop exits to a step outside it.")
-                                .at(&node.id),
-                        );
-                    }
-                }
+                leaves_outside(def, node, model::EXIT, problems);
             }
         }
+        NodeKind::ForEach {
+            input,
+            field,
+            max_items,
+        } => {
+            if !(1..=model::MAX_ITEMS).contains(max_items) {
+                problems.push(
+                    Problem::new(
+                        code::LOOP,
+                        format!("A list walks 1 to {} items.", model::MAX_ITEMS),
+                    )
+                    .at(&node.id),
+                );
+            }
+            let producer = def.node(input).map(|input| input.kind.produces());
+            if producer != Some(true) || field.is_empty() || def.within(input, &node.id) {
+                problems.push(
+                    Problem::new(
+                        code::LOOP,
+                        "A list reads a field of a step before it that reports results.",
+                    )
+                    .at(&node.id),
+                );
+            }
+            enters_its_body(def, node, problems);
+            leaves_outside(def, node, model::DONE, problems);
+        }
         NodeKind::Start | NodeKind::Finish => {}
+    }
+}
+
+/// A loop or list's `enter` goes to a step of its own body.
+fn enters_its_body(def: &Definition, node: &model::Node, problems: &mut Vec<Problem>) {
+    if let Some(first) = def.route(&node.id, model::ENTER) {
+        if def.node(first).and_then(|first| first.parent.as_deref()) != Some(node.id.as_str()) {
+            problems.push(
+                Problem::new(code::LOOP_EDGE, "A loop enters a step of its own body.")
+                    .at(&node.id),
+            );
+        }
+    }
+}
+
+/// A loop or list leaves by `outcome` to a step outside it.
+fn leaves_outside(def: &Definition, node: &model::Node, outcome: &str, problems: &mut Vec<Problem>) {
+    if let Some(after) = def.route(&node.id, outcome) {
+        if def.within(after, &node.id) {
+            problems.push(
+                Problem::new(code::LOOP_EDGE, "A loop exits to a step outside it.").at(&node.id),
+            );
+        }
     }
 }
 

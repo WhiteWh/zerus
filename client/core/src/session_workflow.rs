@@ -14,8 +14,11 @@ use std::time::Duration;
 /// The help marker of a CLI that has `hgs project workflow`.
 pub const MARKER: &str = "session-workflow-v1";
 const READ_LIMIT: usize = 4 * 1024 * 1024;
-const READS: &[&str] = &["validate", "preview", "draft-get", "show"];
-const WRITES: &[&str] = &["draft-save", "apply", "enable", "start", "report", "execute", "rebase"];
+const READS: &[&str] = &["validate", "preview", "draft-get", "show", "design-get", "template-list", "template-get"];
+const WRITES: &[&str] = &[
+    "draft-save", "apply", "enable", "start", "report", "execute", "rebase", "stop", "resume", "delivery",
+    "design", "propose", "proposal-decide", "template-save",
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowCall {
@@ -86,6 +89,8 @@ impl WorkflowCall {
         let timeout = match self.op.as_str() {
             "preview" | "validate" => 30,
             "execute" => 660,
+            // The designer's request is one guarded send to the chat's agent.
+            "design" => 180,
             _ => 120,
         };
         Ok(Invocation {

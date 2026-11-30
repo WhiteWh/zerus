@@ -272,7 +272,7 @@ fn preview_follows_the_same_transitions_with_samples() {
     let path: Vec<String> = steps
         .iter()
         .map(|step| match &step.next {
-            Next::Wait { node, .. } | Next::Finished { node } | Next::AskPerson { node, .. } => {
+            Next::Wait { node, .. } | Next::Finished { node } | Next::Stopped { node } | Next::AskPerson { node, .. } => {
                 node.clone()
             }
         })
@@ -338,4 +338,120 @@ fn a_run_moves_to_a_later_revision_that_keeps_where_it_stands() {
             .any(|p| p.code == code::REBASE || p.code == code::LOOP_EDGE),
         "{problems:?}"
     );
+}
+
+/// Analyse lists hypotheses; For each tries them one at a time, with a
+/// bounded attempt loop inside each item.
+fn hypotheses(max_items: u32) -> Definition {
+    serde_json::from_value(json!({
+        "schema": 1,
+        "nodes": [
+            {"id": "s", "kind": {"type": "start"}},
+            {"id": "analyse", "kind": {"type": "agent", "role": "analyst", "outcomes": ["listed"]}},
+            {"id": "each", "kind": {"type": "for_each", "input": "analyse", "field": "hypotheses", "max_items": max_items}},
+            {"id": "attempts", "parent": "each", "kind": {"type": "loop", "max_iterations": 2, "on_exhausted": "exit"}},
+            {"id": "try", "parent": "attempts", "kind": {"type": "agent", "role": "engineer", "outcomes": ["again", "kept"]}},
+            {"id": "big", "parent": "each", "kind": {"type": "decision", "otherwise": "small", "rules": [
+                {"when": [{"input": "each", "field": "item.gain", "op": ">", "value": 5}], "outcome": "large"}]}},
+            {"id": "review", "parent": "each", "kind": {"type": "review", "reviewer": {"type": "person"}, "outcomes": ["accept"]}},
+            {"id": "f", "kind": {"type": "finish"}}
+        ],
+        "edges": [
+            {"from": "s", "outcome": "next", "to": "analyse"},
+            {"from": "analyse", "outcome": "listed", "to": "each"},
+            {"from": "each", "outcome": "enter", "to": "attempts"},
+            {"from": "each", "outcome": "done", "to": "f"},
+            {"from": "attempts", "outcome": "enter", "to": "try"},
+            {"from": "attempts", "outcome": "exit", "to": "big"},
+            {"from": "try", "outcome": "again", "to": "attempts"},
+            {"from": "try", "outcome": "kept", "to": "big"},
+            {"from": "big", "outcome": "large", "to": "review"},
+            {"from": "big", "outcome": "small", "to": "each"},
+            {"from": "review", "outcome": "accept", "to": "each"}
+        ]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_list_walks_its_snapshot_one_item_at_a_time() {
+    let def = hypotheses(8);
+    assert_eq!(validate(&def), vec![]);
+    let (state, _) = start(&def).unwrap();
+    let list = json!({"hypotheses": [{"id": "h1", "gain": 9}, {"id": "h2", "gain": 1}]});
+    let (state, next) = advance(&def, &state, &report("analyse", "listed", list)).unwrap();
+    assert_eq!(waits_at(&next), "try");
+    assert_eq!((state.iterations["each"], state.iterations["attempts"]), (1, 1));
+    assert_eq!(state.results["each"]["item"]["id"], "h1");
+    // The attempt loop counts within the item, then a decision reads the item.
+    let (state, next) = advance(&def, &state, &report("try", "again", json!({}))).unwrap();
+    assert_eq!((waits_at(&next), state.iterations["attempts"]), ("try", 2));
+    let (state, next) = advance(&def, &state, &report("try", "again", json!({}))).unwrap();
+    assert_eq!(waits_at(&next), "review", "h1 gains 9: large");
+    assert!(!state.iterations.contains_key("attempts"), "the exhausted loop left");
+    let (state, next) = advance(&def, &state, &report("review", "accept", json!({}))).unwrap();
+    // The next item starts a fresh attempt loop.
+    assert_eq!((waits_at(&next), state.iterations["each"], state.iterations["attempts"]), ("try", 2, 1));
+    assert_eq!(state.results["each"]["item"]["id"], "h2");
+    let (state, next) = advance(&def, &state, &report("try", "kept", json!({}))).unwrap();
+    assert_eq!(next, Next::Finished { node: "f".into() }, "h2 gains 1: small, and the list is done");
+    assert!(state.items.is_empty() && state.iterations.is_empty());
+    // The snapshot is the list on entry, and an empty list is done at once.
+    let (state, _) = start(&def).unwrap();
+    let (_, next) = advance(&def, &state, &report("analyse", "listed", json!({"hypotheses": []}))).unwrap();
+    assert_eq!(next, Next::Finished { node: "f".into() });
+}
+
+#[test]
+fn a_list_over_its_limit_holds_and_resumes_with_its_first_items() {
+    let def = hypotheses(1);
+    let (state, _) = start(&def).unwrap();
+    let list = json!({"hypotheses": [{"gain": 9}, {"gain": 9}]});
+    let (state, next) = advance(&def, &state, &report("analyse", "listed", list)).unwrap();
+    assert!(matches!(next, Next::AskPerson { ref node, .. } if node == "each"), "{next:?}");
+    assert_eq!(state.status, Status::Held);
+    let (state, next) = resume(&def, &state).unwrap();
+    assert_eq!(waits_at(&next), "try");
+    assert_eq!(state.items["each"].len(), 1);
+    // A held loop resumes with a fresh round of iterations.
+    let mut def = fixture();
+    for node in &mut def.nodes {
+        if let NodeKind::Loop { max_iterations, on_exhausted } = &mut node.kind {
+            *max_iterations = 1;
+            *on_exhausted = OnExhausted::AskPerson;
+        }
+    }
+    def.edges.retain(|edge| edge.outcome != "exit");
+    let (state, _) = start(&def).unwrap();
+    let (state, _) = advance(&def, &state, &report("measure", "failed", json!({}))).unwrap();
+    let (state, next) = resume(&def, &state).unwrap();
+    assert_eq!((waits_at(&next), state.iterations["measure-loop"]), ("measure", 1));
+    assert_eq!(resume(&def, &state).unwrap_err().code, code::NOT_WAITING, "only a held run resumes");
+}
+
+#[test]
+fn a_stopped_run_takes_no_report_and_keeps_its_revision() {
+    let def = fixture();
+    let (state, _) = start(&def).unwrap();
+    let (stopped, next) = stop(&state).unwrap();
+    assert_eq!(next, Next::Stopped { node: "measure".into() });
+    assert_eq!(advance(&def, &stopped, &report("measure", "ok", json!({}))).unwrap_err().code, code::NOT_WAITING);
+    assert!(stop(&stopped).is_err());
+    let mut later = def.clone();
+    later.revision = 2;
+    assert_eq!(rebase(&later, &stopped).unwrap_err()[0].code, code::REBASE);
+}
+
+#[test]
+fn a_list_reads_a_step_before_it_and_leaves_outside() {
+    let mut def = hypotheses(8);
+    if let NodeKind::ForEach { input, .. } = &mut def.nodes[2].kind {
+        *input = "try".into();
+    }
+    assert!(codes(&def).contains(&(code::LOOP.into(), Some("each".into()))));
+    let mut def = hypotheses(0);
+    assert!(codes(&def).contains(&(code::LOOP.into(), Some("each".into()))));
+    def = hypotheses(8);
+    def.edges.iter_mut().find(|edge| edge.outcome == "done").unwrap().to = "review".into();
+    assert!(codes(&def).iter().any(|(code, node)| code == code::LOOP_EDGE && node.as_deref() == Some("each")));
 }

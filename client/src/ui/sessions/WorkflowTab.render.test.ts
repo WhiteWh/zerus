@@ -1,0 +1,100 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createComponent } from "solid-js";
+import { render } from "solid-js/web";
+
+vi.mock("../lib/icons", () => ({ Icon: () => "icon", AGENT_LABEL: { claude: "Claude" } }));
+vi.mock("../../i18n", () => ({ tr: (text: string, ...args: unknown[]) => args.reduce<string>((t, a, i) => t.replace(`%${i + 1}`, String(a)), text), trNoop: (text: string) => text }));
+vi.mock("../../store/catalog", () => ({ catalog: { rows: {} } }));
+vi.mock("../../store/ui", () => ({ setDetailTab: vi.fn() }));
+const calls: { op: string; input: Record<string, unknown> }[] = [];
+let replies: Record<string, unknown> = {};
+vi.mock("../../bridge", () => ({
+  sessionWorkflow: vi.fn(async (call: { op: string; input: Record<string, unknown> }) => {
+    calls.push({ op: call.op, input: call.input });
+    return { outcome: "done", reply: replies[call.op] ?? {} };
+  }),
+}));
+
+import { measurementLoop } from "../../store/sessionWorkflow";
+import { WorkflowTab } from "./WorkflowTab";
+import { WorkflowChatPanel } from "./workflow/ChatPanel";
+import { rememberShow } from "../../store/workflowStatus";
+import type { Session } from "./types";
+
+class Observer { observe() {} disconnect() {} }
+const session = { key: "\nrun:1", name: "claude/demo/perf", project: "demo", agent: "claude", computer: "", state: "running" } as unknown as Session;
+let dispose: (() => void) | undefined;
+beforeEach(() => {
+  (globalThis as { ResizeObserver?: unknown }).ResizeObserver = Observer;
+  calls.length = 0;
+  const def = { ...measurementLoop(), revision: 1 };
+  const run = {
+    id: "r1", request: "Speed up the import", revision: 1, next: { next: "wait", node: "review", visit: 3 }, iterations: { "measure-loop": 1 }, lists: {}, heads: ["h"],
+    visits: [
+      { key: "r1/v000001", visit: { visit: 1, node: "measure", outcome: "ok", result: { interval_ms: 40, share: 0.2 }, delivery: "ran" } },
+      { key: "r1/v000002", visit: { visit: 2, node: "fix", outcome: "done", delivery: "delivered" } },
+      { key: "r1/v000003", visit: { visit: 3, node: "review" } },
+    ], visit_total: 3, definition: def,
+  };
+  replies = {
+    show: { attachment: { revision: 1, enabled: true, heads: ["a"], executors: {}, definition: def }, run, store: "C:/store" },
+    "draft-get": { definition: def, layout: {}, executors: {}, heads: ["d"] },
+    "design-get": { items: [], heads: [] },
+    validate: { problems: [] },
+    "template-list": { templates: [] },
+  };
+});
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+});
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+it("draws the attached workflow with the run waiting for the person's review", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => createComponent(WorkflowTab, { session }), host);
+  await settle(); await settle();
+  expect(calls.map((c) => c.op)).toEqual(expect.arrayContaining(["show", "draft-get", "design-get"]));
+  expect(host.querySelector(".wf-bind")?.textContent).toContain("Revision 1 attached");
+  expect(host.querySelector(".wf-bind")?.textContent).toContain("Waiting for you");
+  // Every step is on the canvas; the loop is a frame around its body.
+  expect(host.querySelectorAll(".wfn").length).toBe(6);
+  expect(host.querySelectorAll(".wff").length).toBe(1);
+  expect(host.querySelector('[data-node="review"]')?.className).toContain("waiting");
+  expect(host.querySelector('[data-node="measure"]')?.className).toContain("visited");
+  expect(host.querySelector(".wff .iter")?.textContent).toContain("iteration 1 of 3");
+  // Selecting the waiting step shows the review card first.
+  (host.querySelector('[data-node="review"]') as HTMLElement).dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+  await settle();
+  expect(host.querySelector(".wf-rbody .wf-rv h4")?.textContent).toBe("Person reviews");
+  // The list view shows the same steps with their routes.
+  [...host.querySelectorAll<HTMLButtonElement>(".wf-seg button")].find((b) => b.textContent?.includes("List"))!.click();
+  await settle();
+  expect(host.querySelectorAll(".wf-tr:not(.hd)").length).toBe(7);
+  expect(host.querySelector(".wf-tr.current")?.textContent).toContain("Person reviews");
+});
+
+it("shows the run in the chat and reports the person's verdict with its reason", async () => {
+  rememberShow(session.key, replies.show as never);
+  const host = document.createElement("div");
+  document.body.append(host);
+  replies.report = { next: { next: "finished", node: "finish" } };
+  dispose = render(() => createComponent(WorkflowChatPanel, { session }), host);
+  await settle();
+  expect(host.querySelector(".wfs-panel")?.textContent).toContain("Person reviews");
+  const card = host.querySelector(".wf-rv")!;
+  const again = [...card.querySelectorAll<HTMLButtonElement>("footer button")].find((b) => b.textContent?.includes("again"))!;
+  expect(again.disabled).toBe(true);
+  const reason = card.querySelector("textarea")!;
+  reason.value = "Still slow";
+  reason.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  expect(again.disabled).toBe(false);
+  again.click();
+  await settle(); await settle();
+  const report = calls.find((c) => c.op === "report")!;
+  expect(report.input).toMatchObject({ run: "r1", node: "review", outcome: "again", result: { reason: "Still slow", by: "person" }, heads: ["h"] });
+});

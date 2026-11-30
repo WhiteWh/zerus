@@ -1,0 +1,41 @@
+/* Session Workflow in the chat (ui/sessions/workflow/ChatPanel.tsx): the
+   status panel above the composer, the review card (also on the tab), Run
+   with workflow and the tab's run dot. Kept apart from the tab's own styles,
+   which load with the tab. */
+@layer components {
+  /* Review card */
+  .wf-rv { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: var(--z-radius-xl); border: 1px solid color-mix(in srgb, var(--z-color-status-attention) 55%, transparent); background: color-mix(in srgb, var(--z-color-warn-bg) 70%, var(--z-color-surface)); }
+  .wf-rv header { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); }
+  .wf-rv header .t { color: var(--z-color-warn); font-weight: 700; }
+  .wf-rv h4 { font-size: var(--fs-md); font-weight: 600; margin: 0; }
+  .wf-rv dl, .wf-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 12px; font-size: var(--fs-xs); margin: 0; }
+  .wf-rv dt, .wf-kv dt { color: var(--z-color-label); }
+  .wf-rv dd, .wf-kv dd { margin: 0; color: var(--z-color-text-2); min-width: 0; overflow-wrap: anywhere; }
+  .wf-kv dd b { color: var(--z-color-text); }
+  .wf-rv .reason { display: flex; flex-direction: column; gap: 4px; }
+  .wf-rv .reason textarea { width: 100%; min-height: 54px; }
+  .wf-rv footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .wf-rv footer .hint { flex: 1 1 160px; }
+
+  /* Chat: status panel above the composer, Run with workflow, review card. */
+  .wfs-panel { display: flex; align-items: center; gap: 10px; margin: 0 0 8px; padding: 7px 10px 7px 12px; border-radius: var(--z-radius-lg);
+    border: 1px solid var(--z-color-card-border); background: var(--z-color-card); text-align: left; width: 100%; font-size: var(--fs-xs); }
+  .wfs-panel:hover { border-color: var(--z-color-accent-muted); }
+  .wfs-panel.wait { border-color: color-mix(in srgb, var(--z-color-status-attention) 60%, transparent); }
+  .wfs-panel.hold { border-color: color-mix(in srgb, var(--z-color-status-error) 60%, transparent); }
+  .wfs-ico { flex: none; width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--z-color-accent); background: var(--z-color-accent-bg); }
+  .wfs-fields { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; column-gap: 16px; row-gap: 2px; }
+  .wfs-f { display: inline-flex; flex-direction: column; min-width: 0; }
+  .wfs-f small { font-size: var(--fs-2xs); color: var(--z-color-dim); text-transform: uppercase; letter-spacing: .4px; font-weight: 600; }
+  .wfs-f span { color: var(--z-color-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+  .wfs-f span b { color: var(--z-color-text); font-weight: 600; }
+  .wfs-f.reason span { color: var(--z-color-warn); }
+  .wfs-panel.hold .wfs-f.reason span { color: var(--z-color-danger); }
+  .wfs-open { flex: none; display: inline-flex; align-items: center; gap: 4px; color: var(--z-color-accent); font-weight: 600; }
+  .wf-chat-review { margin: 0 0 8px; }
+  .wf-run-btn { gap: 6px; }
+  .wf-run-btn svg { color: var(--z-color-accent); }
+  .tab .tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--z-color-status-working); animation: pulse var(--z-motion-pulse) ease-in-out infinite; }
+  .tab .tab-dot.wait { background: var(--z-color-status-attention); animation: none; }
+  .tab .tab-dot.hold { background: var(--z-color-status-error); animation: none; }
+}
