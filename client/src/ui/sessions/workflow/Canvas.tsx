@@ -1,12 +1,13 @@
 // The node canvas: steps as cards, loops and lists as frames around their
 // body, connections from each outcome's port. Drag a step to move it (into or
-// out of a frame), drag from a port onto a step to connect, drag the
-// background to pan, Ctrl+wheel to zoom, Shift+drag to select several.
+// out of a frame), drag a frame's edge or corner to size it, drag from a port
+// onto a step to connect, drag the background to pan, Ctrl+wheel to zoom,
+// Shift+drag to select several.
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { tr } from "../../../i18n";
 import { Icon } from "../../lib/icons";
 import { isContainer, outcomesOf, within, type Definition, type Edge, type WorkflowNode } from "../../../store/sessionWorkflow";
-import { boxes as boxesOf, hit, moveBy, outPort, route, world, type Box, type Layout, type Point } from "../../../store/workflowLayout";
+import { boxes as boxesOf, framesAround, hit, inPort, moveBy, outPort, resized, route, world, type Box, type Layout, type Point } from "../../../store/workflowLayout";
 import { KIND, type PaletteKind } from "./kinds";
 import { openOutcomes, type Marks } from "./marks";
 
@@ -31,11 +32,15 @@ export interface CanvasProps {
 interface View { s: number; tx: number; ty: number }
 type Drag =
   | { kind: "pan"; x: number; y: number; view: View }
-  | { kind: "node"; id: string; x: number; y: number; moved: boolean }
+  /** `pinned`: the frames around the step keep their size while it is carried. */
+  | { kind: "node"; id: string; x: number; y: number; moved: boolean; pinned: Layout }
+  | { kind: "resize"; id: string; edges: string; x: number; y: number; start: Box; rect?: Box }
   | { kind: "port"; from: string; outcome: string; start: Point; at: Point }
   | { kind: "marquee"; start: Point; at: Point };
 
 export const PALETTE_MIME = "application/x-zerus-workflow-step";
+const EDGES = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+const pinnable = (n: WorkflowNode | undefined) => !!n && n.kind.type !== "start" && n.kind.type !== "finish";
 
 export function Canvas(props: CanvasProps) {
   let host!: HTMLDivElement;
@@ -46,15 +51,19 @@ export function Canvas(props: CanvasProps) {
   const [dropTarget, setDropTarget] = createSignal<string | undefined>();
   const [size, setSize] = createSignal({ w: 800, h: 500 });
 
-  /** The layout while a step is being dragged: it follows the pointer. */
+  /** The layout while a step is dragged (it follows the pointer) or a frame
+   * is sized. */
   const liveLayout = createMemo(() => {
     const d = drag();
-    const o = offset();
+    if (d?.kind === "resize" && d.rect) return { ...props.layout, [d.id]: d.rect };
     if (d?.kind !== "node" || !d.moved) return props.layout;
-    return moveBy(props.def, boxesOf(props.def, props.layout), props.layout, d.id, o.x, o.y);
+    const o = offset();
+    return moveBy(props.def, boxesOf(props.def, props.layout), { ...props.layout, ...d.pinned }, d.id, o.x, o.y);
   });
+  /** The step being carried does not stretch its frame, so it can leave it. */
+  const loose = createMemo(() => { const d = drag(); return d?.kind === "node" && d.moved ? new Set([d.id]) : undefined; });
   const all = createMemo(() => {
-    const shown = boxesOf(props.def, liveLayout());
+    const shown = boxesOf(props.def, liveLayout(), loose());
     // A step a proposal removes keeps its old place.
     for (const node of props.marks.removedNodes) {
       const box = shown[node.id] ? undefined : boxesOf({ ...props.def, nodes: [...props.def.nodes, node] }, liveLayout())[node.id];
@@ -128,6 +137,7 @@ export function Canvas(props: CanvasProps) {
     if (target.closest(".wf-mini, .wf-ctl, .wf-legend, .wf-canvas-note")) return;
     host.focus();
     const port = target.closest<HTMLElement>("[data-port]");
+    const handle = target.closest<HTMLElement>("[data-resize]");
     const node = target.closest<HTMLElement>("[data-node]");
     const point = toWorld(event);
     if (port && !props.readOnly) {
@@ -135,12 +145,18 @@ export function Canvas(props: CanvasProps) {
       const n = props.def.nodes.find((x) => x.id === from);
       if (!n) return;
       setDrag({ kind: "port", from, outcome, start: outPort(props.def, all(), n, outcome), at: point });
+    } else if (handle && !props.readOnly) {
+      const id = handle.dataset.frame!;
+      const box = all()[id];
+      if (!box) return;
+      if (!props.selection.includes(id)) props.onSelect([id]);
+      setDrag({ kind: "resize", id, edges: handle.dataset.resize!, x: event.clientX, y: event.clientY, start: box });
     } else if (node) {
       const id = node.dataset.node!;
       const additive = event.shiftKey || event.ctrlKey || event.metaKey;
       if (additive) props.onSelect(props.selection.includes(id) ? props.selection.filter((x) => x !== id) : [...props.selection, id]);
       else if (!props.selection.includes(id)) props.onSelect([id]);
-      if (!props.readOnly && !additive) setDrag({ kind: "node", id, x: event.clientX, y: event.clientY, moved: false });
+      if (!props.readOnly && !additive) setDrag({ kind: "node", id, x: event.clientX, y: event.clientY, moved: false, pinned: {} });
     } else if (event.shiftKey) {
       setDrag({ kind: "marquee", start: point, at: point });
     } else {
@@ -155,10 +171,18 @@ export function Canvas(props: CanvasProps) {
     else if (d.kind === "node") {
       const dx = (event.clientX - d.x) / view().s, dy = (event.clientY - d.y) / view().s;
       if (!d.moved && Math.hypot(dx, dy) < 4) return;
-      if (!d.moved) setDrag({ ...d, moved: true });
+      if (!d.moved) {
+        const before = boxesOf(props.def, props.layout);
+        const pinned: Layout = {};
+        for (const frame of framesAround(props.def, d.id)) if (before[frame]) pinned[frame] = { ...before[frame] };
+        setDrag({ ...d, moved: true, pinned });
+      }
       setOffset({ x: dx, y: dy });
       const box = all()[d.id];
-      if (box) setDropTarget(frameUnder(d.id, { x: box.x + box.w / 2, y: box.y + box.h / 2 }));
+      const node = props.def.nodes.find((n) => n.id === d.id);
+      setDropTarget(box && pinnable(node) ? frameUnder(d.id, { x: box.x + box.w / 2, y: box.y + box.h / 2 }) : undefined);
+    } else if (d.kind === "resize") {
+      setDrag({ ...d, rect: resized(d.start, d.edges, (event.clientX - d.x) / view().s, (event.clientY - d.y) / view().s) });
     } else if (d.kind === "port") {
       const at = toWorld(event);
       setDrag({ ...d, at });
@@ -167,6 +191,7 @@ export function Canvas(props: CanvasProps) {
   };
   const up = (event: PointerEvent) => {
     const d = drag();
+    const target = dropTarget();
     setDrag(null);
     setDropTarget(undefined);
     if (host.hasPointerCapture(event.pointerId)) host.releasePointerCapture(event.pointerId);
@@ -175,13 +200,18 @@ export function Canvas(props: CanvasProps) {
     if (d.kind === "node" && d.moved) {
       const o = offset();
       setOffset({ x: 0, y: 0 });
-      const layout = moveBy(props.def, boxesOf(props.def, props.layout), props.layout, d.id, o.x, o.y);
       const node = props.def.nodes.find((n) => n.id === d.id);
-      const box = boxesOf(props.def, layout)[d.id];
-      const parent = node && box && node.kind.type !== "start" && node.kind.type !== "finish"
-        ? frameUnder(d.id, { x: box.x + box.w / 2, y: box.y + box.h / 2 }) : node?.parent;
-      if (node && (parent || undefined) !== (node.parent || undefined)) props.onParent(d.id, parent, layout);
+      // The frame under the step when it was let go holds it; none means the
+      // top level. A frame it leaves keeps the size it had.
+      const parent = pinnable(node) ? target : node?.parent;
+      const leaving = !!node && (parent || undefined) !== (node.parent || undefined);
+      const layout = moveBy(props.def, boxesOf(props.def, props.layout), leaving ? { ...props.layout, ...d.pinned } : props.layout, d.id, o.x, o.y);
+      if (leaving) props.onParent(d.id, parent, layout);
       else props.onLayout(layout);
+    }
+    if (d.kind === "resize" && d.rect) {
+      const box = boxesOf(props.def, { ...props.layout, [d.id]: d.rect })[d.id];
+      if (box) props.onLayout({ ...props.layout, [d.id]: { x: box.x, y: box.y, w: box.w, h: box.h } });
     }
     if (d.kind === "port") {
       const to = hit(props.def, all(), toWorld(event));
@@ -269,7 +299,7 @@ export function Canvas(props: CanvasProps) {
   };
 
   return (
-    <div ref={host} class="wf-canvas" classList={{ panning: drag()?.kind === "pan" }} tabIndex={0} role="application" aria-label={tr("Workflow canvas")}
+    <div ref={host} class="wf-canvas" classList={{ panning: drag()?.kind === "pan", connecting: drag()?.kind === "port", sizing: drag()?.kind === "resize", carrying: drag()?.kind === "node" && (drag() as { moved: boolean }).moved }} tabIndex={0} role="application" aria-label={tr("Workflow canvas")}
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onWheel={onWheel} onKeyDown={key} onDragOver={dragOver} onDrop={drop}
       onDragLeave={() => setDropTarget(undefined)}>
       <div class="wf-world" style={{ transform: `translate(${view().tx}px, ${view().ty}px) scale(${view().s})` }}>
@@ -287,6 +317,7 @@ export function Canvas(props: CanvasProps) {
               <Show when={props.marks.frame[n.id]?.iter}><span class="chip iter">{props.marks.frame[n.id]!.iter}</span></Show>
               <Show when={props.marks.frame[n.id]?.item}><span class="chip item">{props.marks.frame[n.id]!.item}</span></Show>
             </div>
+            <Show when={!props.readOnly}><For each={EDGES}>{(e) => <i class={`wff-rs ${e}`} data-resize={e} data-frame={n.id} />}</For></Show>
             <For each={outcomesOf(k)}>{(o) => port(n, o, box())}</For>
             {badges(n.id)}
           </div>;
@@ -303,14 +334,28 @@ export function Canvas(props: CanvasProps) {
             <path class="wfe open" d={`M${s.p.x + 6} ${s.p.y} H${s.p.x + 30}`} />
             <text class="wfel open" x={s.p.x + 34} y={s.p.y + 4}>{tr("%1: not routed", s.outcome)}</text>
           </>}</For>
-          <Show when={drag()?.kind === "port" && drag()}>{(d) => {
-            const p = d() as Extract<Drag, { kind: "port" }>;
-            return <path class="wfe draft" d={`M${p.start.x} ${p.start.y} C${p.start.x + 40} ${p.start.y}, ${p.at.x - 40} ${p.at.y}, ${p.at.x} ${p.at.y}`} />;
+          <Show when={drag()?.kind === "port"}>{(_) => {
+            // The connection being drawn follows the pointer and snaps to the
+            // step it would connect to.
+            const line = createMemo(() => {
+              const p = drag();
+              if (p?.kind !== "port") return undefined;
+              const over = dropTarget();
+              const n = over ? props.def.nodes.find((x) => x.id === over) : undefined;
+              const end = n && all()[n.id] ? inPort(all(), n) : p.at;
+              const bend = Math.max(40, Math.abs(end.x - p.start.x) / 2);
+              return { end, d: `M${p.start.x} ${p.start.y} C${p.start.x + bend} ${p.start.y}, ${end.x - bend} ${end.y}, ${end.x} ${end.y}` };
+            });
+            return <Show when={line()}>{(l) => <>
+              <path class="wfe draft" d={l().d} />
+              <circle class="wf-draft-end" classList={{ on: !!dropTarget() }} cx={l().end.x} cy={l().end.y} r="4.5" />
+            </>}</Show>;
           }}</Show>
         </svg>
-        <Show when={drag()?.kind === "marquee" && drag()}>{(d) => {
-          const m = d() as Extract<Drag, { kind: "marquee" }>;
-          return <div class="wf-marquee" style={{ left: `${Math.min(m.start.x, m.at.x)}px`, top: `${Math.min(m.start.y, m.at.y)}px`, width: `${Math.abs(m.at.x - m.start.x)}px`, height: `${Math.abs(m.at.y - m.start.y)}px` }} />;
+        <Show when={drag()?.kind === "marquee"}>{(_) => {
+          const m = () => drag() as Extract<Drag, { kind: "marquee" }> | null;
+          return <Show when={m()?.kind === "marquee" && m()}>{(r) =>
+            <div class="wf-marquee" style={{ left: `${Math.min(r().start.x, r().at.x)}px`, top: `${Math.min(r().start.y, r().at.y)}px`, width: `${Math.abs(r().at.x - r().start.x)}px`, height: `${Math.abs(r().at.y - r().start.y)}px` }} />}</Show>;
         }}</Show>
         <For each={[...leaves(), ...props.marks.removedNodes.filter((n) => !isContainer(n.kind))]}>{(n) => {
           const box = () => all()[n.id];

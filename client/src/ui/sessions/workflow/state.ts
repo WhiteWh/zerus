@@ -193,6 +193,8 @@ export function createWorkflow(session: () => WorkflowSession) {
       const [withBody, body] = addNode(next, "agent", id);
       next = setEdge(withBody, id, "enter", body);
       nodeLayout[body] = { x: point.x + 20, y: point.y + 40 };
+      // Room beside the first step for the next ones; the person sizes it further.
+      nodeLayout[id] = { x: point.x, y: point.y, w: 420, h: 150 };
       next = setEdge(next, body, "done", id);
     }
     change({ def: next, layout: nodeLayout });

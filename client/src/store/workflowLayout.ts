@@ -5,8 +5,12 @@ import { isContainer, outcomesOf, target, within, type Definition, type Edge, ty
 
 export interface Point { x: number; y: number }
 export interface Box { x: number; y: number; w: number; h: number }
-/** Saved positions of steps (frames follow their bodies). */
-export type Layout = Record<string, Point>;
+/** A saved place: a step's position, or a loop's or list's frame, which may
+ * also carry the size the person gave it. */
+export interface Place extends Point { w?: number; h?: number }
+/** Saved positions of steps and frames. A frame without a size fits its body;
+ * a frame with one keeps at least that size and still grows to hold its body. */
+export type Layout = Record<string, Place>;
 
 export const NODE_W = 168;
 export const NODE_H = 56;
@@ -17,8 +21,8 @@ const GAP_Y = 34;
 /** A frame's inner padding and its header band. */
 export const PAD = 20;
 export const HEAD = 38;
-const FRAME_MIN_W = 240;
-const FRAME_MIN_H = 120;
+export const FRAME_MIN_W = 240;
+export const FRAME_MIN_H = 120;
 const ORIGIN = 24;
 /** The widest a band of steps runs before it wraps. */
 const MAX_ROW = 1100;
@@ -126,9 +130,16 @@ export function autoLayout(def: Definition): Layout {
   return out;
 }
 
+/** The size the person gave a frame, if any. */
+export function sized(place: Place | undefined): Box | undefined {
+  return place && place.w && place.h ? { x: place.x, y: place.y, w: place.w, h: place.h } : undefined;
+}
+
 /** Each step's box: saved positions where there are some, the automatic
- * layout elsewhere; a frame encloses its body. */
-export function boxes(def: Definition, layout: Layout): Record<string, Box> {
+ * layout elsewhere; a frame encloses its body and keeps the size it was
+ * given. Steps in `loose` (being dragged) do not stretch the frame around
+ * them, so they can be carried out of it. */
+export function boxes(def: Definition, layout: Layout, loose?: ReadonlySet<string>): Record<string, Box> {
   const auto = autoLayout(def);
   const out: Record<string, Box> = {};
   for (const node of def.nodes) {
@@ -146,17 +157,24 @@ export function boxes(def: Definition, layout: Layout): Record<string, Box> {
   };
   const frames = def.nodes.filter((n) => isContainer(n.kind)).sort((a, b) => depthOf(b) - depthOf(a));
   for (const frame of frames) {
-    const inside = def.nodes.filter((n) => n.parent === frame.id).map((n) => out[n.id]).filter(Boolean);
+    const inside = def.nodes.filter((n) => n.parent === frame.id && !loose?.has(n.id)).map((n) => out[n.id]).filter(Boolean);
+    const given = sized(layout[frame.id]);
     if (!inside.length) {
       const point = layout[frame.id] ?? auto[frame.id] ?? { x: ORIGIN, y: ORIGIN };
-      out[frame.id] = { ...point, w: FRAME_MIN_W, h: FRAME_MIN_H };
+      out[frame.id] = given ?? { x: point.x, y: point.y, w: FRAME_MIN_W, h: FRAME_MIN_H };
       continue;
     }
-    const left = Math.min(...inside.map((b) => b.x)) - PAD;
-    const top = Math.min(...inside.map((b) => b.y)) - HEAD;
-    const right = Math.max(...inside.map((b) => b.x + b.w)) + PAD;
-    const bottom = Math.max(...inside.map((b) => b.y + b.h)) + PAD;
-    out[frame.id] = { x: left, y: top, w: Math.max(FRAME_MIN_W, right - left), h: Math.max(FRAME_MIN_H, bottom - top) };
+    let left = Math.min(...inside.map((b) => b.x)) - PAD;
+    let top = Math.min(...inside.map((b) => b.y)) - HEAD;
+    let right = Math.max(left + FRAME_MIN_W, Math.max(...inside.map((b) => b.x + b.w)) + PAD);
+    let bottom = Math.max(top + FRAME_MIN_H, Math.max(...inside.map((b) => b.y + b.h)) + PAD);
+    if (given) {
+      left = Math.min(left, given.x);
+      top = Math.min(top, given.y);
+      right = Math.max(right, given.x + given.w);
+      bottom = Math.max(bottom, given.y + given.h);
+    }
+    out[frame.id] = { x: left, y: top, w: right - left, h: bottom - top };
   }
   return out;
 }
@@ -172,7 +190,8 @@ export function world(all: Record<string, Box>): Box {
   return { x: Math.min(0, left), y: Math.min(0, top), w: right - Math.min(0, left), h: bottom - Math.min(0, top) };
 }
 
-/** Moves `id` by (dx, dy): a step, or a frame with everything inside it. */
+/** Moves `id` by (dx, dy): a step, or a frame with everything inside it.
+ * A frame keeps the size it was given. */
 export function moveBy(def: Definition, all: Record<string, Box>, layout: Layout, id: string, dx: number, dy: number): Layout {
   const next = { ...layout };
   const node = def.nodes.find((n) => n.id === id);
@@ -180,10 +199,35 @@ export function moveBy(def: Definition, all: Record<string, Box>, layout: Layout
   const moved = isContainer(node.kind) ? def.nodes.filter((n) => within(def, n.id, id)) : [node];
   for (const each of moved) {
     const box = all[each.id];
-    if (!box || isContainer(each.kind) && each.id !== id) continue;
-    next[each.id] = { x: Math.round(box.x + dx), y: Math.round(box.y + dy) };
+    if (!box) continue;
+    const x = Math.round(box.x + dx), y = Math.round(box.y + dy);
+    if (!isContainer(each.kind)) next[each.id] = { x, y };
+    else if (sized(layout[each.id])) next[each.id] = { x, y, w: Math.round(box.w), h: Math.round(box.h) };
+    else if (each.id === id) next[each.id] = { x, y };
   }
   return next;
+}
+
+/** A frame's box after dragging its `edges` (any of "n", "s", "e", "w") by
+ * (dx, dy) from `start`, no smaller than a frame may be. */
+export function resized(start: Box, edges: string, dx: number, dy: number): Box {
+  let { x, y, w, h } = start;
+  if (edges.includes("e")) w = Math.max(FRAME_MIN_W, start.w + dx);
+  if (edges.includes("s")) h = Math.max(FRAME_MIN_H, start.h + dy);
+  if (edges.includes("w")) { w = Math.max(FRAME_MIN_W, start.w - dx); x = start.x + start.w - w; }
+  if (edges.includes("n")) { h = Math.max(FRAME_MIN_H, start.h - dy); y = start.y + start.h - h; }
+  return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+}
+
+/** The frames around `id`, innermost first. */
+export function framesAround(def: Definition, id: string): string[] {
+  const out: string[] = [];
+  let parent = def.nodes.find((n) => n.id === id)?.parent;
+  while (parent && !out.includes(parent) && out.length < 16) {
+    out.push(parent);
+    parent = def.nodes.find((n) => n.id === parent)?.parent;
+  }
+  return out;
 }
 
 /** Where a connection leaves `node` for `outcome`. */

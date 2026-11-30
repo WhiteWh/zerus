@@ -116,7 +116,23 @@
   .wfn-port { position: absolute; right: -6px; width: 11px; height: 11px; margin-top: -5.5px; border-radius: 50%; background: var(--z-color-grip); border: 2px solid var(--z-color-card); cursor: crosshair; }
   .wfn-port:hover { background: var(--z-color-accent); }
   .wfn-port.open { background: var(--z-color-card); border: 1.5px dashed var(--z-color-danger); }
-  .wff .wfn-port { right: -6.5px; }
+  .wff .wfn-port { right: -6.5px; z-index: 2; }
+  /* A frame's edges and corners size it; the corner shows a grip. */
+  .wff-rs { position: absolute; z-index: 1; }
+  .wff-rs.n, .wff-rs.s { left: 12px; right: 12px; height: 10px; cursor: ns-resize; }
+  .wff-rs.e, .wff-rs.w { top: 12px; bottom: 12px; width: 10px; cursor: ew-resize; }
+  .wff-rs.n { top: -5px; } .wff-rs.s { bottom: -5px; } .wff-rs.e { right: -5px; } .wff-rs.w { left: -5px; }
+  .wff-rs.ne, .wff-rs.nw, .wff-rs.se, .wff-rs.sw { width: 16px; height: 16px; }
+  .wff-rs.nw { left: -6px; top: -6px; cursor: nwse-resize; } .wff-rs.se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+  .wff-rs.ne { right: -6px; top: -6px; cursor: nesw-resize; } .wff-rs.sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+  .wff-rs.se::after { content: ""; position: absolute; right: 9px; bottom: 9px; width: 8px; height: 8px; border-right: 2px solid var(--k); border-bottom: 2px solid var(--k);
+    border-bottom-right-radius: 4px; opacity: 0; transition: opacity var(--z-motion-fast); }
+  .wff:hover > .wff-rs.se::after, .wff.sel > .wff-rs.se::after { opacity: .8; }
+  .wf-canvas.sizing { cursor: nwse-resize; }
+  .wf-canvas.connecting, .wf-canvas.connecting .wfn, .wf-canvas.connecting .wff-h { cursor: crosshair; }
+  .wf-canvas.carrying, .wf-canvas.carrying .wfn { cursor: grabbing; }
+  .wf-draft-end { fill: var(--z-color-card); stroke: var(--z-color-accent); stroke-width: 2; }
+  .wf-draft-end.on { fill: var(--z-color-accent); }
   .wff .wfn-port.enter { right: auto; left: 8px; top: 29px; }
   .wfn-badges { position: absolute; top: -9px; right: 8px; display: flex; gap: 4px; }
   .wfn-badge { display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 9px; font-size: var(--fs-2xs); font-weight: 700; white-space: nowrap; }

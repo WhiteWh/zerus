@@ -75,12 +75,12 @@ export function Inspector(props: {
         <For each={rule.when}>{(cond, c) => <div class="wf-rule-c">
           <Show when={c() > 0}><span class="and">{tr("AND")}</span></Show>
           <select class="field" value={cond.input} disabled={props.readOnly} title={tr("Step whose result is read")} onChange={(e) => setCond(i(), c(), { ...cond, input: e.currentTarget.value })}>
-            <For each={producers()}>{(p) => <option value={p.id}>{p.label || p.id}</option>}</For>
+            <For each={producers()}>{(p) => <option value={p.id} selected={p.id === cond.input}>{p.label || p.id}</option>}</For>
             <Show when={!producers().some((p) => p.id === cond.input)}><option value={cond.input}>{cond.input || tr("Choose a step")}</option></Show>
           </select>
           <TextInput class="field mono" value={cond.field} placeholder={tr("field")} disabled={props.readOnly} onChange={(e) => setCond(i(), c(), { ...cond, field: e.currentTarget.value.trim() })} />
           <select class="field" value={cond.op} disabled={props.readOnly} onChange={(e) => setCond(i(), c(), { ...cond, op: e.currentTarget.value as Op })}>
-            <For each={OPS}>{(op) => <option value={op}>{OP_LABEL[op]}</option>}</For>
+            <For each={OPS}>{(op) => <option value={op} selected={op === cond.op}>{OP_LABEL[op]}</option>}</For>
           </select>
           <TextInput class="field mono" type="number" step="any" value={String(cond.value)} disabled={props.readOnly} onChange={(e) => setCond(i(), c(), { ...cond, value: Number(e.currentTarget.value) || 0 })} />
           <button class="icon-btn small" title={tr("Remove the condition")} disabled={props.readOnly} onClick={() => setRule(i(), { ...rule, when: rule.when.filter((_, j) => j !== c()) })}><Icon name="x" size={11} /></button>
@@ -162,7 +162,7 @@ export function Inspector(props: {
           <label>{tr("List from")}</label>
           <select class="field" value={f().input} disabled={props.readOnly} onChange={(e) => setKind((x) => ({ ...x, input: e.currentTarget.value }) as NodeKind)}>
             <option value="">{tr("Choose a step")}</option>
-            <For each={producers().filter((p) => !within(props.def, p.id, n.id))}>{(p) => <option value={p.id}>{p.label || p.id}</option>}</For>
+            <For each={producers().filter((p) => !within(props.def, p.id, n.id))}>{(p) => <option value={p.id} selected={p.id === f().input}>{p.label || p.id}</option>}</For>
           </select>
           <label>{tr("Field")}</label>
           <TextInput class="field mono" value={f().field} disabled={props.readOnly} onChange={(e) => setKind((x) => ({ ...x, field: e.currentTarget.value.trim() }) as NodeKind)} />
@@ -184,7 +184,7 @@ export function Inspector(props: {
           <span class="wf-oc" classList={{ open: !to() }}>{o === "enter" ? tr("Body starts at") : tr("On %1", o)}</span>
           <select class="field" value={to()} disabled={props.readOnly} onChange={(e) => props.onEdit(setEdge(props.def, n.id, o, e.currentTarget.value))}>
             <option value="">{tr("Not routed")}</option>
-            <For each={props.def.nodes.filter((x) => x.kind.type !== "start" && (o !== "enter" || x.parent === n.id))}>{(x) => <option value={x.id}>{x.label || x.id}</option>}</For>
+            <For each={props.def.nodes.filter((x) => x.kind.type !== "start" && (o !== "enter" || x.parent === n.id))}>{(x) => <option value={x.id} selected={x.id === to()}>{x.label || x.id}</option>}</For>
           </select>
         </div>;
       }}</For>
@@ -240,7 +240,7 @@ export function Inspector(props: {
             return e.currentTarget.value ? { ...rest, parent: e.currentTarget.value } : rest;
           })}>
             <option value="">{tr("None")}</option>
-            <For each={containers()}>{(c) => <option value={c.id}>{c.label || c.id}</option>}</For>
+            <For each={containers()}>{(c) => <option value={c.id} selected={c.id === n().parent}>{c.label || c.id}</option>}</For>
           </select>
         </Show>
       </div>
@@ -302,7 +302,7 @@ function stepState(n: WorkflowNode, visit: Visit | undefined, enabled: boolean, 
       <details class="wf-report"><summary class="hint">{tr("Report the outcome yourself")}</summary>
         <div class="wf-fields">
           <label>{tr("Outcome")}</label>
-          <select class="field" value={outcome()} onChange={(e) => setOutcome(e.currentTarget.value)}><For each={outcomesOf(n.kind)}>{(o) => <option value={o}>{o}</option>}</For></select>
+          <select class="field" value={outcome()} onChange={(e) => setOutcome(e.currentTarget.value)}><For each={outcomesOf(n.kind)}>{(o) => <option value={o} selected={o === outcome()}>{o}</option>}</For></select>
           <label class="top">{tr("Result")}</label>
           <TextArea class="field mono" value={result()} onInput={(e) => setResult(e.currentTarget.value)} />
         </div>

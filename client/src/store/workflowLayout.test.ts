@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { measurementLoop, type Definition } from "./sessionWorkflow";
-import { autoLayout, boxes, hit, moveBy, route, HEAD, PAD, type Layout } from "./workflowLayout";
+import { autoLayout, boxes, framesAround, hit, moveBy, resized, route, FRAME_MIN_H, FRAME_MIN_W, HEAD, PAD, type Layout } from "./workflowLayout";
 import { applyItems, defaultChoice, diffProposal } from "./workflowDiff";
 
 const inside = (outer: { x: number; y: number; w: number; h: number }, inner: { x: number; y: number; w: number; h: number }) =>
@@ -30,6 +30,31 @@ describe("workflow canvas layout", () => {
     expect(moved.fix).toEqual({ x: 910, y: 520 });
     expect(moved.measure).toEqual({ x: all.measure.x + 10, y: all.measure.y + 20 });
     expect(moved.start).toEqual(saved.start);
+  });
+
+  it("keeps a frame's given size, grows it for its body and lets a carried step out", () => {
+    const def = measurementLoop();
+    const fitted = boxes(def, autoLayout(def))["measure-loop"];
+    const given = { x: fitted.x - 30, y: fitted.y - 10, w: fitted.w + 200, h: fitted.h + 100 };
+    const saved: Layout = { ...autoLayout(def), "measure-loop": given };
+    expect(boxes(def, saved)["measure-loop"]).toEqual(given);
+    // A step past the given size still stretches the frame.
+    const far = { ...saved, fix: { x: given.x + given.w + 50, y: given.y + 40 } };
+    expect(boxes(def, far)["measure-loop"].w).toBeGreaterThan(given.w);
+    // While carried, it does not.
+    expect(boxes(def, far, new Set(["fix"]))["measure-loop"]).toEqual(given);
+    // Moving the frame carries its size along.
+    const moved = moveBy(def, boxes(def, saved), saved, "measure-loop", 15, 25);
+    expect(moved["measure-loop"]).toEqual({ x: given.x + 15, y: given.y + 25, w: given.w, h: given.h });
+    expect(framesAround(def, "fix")).toEqual(["measure-loop"]);
+  });
+
+  it("sizes a frame from any edge, never below the smallest frame", () => {
+    const start = { x: 100, y: 100, w: 400, h: 200 };
+    expect(resized(start, "se", 50, 30)).toEqual({ x: 100, y: 100, w: 450, h: 230 });
+    expect(resized(start, "nw", 20, 10)).toEqual({ x: 120, y: 110, w: 380, h: 190 });
+    expect(resized(start, "w", 1000, 0)).toEqual({ x: 500 - FRAME_MIN_W, y: 100, w: FRAME_MIN_W, h: 200 });
+    expect(resized(start, "n", 0, 1000).h).toBe(FRAME_MIN_H);
   });
 
   it("routes a return to the loop as a back edge and hits the innermost step", () => {

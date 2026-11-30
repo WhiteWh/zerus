@@ -61,7 +61,7 @@ export function Executors(props: {
           <header><b>{role}</b><span class="steps">{[...info.steps, ...info.reviews].join(", ")}</span></header>
           <select class="field" value={bound(role)} disabled={props.readOnly} onChange={(e) => set(role, e.currentTarget.value)}>
             <option value="">{tr("This chat: %1", props.self.name)}</option>
-            <For each={sessions()}>{(s) => <option value={s.name}>{s.title && s.title !== s.name ? `${s.title}  ${s.name}` : s.name}</option>}</For>
+            <For each={sessions()}>{(s) => <option value={s.name} selected={s.name === bound(role)}>{s.title && s.title !== s.name ? `${s.title}  ${s.name}` : s.name}</option>}</For>
             <Show when={bound(role) && !sessions().some((s) => s.name === bound(role))}><option value={bound(role)}>{tr("%1 (not on this computer now)", bound(role))}</option></Show>
           </select>
           <Show when={notIndependent(role, info)}><div class="notice warn"><Icon name="triangle-alert" size={14} /><div>
