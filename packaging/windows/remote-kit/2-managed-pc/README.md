@@ -70,8 +70,10 @@ with the new one.
 A computer that builds may also publish its outputs to people who fetch them
 without Zerus: `hgs-executor broker-*` (services/artifact-executor/README.md,
 "Broker pull"). After the broker configuration exists, `broker.ps1` runs it as a
-start-up task and, run by an administrator, opens its ports to private
-networks only:
+task. Run by an administrator, the task starts with Windows whether or not
+anyone is signed in, and the script opens the broker's ports to private
+networks only; otherwise the broker runs while this account is signed in. A
+stopped broker is started again within 5 minutes:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File broker.ps1 -Config D:\Broker\broker.json

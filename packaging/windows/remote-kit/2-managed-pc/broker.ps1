@@ -7,8 +7,10 @@ script only runs it and opens its ports to private networks.
   powershell -NoProfile -ExecutionPolicy Bypass -File broker.ps1 -Config D:\Broker\broker.json
   powershell -NoProfile -ExecutionPolicy Bypass -File broker.ps1 -Config D:\Broker\broker.json -Remove
 
-The task runs as the current user at sign-in and daily, without a console
-window, and restarts after a failure. With -NoSignIn (a person who reaches the
+Run by an administrator, the task starts with Windows whether or not anyone
+is signed in (as the current account, no stored password); otherwise it runs
+at this account's sign-in. Either way it restarts after a failure and is
+started again every 5 minutes if it has stopped. With -NoSignIn (a person who reaches the
 computer only over SSH) it starts the broker now, detached, and registers no
 task. The firewall rule (administrator) admits each listen port only from
 private ranges, which covers Nebula, Firezone, Tailscale and a plain LAN.
@@ -79,12 +81,34 @@ if ($NoSignIn) {
 }
 # The account name from its SID: over SSH USERDOMAIN can read WORKGROUP.
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $conhost -Argument $arguments -WorkingDirectory $folder
-$triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $me), (New-ScheduledTaskTrigger -Daily -At 6am))
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+# Every 5 minutes the task is started again; a running broker ignores it, a
+# stopped one comes back (a crash, or an exit the restart setting misses).
+$watch = New-ScheduledTaskTrigger -Daily -At 12am
+$watch.Repetition = (New-ScheduledTaskTrigger -Once -At 12am -RepetitionInterval (New-TimeSpan -Minutes 5) `
+    -RepetitionDuration (New-TimeSpan -Days 1)).Repetition
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+if ($isAdmin) {
+    # Runs from start-up whether or not anyone is signed in, as this account
+    # without a stored password (S4U: local files and listening, no network
+    # shares). Outside a sign-in there is no console, so the executor runs
+    # directly and its exit code reaches the task.
+    $action = New-ScheduledTaskAction -Execute $Executor -Argument "broker-serve `"$Config`"" -WorkingDirectory $folder
+    $start = New-ScheduledTaskTrigger -AtStartup
+    $start.Delay = 'PT1M'
+    $triggers = @($start, $watch)
+    $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType S4U -RunLevel Limited
+} else {
+    $action = New-ScheduledTaskAction -Execute $conhost -Argument $arguments -WorkingDirectory $folder
+    $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $me), $watch)
+    $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+    Say "Not an administrator: the broker runs only while $me is signed in. An administrator runs this script once more to start it with Windows." Yellow
+}
 Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Stop-ScheduledTask -ErrorAction SilentlyContinue
+# A broker started by an earlier task or by hand holds the port: stop it first.
+Get-Process hgs-executor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Executor } |
+    Where-Object { (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).CommandLine -match 'broker-serve' } |
+    Stop-Process -Force
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $name
 Start-Sleep -Seconds 3
