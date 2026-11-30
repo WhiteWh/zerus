@@ -47,8 +47,9 @@ export function waitText(def: Definition | null | undefined, run: RunView): Belo
   const next = run.next;
   if (next.next === "ask_person") return { cls: "hold", icon: "circle-alert", text: tr("Needs you: %1", next.reason) };
   if (next.next !== "wait") return undefined;
-  const kind = def?.nodes.find((n) => n.id === next.node)?.kind.type;
-  if (kind === "review") return { cls: "wait", icon: "user-check", text: tr("Waiting for your review") };
+  const step = def?.nodes.find((n) => n.id === next.node)?.kind;
+  const kind = step?.type;
+  if (step?.type === "review" && step.reviewer.type === "person") return { cls: "wait", icon: "user-check", text: tr("Waiting for your review") };
   const delivery = currentVisit(run)?.visit.delivery ?? "";
   if (kind === "command") return delivery === "reserved" ? { cls: "run", text: tr("Running the command") } : { cls: "wait", icon: "play", text: tr("Ready to run") };
   if (!delivery) return { cls: "wait", icon: "send", text: tr("Ready to send to the agent") };

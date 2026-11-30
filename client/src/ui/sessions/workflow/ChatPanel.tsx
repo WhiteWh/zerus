@@ -44,7 +44,8 @@ export function WorkflowChatPanel(props: { session: Session | undefined }) {
     const r = run();
     if (r?.next.next !== "wait") return undefined;
     const n = def()?.nodes.find((x) => x.id === r.next.node);
-    return n?.kind.type === "review" ? n : undefined;
+    // The person's own reviews; a role's review goes to its executor.
+    return n?.kind.type === "review" && n.kind.reviewer.type === "person" ? n : undefined;
   };
   const fields = createMemo(() => {
     const r = run();

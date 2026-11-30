@@ -6,7 +6,7 @@ import { batch, createMemo, createSignal, onCleanup } from "solid-js";
 import { tr } from "../../../i18n";
 import {
   addNode, emptyDefinition, ended, isContainer, measurementLoop, parentFor, removeNode, setEdge, updateNode,
-  type Definition, type PreviewStep, type Problem, type Sample,
+  type Definition, type Executors, type PreviewStep, type Problem, type Sample,
 } from "../../../store/sessionWorkflow";
 import { applyItems, defaultChoice, diffProposal } from "../../../store/workflowDiff";
 import { autoLayout, boxes, NODE_W, reshaped, type Layout, type Point } from "../../../store/workflowLayout";
@@ -16,7 +16,7 @@ import type { ProposalView, ThreadItem } from "./Designer";
 
 export type SaveState = "saved" | "saving" | "unsaved" | "failed";
 export interface Template { key: string; name: string; description?: string; steps?: number }
-interface Snapshot { def: Definition; layout: Layout; executors: Record<string, string> }
+interface Snapshot { def: Definition; layout: Layout; executors: Executors }
 
 /** Per chat: the view choices survive switching chats. */
 const VIEWS = new Map<string, { view: "canvas" | "list"; right: "inspector" | "designer" | "executors"; bottom: boolean; tab: "preview" | "run" }>();
@@ -27,7 +27,7 @@ export function createWorkflow(session: () => WorkflowSession) {
   const [def, setDef] = createSignal<Definition>(emptyDefinition());
   const [hasDraft, setHasDraft] = createSignal(false);
   const [layout, setLayout] = createSignal<Layout>({});
-  const [executors, setExecutors] = createSignal<Record<string, string>>({});
+  const [executors, setExecutors] = createSignal<Executors>({});
   const [draftHeads, setDraftHeads] = createSignal<string[]>([]);
   const [saveState, setSaveState] = createSignal<SaveState>("saved");
   const [problems, setProblems] = createSignal<Problem[]>([]);
@@ -78,7 +78,7 @@ export function createWorkflow(session: () => WorkflowSession) {
       setHasDraft(!!saved);
       setDef(saved ?? emptyDefinition());
       setLayout((draft.layout as Layout) ?? {});
-      setExecutors((draft.executors as Record<string, string>) ?? {});
+      setExecutors((draft.executors as Executors) ?? {});
       setDraftHeads((draft.heads as string[]) ?? []);
       setSaveState("saved");
       setUndo([]);
@@ -361,7 +361,7 @@ export function createWorkflow(session: () => WorkflowSession) {
     session, def, hasDraft, layout, executors, problems, selection, setSelection, selected, reveal, setReveal, message, notify, busy, loaded,
     unsupported, setUnsupported, saveState, undo, redo, undoOnce, redoOnce, samples, steps, thread, chosen, showDiff, setShowDiff, templates,
     ui, setView, show, attachment, run, runActive, behind, label, load, act, change, replace, tidy, add, remove, connect, reparent,
-    setExecutorsDraft: (next: Record<string, string>) => change({ executors: next }),
+    setExecutorsDraft: (next: Executors) => change({ executors: next }),
     apply, enable, start, execute, report, delivery, resume, stop, rebase, preview, choose, walk, previewWith,
     proposalView, syncChoice, waitingForDesigner, design, toggle, decide, useTemplate, saveTemplate, takeFocus, NODE_W,
   };

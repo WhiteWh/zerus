@@ -6,7 +6,7 @@
 import { createSignal } from "solid-js";
 import * as bridge from "../bridge";
 import { trText } from "../text";
-import type { Definition, Next } from "./sessionWorkflow";
+import type { Definition, Executors, Next } from "./sessionWorkflow";
 import { ended } from "./sessionWorkflow";
 
 export interface VisitRecord {
@@ -21,9 +21,13 @@ export interface RunView {
 }
 export interface Attachment {
   revision: number; enabled: boolean; heads: string[];
-  executors?: Record<string, string>; definition?: Definition | null;
+  executors?: Executors; definition?: Definition | null;
 }
-export interface WorkflowShow { attachment: Attachment | null; run: RunView | null; store?: string }
+export interface WorkflowShow {
+  attachment: Attachment | null; run: RunView | null; store?: string;
+  /** The sessions Zerus started for roles, by role. */
+  roles?: Record<string, string>;
+}
 
 /** A session the chat can identify: its Zerus name, project and key. */
 export interface WorkflowSession { key: string; name: string; project?: string }

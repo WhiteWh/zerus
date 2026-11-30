@@ -19,6 +19,7 @@ const DYNAMIC_FILES: Record<string, string> = {
   "./ui/sessions/workflow/StepList.tsx": "the step kind table (workflow/kinds.ts, trNoop)",
   "./ui/sessions/workflow/Inspector.tsx": "the step kind table (workflow/kinds.ts, trNoop)",
   "./ui/sessions/workflow/Designer.tsx": "its own suggestion table, registered with trNoop",
+  "./ui/sessions/workflow/Executors.tsx": "its table of the ways to perform a role, registered with trNoop",
   "./ui/teams/decisions.ts": "the lead-changes digest's group names (trNoop GROUP_LABELS)",
   "./ui/screens/Machines.tsx": "field labels passed as literal props",
   "./ui/screens/MachineConnectionDialog.tsx": "its own option tables",

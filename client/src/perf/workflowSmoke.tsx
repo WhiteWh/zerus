@@ -3,7 +3,7 @@
 // status panel. No CLI, no session, no owner data: the only IPC answered is
 // the settings read and `session_workflow`. Served by Vite:
 //   npx vite --port <free port> --strictPort, then open
-//   http://127.0.0.1:<port>/scripts/workflow-smoke.html?state=draft|flow|running|review|designer|empty|list|preview|held[&skin=whitewh-light]
+//   http://127.0.0.1:<port>/scripts/workflow-smoke.html?state=draft|flow|executors|roles|running|review|designer|empty|list|preview|held[&skin=whitewh-light]
 // and capture it (Page.captureScreenshot over CDP, scripts/cdp-drive.mjs).
 import { measurementLoop, type Definition } from "../store/sessionWorkflow";
 
@@ -90,7 +90,7 @@ const attachment = { revision: 3, enabled: true, heads: ["a"], executors: {}, de
 const show = () => {
   switch (state) {
     case "empty": return { attachment: null, run: null, store: "lore/workflows" };
-    case "draft": case "flow": case "designer": case "list": case "preview": return { attachment: null, run: null, store: "lore/workflows" };
+    case "draft": case "flow": case "executors": case "roles": case "designer": case "list": case "preview": return { attachment: null, run: null, store: "lore/workflows" };
     case "review": return { attachment, run: runView({ next: "wait", node: "review", visit: 9 }, [{ key: "r/v8", visit: { visit: 8, node: "verdict", outcome: "improved" } }, { key: "r/v9", visit: { visit: 9, node: "review" } }]), store: "lore/workflows" };
     case "held": return { attachment, run: runView({ next: "wait", node: "candidate", visit: 8 }, [{ key: "r/v8", visit: { visit: 8, node: "candidate", attempt: "a1b2c3d4e5", delivery: "uncertain: timed out" } }]), store: "lore/workflows" };
     default: return { attachment, run: runView({ next: "wait", node: "mcand", visit: 8 }, [{ key: "r/v8", visit: { visit: 8, node: "mcand", attempt: "c0ffee00", delivery: "reserved" } }]), store: "lore/workflows" };
@@ -106,7 +106,10 @@ const proposal: Definition = {
 };
 const replies: Record<string, unknown> = {
   show: show(),
-  "draft-get": state === "empty" ? { definition: null, layout: {}, executors: {}, heads: [] } : { definition: state === "draft" ? measurementLoop() : state === "flow" ? flow : def, layout: {}, executors: {}, heads: ["d"] },
+  "draft-get": state === "empty" ? { definition: null, layout: {}, executors: {}, heads: [] } : { definition: state === "draft" ? measurementLoop() : ["flow", "executors", "roles"].includes(state) ? flow : def, layout: {},
+    executors: ["executors", "roles"].includes(state) ? { engineer: { mode: "chat-clean", persona: "Changes one thing at a time and measures it." },
+      auditor: { mode: "new", agent: "codex", model: "gpt-5", effort: "high", persona: "Strict reviewer: checks the diff and the numbers, never edits." } } : {},
+    heads: ["d"] },
   "design-get": state === "designer" ? { heads: ["t"], items: [
     { id: "q1", who: "person", text: "Wrap the experiment in a loop: measure and judge again up to 3 times before giving up on a hypothesis.", selection: ["mcand", "verdict"], delivery: "delivered" },
     { id: "p1", who: "agent", request: "q1", text: "Measurements on lab-01 are noisy right after a build. I put Measure candidate and Verdict in one loop, so an inconclusive verdict measures the same candidate again.", proposal: { status: "open", definition: proposal, base: def, problems: [] } },
@@ -154,6 +157,11 @@ setTimeout(() => {
   const click = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim().startsWith(text))?.click();
   if (state === "designer") click("Designer");
   if (state === "list") click("List");
+  if (state === "executors") click("Executors");
+  if (state === "roles") {
+    document.querySelector(`[data-node="review"]`)?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    document.querySelector(`[data-node="review"]`)?.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+  }
   if (state === "preview") { click("Preview"); }
   if (state === "review" || state === "held" || state === "running") {
     const node = state === "review" ? "review" : state === "held" ? "candidate" : "mcand";

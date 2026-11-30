@@ -9,7 +9,7 @@ import { tr } from "../../i18n";
 import { AGENT_LABEL, Icon } from "../lib/icons";
 import { TextInput } from "../lib/TextField";
 import type { Session } from "./types";
-import { emptyDefinition, isContainer, measurementLoop } from "../../store/sessionWorkflow";
+import { emptyDefinition, executorOf, isContainer, measurementLoop } from "../../store/sessionWorkflow";
 import { applyItems } from "../../store/workflowDiff";
 import { autoLayout, reshaped } from "../../store/workflowLayout";
 import { stepFocus } from "../../store/workflowStatus";
@@ -18,7 +18,7 @@ import { Canvas, PALETTE_MIME } from "./workflow/Canvas";
 import { StepList } from "./workflow/StepList";
 import { Inspector } from "./workflow/Inspector";
 import { Designer } from "./workflow/Designer";
-import { Executors } from "./workflow/Executors";
+import { Executors, RoleSetup, withRole } from "./workflow/Executors";
 import { BottomPanel } from "./workflow/BottomPanel";
 import { KIND, PALETTE_ORDER } from "./workflow/kinds";
 import { diffMarks, emptyMarks, previewMarks, problemMarks, runMarks } from "./workflow/marks";
@@ -144,15 +144,17 @@ function WorkflowView(props: { session: Session }) {
                 </div>
               </Match>
               <Match when={w.ui().right === "executors"}>
-                <div class="wf-rbody"><Executors def={w.def()} executors={w.executors()} pinned={attached()?.executors} self={{ key: props.session.key, name: props.session.name }}
-                  readOnly={readOnly()} onChange={w.setExecutorsDraft} /></div>
+                <div class="wf-rbody"><Executors def={w.def()} executors={w.executors()} pinned={attached()?.executors} started={w.show()?.roles}
+                  self={{ key: props.session.key, name: props.session.name }} readOnly={readOnly()} onChange={w.setExecutorsDraft} /></div>
               </Match>
               <Match when={true}>
                 <div class="wf-rbody">
                   <Inspector def={shownDef()} selected={w.selected()} problems={w.problems()} readOnly={readOnly()} run={w.run()} runDef={w.run()?.definition ?? null}
                     enabled={!!attached()?.enabled} onEdit={(def) => w.change({ def })} onRemove={(id) => w.remove([id])} onSelect={(id) => w.setSelection([id])}
                     actions={{ busy: w.busy(), execute: () => void w.execute(), report: (node, outcome, result) => void w.report(node, outcome, result),
-                      delivery: (visit, attempt, arrived) => void w.delivery(visit, attempt, arrived), resume: () => void w.resume(), stop: () => void w.stop() }} />
+                      delivery: (visit, attempt, arrived) => void w.delivery(visit, attempt, arrived), resume: () => void w.resume(), stop: () => void w.stop() }}
+                    roleSetup={(role) => <RoleSetup role={role} executor={executorOf(w.executors(), role)} started={w.show()?.roles?.[role]} readOnly={readOnly()}
+                      self={{ key: props.session.key, name: props.session.name }} onChange={(executor) => w.setExecutorsDraft(withRole(w.executors(), role, executor))} />} />
                 </div>
               </Match>
             </Switch>

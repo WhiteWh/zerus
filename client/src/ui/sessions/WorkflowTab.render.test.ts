@@ -7,9 +7,11 @@ vi.mock("../lib/icons", () => ({ Icon: () => "icon", AGENT_LABEL: { claude: "Cla
 vi.mock("../../i18n", () => ({ tr: (text: string, ...args: unknown[]) => args.reduce<string>((t, a, i) => t.replace(`%${i + 1}`, String(a)), text), trNoop: (text: string) => text }));
 vi.mock("../../store/catalog", () => ({ catalog: { rows: {} } }));
 vi.mock("../../store/ui", () => ({ setDetailTab: vi.fn() }));
+vi.mock("../../store/accounts", () => ({ accountsPage: () => ({ accounts: [] }), loadAccounts: vi.fn(async () => {}) }));
 const calls: { op: string; input: Record<string, unknown> }[] = [];
 let replies: Record<string, unknown> = {};
 vi.mock("../../bridge", () => ({
+  teamRoleModels: vi.fn(async () => []),
   sessionWorkflow: vi.fn(async (call: { op: string; input: Record<string, unknown> }) => {
     calls.push({ op: call.op, input: call.input });
     return { outcome: "done", reply: replies[call.op] ?? {} };
@@ -20,6 +22,8 @@ import { measurementLoop } from "../../store/sessionWorkflow";
 import { WorkflowTab } from "./WorkflowTab";
 import { WorkflowChatPanel } from "./workflow/ChatPanel";
 import { Designer } from "./workflow/Designer";
+import { RoleSetup, notIndependent } from "./workflow/Executors";
+import type { Definition, RoleExecutor } from "../../store/sessionWorkflow";
 import { rememberShow } from "../../store/workflowStatus";
 import type { Session } from "./types";
 
@@ -119,4 +123,33 @@ it("sends the designer request on Enter and keeps Shift+Enter for a new line", (
   area.dispatchEvent(enter);
   expect(enter.defaultPrevented).toBe(true);
   expect(sent).toEqual(["Wrap the fix in a loop"]);
+});
+
+it("sets how a role is performed and warns when a review shares the work's context", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const changes: RoleExecutor[] = [];
+  dispose = render(() => createComponent(RoleSetup, {
+    role: "auditor", executor: { mode: "chat", persona: "Strict." }, self: { key: session.key, name: session.name }, readOnly: false,
+    onChange: (executor: RoleExecutor) => changes.push(executor),
+  }), host);
+  const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>(".wf-role-modes button")].find((b) => b.textContent === label)!;
+  expect([...host.querySelectorAll(".wf-role-modes button")].map((b) => b.textContent)).toEqual(["This chat", "This chat, clean", "A session", "New session"]);
+  button("New session").click();
+  button("This chat, clean").click();
+  expect(changes[0]).toMatchObject({ mode: "new", agent: "claude", account: "", effort: "", persona: "Strict." });
+  expect(changes[1]).toEqual({ mode: "chat-clean", persona: "Strict." });
+
+  const def = {
+    schema: 1, revision: 0, edges: [],
+    nodes: [
+      { id: "work", label: "Work", kind: { type: "agent", role: "engineer", outcomes: ["done"] } },
+      { id: "check", label: "Check", kind: { type: "review", reviewer: { type: "role", role: "auditor" }, outcomes: ["accept", "return"] } },
+    ],
+  } as unknown as Definition;
+  expect(notIndependent(def, {}, "auditor")).toBe(true);
+  expect(notIndependent(def, { auditor: { mode: "chat-clean" } }, "auditor")).toBe(false);
+  expect(notIndependent(def, { auditor: { mode: "new", agent: "codex" } }, "auditor")).toBe(false);
+  expect(notIndependent(def, { auditor: "codex/demo/helper", engineer: { mode: "session", session: "codex/demo/helper" } }, "auditor")).toBe(true);
+  expect(notIndependent(def, {}, "engineer")).toBe(false);
 });

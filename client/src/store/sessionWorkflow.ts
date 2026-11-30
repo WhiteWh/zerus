@@ -20,6 +20,60 @@ export interface WorkflowNode { id: string; label: string; parent?: string; kind
 export interface Edge { from: string; outcome: string; to: string }
 export interface Definition { schema: 1; revision: number; nodes: WorkflowNode[]; edges: Edge[] }
 export interface Problem { code: string; message: string; node?: string }
+
+/** How a role is performed: in this chat by prompt, in this chat with its
+ * context cleared before each step of the role, by another session named,
+ * or by a session Zerus starts for the role. */
+export type ExecutorMode = "chat" | "chat-clean" | "session" | "new";
+export interface RoleExecutor {
+  mode: ExecutorMode;
+  session?: string;
+  agent?: string; account?: string; model?: string; effort?: string;
+  /** Who the role is and how it works, put before each of its step messages. */
+  persona?: string;
+}
+/** Bindings by role; a plain string is a session name (as first saved). */
+export type Executors = Record<string, RoleExecutor | string>;
+
+/** A role's binding, the chat by prompt when there is none. */
+export function executorOf(executors: Executors | undefined, role: string): RoleExecutor {
+  const value = executors?.[role];
+  if (typeof value === "string") return value.trim() ? { mode: "session", session: value.trim() } : { mode: "chat" };
+  return value && typeof value === "object" ? { ...value, mode: value.mode ?? "chat" } : { mode: "chat" };
+}
+
+/** Who actually performs a role: roles sharing it share one context, so a
+ * review by one of the other is not independent. A cleared chat and a new
+ * session start each role afresh. */
+export function performer(executor: RoleExecutor, role: string): string {
+  switch (executor.mode) {
+    case "session": return `session:${executor.session ?? ""}`;
+    case "new": return `new:${role}`;
+    case "chat-clean": return `clean:${role}`;
+    default: return "chat";
+  }
+}
+
+/** A step an agent performs when the run reaches it: an agent step, or a
+ * review by a role (a review by the person waits for the person). */
+export function sentToAgent(kind: NodeKind | undefined): boolean {
+  return kind?.type === "agent" || kind?.type === "review" && kind.reviewer.type === "role";
+}
+
+/** Each role the definition names, with the steps it performs and reviews. */
+export function rolesOf(def: Definition): [string, { steps: string[]; reviews: string[] }][] {
+  const out = new Map<string, { steps: string[]; reviews: string[] }>();
+  for (const n of def.nodes) {
+    const name = n.label || n.id;
+    const k = n.kind;
+    const role = k.type === "agent" ? k.role : k.type === "review" && k.reviewer.type === "role" ? k.reviewer.role : "";
+    if (!role) continue;
+    const r = out.get(role) ?? { steps: [], reviews: [] };
+    (k.type === "review" ? r.reviews : r.steps).push(name);
+    out.set(role, r);
+  }
+  return [...out.entries()];
+}
 export type Next =
   | { next: "wait"; node: string; visit: number }
   | { next: "ask_person"; node: string; reason: string }
