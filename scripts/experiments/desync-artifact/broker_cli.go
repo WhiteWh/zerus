@@ -164,7 +164,7 @@ func brokerCommand(args []string) error {
 		if len(rest) == 1 {
 			address = rest[0]
 		}
-		return serveView(client, address)
+		return serveView(client, cfg, address)
 	}
 	cfg, err := loadBrokerConfig(config)
 	if err != nil {

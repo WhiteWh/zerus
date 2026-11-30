@@ -340,15 +340,34 @@ func inspectUnreal(file string) ueProject {
 		f.Close()
 	}
 	base := outputName(strings.TrimSuffix(filepath.Base(file), filepath.Ext(file)))
+	// Sources: the project's checkout, and the engine's when it is one.
+	sources := []BrokerSourceRef{{Name: "project", Repo: dir}}
+	engineRoot := p.EngineDir
+	if engineRoot != "" {
+		if _, err := os.Stat(filepath.Join(engineRoot, ".git")); err == nil {
+			sources = append(sources, BrokerSourceRef{Name: "engine", Repo: engineRoot})
+		}
+	}
 	for _, platform := range subdirs(filepath.Join(dir, "Saved", "StagedBuilds")) {
 		p.Staged = append(p.Staged, platform)
-		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-" + outputName(platform) + "-staged",
-			Path: filepath.Join(dir, "Saved", "StagedBuilds", platform), Average: 1024 * 1024, Storage: "store"})
+		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-" + outputName(platform) + "-build", Kind: "build",
+			Path: filepath.Join(dir, "Saved", "StagedBuilds", platform), Average: 1024 * 1024, Storage: "store", Sources: sources})
 	}
 	for _, platform := range subdirs(filepath.Join(dir, "Saved", "Cooked")) {
 		p.Cooked = append(p.Cooked, platform)
-		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-" + outputName(platform) + "-cooked",
-			Path: filepath.Join(dir, "Saved", "Cooked", platform), Average: 256 * 1024, Storage: "store"})
+		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-" + outputName(platform) + "-cooked", Kind: "cooked",
+			Path: filepath.Join(dir, "Saved", "Cooked", platform), Average: 256 * 1024, Storage: "store", Sources: sources})
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Binaries")); err == nil {
+		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-binaries", Kind: "binaries", Path: dir,
+			Include: []string{"Binaries/**", "Plugins/*/Binaries/**", "Plugins/*/*/Binaries/**"}, Average: 1024 * 1024, Storage: "store", Sources: sources})
+	}
+	if len(sources) > 1 {
+		if _, err := os.Stat(filepath.Join(engineRoot, "Engine", "Binaries")); err == nil {
+			p.Outputs = append(p.Outputs, BrokerOutput{Name: "engine-binaries", Kind: "binaries", Path: engineRoot,
+				Include: []string{"Engine/Binaries/**", "Engine/Plugins/**/Binaries/**"}, Average: 1024 * 1024, Storage: "store",
+				Sources: []BrokerSourceRef{{Name: "engine", Repo: engineRoot}}})
+		}
 	}
 	if logs, err := filepath.Glob(filepath.Join(dir, "Saved", "Logs", "*.log")); err == nil {
 		p.Logs = logs
@@ -372,7 +391,7 @@ func ueCommandLine(cfg *BrokerConfig, args []string) error {
 			projects = []ueProject{}
 		}
 		printJSON(map[string]any{"projects": projects,
-			"note": "Suggestions only: review names, paths, parts and storage before adding outputs to the configuration."})
+			"note": "Suggestions only: review names, kinds, paths, includes, parts and sources before adding outputs to the configuration. A project that cooks into Zen (packaging bUseZenStore) needs a zen source on its cooked output."})
 		return nil
 	case len(args) >= 3 && args[0] == "follow":
 		options, err := keyValues(args[3:])
@@ -387,13 +406,28 @@ func ueCommandLine(cfg *BrokerConfig, args []string) error {
 			}
 			idle = time.Duration(minutes) * time.Minute
 		}
+		// The branch is read when the job is followed, before a later checkout
+		// could change it; "branch=" names it outright.
+		labels := map[string]string{"job": args[1]}
+		output, publish := options["publish"]
+		if publish {
+			o, err := cfg.output(output)
+			if err != nil {
+				return err
+			}
+			s, all := sourceFor(o, options)
+			for k, v := range sourceLabels(o, all) {
+				labels[k] = v
+			}
+			_ = updateJob(cfg, args[1], "", map[string]string{"branch": s.Branch, "output": output})
+		}
 		state, err := followLog(cfg, args[1], args[2], idle, nil)
 		if err != nil {
 			return err
 		}
 		fmt.Println(state)
-		if output, ok := options["publish"]; ok && state == "succeeded" {
-			result, err := publishOutputLog(cfg, output, map[string]string{"job": args[1]}, os.Stderr)
+		if publish && state == "succeeded" {
+			result, err := publishOutputLog(cfg, output, labels, os.Stderr)
 			if err != nil {
 				return fmt.Errorf("publish after the job: %w", err)
 			}

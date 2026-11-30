@@ -31,11 +31,13 @@ import (
 )
 
 type BrokerPullConfig struct {
-	Identity    string   `json:"identity"`
-	Endpoint    string   `json:"endpoint"`
-	Broker      string   `json:"broker_fingerprint"`
-	Output      string   `json:"output"`
-	Generation  string   `json:"generation,omitempty"`
+	Identity   string `json:"identity"`
+	Endpoint   string `json:"endpoint"`
+	Broker     string `json:"broker_fingerprint"`
+	Output     string `json:"output"`
+	Generation string `json:"generation,omitempty"`
+	// Branch picks the newest ready generation built from this branch.
+	Branch      string   `json:"branch,omitempty"`
 	Parts       []string `json:"parts,omitempty"`
 	Destination string   `json:"destination"`
 	State       string   `json:"state"`
@@ -45,7 +47,7 @@ type BrokerPullConfig struct {
 	// Parallel transfers (1..16, default 4): a relayed, high-latency link
 	// moves more with several streams.
 	Parallel int `json:"parallel,omitempty"`
-	ReadIdle    int      `json:"read_idle_seconds,omitempty"`
+	ReadIdle int `json:"read_idle_seconds,omitempty"`
 }
 
 func loadPullConfig(path string) (*BrokerPullConfig, error) {
@@ -161,6 +163,8 @@ func (c *brokerClient) getJSON(path string, value any) error {
 type BrokerPulled struct {
 	Output        string `json:"output"`
 	Generation    string `json:"generation"`
+	Branch        string `json:"branch"`
+	Commit        string `json:"commit,omitempty"`
 	Files         int    `json:"files"`
 	Same          int    `json:"same"`
 	Delta         int    `json:"delta"`
@@ -239,16 +243,27 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 		return p.result, err
 	}
 	for _, g := range list.Generations {
-		if (cfg.Generation == "" && g.State == "ready") || g.ID == cfg.Generation {
+		if cfg.Generation != "" {
+			if g.ID == cfg.Generation {
+				p.gen = g
+				break
+			}
+			continue
+		}
+		if g.State == "ready" && (cfg.Branch == "" || branchOf(g) == cfg.Branch) {
 			p.gen = g
 			break
 		}
 	}
 	if p.gen.ID == "" {
+		if cfg.Branch != "" {
+			return p.result, fmt.Errorf("the broker has no ready generation of this output from branch %q", cfg.Branch)
+		}
 		return p.result, errors.New("the broker has no ready generation of this output")
 	}
 	p.prefix = "/broker/v1/generations/" + cfg.Output + "/" + p.gen.ID
 	p.result.Output, p.result.Generation = cfg.Output, p.gen.ID
+	p.result.Branch, p.result.Commit = branchOf(p.gen), p.gen.Source.Commit
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return p.result, err
 	}

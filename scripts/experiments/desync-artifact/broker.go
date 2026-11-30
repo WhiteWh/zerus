@@ -67,6 +67,15 @@ type BrokerOutput struct {
 	// Zen (module ue): the output is a broker-owned folder that each
 	// publication refills from a Zen oplog (zen oplog mirror) before indexing.
 	Zen *BrokerZen `json:"zen,omitempty"`
+	// Repo is the source checkout whose branch and commit a publication
+	// records (default: the checkout holding the output folder).
+	Repo string `json:"repo,omitempty"`
+	// Kind: build, binaries, cooked or other. Include keeps only matching
+	// files ("Binaries/**", "Plugins/*/Binaries/**"). Sources name every
+	// checkout the output is built from, the primary first.
+	Kind    string            `json:"kind,omitempty"`
+	Include []string          `json:"include,omitempty"`
+	Sources []BrokerSourceRef `json:"sources,omitempty"`
 }
 
 // BrokerZen names the zen tool, the server and the oplog a cook wrote.
@@ -137,6 +146,9 @@ type BrokerGeneration struct {
 	Average     uint64                    `json:"average"`
 	Storage     string                    `json:"storage"`
 	Carried     int                       `json:"carried,omitempty"`
+	Source      BrokerSource              `json:"source"`
+	Sources     map[string]BrokerSource   `json:"sources,omitempty"`
+	Kind        string                    `json:"kind,omitempty"`
 	Labels      map[string]string         `json:"labels,omitempty"`
 	Parts       map[string]BrokerPartStat `json:"parts,omitempty"`
 	State       string                    `json:"state"`
@@ -180,7 +192,7 @@ func (c *BrokerConfig) normalize() error {
 		return errors.New("store_limit_gb must be positive")
 	}
 	if c.Retain == 0 {
-		c.Retain = 3
+		c.Retain = 2
 	}
 	if c.Retain < 1 || c.Retain > 100 {
 		return errors.New("retain must be between 1 and 100")
@@ -218,6 +230,14 @@ func (c *BrokerConfig) normalize() error {
 		if o.Storage == "" {
 			o.Storage = "store"
 		}
+		if err := validateKinds(o); err != nil {
+			return err
+		}
+		if o.Repo != "" {
+			if err := localPath(o.Repo); err != nil {
+				return fmt.Errorf("output %s: repo: %w", o.Name, err)
+			}
+		}
 		if o.Zen != nil {
 			if _, ok := c.Modules["ue"]; !ok {
 				return fmt.Errorf("output %s: a zen source needs the ue module", o.Name)
@@ -253,9 +273,11 @@ func (c *BrokerConfig) normalize() error {
 				}
 			}
 		}
-		for _, prefix := range o.Exclude {
-			if !portablePath(strings.TrimSuffix(prefix, "/")) {
-				return fmt.Errorf("output %s: exclude %q is not a relative path", o.Name, prefix)
+		for _, entry := range o.Exclude {
+			plain := !strings.Contains(entry, "*") && portablePath(strings.TrimSuffix(entry, "/"))
+			pattern := strings.Contains(entry, "*") && !strings.ContainsAny(entry, `\:`) && !strings.HasPrefix(entry, "/") && !strings.Contains(entry, "..")
+			if !plain && !pattern {
+				return fmt.Errorf("output %s: exclude %q is not a relative path or pattern", o.Name, entry)
 			}
 		}
 	}
@@ -292,9 +314,15 @@ func (o *BrokerOutput) partOf(path string) string {
 	return ""
 }
 
+// excluded: a plain entry excludes a folder or file by prefix, an entry with
+// "*" is a pattern ("**/*.pdb").
 func (o *BrokerOutput) excluded(path string) bool {
-	for _, prefix := range o.Exclude {
-		if hasPrefixPath(path, prefix) {
+	for _, entry := range o.Exclude {
+		if strings.Contains(entry, "*") {
+			if matchGlob(entry, path) {
+				return true
+			}
+		} else if hasPrefixPath(path, entry) {
 			return true
 		}
 	}

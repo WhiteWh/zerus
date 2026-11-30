@@ -426,8 +426,35 @@ hgs-executor broker-serve D:\Broker\broker.json
 
 `broker-publish` indexes the folder into a new generation; files whose object,
 size and last write are unchanged reuse the previous index, so a republish of a
-mostly unchanged 400 GB output reads only what changed. It keeps `retain`
-generations per output.
+mostly unchanged 400 GB output reads only what changed.
+
+An output has a `kind`, which the status faces group by:
+
+- `build`: builds made on this computer (a staged or packaged build);
+- `binaries`: compiled binaries of a project or of its engine, for people who
+  do not compile;
+- `cooked`: cooked content for making a build;
+- `other` (default).
+
+`include` keeps only matching files of the folder, so one output can be "the
+project's binaries" (`["Binaries/**", "Plugins/*/Binaries/**"]`) or "the
+engine's binaries" (`["Engine/Binaries/**", "Engine/Plugins/**/Binaries/**"]`).
+`exclude` takes folders or patterns (`["**/*.pdb"]`). `*` matches within one
+path segment, `**` any number of segments.
+
+Every generation records the sources it was built from: for each, the branch,
+the commit and whether the checkout had local changes, read with git.
+`sources` names them, the primary first, e.g. `[{"name": "project", "repo":
+"D:\\Project"}, {"name": "engine", "repo": "D:\\Engine"}]` for binaries built
+against a source engine; without it the checkout holding the output folder (or
+the output's `repo`) is the one source. A `branch=NAME` (and
+`commit=SHA`) label given to `broker-publish`, or to `broker-ue follow`, names
+the primary source's branch outright, as a CI step that knows its branch does;
+`NAME.branch=` and `NAME.commit=` name another source's. Generations are kept per
+branch of the primary source: `retain` (2 by default) of each, so a build of another branch never
+pushes the main branch's output out, and the store limit keeps every branch's
+newest generation. Clients pick a branch with `"branch"` in their pull
+configuration.
 
 An output's `storage` decides where served bytes come from:
 
@@ -525,6 +552,12 @@ hgs-executor broker-status C:\Pull\pull.json text     # once; "watch" redraws ev
 hgs-executor broker-pull C:\Pull\pull.json            # prints same/delta/full counts and bytes
 hgs-executor broker-web C:\Pull\pull.json             # status page on http://127.0.0.1:7451/
 ```
+
+The status page lists every output by branch and commit, the jobs, and at the
+bottom "How to fetch": access steps, the broker's address and fingerprint, and
+a ready pull configuration for the newest generation of each output and
+branch.
+
 
 `generation` pins a generation instead of the newest ready one; `parts` limits a
 pull to named parts; `remove_extra` (whole outputs only) deletes local files the

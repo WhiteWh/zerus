@@ -147,6 +147,8 @@ func (s *brokerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 	type outputStatus struct {
 		Name        string             `json:"name"`
+		Kind        string             `json:"kind"`
+		Sources     []string           `json:"sources"`
 		Parts       []string           `json:"parts,omitempty"`
 		Generations []BrokerGeneration `json:"generations"`
 	}
@@ -164,7 +166,11 @@ func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 		for _, p := range o.Parts {
 			parts = append(parts, p.Name)
 		}
-		outputs = append(outputs, outputStatus{Name: o.Name, Parts: parts, Generations: list})
+		var sources []string
+		for _, ref := range o.sourceRefs() {
+			sources = append(sources, ref.Name)
+		}
+		outputs = append(outputs, outputStatus{Name: o.Name, Kind: o.Kind, Sources: sources, Parts: parts, Generations: list})
 	}
 	brokerWriteJSON(w, 200, map[string]any{"protocol": brokerProtocol, "product": "hgs-broker", "source_sha256": executorSourceIdentity,
 		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB})

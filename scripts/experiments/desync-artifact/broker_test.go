@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -514,7 +515,8 @@ func TestUnrealFollowFinishesTheJobAndPublishes(t *testing.T) {
 	writeFile(t, filepath.Join(game, "Saved", "Cooked", "TargetB", "y.uasset"), []byte("y"))
 	projects, err = detectUnreal(f.root)
 	if err != nil || len(projects) != 1 || len(projects[0].Outputs) != 2 || projects[0].Settings["bUseZenStore"] != "False" ||
-		projects[0].Outputs[0].Name != "sample-targeta-staged" || projects[0].Outputs[1].Name != "sample-targetb-cooked" {
+		projects[0].Outputs[0].Name != "sample-targeta-build" || projects[0].Outputs[0].Kind != "build" ||
+		projects[0].Outputs[1].Name != "sample-targetb-cooked" || projects[0].Outputs[1].Kind != "cooked" {
 		t.Fatalf("detect %+v %v", projects, err)
 	}
 }
@@ -722,4 +724,171 @@ func (f *brokerFixture) configPath() string {
 	path := filepath.Join(f.root, "broker.json")
 	writeFile(f.t, path, b)
 	return path
+}
+
+// haveGit: the hermetic build environment has no git; tests then name the
+// branch with labels, which exercises the same retention and selection.
+func haveGit() bool {
+	_, err := exec.LookPath("git")
+	return err == nil
+}
+
+func git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if !haveGit() {
+		return
+	}
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v %s", args, err, out)
+	}
+}
+
+func TestBrokerKeepsGenerationsPerBranchAndPullsTheAskedBranch(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Retain = 2
+	// The output lives inside the project checkout, as an engine's Saved folder does.
+	if err := os.MkdirAll(f.source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git(t, f.source, "init", "-q", "-b", "main")
+	writeFile(t, filepath.Join(f.source, ".gitignore"), []byte("Saved/\n"))
+	git(t, f.source, "add", ".gitignore")
+	git(t, f.source, "commit", "-q", "-m", "start")
+	f.cfg.Outputs[0].Path = filepath.Join(f.source, "Saved", "Cooked")
+	cooked := f.cfg.Outputs[0].Path
+	branch := "main"
+	publish := func(content string) BrokerPublished {
+		writeFile(t, filepath.Join(cooked, "a.uasset"), []byte(content))
+		var labels map[string]string
+		if !haveGit() {
+			labels = map[string]string{"branch": branch}
+		}
+		pub, err := publishOutput(f.cfg, "game", labels)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pub
+	}
+	m1 := publish("main 1")
+	if m1.Branch != "main" || (haveGit() && len(m1.Commit) != 40) || m1.Dirty {
+		t.Fatalf("main publication %+v", m1)
+	}
+	publish("main 2")
+	git(t, f.source, "checkout", "-q", "-b", "feature/x")
+	branch = "feature/x"
+	for i := 0; i < 3; i++ {
+		publish(fmt.Sprintf("feature %d", i))
+	}
+	list, _ := brokerStore{root: f.cfg.State}.generations("game")
+	count := map[string]int{}
+	for _, g := range list {
+		count[branchOf(g)]++
+	}
+	if count["main"] != 2 || count["feature/x"] != 2 {
+		t.Fatalf("kept per branch %v", count)
+	}
+	// An explicit label names the branch outright.
+	if pub, _ := publishOutput(f.cfg, "game", map[string]string{"branch": "release"}); pub.Branch != "release" || pub.Commit != "" {
+		t.Fatalf("labelled publication %+v", pub)
+	}
+	f.start()
+	dest := filepath.Join(f.root, "dest")
+	cfg := f.pullConfig(dest)
+	cfg.Branch = "main"
+	got, err := pullOutput(cfg, io.Discard)
+	if err != nil || got.Branch != "main" {
+		t.Fatalf("pull main %+v %v", got, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "a.uasset")); string(b) != "main 2" {
+		t.Fatalf("main pull got %q", b)
+	}
+	cfg.Branch = "feature/x"
+	if _, err := pullOutput(cfg, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "a.uasset")); string(b) != "feature 2" {
+		t.Fatalf("feature pull got %q", b)
+	}
+	cfg.Branch = "nope"
+	if _, err := pullOutput(cfg, io.Discard); err == nil || !strings.Contains(err.Error(), "nope") {
+		t.Fatalf("a missing branch: %v", err)
+	}
+}
+
+func TestIncludePatternsSelectBinaries(t *testing.T) {
+	for _, c := range []struct {
+		pattern, path string
+		ok            bool
+	}{
+		{"Binaries/**", "Binaries/Win64/Game.exe", true},
+		{"Binaries/**", "Content/a.uasset", false},
+		{"Plugins/*/Binaries/**", "Plugins/Fx/Binaries/Win64/x.dll", true},
+		{"Plugins/*/Binaries/**", "Plugins/Fx/Content/x.uasset", false},
+		{"Engine/Plugins/**/Binaries/Win64/**", "Engine/Plugins/A/B/Binaries/Win64/y.dll", true},
+		{"*.pak", "a.pak", true},
+		{"*.pak", "x/a.pak", false},
+	} {
+		if matchGlob(c.pattern, c.path) != c.ok {
+			t.Fatalf("%s vs %s", c.pattern, c.path)
+		}
+	}
+	if !dirMayMatch("Plugins/*/Binaries/**", "Plugins/Fx") || dirMayMatch("Plugins/*/Binaries/**", "Content") || !dirMayMatch("Engine/Plugins/**/Binaries/**", "Engine/Plugins/A/B/C") {
+		t.Fatal("directory pruning is wrong")
+	}
+}
+
+func TestBinariesRecordProjectAndEngineBranches(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	project, engine := f.source, filepath.Join(f.root, "engine")
+	for _, repo := range []struct{ dir, branch string }{{project, "main"}, {engine, "release-x"}} {
+		if err := os.MkdirAll(repo.dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo.dir, "init", "-q", "-b", repo.branch)
+		git(t, repo.dir, "commit", "-q", "--allow-empty", "-m", "start")
+	}
+	writeFile(t, filepath.Join(project, "Binaries", "Win64", "Game.exe"), []byte("exe"))
+	writeFile(t, filepath.Join(project, "Plugins", "Fx", "Binaries", "Win64", "Fx.dll"), []byte("dll"))
+	writeFile(t, filepath.Join(project, "Content", "a.uasset"), []byte("not a binary"))
+	writeFile(t, filepath.Join(project, "Binaries", "Win64", "Game.pdb"), []byte("symbols"))
+	o := &f.cfg.Outputs[0]
+	o.Kind, o.Parts = "binaries", nil
+	o.Include = []string{"Binaries/**", "Plugins/*/Binaries/**"}
+	o.Exclude = []string{"**/*.pdb"}
+	o.Sources = []BrokerSourceRef{{Name: "project", Repo: project}, {Name: "engine", Repo: engine}}
+	f.cfg.Listen = []string{"127.0.0.1:7450"}
+	if err := f.cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Outputs[0].SettleSeconds = -1
+	f.cfg.Listen = []string{"127.0.0.1:0"}
+	labels := map[string]string{"engine.branch": "release-y"}
+	if !haveGit() {
+		labels["branch"] = "main"
+	}
+	pub, err := publishOutput(f.cfg, "game", labels)
+	if err != nil || pub.Files != 2 || pub.Branch != "main" {
+		t.Fatalf("binaries publication %+v %v", pub, err)
+	}
+	g, _ := (brokerStore{root: f.cfg.State}).generation("game", pub.Generation)
+	if g.Kind != "binaries" || g.Sources["project"].Branch != "main" || g.Sources["engine"].Branch != "release-y" || (haveGit() && len(g.Sources["project"].Commit) != 40) {
+		t.Fatalf("sources %+v", g.Sources)
+	}
+	f.start()
+	client, _ := newBrokerClient(f.pullConfig(filepath.Join(f.root, "x")))
+	s, err := fetchStatus(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	renderStatus(&out, s)
+	text := out.String()
+	if !strings.Contains(text, "Binaries\n") || !strings.Contains(text, "project main") || !strings.Contains(text, "engine release-y") {
+		t.Fatalf("terminal view:\n%s", text)
+	}
+	examples := pullExamples(f.pullConfig("x"), s)
+	if len(examples) != 1 || examples[0].Kind != "Binaries" || !strings.Contains(examples[0].JSON, `"branch": "main"`) {
+		t.Fatalf("examples %+v", examples)
+	}
 }

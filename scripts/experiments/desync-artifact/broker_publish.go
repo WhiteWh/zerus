@@ -35,6 +35,9 @@ type BrokerPublished struct {
 	StoredGB   string `json:"stored_new,omitempty"`
 	Pruned     int    `json:"pruned"`
 	StoreGB    string `json:"store_size,omitempty"`
+	Branch     string `json:"branch"`
+	Commit     string `json:"commit,omitempty"`
+	Dirty      bool   `json:"dirty,omitempty"`
 }
 
 // listOutput returns the output's file paths, sorted, below its root.
@@ -53,10 +56,13 @@ func listOutput(o *BrokerOutput) ([]string, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if o.excluded(rel) {
+		if o.excluded(rel) || (e.IsDir() && !o.mayInclude(rel)) {
 			if e.IsDir() {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if !e.IsDir() && !o.included(rel) {
 			return nil
 		}
 		if !portablePath(rel) {
@@ -266,6 +272,7 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 			return result, err
 		}
 	}
+	source, sources := sourceFor(o, labels)
 	paths, err := listOutput(o)
 	if err != nil {
 		return result, err
@@ -297,6 +304,9 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 	}
 	var prev *previousSources
 	if list, _ := store.generations(o.Name); len(list) > 0 {
+		// The same branch's newest generation first: its files are the most
+		// likely to be unchanged.
+		sort.SliceStable(list, func(i, j int) bool { return branchOf(list[i]) == source.Branch && branchOf(list[j]) != source.Branch })
 		for _, g := range list {
 			// A retired generation still holds valid indexes of its unchanged
 			// files: reuse needs the same object, size and last write.
@@ -311,7 +321,7 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 	}
 	pub := &publisher2{o: o, tmp: tmp, root: root, store: store}
 	meta := BrokerGeneration{Protocol: brokerProtocol, ID: id, Output: o.Name, Created: now.UTC().Format(time.RFC3339),
-		Average: o.Average, Storage: o.Storage, Labels: labels, Parts: map[string]BrokerPartStat{}, State: "ready"}
+		Average: o.Average, Storage: o.Storage, Labels: labels, Parts: map[string]BrokerPartStat{}, State: "ready", Source: source, Sources: sources, Kind: o.Kind}
 	keys := make([]byte, 0, len(paths)*brokerKeyRecord)
 	var bounds []string
 	var pageEntries []BrokerEntry
@@ -459,6 +469,7 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 	size.Exact = size.Exact && pub.stored == 0
 	_ = writeJSONFile(storeSizePath(cfg), size)
 	result.Output, result.Generation, result.Files, result.Bytes = o.Name, id, meta.Files, meta.Bytes
+	result.Branch, result.Commit, result.Dirty = source.Branch, source.Commit, source.Dirty
 	result.StoredGB = gb(pub.stored)
 	result.Pruned = pruneGenerations(store, o.Name, cfg.Retain)
 	if result.Pruned > 0 || (cfg.StoreLimitGB > 0 && float64(size.Bytes) > cfg.StoreLimitGB*1e9) {
@@ -610,32 +621,33 @@ func (p *publisher2) fileOnce(path string, prev previousFile, hasPrev bool) file
 	return fileOutcome{kind: "indexed", entry: e, private: priv}
 }
 
-// pruneGenerations keeps the newest generations and removes the rest. A
-// generation still open elsewhere is renamed aside and removed later.
+// pruneGenerations keeps the newest `retain` generations of each branch and
+// removes the rest. A generation still open elsewhere is renamed aside and
+// removed later.
 func pruneGenerations(store brokerStore, output string, retain int) int {
 	dir := filepath.Join(store.outputDir(output), "generations")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return 0
 	}
-	var ids []string
 	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, ".trash-") {
-			os.RemoveAll(filepath.Join(dir, name))
-			continue
-		}
-		if validGenerationID(name) {
-			ids = append(ids, name)
+		if strings.HasPrefix(e.Name(), ".trash-") {
+			os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
+	list, err := store.generations(output) // newest first, every state
+	if err != nil {
+		return 0
+	}
+	kept := map[string]int{}
 	pruned := 0
-	for i, id := range ids {
-		if i < retain {
+	for _, g := range list {
+		branch := branchOf(g)
+		if kept[branch] < retain {
+			kept[branch]++
 			continue
 		}
-		if dropGeneration(store, output, id) {
+		if dropGeneration(store, output, g.ID) {
 			pruned++
 		}
 	}
@@ -715,14 +727,18 @@ func cleanStore(cfg *BrokerConfig, store brokerStore) (int, int64, error) {
 		if cfg.StoreLimitGB <= 0 || float64(total) <= cfg.StoreLimitGB*1e9 {
 			return dropped, total, nil
 		}
-		// The oldest generation of any output that keeps another one.
+		// The oldest generation that is not its branch's newest.
 		oldestOutput, oldestID := "", ""
 		for _, o := range cfg.Outputs {
 			list, _ := store.generations(o.Name)
-			if len(list) > 1 {
-				last := list[len(list)-1]
-				if oldestID == "" || last.ID < oldestID {
-					oldestOutput, oldestID = o.Name, last.ID
+			newest := map[string]bool{}
+			for _, g := range list {
+				if !newest[branchOf(g)] {
+					newest[branchOf(g)] = true
+					continue
+				}
+				if oldestID == "" || g.ID < oldestID {
+					oldestOutput, oldestID = o.Name, g.ID
 				}
 			}
 		}
