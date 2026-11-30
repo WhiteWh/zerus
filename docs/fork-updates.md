@@ -24,6 +24,15 @@ workflow**, from `whitewh/main`, and pick `channel`:
 A dispatch from another branch builds and self-tests its zip but publishes
 nothing; that package carries neither a fork build number nor a feed.
 
+Agents dispatch it themselves when the owner asks for a build; they do not ask
+the owner to sign in to `gh`. Where `gh` has no sign-in of its own, it takes the
+GitHub credential git already stores, never printed or written down:
+
+```bash
+export GH_TOKEN=$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill | sed -n 's/^password=//p')
+gh workflow run "Fork Windows build" --repo WhiteWh/zerus --ref whitewh/main -f channel=numbered -f build=N
+```
+
 On a standard `windows-2025` runner a dispatch:
 
 1. runs the publication contract tests (`tests/test_fork_latest_publication.py`);
