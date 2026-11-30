@@ -482,7 +482,12 @@ waits for it.
 
 Access: by default `clients.json` in the state folder lists admitted client
 certificate fingerprints (`broker-access add|revoke|list`); changes apply to the
-next request without a restart. With an `"access": {"policy": ..., "operator":
+next request without a restart. A client not on the list may ask once with
+`broker-request PULLCONFIG NAME`: the broker keeps its key, the name it gives,
+its address and when (at most 50 requests, five new keys per address, for 14
+days) and serves it nothing else. Admin clients see the requests on their page
+and admit (choosing the name) or dismiss them; the person who asked sees the
+start of their key, so the admin can ask for it before admitting. With an `"access": {"policy": ..., "operator":
 SID}` section the broker uses the host access contract above instead: any
 device enrolled in the operator's current policy may connect, and reading an
 output needs `artifacts.read` on the output's `project` (every output then

@@ -200,10 +200,46 @@ function renderBroker(b, d) {
   if (!b.online) {
     return head + card("offline", `<div class="card-title"><h3>The broker does not answer</h3><p>${esc(b.error || "")}</p></div>`,
       `<ol class="muted"><li>Is the computer on, and is the network you share with it up (LAN, Nebula, Firezone, Tailscale)?</li>
-      <li>Has the operator admitted your key? <button class="link" data-action="key">Show my key</button></li>
+      <li>Is this computer admitted? <button class="btn primary small" data-action="ask" data-broker="${esc(b.name)}">Ask for access</button>
+        The broker's owner sees the request on their page. <button class="link" data-action="key">Show my key</button></li>
       <li>Is the broker's service running on that computer?</li></ol>`) + renderHow(b, d);
   }
-  return head + (tab === "tests" ? renderTestsTab(b, tests) : renderFilesTab(b, d));
+  return head + renderRequests(b) + (tab === "tests" ? renderTestsTab(b, tests) : renderFilesTab(b, d));
+}
+
+function sinceText(iso) {
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (!(s >= 0)) return "";
+  if (s < 90) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400 * 2) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+// Access requests: shown to admin clients only (the broker sends none to
+// others). The person who asked sees the start of their key on their screen.
+function renderRequests(b) {
+  const list = b.access_requests || [];
+  if (!list.length) return "";
+  const named = {};
+  for (const q of list) named[q.name] = (named[q.name] || 0) + 1;
+  const rows = list.map((q) => `<tr><td class="name">${esc(q.name)}${named[q.name] > 1 ? ` <span class="ask-first" title="Another request uses the same name: compare the keys">same name</span>` : ""}</td><td class="mono">${esc(q.fingerprint.slice(0, 16))}</td>
+      <td>${esc(q.address)}</td><td title="${esc(new Date(q.first).toLocaleString())}">${esc(sinceText(q.last))}</td>
+      <td><div class="row-actions"><button class="btn primary small" data-action="admit" data-fp="${esc(q.fingerprint)}" data-name="${esc(q.name)}">Admit</button>
+      <button class="btn ghost small" data-action="dismiss" data-fp="${esc(q.fingerprint)}">Dismiss</button></div></td></tr>`).join("");
+  return card("requests", `<div class="card-title"><h3>Access requests <span class="count-pill busy">${list.length}</span></h3>
+      <p>Computers that asked to fetch from this broker. Admit only people you know: ask them for the start of their key.</p></div>`,
+    `<div class="table-wrap"><table class="builds"><thead><tr><th>Name</th><th>Key starts</th><th>Address</th><th>Asked</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+
+function admitDialog(b, fingerprint, name) {
+  openModal(`<form id="admit-form" data-fp="${esc(fingerprint)}"><div class="dlg-head"><h3>Admit to ${esc(b.name)}</h3>
+    <p>This computer will read every build, binary and cooked content of the broker and see its jobs, tests and devices.</p></div>
+    <div class="dlg-body">
+      <p>Its key starts with <b class="mono">${esc(fingerprint.slice(0, 16))}</b>. The person sees the same on their screen; ask them before you admit.</p>
+      <div class="field"><label for="admit-name">Name in the client list</label><input id="admit-name" value="${esc(name)}" maxlength="64" required></div>
+      <div id="admit-error"></div></div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" data-action="close">Cancel</button><button class="btn primary" type="submit">Admit</button></div></form>`);
 }
 
 function renderFilesTab(b, d) {
@@ -702,6 +738,13 @@ document.addEventListener("click", async (ev) => {
     else if (a === "key") keyDialog(d);
     else if (a === "remove") removeDialog(el.dataset.broker);
     else if (a === "delete") deleteDialog(b, el.dataset.output, el.dataset.gen, el.dataset.branch);
+    else if (a === "admit") admitDialog(b, el.dataset.fp, el.dataset.name);
+    else if (a === "ask") {
+      const r = await api("/api/request", { broker: el.dataset.broker });
+      toast(r.state === "admitted" ? "This computer is already admitted" : `Request sent. Your key starts with ${String(r.fingerprint || "").slice(0, 16)}`);
+      refresh();
+    }
+    else if (a === "dismiss") { await api("/api/access", { broker: b.name, action: "dismiss", fingerprint: el.dataset.fp }); toast("Request dismissed"); refresh(); }
     else if (a === "reserve") reserveDialog(b, el.dataset.device);
     else if (a === "devact") { await api("/api/device", { broker: b.name, device: el.dataset.device, action: el.dataset.act, purpose: "", minutes: 0 }); toast("Done"); refresh(); }
     else if (a === "confirm-remove") { await api("/api/brokers/remove", { name: el.dataset.broker }); closeModal(); refresh(); }
@@ -739,6 +782,12 @@ document.addEventListener("submit", async (ev) => {
     if (kind === "gen") body.generation = value; else body.branch = value;
     try { await api("/api/delete", body); closeModal(); toast("Deleting on the broker"); refresh(); }
     catch (e) { $("#delete-error").innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+  }
+  if (ev.target.id === "admit-form") {
+    try {
+      await api("/api/access", { broker: currentBroker().name, action: "admit", fingerprint: ev.target.dataset.fp, name: $("#admit-name").value.trim() });
+      closeModal(); toast("Admitted"); refresh();
+    } catch (e) { $("#admit-error").innerHTML = `<div class="error">${esc(e.message)}</div>`; }
   }
   if (ev.target.id === "add-form") {
     try {

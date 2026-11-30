@@ -28,7 +28,7 @@ export function BuildBrokersScreen() {
       </Match>
       <Match when={!address()}><div class="bb-note muted">{tr("Opening the build brokers page")}</div></Match>
       <Match when={address()}>
-        <iframe class="bb-frame" src={address()} title={tr("Build brokers")} referrerpolicy="no-referrer" />
+        <iframe class="bb-frame" src={address()} title={tr("Build brokers")} referrerpolicy="no-referrer" allow="clipboard-write" />
       </Match>
     </Switch>
   </div>;

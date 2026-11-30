@@ -124,6 +124,24 @@ func (a *admission) currentPolicy() (*AccessPolicy, error) {
 	return policy, nil
 }
 
+// handshake checks the client's certificate during the TLS handshake. With
+// the local client list an unknown but well-formed client completes it, so
+// it can ask for access; every request is then checked with verify, and an
+// unknown client is served nothing but the access request.
+func (a *admission) handshake(state tls.ConnectionState) error {
+	if a.cfg.Access != nil {
+		return a.verify(state)
+	}
+	if len(state.PeerCertificates) != 1 {
+		return errors.New("client identity required")
+	}
+	leaf := state.PeerCertificates[0]
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	_, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, CurrentTime: time.Now()})
+	return err
+}
+
 func (a *admission) verify(state tls.ConnectionState) error {
 	if len(state.PeerCertificates) != 1 {
 		return errors.New("client identity required")

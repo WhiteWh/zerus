@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -42,6 +43,7 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
   broker-ue CONFIG follow ID LOG [idle=MIN] [publish=OUTPUT]
                                               module ue: follow a cook or automation log into a job
   broker-pull PULLCONFIG                      fetch an output into a local folder
+  broker-request PULLCONFIG NAME              ask the broker for access; an admin admits it on the page
   broker-status PULLCONFIG [watch]            print the broker's status (watch: redraw every 5 s)
   broker-web CLIENTCONFIG [127.0.0.1:PORT] [quiet] [parent=PID]  web page for every broker of a client configuration
                                               ({"identity", "state", "brokers": [{"name", "endpoint",
@@ -134,6 +136,26 @@ func brokerCommand(args []string) error {
 		}
 		printJSON(result)
 		return nil
+	case "broker-request":
+		cfg, err := loadPullConfig(config)
+		if err != nil {
+			return err
+		}
+		if len(rest) != 1 {
+			return errors.New(brokerUsage)
+		}
+		client, err := newBrokerClient(cfg)
+		if err != nil {
+			return err
+		}
+		body, _ := json.Marshal(map[string]string{"name": rest[0]})
+		resp, err := client.do(http.MethodPost, "/broker/v1/access-request", bytes.NewReader(body), map[string]string{"Content-Type": "application/json"})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, err = io.Copy(os.Stdout, io.LimitReader(resp.Body, 4096))
+		return err
 	case "broker-status":
 		cfg, err := loadPullConfig(config)
 		if err != nil {
@@ -166,6 +188,7 @@ func brokerCommand(args []string) error {
 	if command == "broker-web" {
 		address := "127.0.0.1:7451"
 		var ready func(string)
+		embedded := false
 		for _, arg := range rest {
 			if arg == "quiet" {
 				// A start-up task: print the address, open no browser.
@@ -177,12 +200,13 @@ func brokerCommand(args []string) error {
 					return errors.New("parent= takes a process ID")
 				}
 				ready = func(string) {}
+				embedded = true
 				go endWithParent(n)
 			} else {
 				address = arg
 			}
 		}
-		return serveView(config, address, ready)
+		return serveView(config, address, ready, embedded)
 	}
 	cfg, err := loadBrokerConfig(config)
 	if err != nil {
@@ -285,6 +309,20 @@ func outputNames(cfg *BrokerConfig) []string {
 
 // accessCommand adds, revokes or lists admitted clients.
 func accessCommand(cfg *BrokerConfig, args []string) (brokerClients, error) {
+	if len(args) > 0 && args[0] != "list" {
+		unlock, err := clientsLock(cfg)
+		if err != nil {
+			return brokerClients{}, err
+		}
+		defer unlock()
+	}
+	return changeClients(cfg, args, "")
+}
+
+// changeClients applies an add, revoke or list to the client list; the caller
+// holds clientsLock for a change. With refuseName an add fails when another
+// key already uses the name, or when the key is already admitted.
+func changeClients(cfg *BrokerConfig, args []string, refuseName string) (brokerClients, error) {
 	clients, err := loadClients(cfg)
 	if err != nil {
 		return clients, err
@@ -296,6 +334,16 @@ func accessCommand(cfg *BrokerConfig, args []string) (brokerClients, error) {
 		if !brokerName.MatchString(name) || !validHex(fingerprint, 32) {
 			return clients, errors.New("add takes a NAME and a 64-hex certificate fingerprint")
 		}
+		if refuseName != "" {
+			for _, c := range clients.Clients {
+				if c.Fingerprint == fingerprint {
+					return clients, errAlreadyAdmitted
+				}
+				if c.Name == name {
+					return clients, errNameTaken
+				}
+			}
+		}
 		kept := clients.Clients[:0]
 		for _, c := range clients.Clients {
 			if c.Name != name && c.Fingerprint != fingerprint {
@@ -303,6 +351,8 @@ func accessCommand(cfg *BrokerConfig, args []string) (brokerClients, error) {
 			}
 		}
 		clients.Clients = append(kept, BrokerClient{Name: name, Fingerprint: fingerprint, Added: time.Now().UTC().Format(time.RFC3339), Admin: admin})
+		// A request of that key is answered.
+		_ = dropRequest(cfg, fingerprint)
 	case len(args) == 2 && args[0] == "revoke":
 		kept := clients.Clients[:0]
 		found := false

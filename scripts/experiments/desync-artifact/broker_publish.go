@@ -197,6 +197,28 @@ func (p *previousSources) find(path string) (previousFile, bool) {
 	}
 }
 
+// clientsLock serializes changes of the client list across processes (the
+// broker admitting from a page, broker-access from a shell). The lock file
+// goes away with its handle, so a process that dies frees it.
+func clientsLock(cfg *BrokerConfig) (func(), error) {
+	name, err := windows.UTF16PtrFromString(filepath.Join(cfg.State, "clients.lock"))
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS,
+			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+		if err == nil {
+			return func() { windows.CloseHandle(h) }, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("the client list stayed locked for 30 seconds")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // storeLock serializes publications and store cleanup across processes: a
 // cleanup must never remove chunks of a publication still in progress.
 func storeLock(cfg *BrokerConfig, log io.Writer) (func(), error) {

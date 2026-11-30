@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -455,7 +456,7 @@ func readJSONFile(path string, limit int64, value any) error {
 	if int64(len(b)) > limit {
 		return errors.New("record exceeds limit")
 	}
-	return json.Unmarshal(b, value)
+	return json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), value)
 }
 
 func writeJSONFile(path string, value any) error {
@@ -463,11 +464,12 @@ func writeJSONFile(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".next"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".next-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // gone after the rename; left only by a failure
 	_, err = f.Write(b)
 	if err == nil {
 		err = f.Sync()

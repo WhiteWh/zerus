@@ -113,6 +113,7 @@ type webServer struct {
 	pulls   []*webPull
 	catalog map[string][]BrokerEntry
 	order   []string
+	stamp   string // the broker list file as last read or written
 }
 
 func (s *webServer) prefsPath() string { return filepath.Join(filepath.Dir(s.path), "web-prefs.json") }
@@ -165,6 +166,10 @@ const launchCookie = "broker_launch"
 // frameAncestors lets only the Zerus window (and the page itself) frame it.
 const frameAncestors = "frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost"
 
+// embedAncestors adds the desktop app's dev server for the embedded page,
+// which needs the launch secret in its address anyway.
+const embedAncestors = frameAncestors + " http://127.0.0.1:1420"
+
 // allowed: only whoever opened the launch address (it carries a secret that
 // becomes an HttpOnly cookie), so another account or program on this
 // computer cannot use this client's key. Actions also need the page's token
@@ -190,7 +195,7 @@ func (s *webServer) allowed(r *http.Request, action bool) bool {
 	if !action {
 		return true
 	}
-	if o := r.Header.Get("Origin"); o != "" && o != s.origin {
+	if o := r.Header.Get("Origin"); o != s.origin && (o != "" || r.Method == http.MethodPost) {
 		return false
 	}
 	token := r.Header.Get("X-Broker-Token")
@@ -229,12 +234,12 @@ func (s *webServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Zerus embeds the page: /embed?k=SECRET serves it with the secret, which
 	// its requests then send as a header; only the Zerus window may frame it.
-	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 	w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
 	if r.Method == http.MethodGet && r.URL.Path == "/embed" {
+		w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 		if h, _, _ := net.SplitHostPort(r.Host); net.ParseIP(h).IsLoopback() &&
 			subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("k")), []byte(s.launch)) == 1 {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "+frameAncestors)
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "+embedAncestors)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			page := strings.Replace(webPage, "{{TOKEN}}", s.token, 1)
@@ -286,6 +291,10 @@ func (s *webServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.pickFolder(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/device":
 		s.deviceRemote(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/request":
+		s.requestRemote(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/access":
+		s.accessRemote(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/delete":
 		s.deleteRemote(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/brokers/add":
@@ -300,16 +309,17 @@ func (s *webServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ---- status of every broker ----
 
 type webBroker struct {
-	Name        string        `json:"name"`
-	Endpoint    string        `json:"endpoint"`
-	Fingerprint string        `json:"fingerprint"`
-	Online      bool          `json:"online"`
-	Error       string        `json:"error,omitempty"`
-	Groups      []kindGroup   `json:"groups"`
-	Jobs        []BrokerJob   `json:"jobs"`
-	Devices     []DeviceState `json:"devices"`
-	DevGroups   []string      `json:"device_groups"`
-	Store       storeSummary  `json:"store"`
+	Name        string          `json:"name"`
+	Endpoint    string          `json:"endpoint"`
+	Fingerprint string          `json:"fingerprint"`
+	Online      bool            `json:"online"`
+	Error       string          `json:"error,omitempty"`
+	Groups      []kindGroup     `json:"groups"`
+	Jobs        []BrokerJob     `json:"jobs"`
+	Devices     []DeviceState   `json:"devices"`
+	DevGroups   []string        `json:"device_groups"`
+	Store       storeSummary    `json:"store"`
+	Requests    []AccessRequest `json:"access_requests"`
 }
 
 type storeSummary struct {
@@ -319,6 +329,7 @@ type storeSummary struct {
 
 func (s *webServer) status(w http.ResponseWriter) {
 	s.mu.Lock()
+	s.syncBrokers()
 	refs := append([]BrokerRef(nil), s.cfg.Brokers...)
 	s.mu.Unlock()
 	brokers := make([]webBroker, len(refs))
@@ -327,7 +338,7 @@ func (s *webServer) status(w http.ResponseWriter) {
 		wg.Add(1)
 		go func(i int, b BrokerRef) {
 			defer wg.Done()
-			out := webBroker{Name: b.Name, Endpoint: b.Endpoint, Fingerprint: b.Broker, Groups: []kindGroup{}, Jobs: []BrokerJob{}, Devices: []DeviceState{}}
+			out := webBroker{Name: b.Name, Endpoint: b.Endpoint, Fingerprint: b.Broker, Groups: []kindGroup{}, Jobs: []BrokerJob{}, Devices: []DeviceState{}, Requests: []AccessRequest{}}
 			client, _, err := s.client(b.Name)
 			var st viewStatus
 			if err == nil {
@@ -350,6 +361,9 @@ func (s *webServer) status(w http.ResponseWriter) {
 				}
 				out.DevGroups = st.Groups
 				out.Store = storeSummary{st.StoreBytes, st.StoreLimit}
+				if st.Requests != nil {
+					out.Requests = st.Requests
+				}
 			}
 			brokers[i] = out
 		}(i, b)
@@ -370,7 +384,29 @@ func (s *webServer) status(w http.ResponseWriter) {
 // ---- adding and removing brokers ----
 
 func (s *webServer) saveConfig() error {
-	return writeJSONFile(s.path, s.cfg)
+	err := writeJSONFile(s.path, s.cfg)
+	s.stamp = fileStamp(s.path)
+	return err
+}
+
+func fileStamp(path string) string {
+	if info, err := os.Stat(path); err == nil {
+		return fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+	}
+	return ""
+}
+
+// syncBrokers takes the broker list another page of this account saved
+// (Zerus's and a browser's page share the file). The caller holds s.mu.
+func (s *webServer) syncBrokers() {
+	stamp := fileStamp(s.path)
+	if stamp == "" || stamp == s.stamp {
+		return
+	}
+	if fresh, err := loadClientConfig(s.path); err == nil {
+		s.cfg.Brokers = fresh.Brokers
+		s.stamp = stamp
+	}
 }
 
 func (s *webServer) addBroker(w http.ResponseWriter, r *http.Request) {
@@ -410,6 +446,7 @@ func (s *webServer) addBroker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	s.syncBrokers()
 	kept := s.cfg.Brokers[:0]
 	for _, b := range s.cfg.Brokers {
 		if b.Name != name {
@@ -435,6 +472,7 @@ func (s *webServer) removeBroker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	s.syncBrokers()
 	kept := s.cfg.Brokers[:0]
 	for _, b := range s.cfg.Brokers {
 		if b.Name != req.Name {
@@ -849,7 +887,7 @@ func launchSecret(path string) (string, error) {
 // serveView serves the web face on a loopback address of this computer.
 // ready, when set, receives the launch address (Zerus embeds the page);
 // otherwise the default browser opens it.
-func serveView(configPath, address string, ready func(string)) error {
+func serveView(configPath, address string, ready func(string), embedded bool) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("the web view listens only on a loopback address, e.g. 127.0.0.1:7451")
@@ -894,8 +932,16 @@ func serveView(configPath, address string, ready func(string)) error {
 	s := &webServer{path: configPath, launch: launch, token: token, cfg: cfg, clients: map[string]*brokerClient{}, catalog: map[string][]BrokerEntry{}}
 	s.origin = "http://" + listener.Addr().String()
 	open := s.origin + "/open?k=" + launch
-	// Where this account's page runs, for shortcuts that open it later.
-	_ = os.WriteFile(filepath.Join(filepath.Dir(configPath), "web-address.txt"), []byte(s.origin+"\n"), 0600)
+	s.stamp = fileStamp(configPath)
+	// Where this account's page runs and which process serves it, for a
+	// shortcut that opens it later (it checks that process is its own before
+	// it sends the launch secret). A page Zerus embeds ends with Zerus and
+	// records nothing.
+	addressFile := filepath.Join(filepath.Dir(configPath), "web-address.txt")
+	if !embedded {
+		_ = os.WriteFile(addressFile, []byte(fmt.Sprintf("%s %d\n", s.origin, os.Getpid())), 0600)
+		defer os.Remove(addressFile)
+	}
 	fmt.Fprintln(os.Stderr, "broker view: "+open+" (Ctrl+C to stop)")
 	if ready != nil {
 		ready(open)
@@ -914,10 +960,72 @@ func serveView(configPath, address string, ready func(string)) error {
 
 // endWithParent ends the view when the process that started it is gone.
 func endWithParent(pid int) {
-	for {
-		time.Sleep(2 * time.Second)
-		if !processAlive(pid) {
-			os.Exit(0)
-		}
+	waitProcess(pid)
+	os.Exit(0)
+}
+
+// accessRemote admits or dismisses an access request on a broker; the broker
+// checks that this client is an admin.
+func (s *webServer) accessRemote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Broker      string `json:"broker"`
+		Action      string `json:"action"`
+		Fingerprint string `json:"fingerprint"`
+		Name        string `json:"name,omitempty"`
 	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&req) != nil || (req.Action != "admit" && req.Action != "dismiss") {
+		webError(w, 400, "invalid request")
+		return
+	}
+	client, _, err := s.client(req.Broker)
+	if err != nil {
+		webError(w, 400, err.Error())
+		return
+	}
+	body, _ := json.Marshal(map[string]string{"action": req.Action, "fingerprint": req.Fingerprint, "name": req.Name})
+	resp, err := client.do(http.MethodPost, "/broker/v1/access", strings.NewReader(string(body)), map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		webError(w, 502, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	var answer map[string]any
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&answer)
+	webJSON(w, 200, answer)
+}
+
+// requestRemote asks a broker for access for this computer, named after its
+// account and computer.
+func (s *webServer) requestRemote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Broker string `json:"broker"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&req) != nil {
+		webError(w, 400, "invalid request")
+		return
+	}
+	client, _, err := s.client(req.Broker)
+	if err != nil {
+		webError(w, 400, err.Error())
+		return
+	}
+	host, _ := os.Hostname()
+	account := os.Getenv("USERNAME")
+	if account == "" {
+		account = os.Getenv("USER")
+	}
+	body, _ := json.Marshal(map[string]string{"name": account + "-" + host})
+	resp, err := client.do(http.MethodPost, "/broker/v1/access-request", strings.NewReader(string(body)), map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		webError(w, 502, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	var answer map[string]any
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&answer)
+	webJSON(w, 200, answer)
 }

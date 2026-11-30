@@ -18,3 +18,15 @@ func processAlive(pid int) bool {
 	}
 	return code == 259
 }
+
+// waitProcess returns when the process ends. The handle is opened once, so a
+// later process with the same ID is never mistaken for it.
+func waitProcess(pid int) {
+	const synchronize = 0x00100000
+	h, err := syscall.OpenProcess(synchronize, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer syscall.CloseHandle(h)
+	_, _ = syscall.WaitForSingleObject(h, syscall.INFINITE)
+}

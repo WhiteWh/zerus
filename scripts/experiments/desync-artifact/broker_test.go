@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1321,5 +1322,155 @@ func TestAskFirstDevicesNeedAPersonsPermission(t *testing.T) {
 	}
 	if s, _ := changeDevice(f.cfg, "kit-1", deviceChange{Action: "restrict", Holder: "alex", Force: true}); !s.Restricted {
 		t.Fatal("the mark did not come back")
+	}
+}
+
+func TestUnknownClientsAskAndAnAdminAdmitsThem(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	writeFile(t, filepath.Join(f.source, "a.txt"), []byte("a"))
+	if _, err := publishOutput(f.cfg, "game", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	stranger, strangerFP := makeIdentity(t, filepath.Join(f.root, "stranger"))
+	cfg := f.pullConfig(filepath.Join(f.root, "dest"))
+	cfg.Identity = stranger
+	asker, err := newBrokerClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(c *brokerClient, path, body string) (string, error) {
+		resp, err := c.do("POST", path, strings.NewReader(body), map[string]string{"Content-Type": "application/json"})
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b), nil
+	}
+	// An unknown client is served nothing but the request.
+	if _, err := pullOutput(cfg, io.Discard); err == nil {
+		t.Fatal("an unknown client was served")
+	}
+	var probe map[string]any
+	if err := asker.getJSON("/broker/v1/status", &probe); err == nil {
+		t.Fatal("an unknown client read the status")
+	}
+	if _, err := post(asker, "/broker/v1/access", `{"action":"admit","fingerprint":"`+strangerFP+`","name":"me"}`); err == nil {
+		t.Fatal("an unknown client admitted itself")
+	}
+	if body, err := post(asker, "/broker/v1/access-request", `{"name":"alex@pc 1"}`); err != nil || !strings.Contains(body, "requested") {
+		t.Fatalf("request %q %v", body, err)
+	}
+	// A plain client sees no requests; an admin does, and admits.
+	admin, _ := newBrokerClient(f.pullConfig(filepath.Join(f.root, "x")))
+	var status struct {
+		Requests []AccessRequest `json:"access_requests"`
+	}
+	admin.getJSON("/broker/v1/status", &status)
+	if len(status.Requests) != 0 {
+		t.Fatal("a plain client saw access requests")
+	}
+	if _, err := post(admin, "/broker/v1/access", `{"action":"admit","fingerprint":"`+strangerFP+`","name":"alex"}`); err == nil {
+		t.Fatal("a plain client admitted someone")
+	}
+	if _, err := accessCommand(f.cfg, []string{"add", "tester", f.clientFP, "admin"}); err != nil {
+		t.Fatal(err)
+	}
+	admin.getJSON("/broker/v1/status", &status)
+	if len(status.Requests) != 1 || status.Requests[0].Name != "alex-pc-1" || status.Requests[0].Fingerprint != strangerFP {
+		t.Fatalf("requests %+v", status.Requests)
+	}
+	if _, err := post(admin, "/broker/v1/access", `{"action":"admit","fingerprint":"`+strangerFP+`","name":"tester"}`); err == nil {
+		t.Fatal("an admit took another client's name")
+	}
+	if body, err := post(admin, "/broker/v1/access", `{"action":"admit","fingerprint":"`+strangerFP+`","name":"alex"}`); err != nil || !strings.Contains(body, "admitted") {
+		t.Fatalf("admit %q %v", body, err)
+	}
+	if _, err := pullOutput(cfg, io.Discard); err != nil {
+		t.Fatalf("an admitted client was refused: %v", err)
+	}
+	if body, _ := post(asker, "/broker/v1/access-request", `{"name":"again"}`); !strings.Contains(body, "admitted") {
+		t.Fatalf("an admitted client's request: %q", body)
+	}
+	admin.getJSON("/broker/v1/status", &status)
+	if len(status.Requests) != 0 {
+		t.Fatalf("the admitted request stayed: %+v", status.Requests)
+	}
+	// One address cannot flood the list.
+	for i := 0; i < maxRequestsPerHost+1; i++ {
+		other, _ := makeIdentity(t, filepath.Join(f.root, fmt.Sprintf("flood%d", i)))
+		c := *cfg
+		c.Identity = other
+		client, _ := newBrokerClient(&c)
+		_, err := post(client, "/broker/v1/access-request", `{"name":"x"}`)
+		if (i < maxRequestsPerHost) != (err == nil) {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	admin.getJSON("/broker/v1/status", &status)
+	if len(status.Requests) != maxRequestsPerHost {
+		t.Fatalf("%d requests kept", len(status.Requests))
+	}
+	if body, err := post(admin, "/broker/v1/access", `{"action":"dismiss","fingerprint":"`+status.Requests[0].Fingerprint+`"}`); err != nil || !strings.Contains(body, "dismissed") {
+		t.Fatalf("dismiss %q %v", body, err)
+	}
+	if requestName("  ") != "request" || requestName("Иван") != "request" || requestName(`a/b\c`) != "a-b-c" {
+		t.Fatal("requestName")
+	}
+}
+
+func TestAccessRequestsKeepTheirFirstNameAndAreNeverPushedOut(t *testing.T) {
+	cfg := &BrokerConfig{State: t.TempDir()}
+	now := time.Now()
+	key := func(i int) string { return fmt.Sprintf("%064x", i) }
+	if err := recordRequest(cfg, key(1), "bob", "10.0.0.7", now); err != nil {
+		t.Fatal(err)
+	}
+	// Asking again keeps the first name and address; soon after, nothing changes.
+	if err := recordRequest(cfg, key(1), "mallory", "10.0.0.8", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRequest(cfg, key(1), "mallory", "10.0.0.8", now.Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	q := pendingRequests(cfg)
+	if len(q) != 1 || q[0].Name != "bob" || q[0].Address != "10.0.0.7" || q[0].Count != 2 {
+		t.Fatalf("requests %+v", q)
+	}
+	// A full list refuses new keys instead of dropping the ones it holds.
+	for i := 2; i <= maxRequests; i++ {
+		if err := recordRequest(cfg, key(i), "x", fmt.Sprintf("10.1.%d.%d", i/250, i%250), now); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	if err := recordRequest(cfg, key(999), "late", "10.2.0.1", now); !errors.Is(err, errRequestsFull) {
+		t.Fatalf("a full list took a new key: %v", err)
+	}
+	kept := false
+	for _, q := range pendingRequests(cfg) {
+		kept = kept || q.Name == "bob"
+	}
+	if q := pendingRequests(cfg); len(q) != maxRequests || !kept {
+		t.Fatalf("%d requests, bob kept %v", len(q), kept)
+	}
+	// A key admitted from the shell leaves the requests.
+	if _, err := accessCommand(cfg, []string{"add", "bob", key(1)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range pendingRequests(cfg) {
+		if q.Fingerprint == key(1) {
+			t.Fatal("an admitted key is still requested")
+		}
+	}
+	// An admit never replaces an admitted client.
+	if _, err := changeClients(cfg, []string{"add", "bob2", key(1)}, "refuse"); !errors.Is(err, errAlreadyAdmitted) {
+		t.Fatalf("re-admit: %v", err)
+	}
+	if _, err := changeClients(cfg, []string{"add", "bob", key(2)}, "refuse"); !errors.Is(err, errNameTaken) {
+		t.Fatalf("taken name: %v", err)
+	}
+	if requestHost("[2001:db8:1:2:aaaa::1]:443") != requestHost("[2001:db8:1:2:bbbb::9]:443") || requestHost("10.0.0.7:1") != "10.0.0.7" {
+		t.Fatal("requestHost")
 	}
 }

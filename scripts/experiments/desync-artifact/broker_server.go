@@ -110,7 +110,12 @@ func (s *brokerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		brokerFail(w, 404, "unknown resource")
 		return
 	}
+	if len(parts) == 3 && parts[2] == "access-request" && r.Method == http.MethodPost {
+		s.accessRequest(w, r)
+		return
+	}
 	if !s.gate.connected(r) {
+		w.Header().Set("Connection", "close")
 		brokerFail(w, 403, "client is not admitted")
 		return
 	}
@@ -122,6 +127,8 @@ func (s *brokerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	switch {
+	case len(parts) == 3 && parts[2] == "access" && r.Method == http.MethodPost:
+		s.decideAccess(w, r)
 	case len(parts) == 3 && parts[2] == "status" && r.Method == http.MethodGet:
 		s.status(w, r)
 	case len(parts) == 4 && parts[2] == "devices" && r.Method == http.MethodPost:
@@ -180,7 +187,8 @@ func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 		outputs = append(outputs, outputStatus{Name: o.Name, Manage: s.gate.manageable(r, o), Kind: o.Kind, Sources: sources, Parts: parts, Generations: list})
 	}
 	brokerWriteJSON(w, 200, map[string]any{"protocol": brokerProtocol, "product": "hgs-broker", "source_sha256": executorSourceIdentity,
-		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "devices": s.devicesFor(r), "device_groups": s.cfg.DeviceGroups, "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB})
+		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "devices": s.devicesFor(r), "device_groups": s.cfg.DeviceGroups, "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB,
+		"access_requests": s.requestsFor(r)})
 }
 
 func (s *brokerServer) generation(w http.ResponseWriter, r *http.Request, g *brokerGen, rest []string) {
@@ -550,7 +558,7 @@ func serveBrokerUntil(ctx context.Context, cfg *BrokerConfig, ready func([]strin
 	}
 	d.Digest = d.SHA256{}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequireAnyClientCert,
-		VerifyConnection: gate.verify, SessionTicketsDisabled: true}
+		VerifyConnection: gate.handshake, SessionTicketsDisabled: true}
 	store, err := newBrokerStore(cfg)
 	if err != nil {
 		return err

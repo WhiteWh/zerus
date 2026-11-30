@@ -33,9 +33,15 @@ impl Drop for Brokers {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            let _ = child.kill();
+            stop(&mut child);
         }
     }
+}
+
+/// Ends a page and reaps it (no zombie on Unix).
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 const EXECUTOR: &str = if cfg!(windows) {
@@ -156,11 +162,11 @@ fn start(executor: &Path, config: &Path) -> Result<(Child, String), String> {
     match receiver.recv_timeout(Duration::from_secs(20)) {
         Ok(Ok(address)) => Ok((child, address)),
         Ok(Err(error)) => {
-            let _ = child.kill();
+            stop(&mut child);
             Err(error)
         }
         Err(_) => {
-            let _ = child.kill();
+            stop(&mut child);
             Err("The brokers' page did not answer within 20 seconds".into())
         }
     }
@@ -197,13 +203,24 @@ pub async fn brokers_page(brokers: State<'_, Brokers>) -> Result<String, String>
     })?;
     let dir = client_dir().ok_or("No folder for the broker client")?;
     let config = client_config(&dir)?;
-    let (child, address) = tauri::async_runtime::spawn_blocking(move || start(&executor, &config))
-        .await
-        .map_err(|error| error.to_string())??;
-    *brokers
+    let (mut child, address) =
+        tauri::async_runtime::spawn_blocking(move || start(&executor, &config))
+            .await
+            .map_err(|error| error.to_string())??;
+    let mut running = brokers
         .running
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some((child, address.clone()));
+        .unwrap_or_else(PoisonError::into_inner);
+    // Two quick visits may both start a page: keep the first, end the other.
+    if let Some((first, kept)) = running.as_mut() {
+        if matches!(first.try_wait(), Ok(None)) {
+            let kept = kept.clone();
+            drop(running);
+            stop(&mut child);
+            return Ok(kept);
+        }
+    }
+    *running = Some((child, address.clone()));
     Ok(address)
 }
 

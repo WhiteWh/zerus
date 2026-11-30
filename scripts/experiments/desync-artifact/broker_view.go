@@ -24,12 +24,13 @@ type viewOutput struct {
 }
 
 type viewStatus struct {
-	Outputs    []viewOutput  `json:"outputs"`
-	Jobs       []BrokerJob   `json:"jobs"`
-	Devices    []DeviceState `json:"devices"`
-	Groups     []string      `json:"device_groups"`
-	StoreBytes int64         `json:"store_bytes"`
-	StoreLimit float64       `json:"store_limit_gb"`
+	Outputs    []viewOutput    `json:"outputs"`
+	Jobs       []BrokerJob     `json:"jobs"`
+	Devices    []DeviceState   `json:"devices"`
+	Groups     []string        `json:"device_groups"`
+	StoreBytes int64           `json:"store_bytes"`
+	StoreLimit float64         `json:"store_limit_gb"`
+	Requests   []AccessRequest `json:"access_requests"`
 }
 
 type kindGroup struct {
