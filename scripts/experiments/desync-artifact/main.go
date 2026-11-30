@@ -726,6 +726,7 @@ func main() {
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--help" {
 		fmt.Println("hgs-executor COMMAND CONFIG\nCommands: identity-init, executor-serve, executor-serve-shared, controller-run, controller-deploy, controller-status, controller-capabilities, controller-observe, controller-collect, tree-serve, tree-receive, tree-status. Access administration: access-request-device, access-admit-device (also rotation), access-revoke, access-show. Disposable-runner qualification: appcontainer-qualify. Host compatibility below the qualified kernel: appcontainer-host-probe. Local qualification also supports prepare, apply, status, metadata, serve, receive and receive-status.")
+		fmt.Println(brokerUsage)
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "contained-probe" {
@@ -734,6 +735,9 @@ func main() {
 	if err := qualificationGate(); err != nil {
 		fmt.Fprintln(os.Stderr, "qualification resource gate refused")
 		os.Exit(2)
+	}
+	if len(os.Args) >= 2 && strings.HasPrefix(os.Args[1], "broker-") {
+		os.Exit(runBrokerCommand(os.Args[1:]))
 	}
 	if len(os.Args) != 3 {
 		fmt.Fprintln(os.Stderr, "usage: hgs-executor COMMAND CONFIG (see --help)")

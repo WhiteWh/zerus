@@ -1,0 +1,584 @@
+// Broker pull (docs/superpowers/specs/2026-11-30-broker-pull-design.md): a
+// long-lived publisher of output generations that answers each client file
+// with same, delta (desync chunks the client lacks, its own file as the seed)
+// or full. Generic: outputs, parts and labels are local configuration; no
+// project, engine or platform is named here.
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	d "github.com/folbricht/desync"
+	"golang.org/x/sys/windows"
+)
+
+const brokerProtocol = 1
+const brokerPageEntries = 1000
+const brokerMaxPlanFiles = 1000
+const brokerBundleBytes = 64 * MiB
+const brokerBundleFiles = 1000
+const brokerSmallFile = 1 * MiB
+const brokerDefaultAverage = 256 * 1024
+const brokerMaxEntries = 4000000
+const brokerKeyRecord = 40
+
+var brokerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var brokerLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+// BrokerPart names a subset of an output by path prefixes.
+type BrokerPart struct {
+	Name     string   `json:"name"`
+	Prefixes []string `json:"prefixes"`
+}
+
+// BrokerOutput is one folder the broker may publish.
+type BrokerOutput struct {
+	Name     string       `json:"name"`
+	Path     string       `json:"path"`
+	Project  string       `json:"project,omitempty"`
+	Average  uint64       `json:"average,omitempty"`
+	Snapshot bool         `json:"snapshot,omitempty"`
+	Parts    []BrokerPart `json:"parts,omitempty"`
+	Exclude  []string     `json:"exclude,omitempty"`
+}
+
+// BrokerConfig is the broker computer's local configuration.
+type BrokerConfig struct {
+	State    string         `json:"state"`
+	Identity string         `json:"identity"`
+	Listen   []string       `json:"listen"`
+	Outputs  []BrokerOutput `json:"outputs"`
+	// A file whose reusable share is below this fraction travels whole.
+	FullBelowReuse float64 `json:"full_below_reuse,omitempty"`
+	Retain         int     `json:"retain,omitempty"`
+	Workers        int     `json:"workers,omitempty"`
+	Memory         int64   `json:"memory_bytes,omitempty"`
+	// Modules switch engine-specific knowledge on; none changes the protocol.
+	Modules map[string]json.RawMessage `json:"modules,omitempty"`
+	Access  *BrokerAccess              `json:"access,omitempty"`
+}
+
+// BrokerEntry is one published file as clients see it.
+type BrokerEntry struct {
+	Path     string `json:"path"`
+	Key      string `json:"key"`
+	Size     int64  `json:"size"`
+	SHA256   string `json:"sha256"`
+	Chunks   int    `json:"chunks"`
+	Modified int64  `json:"modified"`
+	Part     string `json:"part,omitempty"`
+}
+
+// brokerPrivate is the publisher-only record of an entry's source.
+type brokerPrivate struct {
+	Path     string `json:"path"`
+	Identity string `json:"identity"`
+	Size     int64  `json:"size"`
+	Written  int64  `json:"written"`
+	SHA256   string `json:"sha256"`
+	Chunks   int    `json:"chunks"`
+}
+
+type BrokerPartStat struct {
+	Files int   `json:"files"`
+	Bytes int64 `json:"bytes"`
+}
+
+// BrokerGeneration describes one immutable published state of an output.
+type BrokerGeneration struct {
+	Protocol    int                       `json:"protocol"`
+	ID          string                    `json:"id"`
+	Output      string                    `json:"output"`
+	Created     string                    `json:"created"`
+	Files       int                       `json:"files"`
+	Bytes       int64                     `json:"bytes"`
+	Pages       int                       `json:"pages"`
+	Average     uint64                    `json:"average"`
+	Snapshot    bool                      `json:"snapshot"`
+	Labels      map[string]string         `json:"labels,omitempty"`
+	Parts       map[string]BrokerPartStat `json:"parts,omitempty"`
+	State       string                    `json:"state"`
+	StaleReason string                    `json:"stale_reason,omitempty"`
+}
+
+type brokerPage struct {
+	Entries []BrokerEntry `json:"entries"`
+}
+
+type brokerPrivatePage struct {
+	Root    string          `json:"root"`
+	Entries []brokerPrivate `json:"entries"`
+}
+
+func (c *BrokerConfig) normalize() error {
+	if c.State == "" {
+		return errors.New("broker configuration needs a state folder")
+	}
+	if err := localPath(c.State); err != nil {
+		return fmt.Errorf("state: %w", err)
+	}
+	if c.Identity != "" {
+		if err := localPath(c.Identity); err != nil {
+			return fmt.Errorf("identity: %w", err)
+		}
+	}
+	if c.FullBelowReuse == 0 {
+		c.FullBelowReuse = 0.3
+	}
+	if c.FullBelowReuse < 0 || c.FullBelowReuse > 1 {
+		return errors.New("full_below_reuse must be between 0 and 1")
+	}
+	if c.Retain == 0 {
+		c.Retain = 3
+	}
+	if c.Retain < 1 || c.Retain > 100 {
+		return errors.New("retain must be between 1 and 100")
+	}
+	if c.Workers == 0 {
+		c.Workers = 4
+	}
+	if c.Workers < 1 || c.Workers > 32 {
+		return errors.New("workers must be between 1 and 32")
+	}
+	if c.Access != nil {
+		if err := localPath(c.Access.Policy); err != nil {
+			return fmt.Errorf("access policy: %w", err)
+		}
+		if c.Access.Operator == "" {
+			return errors.New("access needs the operator's SID")
+		}
+	}
+	seen := map[string]bool{}
+	for i := range c.Outputs {
+		o := &c.Outputs[i]
+		if !brokerName.MatchString(o.Name) || seen[strings.ToLower(o.Name)] {
+			return fmt.Errorf("output name %q is invalid or repeated", o.Name)
+		}
+		seen[strings.ToLower(o.Name)] = true
+		if err := localPath(o.Path); err != nil {
+			return fmt.Errorf("output %s: %w", o.Name, err)
+		}
+		if c.Access != nil && !accessName(o.Project) {
+			return fmt.Errorf("output %s: with an access policy every output names its project", o.Name)
+		}
+		if o.Average == 0 {
+			o.Average = brokerDefaultAverage
+		}
+		if o.Average < 4096 || o.Average > 4*uint64(MiB) {
+			return fmt.Errorf("output %s: average must be 4 KiB..4 MiB", o.Name)
+		}
+		parts := map[string]bool{}
+		for _, p := range o.Parts {
+			if !brokerName.MatchString(p.Name) || parts[p.Name] || len(p.Prefixes) == 0 {
+				return fmt.Errorf("output %s: part %q is invalid", o.Name, p.Name)
+			}
+			parts[p.Name] = true
+			for _, prefix := range p.Prefixes {
+				if !portablePath(strings.TrimSuffix(prefix, "/")) {
+					return fmt.Errorf("output %s: part %s prefix %q is not a relative path", o.Name, p.Name, prefix)
+				}
+			}
+		}
+		for _, prefix := range o.Exclude {
+			if !portablePath(strings.TrimSuffix(prefix, "/")) {
+				return fmt.Errorf("output %s: exclude %q is not a relative path", o.Name, prefix)
+			}
+		}
+	}
+	for _, address := range c.Listen {
+		if err := overlayAddress(address, false); err != nil {
+			return fmt.Errorf("listen %s: %w", address, err)
+		}
+	}
+	return nil
+}
+
+func (c *BrokerConfig) output(name string) (*BrokerOutput, error) {
+	for i := range c.Outputs {
+		if c.Outputs[i].Name == name {
+			return &c.Outputs[i], nil
+		}
+	}
+	return nil, fmt.Errorf("unknown output %q", name)
+}
+
+func hasPrefixPath(path, prefix string) bool {
+	prefix = strings.TrimSuffix(prefix, "/")
+	return strings.EqualFold(path, prefix) || (len(path) > len(prefix) && strings.EqualFold(path[:len(prefix)], prefix) && path[len(prefix)] == '/')
+}
+
+func (o *BrokerOutput) partOf(path string) string {
+	for _, p := range o.Parts {
+		for _, prefix := range p.Prefixes {
+			if hasPrefixPath(path, prefix) {
+				return p.Name
+			}
+		}
+	}
+	return ""
+}
+
+func (o *BrokerOutput) excluded(path string) bool {
+	for _, prefix := range o.Exclude {
+		if hasPrefixPath(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// overlayAddress admits literal private-network addresses of every common
+// overlay: RFC 1918 and loopback IPv4, the shared 100.64.0.0/10 range used by
+// several mesh networks, and IPv6 loopback or unique-local addresses. Public
+// and unspecified addresses, names and implicit ports are refused.
+func overlayAddress(address string, allowZero bool) error {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return errors.New("needs a literal address and port")
+	}
+	ip := net.ParseIP(host)
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 0 || (!allowZero && n == 0) || n > 65535 || strconv.Itoa(n) != port || ip == nil || ip.IsUnspecified() {
+		return errors.New("needs a literal address and explicit port")
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if ip.IsPrivate() || ip.IsLoopback() || (v4[0] == 100 && v4[1]&0xc0 == 64) {
+			return nil
+		}
+		return errors.New("address is not on a private network")
+	}
+	if ip.IsLoopback() || (len(ip) == net.IPv6len && ip[0]&0xfe == 0xfc) {
+		return nil
+	}
+	return errors.New("address is not on a private network")
+}
+
+// brokerIdentity names a file's native object and last write without
+// refusing hard links (snapshot generations link their sources).
+func brokerIdentity(f *os.File) (string, int64, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
+		return "", 0, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return "", 0, errors.New("reparse points are not published")
+	}
+	written := int64(uint64(info.LastWriteTime.HighDateTime)<<32 | uint64(info.LastWriteTime.LowDateTime))
+	return fmt.Sprintf("%08x:%08x%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), written, nil
+}
+
+func setWritten(path string, written int64) error {
+	if written <= 0 {
+		return nil
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(name, windows.FILE_WRITE_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	t := windows.Filetime{LowDateTime: uint32(written), HighDateTime: uint32(written >> 32)}
+	return windows.SetFileTime(h, nil, nil, &t)
+}
+
+func entryKey(path string) string { return sumBytes([]byte(path)) }
+
+// ---- generation storage ----
+
+type brokerStore struct {
+	root string
+}
+
+func (s brokerStore) outputDir(output string) string {
+	return filepath.Join(s.root, "outputs", output)
+}
+
+func (s brokerStore) generationDir(output, id string) string {
+	return filepath.Join(s.outputDir(output), "generations", id)
+}
+
+func validGenerationID(id string) bool {
+	if len(id) != 25 || id[16] != '-' {
+		return false
+	}
+	return validHex(id[:16], 8) && validHex(id[17:], 4)
+}
+
+func newGenerationID(now time.Time) (string, error) {
+	b, err := newIdentity()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%016x-%s", now.UnixNano(), b[:8]), nil
+}
+
+func readJSONFile(path string, limit int64, value any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(b)) > limit {
+		return errors.New("record exceeds limit")
+	}
+	return json.Unmarshal(b, value)
+}
+
+func writeJSONFile(path string, value any) error {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".next"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// generations lists an output's ready generations, newest first.
+func (s brokerStore) generations(output string) ([]BrokerGeneration, error) {
+	entries, err := os.ReadDir(filepath.Join(s.outputDir(output), "generations"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var list []BrokerGeneration
+	for _, e := range entries {
+		if !e.IsDir() || !validGenerationID(e.Name()) {
+			continue
+		}
+		g, err := s.generation(output, e.Name())
+		if err == nil {
+			list = append(list, g)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID > list[j].ID })
+	return list, nil
+}
+
+func (s brokerStore) generation(output, id string) (BrokerGeneration, error) {
+	var g BrokerGeneration
+	if !brokerName.MatchString(output) || !validGenerationID(id) {
+		return g, errors.New("unknown generation")
+	}
+	dir := s.generationDir(output, id)
+	if err := readJSONFile(filepath.Join(dir, "generation.json"), MiB, &g); err != nil {
+		return g, errors.New("unknown generation")
+	}
+	var stale struct {
+		Reason string `json:"reason"`
+	}
+	if readJSONFile(filepath.Join(dir, "stale.json"), 64*1024, &stale) == nil {
+		g.State = "stale"
+		g.StaleReason = stale.Reason
+	}
+	return g, nil
+}
+
+func (s brokerStore) markStale(output, id, reason string) {
+	path := filepath.Join(s.generationDir(output, id), "stale.json")
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	_ = writeJSONFile(path, map[string]string{"reason": reason, "at": time.Now().UTC().Format(time.RFC3339)})
+}
+
+// ---- an open generation: pages, key lookup and sources ----
+
+type brokerGen struct {
+	store   brokerStore
+	meta    BrokerGeneration
+	dir     string
+	keys    *os.File
+	count   int
+	bounds  []string
+	mu      sync.Mutex
+	pages   map[int]*brokerPage
+	privs   map[int]*brokerPrivatePage
+	order   []int
+	srcRoot string
+}
+
+func (s brokerStore) open(output, id string) (*brokerGen, error) {
+	meta, err := s.generation(output, id)
+	if err != nil {
+		return nil, err
+	}
+	dir := s.generationDir(output, id)
+	var bounds []string
+	if err := readJSONFile(filepath.Join(dir, "bounds.json"), 256*MiB, &bounds); err != nil || len(bounds) != meta.Pages {
+		return nil, errors.New("generation bounds unavailable")
+	}
+	keys, err := os.Open(filepath.Join(dir, "keys.bin"))
+	if err != nil {
+		return nil, errors.New("generation keys unavailable")
+	}
+	info, err := keys.Stat()
+	if err != nil || info.Size() != int64(meta.Files)*brokerKeyRecord {
+		keys.Close()
+		return nil, errors.New("generation keys unavailable")
+	}
+	return &brokerGen{store: s, meta: meta, dir: dir, keys: keys, count: meta.Files, bounds: bounds,
+		pages: map[int]*brokerPage{}, privs: map[int]*brokerPrivatePage{}}, nil
+}
+
+func (g *brokerGen) Close() { g.keys.Close() }
+
+func pageName(n int) string { return fmt.Sprintf("%06d.json", n) }
+
+func (g *brokerGen) page(n int) (*brokerPage, *brokerPrivatePage, error) {
+	if n < 0 || n >= g.meta.Pages {
+		return nil, nil, errors.New("page out of range")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p, ok := g.pages[n]; ok {
+		return p, g.privs[n], nil
+	}
+	var p brokerPage
+	var q brokerPrivatePage
+	if err := readJSONFile(filepath.Join(g.dir, "pages", pageName(n)), 64*MiB, &p); err != nil {
+		return nil, nil, errors.New("page unavailable")
+	}
+	if err := readJSONFile(filepath.Join(g.dir, "private", pageName(n)), 64*MiB, &q); err != nil || len(q.Entries) != len(p.Entries) {
+		return nil, nil, errors.New("page unavailable")
+	}
+	if len(g.order) >= 8 {
+		delete(g.pages, g.order[0])
+		delete(g.privs, g.order[0])
+		g.order = g.order[1:]
+	}
+	g.pages[n], g.privs[n] = &p, &q
+	g.order = append(g.order, n)
+	return &p, &q, nil
+}
+
+// byKey finds an entry by its key with a binary search of keys.bin.
+func (g *brokerGen) byKey(key string) (BrokerEntry, brokerPrivate, string, error) {
+	want, err := hex.DecodeString(key)
+	if err != nil || len(want) != 32 {
+		return BrokerEntry{}, brokerPrivate{}, "", errors.New("unknown file")
+	}
+	lo, hi := 0, g.count
+	record := make([]byte, brokerKeyRecord)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if _, err := g.keys.ReadAt(record, int64(mid)*brokerKeyRecord); err != nil {
+			return BrokerEntry{}, brokerPrivate{}, "", err
+		}
+		switch c := strings.Compare(string(record[:32]), string(want)); {
+		case c == 0:
+			page := int(binary.BigEndian.Uint32(record[32:36]))
+			pos := int(binary.BigEndian.Uint32(record[36:40]))
+			p, q, err := g.page(page)
+			if err != nil || pos >= len(p.Entries) {
+				return BrokerEntry{}, brokerPrivate{}, "", errors.New("unknown file")
+			}
+			return p.Entries[pos], q.Entries[pos], q.Root, nil
+		case c < 0:
+			lo = mid + 1
+		default:
+			hi = mid
+		}
+	}
+	return BrokerEntry{}, brokerPrivate{}, "", errors.New("unknown file")
+}
+
+// byPath finds an entry by its published path.
+func (g *brokerGen) byPath(path string) (BrokerEntry, bool) {
+	n := sort.Search(len(g.bounds), func(i int) bool { return g.bounds[i] > path }) - 1
+	if n < 0 {
+		return BrokerEntry{}, false
+	}
+	p, _, err := g.page(n)
+	if err != nil {
+		return BrokerEntry{}, false
+	}
+	i := sort.Search(len(p.Entries), func(i int) bool { return p.Entries[i].Path >= path })
+	if i < len(p.Entries) && p.Entries[i].Path == path {
+		return p.Entries[i], true
+	}
+	return BrokerEntry{}, false
+}
+
+func (g *brokerGen) index(key string) (d.Index, error) {
+	if !validHex(key, 32) {
+		return d.Index{}, errors.New("unknown file")
+	}
+	return readIndex(filepath.Join(g.dir, "indexes", key+".caibx"))
+}
+
+// source opens a published file after checking that it is still the object
+// the generation indexed. Every served chunk is verified again by its hash.
+func (g *brokerGen) source(e BrokerEntry, p brokerPrivate, root string) (*os.File, error) {
+	f, err := os.Open(filepath.Join(root, filepath.FromSlash(e.Path)))
+	if err != nil {
+		g.stale("a published file is missing")
+		return nil, errors.New("generation is no longer available")
+	}
+	id, written, err := brokerIdentity(f)
+	info, statErr := f.Stat()
+	if err != nil || statErr != nil || id != p.Identity || info.Size() != e.Size || written != p.Written {
+		f.Close()
+		g.stale("a published file changed")
+		return nil, errors.New("generation is no longer available")
+	}
+	return f, nil
+}
+
+func (g *brokerGen) stale(reason string) {
+	g.store.markStale(g.meta.Output, g.meta.ID, reason)
+}
+
+// readChunk reads one indexed chunk and verifies it against its ID.
+func (g *brokerGen) readChunk(f *os.File, c d.IndexChunk, buf []byte) ([]byte, error) {
+	if c.Size > uint64(len(buf)) {
+		buf = make([]byte, c.Size)
+	}
+	b := buf[:c.Size]
+	if _, err := f.ReadAt(b, int64(c.Start)); err != nil {
+		g.stale("a published file became shorter")
+		return nil, errors.New("generation is no longer available")
+	}
+	if sha256.Sum256(b) != c.ID {
+		g.stale("a published file changed in place")
+		return nil, errors.New("generation is no longer available")
+	}
+	return b, nil
+}

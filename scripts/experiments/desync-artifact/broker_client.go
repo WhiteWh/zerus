@@ -1,0 +1,696 @@
+// Broker client: compare local files with a published generation and fetch
+// only what differs. A changed file is rebuilt in place with desync, its own
+// old bytes as the seed; a small or unrelated file travels whole.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	d "github.com/folbricht/desync"
+)
+
+type BrokerPullConfig struct {
+	Identity    string   `json:"identity"`
+	Endpoint    string   `json:"endpoint"`
+	Broker      string   `json:"broker_fingerprint"`
+	Output      string   `json:"output"`
+	Generation  string   `json:"generation,omitempty"`
+	Parts       []string `json:"parts,omitempty"`
+	Destination string   `json:"destination"`
+	State       string   `json:"state"`
+	RemoveExtra bool     `json:"remove_extra,omitempty"`
+	Full        bool     `json:"full,omitempty"`
+	StashBytes  int64    `json:"stash_bytes,omitempty"`
+	ReadIdle    int      `json:"read_idle_seconds,omitempty"`
+}
+
+func loadPullConfig(path string) (*BrokerPullConfig, error) {
+	var cfg BrokerPullConfig
+	if err := readStrictJSON(path, MiB, &cfg); err != nil {
+		return nil, err
+	}
+	if !validHex(cfg.Broker, 32) {
+		return nil, errors.New("broker_fingerprint must be the broker's 64-hex certificate fingerprint")
+	}
+	if cfg.Output != "" && !brokerName.MatchString(cfg.Output) {
+		return nil, errors.New("output name is invalid")
+	}
+	if cfg.Generation != "" && !validGenerationID(cfg.Generation) {
+		return nil, errors.New("generation id is invalid")
+	}
+	if cfg.StashBytes == 0 {
+		cfg.StashBytes = 256 * MiB
+	}
+	if cfg.StashBytes < 0 {
+		return nil, errors.New("stash_bytes must be positive")
+	}
+	if cfg.RemoveExtra && len(cfg.Parts) > 0 {
+		return nil, errors.New("remove_extra applies to a whole output, not to parts")
+	}
+	return &cfg, nil
+}
+
+type brokerClient struct {
+	http *http.Client
+	base string
+}
+
+func newBrokerClient(cfg *BrokerPullConfig) (*brokerClient, error) {
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u.Scheme != "https" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("endpoint must be https://ADDRESS:PORT")
+	}
+	if err := overlayAddress(u.Host, false); err != nil {
+		return nil, fmt.Errorf("endpoint: %w", err)
+	}
+	idle, err := readIdleBound(cfg.ReadIdle)
+	if err != nil {
+		return nil, err
+	}
+	pair, _, err := loadIdentity(cfg.Identity)
+	if err != nil {
+		return nil, fmt.Errorf("client identity: %w", err)
+	}
+	address := u.Host
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}, InsecureSkipVerify: true,
+		VerifyConnection: verifyPeer(cfg.Broker, x509.ExtKeyUsageServerAuth), SessionTicketsDisabled: true}
+	transport := &http.Transport{Proxy: nil, DisableCompression: true, MaxConnsPerHost: 4, MaxIdleConnsPerHost: 4,
+		IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 16384, TLSHandshakeTimeout: 10 * time.Second, TLSClientConfig: tlsConfig,
+		DialContext: func(ctx context.Context, _, target string) (net.Conn, error) {
+			if target != address {
+				return nil, errors.New("alternate address refused")
+			}
+			conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", address)
+			if err != nil {
+				return nil, err
+			}
+			return newIdleConn(conn, idle), nil
+		}}
+	// No overall deadline: a large file may take hours over a relay; the idle
+	// bound ends a silent connection.
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
+	return &brokerClient{http: client, base: "https://" + address}, nil
+}
+
+func (c *brokerClient) do(method, path string, body io.Reader, header map[string]string) (*http.Response, error) {
+	req, err := http.NewRequest(method, c.base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		var e struct {
+			Error string `json:"error"`
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = json.Unmarshal(b, &e)
+		if e.Error == "" {
+			e.Error = resp.Status
+		}
+		return nil, fmt.Errorf("broker refused (%d): %s", resp.StatusCode, e.Error)
+	}
+	return resp, nil
+}
+
+func (c *brokerClient) getJSON(path string, value any) error {
+	resp, err := c.do(http.MethodGet, path, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return json.NewDecoder(io.LimitReader(resp.Body, 128*MiB)).Decode(value)
+}
+
+type BrokerPulled struct {
+	Output        string `json:"output"`
+	Generation    string `json:"generation"`
+	Files         int    `json:"files"`
+	Same          int    `json:"same"`
+	Delta         int    `json:"delta"`
+	Full          int    `json:"full"`
+	Removed       int    `json:"removed"`
+	ReceivedBytes int64  `json:"received_bytes"`
+	ReusedBytes   int64  `json:"reused_bytes"`
+	Seconds       int64  `json:"seconds"`
+}
+
+type localRecord struct {
+	Size    int64  `json:"size"`
+	Written int64  `json:"written"`
+	SHA256  string `json:"sha256"`
+}
+
+type localState struct {
+	Files map[string]localRecord `json:"files"`
+}
+
+// filetimeUnix converts a Windows FILETIME count to Unix nanoseconds.
+func filetimeUnix(ft int64) int64 { return (ft - 116444736000000000) * 100 }
+
+func hashLocal(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type puller struct {
+	cfg     *BrokerPullConfig
+	client  *brokerClient
+	gen     BrokerGeneration
+	prefix  string
+	state   localState
+	result  BrokerPulled
+	log     io.Writer
+	bundle  []BrokerEntry
+	bundleN int64
+}
+
+func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
+	started := time.Now()
+	d.Digest = d.SHA256{}
+	if err := localPath(cfg.Destination); err != nil {
+		return BrokerPulled{}, fmt.Errorf("destination: %w", err)
+	}
+	if err := localPath(cfg.State); err != nil {
+		return BrokerPulled{}, fmt.Errorf("state: %w", err)
+	}
+	if rel, err := filepath.Rel(cfg.Destination, cfg.State); err == nil && !strings.HasPrefix(rel, "..") {
+		return BrokerPulled{}, errors.New("the state folder must be outside the destination")
+	}
+	if cfg.Output == "" {
+		return BrokerPulled{}, errors.New("pull needs an output")
+	}
+	client, err := newBrokerClient(cfg)
+	if err != nil {
+		return BrokerPulled{}, err
+	}
+	p := &puller{cfg: cfg, client: client, log: log, state: localState{Files: map[string]localRecord{}}}
+	var list struct {
+		Generations []BrokerGeneration `json:"generations"`
+	}
+	if err := client.getJSON("/broker/v1/outputs/"+cfg.Output+"/generations", &list); err != nil {
+		return p.result, err
+	}
+	for _, g := range list.Generations {
+		if (cfg.Generation == "" && g.State == "ready") || g.ID == cfg.Generation {
+			p.gen = g
+			break
+		}
+	}
+	if p.gen.ID == "" {
+		return p.result, errors.New("the broker has no ready generation of this output")
+	}
+	p.prefix = "/broker/v1/generations/" + cfg.Output + "/" + p.gen.ID
+	p.result.Output, p.result.Generation = cfg.Output, p.gen.ID
+	if err := os.MkdirAll(cfg.State, 0700); err != nil {
+		return p.result, err
+	}
+	if err := os.MkdirAll(cfg.Destination, 0700); err != nil {
+		return p.result, err
+	}
+	statePath := filepath.Join(cfg.State, "local-"+cfg.Output+".json")
+	_ = readJSONFile(statePath, 1024*MiB, &p.state)
+	if p.state.Files == nil {
+		p.state.Files = map[string]localRecord{}
+	}
+	wanted := map[string]bool{}
+	for page := 0; ; {
+		var answer struct {
+			Entries []BrokerEntry `json:"entries"`
+			Next    *int          `json:"next"`
+		}
+		if err := client.getJSON(fmt.Sprintf("%s/catalog?page=%d", p.prefix, page), &answer); err != nil {
+			return p.result, err
+		}
+		for _, e := range answer.Entries {
+			if !p.selected(e) {
+				continue
+			}
+			if !portablePath(e.Path) || !validHex(e.Key, 32) || !validHex(e.SHA256, 32) || e.Size < 0 {
+				return p.result, errors.New("the broker sent an invalid catalog entry")
+			}
+			wanted[strings.ToLower(e.Path)] = true
+			p.result.Files++
+			if err := p.file(e); err != nil {
+				return p.result, fmt.Errorf("%s: %w", e.Path, err)
+			}
+		}
+		if answer.Next == nil {
+			break
+		}
+		page = *answer.Next
+	}
+	if err := p.flushBundle(); err != nil {
+		return p.result, p.retired(err)
+	}
+	if cfg.RemoveExtra {
+		if err := p.removeExtra(wanted); err != nil {
+			return p.result, err
+		}
+	}
+	if err := writeJSONFile(statePath, p.state); err != nil {
+		return p.result, err
+	}
+	p.result.Seconds = int64(time.Since(started).Seconds())
+	return p.result, nil
+}
+
+func (p *puller) selected(e BrokerEntry) bool {
+	if len(p.cfg.Parts) == 0 {
+		return true
+	}
+	for _, part := range p.cfg.Parts {
+		if e.Part == part {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *puller) local(e BrokerEntry) string {
+	return filepath.Join(p.cfg.Destination, filepath.FromSlash(e.Path))
+}
+
+func (p *puller) progress(format string, args ...any) {
+	if p.log != nil {
+		fmt.Fprintf(p.log, format+"\n", args...)
+	}
+}
+
+// retired explains a broken transfer when the broker retired the generation
+// meanwhile (its source changed); otherwise the original error stands.
+func (p *puller) retired(err error) error {
+	var list struct {
+		Generations []BrokerGeneration `json:"generations"`
+	}
+	if p.client.getJSON("/broker/v1/outputs/"+p.cfg.Output+"/generations", &list) != nil {
+		return err
+	}
+	for _, g := range list.Generations {
+		if g.ID == p.gen.ID && g.State != "ready" {
+			return fmt.Errorf("generation is no longer available (%s); pull again after the next publication", g.StaleReason)
+		}
+	}
+	return err
+}
+
+func (p *puller) file(e BrokerEntry) error {
+	if err := p.fileOnce(e); err != nil {
+		return p.retired(err)
+	}
+	return nil
+}
+
+func (p *puller) fileOnce(e BrokerEntry) error {
+	path := p.local(e)
+	info, err := os.Lstat(path)
+	switch {
+	case os.IsNotExist(err):
+		return p.full(e)
+	case err != nil:
+		return err
+	case !info.Mode().IsRegular():
+		return errors.New("the local path exists and is not a regular file")
+	}
+	if info.Size() == e.Size {
+		rec, cached := p.state.Files[e.Path]
+		sum := ""
+		if cached && rec.Size == info.Size() && rec.Written == info.ModTime().UnixNano() {
+			sum = rec.SHA256
+		} else if sum, err = hashLocal(path); err != nil {
+			return err
+		}
+		if sum == e.SHA256 {
+			p.result.Same++
+			p.result.ReusedBytes += e.Size
+			if filetimeUnix(e.Modified) != info.ModTime().UnixNano() {
+				_ = setWritten(path, e.Modified)
+			}
+			return p.remember(e, path)
+		}
+	}
+	if p.cfg.Full || info.Size() == 0 || e.Size < brokerSmallFile {
+		return p.full(e)
+	}
+	return p.delta(e, path)
+}
+
+func (p *puller) remember(e BrokerEntry, path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	p.state.Files[e.Path] = localRecord{Size: info.Size(), Written: info.ModTime().UnixNano(), SHA256: e.SHA256}
+	return nil
+}
+
+// full fetches a whole file: small ones ride in a bundle.
+func (p *puller) full(e BrokerEntry) error {
+	if e.Size < brokerSmallFile {
+		if p.bundleN+e.Size > brokerBundleBytes || len(p.bundle) >= brokerBundleFiles {
+			if err := p.flushBundle(); err != nil {
+				return err
+			}
+		}
+		p.bundle = append(p.bundle, e)
+		p.bundleN += e.Size
+		return nil
+	}
+	return p.content(e)
+}
+
+func partName(path string) string {
+	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".hgs-pull")
+}
+
+// install verifies a written temporary file and puts it in place.
+func (p *puller) install(e BrokerEntry, tmp string, sum hash.Hash) error {
+	if hex.EncodeToString(sum.Sum(nil)) != e.SHA256 {
+		os.Remove(tmp)
+		return errors.New("received content does not match the published hash")
+	}
+	if err := setWritten(tmp, e.Modified); err != nil {
+		return err
+	}
+	path := p.local(e)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return p.remember(e, path)
+}
+
+func (p *puller) content(e BrokerEntry) error {
+	path := p.local(e)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp := partName(path)
+	sum := sha256.New()
+	offset := int64(0)
+	if info, err := os.Lstat(tmp); err == nil && info.Mode().IsRegular() && info.Size() <= e.Size {
+		// Resume: the bytes already here count toward the hash.
+		f, err := os.Open(tmp)
+		if err == nil {
+			offset, err = io.Copy(sum, f)
+			f.Close()
+		}
+		if err != nil {
+			offset, sum = 0, sha256.New()
+		}
+	}
+	header := map[string]string{}
+	if offset > 0 {
+		header["Range"] = fmt.Sprintf("bytes=%d-", offset)
+	}
+	resp, err := p.client.do(http.MethodGet, p.prefix+"/files/"+e.Key+"/content", nil, header)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if offset > 0 && resp.StatusCode == http.StatusPartialContent {
+		flags = os.O_WRONLY | os.O_APPEND
+	} else {
+		offset, sum = 0, sha256.New()
+	}
+	out, err := os.OpenFile(tmp, flags, 0600)
+	if err != nil {
+		return err
+	}
+	n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(resp.Body, e.Size-offset))
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if err != nil || syncErr != nil || closeErr != nil || offset+n != e.Size {
+		return errors.New("transfer interrupted; pull again to resume")
+	}
+	p.result.ReceivedBytes += n
+	p.result.Full++
+	return p.install(e, tmp, sum)
+}
+
+func (p *puller) flushBundle() error {
+	if len(p.bundle) == 0 {
+		return nil
+	}
+	items := p.bundle
+	p.bundle, p.bundleN = nil, 0
+	keys := make([]string, len(items))
+	for i, e := range items {
+		keys[i] = e.Key
+	}
+	body, _ := json.Marshal(map[string]any{"keys": keys})
+	resp, err := p.client.do(http.MethodPost, p.prefix+"/bundle", bytes.NewReader(body), map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	in := bufio.NewReaderSize(resp.Body, 1<<20)
+	for _, e := range items {
+		var head [40]byte
+		if _, err := io.ReadFull(in, head[:]); err != nil {
+			return errors.New("bundle interrupted; pull again")
+		}
+		if hex.EncodeToString(head[:32]) != e.Key || int64(binary.BigEndian.Uint64(head[32:])) != e.Size {
+			return errors.New("bundle order mismatch")
+		}
+		path := p.local(e)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		tmp := partName(path)
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			return err
+		}
+		sum := sha256.New()
+		n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(in, e.Size))
+		syncErr, closeErr := out.Sync(), out.Close()
+		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
+			return errors.New("bundle interrupted; pull again")
+		}
+		p.result.ReceivedBytes += n
+		p.result.Full++
+		if err := p.install(e, tmp, sum); err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+	}
+	return nil
+}
+
+// spoolStore serves the chunks a delta response carried, and fetches any
+// other chunk the assembly asks for (stash fallback) from the broker.
+type spoolStore struct {
+	file   *os.File
+	at     map[d.ChunkID][2]int64
+	client *brokerClient
+	prefix string
+	key    string
+}
+
+func (s *spoolStore) GetChunk(id d.ChunkID) (*d.Chunk, error) {
+	if loc, ok := s.at[id]; ok {
+		b := make([]byte, loc[1])
+		if _, err := s.file.ReadAt(b, loc[0]); err != nil {
+			return nil, err
+		}
+		return d.NewChunkWithID(id, b, false)
+	}
+	resp, err := s.client.do(http.MethodGet, s.prefix+"/files/"+s.key+"/chunks/"+hex.EncodeToString(id[:]), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 16*MiB+1))
+	if err != nil {
+		return nil, err
+	}
+	return d.NewChunkWithID(id, b, false)
+}
+
+func (s *spoolStore) HasChunk(id d.ChunkID) (bool, error) { return true, nil }
+func (s *spoolStore) Close() error                        { return nil }
+func (s *spoolStore) String() string                      { return "broker-delta" }
+
+// delta sends the local file's chunk list; the broker answers with the
+// missing chunks (rebuilt in place) or with the whole file.
+func (p *puller) delta(e BrokerEntry, path string) error {
+	avg := p.gen.Average
+	local, _, err := d.IndexFromFile(context.Background(), path, 1, avg/4, avg, avg*4, d.NullProgressBar{})
+	if err != nil {
+		return err
+	}
+	ids := make([]byte, 0, len(local.Chunks)*32)
+	seen := map[d.ChunkID]bool{}
+	var localSize int64
+	for _, c := range local.Chunks {
+		localSize += int64(c.Size)
+		if !seen[c.ID] {
+			seen[c.ID] = true
+			ids = append(ids, c.ID[:]...)
+		}
+	}
+	resp, err := p.client.do(http.MethodPost, p.prefix+"/files/"+e.Key+"/delta", bytes.NewReader(ids), map[string]string{"Content-Type": "application/octet-stream"})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	in := bufio.NewReaderSize(resp.Body, 1<<20)
+	line, err := in.ReadSlice('\n')
+	if err != nil || len(line) > 4096 {
+		return errors.New("invalid delta answer")
+	}
+	var head struct {
+		Mode       string `json:"mode"`
+		Bytes      int64  `json:"bytes"`
+		IndexBytes int64  `json:"index_bytes"`
+		Chunks     int    `json:"chunks"`
+	}
+	if err := json.Unmarshal(line, &head); err != nil {
+		return errors.New("invalid delta answer")
+	}
+	if head.Mode == "full" {
+		tmp := partName(path)
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			return err
+		}
+		sum := sha256.New()
+		n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(in, e.Size))
+		syncErr, closeErr := out.Sync(), out.Close()
+		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
+			return errors.New("transfer interrupted; pull again")
+		}
+		p.result.ReceivedBytes += n
+		p.result.Full++
+		return p.install(e, tmp, sum)
+	}
+	if head.Mode != "delta" || head.IndexBytes <= 0 || head.IndexBytes > maxWireIndex || head.Chunks < 0 || head.Chunks > maxWireChunks {
+		return errors.New("invalid delta answer")
+	}
+	indexBytes := make([]byte, head.IndexBytes)
+	if _, err := io.ReadFull(in, indexBytes); err != nil {
+		return errors.New("delta interrupted; pull again")
+	}
+	target, err := d.IndexFromReader(bytes.NewReader(indexBytes))
+	if err != nil || target.Length() != e.Size || len(target.Chunks) != e.Chunks {
+		return errors.New("the broker sent an index that does not match the catalog")
+	}
+	spoolPath := filepath.Join(p.cfg.State, "delta.spool")
+	spool, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { spool.Close(); os.Remove(spoolPath) }()
+	store := &spoolStore{file: spool, at: map[d.ChunkID][2]int64{}, client: p.client, prefix: p.prefix, key: e.Key}
+	var at int64
+	maxChunk := int64(avg * 4)
+	buf := make([]byte, maxChunk)
+	for i := 0; i < head.Chunks; i++ {
+		var frame [36]byte
+		if _, err := io.ReadFull(in, frame[:]); err != nil {
+			return errors.New("delta interrupted; pull again")
+		}
+		size := int64(binary.BigEndian.Uint32(frame[32:]))
+		if size <= 0 || size > maxChunk {
+			return errors.New("invalid delta chunk")
+		}
+		b := buf[:size]
+		if _, err := io.ReadFull(in, b); err != nil {
+			return errors.New("delta interrupted; pull again")
+		}
+		var id d.ChunkID
+		copy(id[:], frame[:32])
+		if sha256.Sum256(b) != id {
+			return errors.New("a delta chunk does not match its hash")
+		}
+		if _, err := spool.WriteAt(b, at); err != nil {
+			return err
+		}
+		store.at[id] = [2]int64{at, size}
+		at += size
+	}
+	p.result.ReceivedBytes += at
+	seed, err := d.NewFileSeed(path, path, local)
+	if err != nil {
+		return err
+	}
+	stash := p.cfg.StashBytes
+	if _, err := d.AssembleFile(context.Background(), path, target, store, []d.Seed{seed}, d.AssembleOptions{N: 1, StashLimitBytes: &stash}); err != nil {
+		p.progress("delta assembly of %s failed; fetching it whole", e.Path)
+		return p.content(e)
+	}
+	sum, err := hashLocal(path)
+	if err != nil {
+		return err
+	}
+	if sum != e.SHA256 {
+		p.progress("delta result of %s did not verify; fetching it whole", e.Path)
+		return p.content(e)
+	}
+	if err := setWritten(path, e.Modified); err != nil {
+		return err
+	}
+	p.result.Delta++
+	p.result.ReusedBytes += e.Size - at
+	return p.remember(e, path)
+}
+
+// removeExtra deletes local files the generation does not contain.
+func (p *puller) removeExtra(wanted map[string]bool) error {
+	return filepath.WalkDir(p.cfg.Destination, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if e.IsDir() || !e.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(p.cfg.Destination, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if wanted[strings.ToLower(rel)] {
+			return nil
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		delete(p.state.Files, rel)
+		p.result.Removed++
+		return nil
+	})
+}

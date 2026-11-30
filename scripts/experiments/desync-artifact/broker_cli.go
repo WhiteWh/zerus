@@ -1,0 +1,390 @@
+// Broker commands: serve, publish, access, connection, job, pull and status.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"time"
+)
+
+const brokerUsage = `hgs-executor broker commands (see services/artifact-executor/README.md):
+  broker-serve CONFIG                         serve admitted clients until stopped
+  broker-publish CONFIG OUTPUT [LABEL=VALUE]  publish the output folder as a new generation
+  broker-access CONFIG add NAME FINGERPRINT   admit a client key
+  broker-access CONFIG revoke NAME            remove a client
+  broker-access CONFIG list                   list admitted clients
+  broker-connection CONFIG                    print what a client needs to connect
+  broker-job CONFIG start NAME [KEY=VALUE]    register an outside job; prints its id
+  broker-job CONFIG update ID KEY=VALUE...    report stage, part, progress or message
+  broker-job CONFIG finish ID succeeded|failed [KEY=VALUE]
+  broker-ue CONFIG detect ROOT                module ue: suggest outputs for projects below ROOT
+  broker-ue CONFIG follow ID LOG [idle=MIN] [publish=OUTPUT]
+                                              module ue: follow a cook or automation log into a job
+  broker-pull PULLCONFIG                      fetch an output into a local folder
+  broker-status PULLCONFIG [watch]            print the broker's status (watch: redraw every 5 s)
+  broker-web PULLCONFIG [127.0.0.1:PORT]      status page on this computer's loopback`
+
+func setMemoryLimit(bytes int64) { debug.SetMemoryLimit(bytes) }
+
+func readStrictJSON(path string, limit int64, value any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) > limit {
+		return errors.New("configuration exceeds 1 MiB")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return fmt.Errorf("configuration: %w", err)
+	}
+	return nil
+}
+
+func loadBrokerConfig(path string) (*BrokerConfig, error) {
+	var cfg BrokerConfig
+	if err := readStrictJSON(path, MiB, &cfg); err != nil {
+		return nil, err
+	}
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.State, 0700); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func printJSON(value any) {
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	_ = encoder.Encode(value)
+}
+
+func keyValues(args []string) (map[string]string, error) {
+	values := map[string]string{}
+	for _, arg := range args {
+		k, v, ok := strings.Cut(arg, "=")
+		if !ok || !brokerLabel.MatchString(k) || len(v) > 200 || strings.ContainsAny(v, "\r\n\x00") {
+			return nil, fmt.Errorf("expected KEY=VALUE, got %q", arg)
+		}
+		values[k] = v
+	}
+	return values, nil
+}
+
+// runBrokerCommand returns the process exit code.
+func runBrokerCommand(args []string) int {
+	if err := brokerCommand(args); err != nil {
+		fmt.Fprintln(os.Stderr, "broker:", err)
+		return 1
+	}
+	return 0
+}
+
+func brokerCommand(args []string) error {
+	if len(args) < 2 {
+		return errors.New(brokerUsage)
+	}
+	command, config, rest := args[0], args[1], args[2:]
+	if !filepath.IsAbs(config) {
+		abs, err := filepath.Abs(config)
+		if err != nil {
+			return err
+		}
+		config = abs
+	}
+	switch command {
+	case "broker-pull":
+		cfg, err := loadPullConfig(config)
+		if err != nil {
+			return err
+		}
+		result, err := pullOutput(cfg, os.Stderr)
+		if err != nil {
+			return err
+		}
+		printJSON(result)
+		return nil
+	case "broker-status":
+		cfg, err := loadPullConfig(config)
+		if err != nil {
+			return err
+		}
+		client, err := newBrokerClient(cfg)
+		if err != nil {
+			return err
+		}
+		if len(rest) == 1 && rest[0] == "watch" {
+			return watchStatus(client, 5*time.Second)
+		}
+		if len(rest) == 1 && rest[0] == "text" {
+			s, err := fetchStatus(client)
+			if err != nil {
+				return err
+			}
+			renderStatus(os.Stdout, s)
+			return nil
+		}
+		var status json.RawMessage
+		if err := client.getJSON("/broker/v1/status", &status); err != nil {
+			return err
+		}
+		var pretty bytes.Buffer
+		_ = json.Indent(&pretty, status, "", "  ")
+		fmt.Println(pretty.String())
+		return nil
+	}
+	if command == "broker-web" {
+		cfg, err := loadPullConfig(config)
+		if err != nil {
+			return err
+		}
+		client, err := newBrokerClient(cfg)
+		if err != nil {
+			return err
+		}
+		address := "127.0.0.1:7451"
+		if len(rest) == 1 {
+			address = rest[0]
+		}
+		return serveView(client, address)
+	}
+	cfg, err := loadBrokerConfig(config)
+	if err != nil {
+		return err
+	}
+	switch command {
+	case "broker-ue":
+		return ueCommandLine(cfg, rest)
+	case "broker-serve":
+		if len(rest) != 0 {
+			return errors.New(brokerUsage)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		return serveBrokerUntil(ctx, cfg, func(addresses []string) {
+			fmt.Fprintln(os.Stderr, "broker serving on", strings.Join(addresses, " "))
+		})
+	case "broker-publish":
+		if len(rest) < 1 {
+			return errors.New(brokerUsage)
+		}
+		labels, err := keyValues(rest[1:])
+		if err != nil {
+			return err
+		}
+		result, err := publishOutput(cfg, rest[0], labels)
+		if err != nil {
+			return err
+		}
+		printJSON(result)
+		return nil
+	case "broker-access":
+		clients, err := accessCommand(cfg, rest)
+		if err != nil {
+			return err
+		}
+		printJSON(clients)
+		return nil
+	case "broker-connection":
+		if cfg.Identity == "" {
+			return errors.New("broker configuration names no identity")
+		}
+		_, fingerprint, err := loadIdentity(cfg.Identity)
+		if err != nil {
+			return err
+		}
+		endpoints := []string{}
+		for _, address := range cfg.Listen {
+			endpoints = append(endpoints, "https://"+address)
+		}
+		printJSON(map[string]any{"endpoints": endpoints, "broker_fingerprint": fingerprint,
+			"outputs": outputNames(cfg)})
+		return nil
+	case "broker-job":
+		return jobCommand(cfg, rest)
+	}
+	return errors.New(brokerUsage)
+}
+
+func outputNames(cfg *BrokerConfig) []string {
+	names := []string{}
+	for _, o := range cfg.Outputs {
+		names = append(names, o.Name)
+	}
+	return names
+}
+
+// accessCommand adds, revokes or lists admitted clients.
+func accessCommand(cfg *BrokerConfig, args []string) (brokerClients, error) {
+	clients, err := loadClients(cfg)
+	if err != nil {
+		return clients, err
+	}
+	switch {
+	case len(args) == 3 && args[0] == "add":
+		name, fingerprint := args[1], strings.ToLower(args[2])
+		if !brokerName.MatchString(name) || !validHex(fingerprint, 32) {
+			return clients, errors.New("add takes a NAME and a 64-hex certificate fingerprint")
+		}
+		kept := clients.Clients[:0]
+		for _, c := range clients.Clients {
+			if c.Name != name && c.Fingerprint != fingerprint {
+				kept = append(kept, c)
+			}
+		}
+		clients.Clients = append(kept, BrokerClient{Name: name, Fingerprint: fingerprint, Added: time.Now().UTC().Format(time.RFC3339)})
+	case len(args) == 2 && args[0] == "revoke":
+		kept := clients.Clients[:0]
+		found := false
+		for _, c := range clients.Clients {
+			if c.Name == args[1] {
+				found = true
+				continue
+			}
+			kept = append(kept, c)
+		}
+		if !found {
+			return clients, fmt.Errorf("no client named %q", args[1])
+		}
+		clients.Clients = kept
+	case len(args) == 1 && args[0] == "list":
+		return clients, nil
+	default:
+		return clients, errors.New(brokerUsage)
+	}
+	sort.Slice(clients.Clients, func(i, j int) bool { return clients.Clients[i].Name < clients.Clients[j].Name })
+	return clients, writeJSONFile(clientsPath(cfg), clients)
+}
+
+// ---- outside jobs ----
+
+type BrokerJob struct {
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	State    string            `json:"state"`
+	Started  string            `json:"started"`
+	Updated  string            `json:"updated"`
+	Finished string            `json:"finished,omitempty"`
+	Fields   map[string]string `json:"fields,omitempty"`
+}
+
+var jobID = regexp.MustCompile(`^[0-9a-f]{16}-[0-9a-f]{8}$`)
+
+func jobsDir(cfg *BrokerConfig) string { return filepath.Join(cfg.State, "jobs") }
+
+func readJobs(cfg *BrokerConfig, limit int) []BrokerJob {
+	entries, err := os.ReadDir(jobsDir(cfg))
+	jobs := []BrokerJob{}
+	if err != nil {
+		return jobs
+	}
+	names := []string{}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") && jobID.MatchString(strings.TrimSuffix(e.Name(), ".json")) {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	for _, name := range names {
+		if len(jobs) >= limit {
+			break
+		}
+		var j BrokerJob
+		if readJSONFile(filepath.Join(jobsDir(cfg), name), 64*1024, &j) == nil {
+			jobs = append(jobs, j)
+		}
+	}
+	return jobs
+}
+
+func jobCommand(cfg *BrokerConfig, args []string) error {
+	if err := os.MkdirAll(jobsDir(cfg), 0700); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	switch {
+	case len(args) >= 2 && args[0] == "start":
+		if !brokerName.MatchString(args[1]) {
+			return errors.New("a job name is 1..64 letters, digits, dot, dash or underscore")
+		}
+		fields, err := keyValues(args[2:])
+		if err != nil {
+			return err
+		}
+		id, err := newGenerationID(time.Now())
+		if err != nil {
+			return err
+		}
+		j := BrokerJob{ID: id, Name: args[1], State: "running", Started: now, Updated: now, Fields: fields}
+		if err := writeJSONFile(filepath.Join(jobsDir(cfg), id+".json"), j); err != nil {
+			return err
+		}
+		pruneJobs(cfg, 500)
+		fmt.Println(id)
+		return nil
+	case len(args) >= 2 && (args[0] == "update" || args[0] == "finish"):
+		if !jobID.MatchString(args[1]) {
+			return errors.New("unknown job id")
+		}
+		path := filepath.Join(jobsDir(cfg), args[1]+".json")
+		var j BrokerJob
+		if err := readJSONFile(path, 64*1024, &j); err != nil {
+			return errors.New("unknown job id")
+		}
+		rest := args[2:]
+		if args[0] == "finish" {
+			if len(rest) < 1 || (rest[0] != "succeeded" && rest[0] != "failed") {
+				return errors.New("finish takes succeeded or failed")
+			}
+			j.State, j.Finished = rest[0], now
+			rest = rest[1:]
+		}
+		fields, err := keyValues(rest)
+		if err != nil {
+			return err
+		}
+		if j.Fields == nil {
+			j.Fields = map[string]string{}
+		}
+		for k, v := range fields {
+			j.Fields[k] = v
+		}
+		if len(j.Fields) > 32 {
+			return errors.New("a job keeps up to 32 fields")
+		}
+		j.Updated = now
+		return writeJSONFile(path, j)
+	}
+	return errors.New(brokerUsage)
+}
+
+func pruneJobs(cfg *BrokerConfig, keep int) {
+	entries, err := os.ReadDir(jobsDir(cfg))
+	if err != nil || len(entries) <= keep {
+		return
+	}
+	names := []string{}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names[:len(names)-keep] {
+		os.Remove(filepath.Join(jobsDir(cfg), name))
+	}
+}

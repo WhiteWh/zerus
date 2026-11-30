@@ -22,6 +22,7 @@ REQUIRED = (
     "1-managing-pc/README.md",
     "2-managed-pc/INSTALL.cmd",
     "2-managed-pc/installer.ps1",
+    "2-managed-pc/broker.ps1",
     "2-managed-pc/README.md",
 )
 
