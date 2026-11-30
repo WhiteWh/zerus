@@ -42,3 +42,25 @@ are preserved. An SDK in another place:
 ```
 
 The report contains no private keys or passwords.
+
+## A person who never signs in
+
+An account reached only over SSH (no Windows sign-in on this PC) has no
+sign-in to start Zerus and the executor. Over SSH, an ordinary account cannot
+use Task Scheduler or CIM at all, so its part must run in a scheduled task of
+its own:
+
+1. The account needs a password for Task Scheduler. A random one nobody
+   learns is enough: the person logs in with their SSH key.
+2. An administrator registers a one-time task under that account (logon type
+   *Password*) that runs `installer.ps1 -SkipSystem -NoSignIn`. With
+   `-NoSignIn` the installer starts the executor only for its check and
+   registers no sign-in task.
+3. The administrator then registers two start-up tasks under the account
+   (logon type *Password*, trigger *At startup*):
+   - `conhost.exe --headless "<executor>" executor-serve "<executor.json>"`;
+   - `hgs.exe session-host keep`, also repeated every 10 minutes (it exits at
+     once when a keeper already runs).
+
+Changing the account's password later breaks these tasks: register them again
+with the new one.

@@ -35,7 +35,11 @@ param(
     [int]$Port = 0,
     [string]$TaskName = 'Zerus Executor',
     [switch]$SkipSystem,
-    [switch]$SkipZerus
+    [switch]$SkipZerus,
+    # The person never signs in here (reached only over SSH): no sign-in task;
+    # the executor starts for the check and an administrator registers its
+    # start-up task (see README, "A person who never signs in").
+    [switch]$NoSignIn
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
@@ -442,6 +446,16 @@ if ($Stage -eq 'User') {
     }
 
     Step 'executor-autostart' {
+        if ($NoSignIn) {
+            Get-Process hgs-executor -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force
+            Remove-Item -LiteralPath (Join-Path $ExecutorRoot 'error.json'), (Join-Path $ExecutorRoot 'executor-offer.json') -ErrorAction SilentlyContinue
+            Start-Process -FilePath "$env:SystemRoot\System32\conhost.exe" -ArgumentList "--headless `"$exe`" executor-serve `"$config`"" -WorkingDirectory $ExecutorRoot -WindowStyle Hidden
+            $deadline = (Get-Date).AddSeconds(30)
+            while (-not (Test-Path (Join-Path $ExecutorRoot 'executor-offer.json')) -and -not (Test-Path (Join-Path $ExecutorRoot 'error.json')) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            if (Test-Path (Join-Path $ExecutorRoot 'error.json')) { throw (Get-Content (Join-Path $ExecutorRoot 'error.json') -Raw) }
+            if (-not (Test-Path (Join-Path $ExecutorRoot 'executor-offer.json'))) { throw 'the executor did not start within 30 s' }
+            return "started for the check; no sign-in task (an administrator registers the start-up task)"
+        }
         # the account name from its SID: over SSH USERDOMAIN can read WORKGROUP
         $me = (Me).Name
         # No console window: a visible one gets closed as clutter, which stops the executor
@@ -557,6 +571,7 @@ if ($forMe) {
     foreach ($n in 'SdkRoot', 'ZerusDir', 'ExecutorRoot', 'StateRoot', 'OutDir') { if ((Get-Variable $n).Value) { $userArgs[$n] = (Get-Variable $n).Value } }
     if ($Port) { $userArgs.Port = $Port }
     if ($SkipZerus) { $userArgs.SkipZerus = $true }
+    if ($NoSignIn) { $userArgs.NoSignIn = $true }
     & $PSCommandPath @userArgs
 } else {
     Say ''
