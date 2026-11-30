@@ -44,6 +44,10 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
                                               module ue: follow a cook or automation log into a job
   broker-pull PULLCONFIG                      fetch an output into a local folder
   broker-request PULLCONFIG NAME              ask the broker for access; an admin admits it on the page
+  broker-reserve PULLCONFIG DEVICE purpose=TEXT [minutes=N] [allowed_by=PERSON]
+                                              hold a broker's device for this client (an agent needs
+                                              allowed_by= for an ask-first device)
+  broker-release PULLCONFIG DEVICE            give a held device back
   broker-status PULLCONFIG [watch]            print the broker's status (watch: redraw every 5 s)
   broker-web CLIENTCONFIG [127.0.0.1:PORT] [quiet] [parent=PID]  web page for every broker of a client configuration
                                               ({"identity", "state", "brokers": [{"name", "endpoint",
@@ -136,6 +140,42 @@ func brokerCommand(args []string) error {
 		}
 		printJSON(result)
 		return nil
+	case "broker-reserve", "broker-release":
+		cfg, err := loadPullConfig(config)
+		if err != nil {
+			return err
+		}
+		if len(rest) < 1 || !brokerName.MatchString(rest[0]) {
+			return errors.New(brokerUsage)
+		}
+		req := map[string]any{"action": strings.TrimPrefix(command, "broker-"), "agent": true}
+		for _, arg := range rest[1:] {
+			key, value, ok := strings.Cut(arg, "=")
+			switch {
+			case ok && key == "minutes":
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					return errors.New("minutes= takes a number")
+				}
+				req["minutes"] = n
+			case ok && (key == "purpose" || key == "allowed_by"):
+				req[key] = value
+			default:
+				return errors.New(brokerUsage)
+			}
+		}
+		client, err := newBrokerClient(cfg)
+		if err != nil {
+			return err
+		}
+		body, _ := json.Marshal(req)
+		resp, err := client.do(http.MethodPost, "/broker/v1/devices/"+rest[0], bytes.NewReader(body), map[string]string{"Content-Type": "application/json"})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, err = io.Copy(os.Stdout, io.LimitReader(resp.Body, 64*1024))
+		return err
 	case "broker-request":
 		cfg, err := loadPullConfig(config)
 		if err != nil {

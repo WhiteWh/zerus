@@ -1474,3 +1474,36 @@ func TestAccessRequestsKeepTheirFirstNameAndAreNeverPushedOut(t *testing.T) {
 		t.Fatal("requestHost")
 	}
 }
+
+func TestRemoteAgentsReserveDevicesOnlyWithPermission(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Devices = []BrokerDevice{{Name: "kit-1", Kind: "console", Serial: "SN-1", Restricted: true}, {Name: "kit-2", Kind: "console", Serial: "SN-2"}}
+	f.cfg.Listen = []string{"127.0.0.1:7450"}
+	if err := f.cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Listen = []string{"127.0.0.1:0"}
+	f.start()
+	client, _ := newBrokerClient(f.pullConfig(filepath.Join(f.root, "x")))
+	act := func(device, body string) (string, error) {
+		resp, err := client.do("POST", "/broker/v1/devices/"+device, strings.NewReader(body), map[string]string{"Content-Type": "application/json"})
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b), nil
+	}
+	if _, err := act("kit-1", `{"action":"reserve","purpose":"smoke","minutes":30,"agent":true}`); err == nil || !strings.Contains(err.Error(), "ask first") {
+		t.Fatalf("a remote agent took an ask-first device: %v", err)
+	}
+	if body, err := act("kit-1", `{"action":"reserve","purpose":"smoke","minutes":30,"agent":true,"allowed_by":"alex"}`); err != nil || !strings.Contains(body, `"busy"`) {
+		t.Fatalf("with permission %q %v", body, err)
+	}
+	if _, err := act("kit-1", `{"action":"release","agent":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := act("kit-2", `{"action":"reserve","purpose":"smoke","agent":true}`); err != nil || !strings.Contains(body, `"busy"`) {
+		t.Fatalf("an open device %q %v", body, err)
+	}
+}

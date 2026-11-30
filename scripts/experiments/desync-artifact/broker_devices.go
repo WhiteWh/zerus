@@ -411,20 +411,24 @@ func (s *brokerServer) deviceAction(w http.ResponseWriter, r *http.Request, name
 		return
 	}
 	var req struct {
-		Action  string `json:"action"`
-		Purpose string `json:"purpose"`
-		Minutes int    `json:"minutes"`
+		Action    string `json:"action"`
+		Purpose   string `json:"purpose"`
+		Minutes   int    `json:"minutes"`
+		Agent     bool   `json:"agent,omitempty"`      // an agent or script, not a person on the page
+		AllowedBy string `json:"allowed_by,omitempty"` // the person who let that agent use an ask-first device
 	}
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 4096))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&req) != nil || len(req.Purpose) > 200 || req.Minutes < 0 || req.Minutes > 7*24*60 {
+	if decoder.Decode(&req) != nil || len(req.Purpose) > 200 || len(req.AllowedBy) > 64 || req.Minutes < 0 || req.Minutes > 7*24*60 {
 		brokerFail(w, 400, "invalid device request")
 		return
 	}
 	who := s.gate.caller(r)
 	admin := s.gate.manageDevice(r, d)
-	// The page acts for a person, who may use an ask-first device.
-	c := deviceChange{Action: req.Action, Holder: who, Purpose: req.Purpose, Minutes: req.Minutes, Force: admin, Person: true}
+	// The page acts for a person, who may use an ask-first device; an agent
+	// needs the name of the person who allowed it.
+	c := deviceChange{Action: req.Action, Holder: who, Purpose: req.Purpose, Minutes: req.Minutes, Force: admin,
+		Person: !req.Agent, Allowed: req.AllowedBy}
 	switch req.Action {
 	case "restrict", "allow":
 	case "reserve":
