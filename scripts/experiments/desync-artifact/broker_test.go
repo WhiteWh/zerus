@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -66,18 +67,19 @@ func randomBytes(t *testing.T, n int) []byte {
 	return b
 }
 
-func newBrokerFixture(t *testing.T, snapshot bool) *brokerFixture {
+func newBrokerFixture(t *testing.T, storage string) *brokerFixture {
 	root := t.TempDir()
 	f := &brokerFixture{t: t, root: root, source: filepath.Join(root, "out")}
 	brokerIdentity, brokerFP := makeIdentity(t, filepath.Join(root, "broker"))
 	f.client, f.clientFP = makeIdentity(t, filepath.Join(root, "client"))
 	f.broker = brokerFP
 	f.cfg = &BrokerConfig{State: filepath.Join(root, "state"), Identity: brokerIdentity, Listen: []string{"127.0.0.1:7450"},
-		Outputs: []BrokerOutput{{Name: "game", Path: f.source, Average: 16 * 1024, Snapshot: snapshot,
+		Outputs: []BrokerOutput{{Name: "game", Path: f.source, Average: 16 * 1024, Storage: storage,
 			Parts: []BrokerPart{{Name: "first", Prefixes: []string{"maps/first"}}}, Exclude: []string{"scratch"}}}}
 	if err := f.cfg.normalize(); err != nil {
 		t.Fatal(err)
 	}
+	f.cfg.Outputs[0].SettleSeconds = -1 // tests publish right after writing
 	f.cfg.Listen = []string{"127.0.0.1:0"}
 	if err := os.MkdirAll(f.cfg.State, 0700); err != nil {
 		t.Fatal(err)
@@ -108,7 +110,7 @@ func (f *brokerFixture) start() {
 
 func (f *brokerFixture) pullConfig(dest string) *BrokerPullConfig {
 	return &BrokerPullConfig{Identity: f.client, Endpoint: f.endpoint, Broker: f.broker, Output: "game",
-		Destination: dest, State: dest + "-state", StashBytes: 16 * MiB}
+		Destination: dest, State: dest + "-state", StashBytes: 16 * MiB, Parallel: 4}
 }
 
 func sameTree(t *testing.T, want, got string, skip string) {
@@ -131,7 +133,7 @@ func sameTree(t *testing.T, want, got string, skip string) {
 }
 
 func TestBrokerAnswersSameDeltaAndFullAgainstTheClientsFiles(t *testing.T) {
-	f := newBrokerFixture(t, false)
+	f := newBrokerFixture(t, "store")
 	big := randomBytes(t, 3*int(MiB))
 	writeFile(t, filepath.Join(f.source, "paks", "content.ucas"), big)
 	writeFile(t, filepath.Join(f.source, "maps", "first", "a.umap"), []byte("first map"))
@@ -203,7 +205,7 @@ func TestBrokerAnswersSameDeltaAndFullAgainstTheClientsFiles(t *testing.T) {
 }
 
 func TestBrokerRetiresAGenerationWhoseSourceChangedInPlace(t *testing.T) {
-	f := newBrokerFixture(t, false)
+	f := newBrokerFixture(t, "live")
 	data := randomBytes(t, 2*int(MiB))
 	path := filepath.Join(f.source, "content.ucas")
 	writeFile(t, path, data)
@@ -223,7 +225,7 @@ func TestBrokerRetiresAGenerationWhoseSourceChangedInPlace(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no longer available") {
 		t.Fatalf("expected a retired generation, got %v", err)
 	}
-	list, _ := brokerStore{f.cfg.State}.generations("game")
+	list, _ := brokerStore{root: f.cfg.State}.generations("game")
 	if len(list) != 1 || list[0].State != "stale" {
 		t.Fatalf("generation not marked stale: %+v", list)
 	}
@@ -240,7 +242,7 @@ func TestBrokerRetiresAGenerationWhoseSourceChangedInPlace(t *testing.T) {
 }
 
 func TestBrokerSnapshotKeepsServingAReplacedFile(t *testing.T) {
-	f := newBrokerFixture(t, true)
+	f := newBrokerFixture(t, "snapshot")
 	first := randomBytes(t, int(MiB)+5)
 	path := filepath.Join(f.source, "content.ucas")
 	writeFile(t, path, first)
@@ -265,7 +267,7 @@ func TestBrokerSnapshotKeepsServingAReplacedFile(t *testing.T) {
 }
 
 func TestBrokerAdmitsOnlyListedClientsAndRevocationTakesEffect(t *testing.T) {
-	f := newBrokerFixture(t, false)
+	f := newBrokerFixture(t, "store")
 	writeFile(t, filepath.Join(f.source, "a.txt"), []byte("a"))
 	if _, err := publishOutput(f.cfg, "game", nil); err != nil {
 		t.Fatal(err)
@@ -298,7 +300,7 @@ func TestBrokerAdmitsOnlyListedClientsAndRevocationTakesEffect(t *testing.T) {
 }
 
 func TestBrokerPlanAndStatus(t *testing.T) {
-	f := newBrokerFixture(t, false)
+	f := newBrokerFixture(t, "store")
 	writeFile(t, filepath.Join(f.source, "a.txt"), []byte("alpha"))
 	writeFile(t, filepath.Join(f.source, "big.bin"), randomBytes(t, int(MiB)+1))
 	pub, err := publishOutput(f.cfg, "game", nil)
@@ -356,7 +358,7 @@ func TestOverlayAddresses(t *testing.T) {
 }
 
 func TestBrokerJobsAreRegisteredAndBounded(t *testing.T) {
-	f := newBrokerFixture(t, false)
+	f := newBrokerFixture(t, "store")
 	old := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
@@ -471,7 +473,7 @@ func TestUnrealLogsBecomeJobProgress(t *testing.T) {
 }
 
 func TestUnrealFollowFinishesTheJobAndPublishes(t *testing.T) {
-	f := newBrokerFixture(t, false)
+	f := newBrokerFixture(t, "store")
 	f.cfg.Modules = map[string]json.RawMessage{"ue": json.RawMessage("{}")}
 	writeFile(t, filepath.Join(f.source, "a.pak"), []byte("cooked"))
 	log := filepath.Join(f.root, "cook.log")
@@ -515,4 +517,209 @@ func TestUnrealFollowFinishesTheJobAndPublishes(t *testing.T) {
 		projects[0].Outputs[0].Name != "sample-targeta-staged" || projects[0].Outputs[1].Name != "sample-targetb-cooked" {
 		t.Fatalf("detect %+v %v", projects, err)
 	}
+}
+
+func countChunks(t *testing.T, dir string) int {
+	n := 0
+	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
+func TestBrokerStoreKeepsGenerationsWhileTheNextBuildRewritesTheFolder(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	first := randomBytes(t, 2*int(MiB))
+	path := filepath.Join(f.source, "content.ucas")
+	writeFile(t, path, first)
+	writeFile(t, filepath.Join(f.source, "maps", "first", "a.umap"), []byte("map v1"))
+	pub, err := publishOutput(f.cfg, "game", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	// The next build rewrites in place, removes and adds files.
+	h, _ := os.OpenFile(path, os.O_WRONLY, 0)
+	h.WriteAt(randomBytes(t, 100000), 500000)
+	h.Close()
+	os.Remove(filepath.Join(f.source, "maps", "first", "a.umap"))
+	writeFile(t, filepath.Join(f.source, "new.bin"), []byte("new"))
+	dest := filepath.Join(f.root, "dest")
+	cfg := f.pullConfig(dest)
+	cfg.Generation = pub.Generation
+	if _, err := pullOutput(cfg, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(filepath.Join(dest, "content.ucas"))
+	m, _ := os.ReadFile(filepath.Join(dest, "maps", "first", "a.umap"))
+	if !bytes.Equal(got, first) || string(m) != "map v1" {
+		t.Fatal("the stored generation did not survive the next build")
+	}
+	// The next generation stores only the new chunks and serves the new state.
+	second, err := publishOutput(f.cfg, "game", nil)
+	if err != nil || second.Files != 2 || second.Indexed != 2 {
+		t.Fatalf("second %+v %v", second, err)
+	}
+	dest2 := filepath.Join(f.root, "dest2")
+	if _, err := pullOutput(f.pullConfig(dest2), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	sameTree(t, f.source, dest2, "scratch")
+}
+
+func TestBrokerCarriesAFileTheBuildIsStillWriting(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	path := filepath.Join(f.source, "busy.uasset")
+	writeFile(t, path, []byte("version one"))
+	writeFile(t, filepath.Join(f.source, "calm.uasset"), []byte("calm"))
+	if _, err := publishOutput(f.cfg, "game", nil); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.source, "fresh.uasset"), []byte("fresh"))
+	old := time.Now().Add(-time.Minute)
+	os.Chtimes(filepath.Join(f.source, "fresh.uasset"), old, old)
+	os.Chtimes(filepath.Join(f.source, "calm.uasset"), old, old)
+	f.cfg.Outputs[0].SettleSeconds = 10
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			os.WriteFile(path, []byte(fmt.Sprintf("being written %d %s", i, strings.Repeat("x", i%5000))), 0600)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	pub, err := publishOutput(f.cfg, "game", nil)
+	close(stop)
+	<-done
+	if err != nil || pub.Carried != 1 || pub.Files != 3 {
+		t.Fatalf("publish while writing %+v %v", pub, err)
+	}
+	f.start()
+	dest := filepath.Join(f.root, "dest")
+	if _, err := pullOutput(f.pullConfig(dest), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "busy.uasset")); string(b) != "version one" {
+		t.Fatalf("carried file = %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, "fresh.uasset")); string(b) != "fresh" {
+		t.Fatal("a new file was not published")
+	}
+}
+
+func TestBrokerStoreDropsUnusedChunksAndKeepsItsLimit(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Retain = 1
+	path := filepath.Join(f.source, "a.bin")
+	writeFile(t, path, randomBytes(t, 512*1024))
+	if _, err := publishOutput(f.cfg, "game", nil); err != nil {
+		t.Fatal(err)
+	}
+	firstCount := countChunks(t, f.cfg.Store)
+	writeFile(t, path, randomBytes(t, 512*1024))
+	pub, err := publishOutput(f.cfg, "game", nil)
+	if err != nil || pub.Pruned != 1 {
+		t.Fatalf("second %+v %v", pub, err)
+	}
+	store, _ := newBrokerStore(f.cfg)
+	refs, err := referencedChunks(f.cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countChunks(t, f.cfg.Store); got != len(refs) || firstCount == 0 {
+		t.Fatalf("store holds %d chunks after cleanup; the kept generation uses %d", got, len(refs))
+	}
+	// Over the limit, older generations go; the newest stays.
+	f.cfg.Retain = 10
+	f.cfg.StoreLimitGB = 0.0001
+	for i := 0; i < 3; i++ {
+		writeFile(t, path, randomBytes(t, 512*1024))
+		if _, err := publishOutput(f.cfg, "game", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, _ := brokerStore{root: f.cfg.State}.generations("game")
+	if len(list) != 1 {
+		t.Fatalf("%d generations kept over the limit", len(list))
+	}
+}
+
+func TestUnrealZenOutputIsMirroredBeforeEachPublication(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Modules = map[string]json.RawMessage{"ue": json.RawMessage("{}")}
+	// A stand-in for zen.exe: "oplog mirror PROJECT OPLOG TARGET --decompress".
+	fake := filepath.Join(f.root, "zen.bat")
+	writeFile(t, fake, []byte("@echo off\r\nmkdir \"%5\\Game\\Content\" 2>nul\r\necho cooked %3 %4> \"%5\\Game\\Content\\a.uasset\"\r\n"))
+	mirror := filepath.Join(f.root, "zen-mirror")
+	f.cfg.Outputs[0].Path = mirror
+	f.cfg.Outputs[0].Zen = &BrokerZen{Exe: fake, Project: "proj", Oplog: "targeta"}
+	f.cfg.Listen = []string{"127.0.0.1:7450"}
+	if err := f.cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Outputs[0].SettleSeconds = -1
+	pub, err := publishOutput(f.cfg, "game", nil)
+	if err != nil || pub.Files != 1 {
+		t.Fatalf("zen publish %+v %v", pub, err)
+	}
+	writeFile(t, filepath.Join(mirror, "stale.txt"), []byte("left behind"))
+	pub, err = publishOutput(f.cfg, "game", nil)
+	if err != nil || pub.Files != 1 {
+		t.Fatalf("a stale file survived the mirror: %+v %v", pub, err)
+	}
+	// A folder the broker did not make is never emptied.
+	other := filepath.Join(f.root, "precious")
+	writeFile(t, filepath.Join(other, "keep.txt"), []byte("mine"))
+	f.cfg.Outputs[0].Path = other
+	if _, err := publishOutput(f.cfg, "game", nil); err == nil {
+		t.Fatal("a foreign folder was used as the zen mirror")
+	}
+	if _, err := os.Stat(filepath.Join(other, "keep.txt")); err != nil {
+		t.Fatal("a foreign file was removed")
+	}
+}
+
+func TestBrokerDropRemovesAnOutputAndItsChunks(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	writeFile(t, filepath.Join(f.source, "a.bin"), randomBytes(t, 256*1024))
+	if _, err := publishOutput(f.cfg, "game", nil); err != nil {
+		t.Fatal(err)
+	}
+	if countChunks(t, f.cfg.Store) == 0 {
+		t.Fatal("nothing stored")
+	}
+	old := os.Stdout
+	_, w, _ := os.Pipe()
+	os.Stdout = w
+	err := brokerCommand([]string{"broker-drop", f.configPath(), "game"})
+	w.Close()
+	os.Stdout = old
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countChunks(t, f.cfg.Store); n != 0 {
+		t.Fatalf("%d chunks left after dropping the only output", n)
+	}
+	if list, _ := (brokerStore{root: f.cfg.State}).generations("game"); len(list) != 0 {
+		t.Fatal("generations left")
+	}
+}
+
+// configPath writes the fixture's configuration for command-line tests.
+func (f *brokerFixture) configPath() string {
+	cfg := *f.cfg
+	cfg.Listen = []string{"127.0.0.1:7450"}
+	b, _ := json.Marshal(cfg)
+	path := filepath.Join(f.root, "broker.json")
+	writeFile(f.t, path, b)
+	return path
 }

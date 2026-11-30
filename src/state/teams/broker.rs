@@ -145,6 +145,12 @@ pub(crate) fn config(folder: &Path) -> Config {
         _ => config.unreal,
     };
     if config.unreal {
+        // zerus-812c.5: an Unreal project's own build, cook and stage share
+        // the one folder, so they queue through the broker unless the tests
+        // file names its templates.
+        if config.templates == Config::default().templates {
+            config.templates.extend(["ue-build", "ue-cook", "ue-stage"].map(str::to_owned));
+        }
         for asset in unreal_assets(folder) {
             if !config.assets.contains(&asset) {
                 config.assets.push(asset);

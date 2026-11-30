@@ -87,18 +87,30 @@ responses, bounded idle reads, no redirects, proxies or DNS-dependent trust.
 
 Transport retries fetch immutable bytes again; they never re-run a job.
 
-## Source stability
+## Source stability and storage
 
-The broker never serves new bytes under an old generation. A generation pins
-each source file's native identity and content digest. Two modes, chosen by
-the setup agent per output after a probe:
+The broker never serves new bytes under an old generation. Builds on a broker
+computer run all the time and engine tools rewrite their outputs in place, so
+the default keeps published data apart from the build folder:
 
-- **lease**: the broker queue holds the next job that would overwrite the
-  output until active pulls finish or time out (the current delivery rule);
-- **snapshot**: the generation keeps hard links to the published files, valid
-  when the producer replaces files rather than rewriting them in place. Each
-  serve re-checks identity and digest; a changed file retires the generation
-  with an explicit reason and clients move to the newer one.
+- **store** (default): every published chunk goes into the broker's own
+  content-addressed chunk store (desync's local store, compressed). All
+  generations and outputs share it, so a publication adds only new chunks.
+  Generations stay servable while the next build rewrites the folder.
+  Retention: `retain` generations per output, then a size limit that drops
+  the oldest generations first and always keeps each output's newest; chunks
+  no retained generation references are removed. Publications and cleanup
+  hold one broker-wide lock.
+- **snapshot**: hard links to the published files, valid only for producers
+  that replace files.
+- **live**: the folder itself; a changed file retires the generation with an
+  explicit reason and clients move to the newer one.
+
+A file written within `settle_seconds` or changing while it is read is taken as
+still being written: a store generation carries its previous version, or skips
+a new file until the next publication, so publishing between cook parts never
+serves a torn file. Holding the next build until pulls finish (a lease) is not
+needed with a store and is not implemented.
 
 ## Access
 
@@ -140,11 +152,14 @@ reports into the same status. Faces: JSON API, the web page and
   engine's standard automation and cook lines (stage markers, cooked and
   remaining package counts, exit code) into the job and publishes the output
   on success.
-- Planned: Teams templates `ue-cook` and `ue-stage` under the shared-folder
-  lock of the build broker, so broker jobs never race agent builds.
-- Cooked data: when the cook writes into Zen and Zen is reachable, the module
-  can publish from it; when Zen is absent or disabled, the module publishes
-  the cook output folder as an ordinary output. Zen is never required.
+- Teams templates `ue-cook` (one platform, optionally one part by cook
+  folders) and `ue-stage` (stage and pak) queue with `ue-build` through the
+  shared-folder lock of the build broker, so cooks never race agent builds.
+- Cooked data: when the cook writes into Zen, an output names the oplog and
+  the broker refills a folder it owns with `zen oplog mirror --decompress`
+  before each publication; when Zen is absent, the cook output folder is an
+  ordinary output. The chunk store keeps every generation either way, so Zen
+  is never required.
 - Container awareness (later stage): I/O store tables of contents carry a hash
   per chunk and the compressed block table, so two generations can be compared
   from their small table files; the module may align desync chunks to those
@@ -172,7 +187,9 @@ does not hash unchanged files again.
    modes; `hgs broker serve` task in the remote kit.
 4. Status: jobs, registration API, web page, `status --watch`.
 5. Module `ue`: setup detection, templates, log progress, optional Zen source.
-6. Container-aware chunk alignment.
+6. Container-aware chunk alignment: deferred until measured. Content-defined
+   chunks already find moved compressed blocks; each publication reports the
+   bytes it newly stored, which is the measure to watch on real outputs.
 
 ## Out of scope
 

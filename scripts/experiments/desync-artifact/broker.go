@@ -39,6 +39,7 @@ const brokerKeyRecord = 40
 
 var brokerName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 var brokerLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+var zenName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // BrokerPart names a subset of an output by path prefixes.
 type BrokerPart struct {
@@ -48,13 +49,32 @@ type BrokerPart struct {
 
 // BrokerOutput is one folder the broker may publish.
 type BrokerOutput struct {
-	Name     string       `json:"name"`
-	Path     string       `json:"path"`
-	Project  string       `json:"project,omitempty"`
-	Average  uint64       `json:"average,omitempty"`
-	Snapshot bool         `json:"snapshot,omitempty"`
-	Parts    []BrokerPart `json:"parts,omitempty"`
-	Exclude  []string     `json:"exclude,omitempty"`
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Project string `json:"project,omitempty"`
+	Average uint64 `json:"average,omitempty"`
+	// Storage: "store" (default) keeps the published chunks in the broker's
+	// chunk store, so generations outlive the next build; "snapshot" keeps
+	// hard links (for producers that replace files); "live" serves the
+	// folder itself until it changes.
+	Storage string       `json:"storage,omitempty"`
+	Parts   []BrokerPart `json:"parts,omitempty"`
+	Exclude []string     `json:"exclude,omitempty"`
+	// SettleSeconds: a file written more recently is taken as still being
+	// written: a chunk store carries its previous version (default 10;
+	// -1 publishes every file as it is).
+	SettleSeconds int `json:"settle_seconds,omitempty"`
+	// Zen (module ue): the output is a broker-owned folder that each
+	// publication refills from a Zen oplog (zen oplog mirror) before indexing.
+	Zen *BrokerZen `json:"zen,omitempty"`
+}
+
+// BrokerZen names the zen tool, the server and the oplog a cook wrote.
+type BrokerZen struct {
+	Exe     string `json:"exe"`
+	Host    string `json:"host,omitempty"`
+	Project string `json:"project"`
+	Oplog   string `json:"oplog"`
 }
 
 // BrokerConfig is the broker computer's local configuration.
@@ -71,6 +91,12 @@ type BrokerConfig struct {
 	// Modules switch engine-specific knowledge on; none changes the protocol.
 	Modules map[string]json.RawMessage `json:"modules,omitempty"`
 	Access  *BrokerAccess              `json:"access,omitempty"`
+	// Store is the chunk store of "store" outputs (default STATE\store), on
+	// any local drive; StoreLimitGB bounds it by dropping the oldest
+	// generations (one per output is always kept).
+	Store         string  `json:"store,omitempty"`
+	StoreLimitGB  float64 `json:"store_limit_gb,omitempty"`
+	StoreCompress *bool   `json:"store_compress,omitempty"`
 }
 
 // BrokerEntry is one published file as clients see it.
@@ -109,7 +135,8 @@ type BrokerGeneration struct {
 	Bytes       int64                     `json:"bytes"`
 	Pages       int                       `json:"pages"`
 	Average     uint64                    `json:"average"`
-	Snapshot    bool                      `json:"snapshot"`
+	Storage     string                    `json:"storage"`
+	Carried     int                       `json:"carried,omitempty"`
 	Labels      map[string]string         `json:"labels,omitempty"`
 	Parts       map[string]BrokerPartStat `json:"parts,omitempty"`
 	State       string                    `json:"state"`
@@ -142,6 +169,15 @@ func (c *BrokerConfig) normalize() error {
 	}
 	if c.FullBelowReuse < 0 || c.FullBelowReuse > 1 {
 		return errors.New("full_below_reuse must be between 0 and 1")
+	}
+	if c.Store == "" {
+		c.Store = filepath.Join(c.State, "store")
+	}
+	if err := localPath(c.Store); err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	if c.StoreLimitGB < 0 {
+		return errors.New("store_limit_gb must be positive")
 	}
 	if c.Retain == 0 {
 		c.Retain = 3
@@ -178,6 +214,29 @@ func (c *BrokerConfig) normalize() error {
 		}
 		if o.Average == 0 {
 			o.Average = brokerDefaultAverage
+		}
+		if o.Storage == "" {
+			o.Storage = "store"
+		}
+		if o.Zen != nil {
+			if _, ok := c.Modules["ue"]; !ok {
+				return fmt.Errorf("output %s: a zen source needs the ue module", o.Name)
+			}
+			if err := localPath(o.Zen.Exe); err != nil || !strings.EqualFold(filepath.Ext(o.Zen.Exe), ".exe") && !strings.EqualFold(filepath.Ext(o.Zen.Exe), ".bat") {
+				return fmt.Errorf("output %s: zen.exe must be an absolute local path", o.Name)
+			}
+			if !zenName.MatchString(o.Zen.Project) || !zenName.MatchString(o.Zen.Oplog) || (o.Zen.Host != "" && !strings.HasPrefix(o.Zen.Host, "http://127.0.0.1:") && !strings.HasPrefix(o.Zen.Host, "http://localhost:")) {
+				return fmt.Errorf("output %s: zen project, oplog or local host is invalid", o.Name)
+			}
+		}
+		if o.SettleSeconds == 0 {
+			o.SettleSeconds = 10
+		}
+		if o.SettleSeconds < -1 || o.SettleSeconds > 3600 {
+			return fmt.Errorf("output %s: settle_seconds is -1..3600", o.Name)
+		}
+		if o.Storage != "store" && o.Storage != "snapshot" && o.Storage != "live" {
+			return fmt.Errorf("output %s: storage is store, snapshot or live", o.Name)
 		}
 		if o.Average < 4096 || o.Average > 4*uint64(MiB) {
 			return fmt.Errorf("output %s: average must be 4 KiB..4 MiB", o.Name)
@@ -304,7 +363,24 @@ func entryKey(path string) string { return sumBytes([]byte(path)) }
 // ---- generation storage ----
 
 type brokerStore struct {
-	root string
+	root   string
+	chunks *d.LocalStore
+}
+
+// newBrokerStore opens the state and the chunk store of a configuration.
+func newBrokerStore(cfg *BrokerConfig) (brokerStore, error) {
+	s := brokerStore{root: cfg.State}
+	if err := os.MkdirAll(cfg.Store, 0700); err != nil {
+		return s, err
+	}
+	opt := d.NewStoreOptionsWithDefaults()
+	opt.Uncompressed = cfg.StoreCompress != nil && !*cfg.StoreCompress
+	local, err := d.NewLocalStore(cfg.Store, opt)
+	if err != nil {
+		return s, err
+	}
+	s.chunks = &local
+	return s, nil
 }
 
 func (s brokerStore) outputDir(output string) string {
@@ -425,7 +501,7 @@ type brokerGen struct {
 	store   brokerStore
 	meta    BrokerGeneration
 	dir     string
-	keys    *os.File
+	keys    string
 	count   int
 	bounds  []string
 	mu      sync.Mutex
@@ -445,20 +521,17 @@ func (s brokerStore) open(output, id string) (*brokerGen, error) {
 	if err := readJSONFile(filepath.Join(dir, "bounds.json"), 256*MiB, &bounds); err != nil || len(bounds) != meta.Pages {
 		return nil, errors.New("generation bounds unavailable")
 	}
-	keys, err := os.Open(filepath.Join(dir, "keys.bin"))
-	if err != nil {
-		return nil, errors.New("generation keys unavailable")
-	}
-	info, err := keys.Stat()
+	// No file stays open: a publication may retire this folder at any time.
+	keys := filepath.Join(dir, "keys.bin")
+	info, err := os.Stat(keys)
 	if err != nil || info.Size() != int64(meta.Files)*brokerKeyRecord {
-		keys.Close()
 		return nil, errors.New("generation keys unavailable")
 	}
 	return &brokerGen{store: s, meta: meta, dir: dir, keys: keys, count: meta.Files, bounds: bounds,
 		pages: map[int]*brokerPage{}, privs: map[int]*brokerPrivatePage{}}, nil
 }
 
-func (g *brokerGen) Close() { g.keys.Close() }
+func (g *brokerGen) Close() {}
 
 func pageName(n int) string { return fmt.Sprintf("%06d.json", n) }
 
@@ -495,11 +568,16 @@ func (g *brokerGen) byKey(key string) (BrokerEntry, brokerPrivate, string, error
 	if err != nil || len(want) != 32 {
 		return BrokerEntry{}, brokerPrivate{}, "", errors.New("unknown file")
 	}
+	keys, err := os.Open(g.keys)
+	if err != nil {
+		return BrokerEntry{}, brokerPrivate{}, "", errors.New("generation is no longer available")
+	}
+	defer keys.Close()
 	lo, hi := 0, g.count
 	record := make([]byte, brokerKeyRecord)
 	for lo < hi {
 		mid := (lo + hi) / 2
-		if _, err := g.keys.ReadAt(record, int64(mid)*brokerKeyRecord); err != nil {
+		if _, err := keys.ReadAt(record, int64(mid)*brokerKeyRecord); err != nil {
 			return BrokerEntry{}, brokerPrivate{}, "", err
 		}
 		switch c := strings.Compare(string(record[:32]), string(want)); {
@@ -544,9 +622,22 @@ func (g *brokerGen) index(key string) (d.Index, error) {
 	return readIndex(filepath.Join(g.dir, "indexes", key+".caibx"))
 }
 
-// source opens a published file after checking that it is still the object
-// the generation indexed. Every served chunk is verified again by its hash.
-func (g *brokerGen) source(e BrokerEntry, p brokerPrivate, root string) (*os.File, error) {
+// chunkReader yields verified chunks of one published file.
+type chunkReader interface {
+	read(c d.IndexChunk, buf []byte) ([]byte, error)
+	Close() error
+}
+
+// reader opens a published file's chunks: from the chunk store, or from the
+// source after checking it is still the object the generation indexed.
+// Every served chunk is verified again by its hash.
+func (g *brokerGen) reader(e BrokerEntry, p brokerPrivate, root string) (chunkReader, error) {
+	if g.meta.Storage == "store" {
+		if g.store.chunks == nil {
+			return nil, errors.New("generation is no longer available")
+		}
+		return &storeReader{g: g}, nil
+	}
 	f, err := os.Open(filepath.Join(root, filepath.FromSlash(e.Path)))
 	if err != nil {
 		g.stale("a published file is missing")
@@ -559,25 +650,49 @@ func (g *brokerGen) source(e BrokerEntry, p brokerPrivate, root string) (*os.Fil
 		g.stale("a published file changed")
 		return nil, errors.New("generation is no longer available")
 	}
-	return f, nil
+	return &fileReader{g: g, f: f}, nil
 }
 
 func (g *brokerGen) stale(reason string) {
 	g.store.markStale(g.meta.Output, g.meta.ID, reason)
 }
 
-// readChunk reads one indexed chunk and verifies it against its ID.
-func (g *brokerGen) readChunk(f *os.File, c d.IndexChunk, buf []byte) ([]byte, error) {
+type fileReader struct {
+	g *brokerGen
+	f *os.File
+}
+
+func (r *fileReader) Close() error { return r.f.Close() }
+
+func (r *fileReader) read(c d.IndexChunk, buf []byte) ([]byte, error) {
 	if c.Size > uint64(len(buf)) {
 		buf = make([]byte, c.Size)
 	}
 	b := buf[:c.Size]
-	if _, err := f.ReadAt(b, int64(c.Start)); err != nil {
-		g.stale("a published file became shorter")
+	if _, err := r.f.ReadAt(b, int64(c.Start)); err != nil {
+		r.g.stale("a published file became shorter")
 		return nil, errors.New("generation is no longer available")
 	}
 	if sha256.Sum256(b) != c.ID {
-		g.stale("a published file changed in place")
+		r.g.stale("a published file changed in place")
+		return nil, errors.New("generation is no longer available")
+	}
+	return b, nil
+}
+
+type storeReader struct{ g *brokerGen }
+
+func (r *storeReader) Close() error { return nil }
+
+func (r *storeReader) read(c d.IndexChunk, _ []byte) ([]byte, error) {
+	chunk, err := r.g.store.chunks.GetChunk(c.ID)
+	if err != nil {
+		r.g.stale("a stored chunk is missing")
+		return nil, errors.New("generation is no longer available")
+	}
+	b, err := chunk.Data()
+	if err != nil || uint64(len(b)) != c.Size || sha256.Sum256(b) != c.ID {
+		r.g.stale("a stored chunk is damaged")
 		return nil, errors.New("generation is no longer available")
 	}
 	return b, nil

@@ -458,3 +458,23 @@ fn cmake_and_msbuild_templates_key_on_their_version_lines() {
         assert!(defaults.templates.iter().any(|known| known == template), "{template}");
     }
 }
+
+/// zerus-812c.5: in an Unreal project the build, cook and stage templates
+/// queue through the broker by default; a tests file naming templates wins.
+#[test]
+fn unreal_projects_queue_build_cook_and_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Game.uproject"), "{}").unwrap();
+    let config = config(dir.path());
+    for id in ["ue-build", "ue-cook", "ue-stage", "cargo-build"] {
+        assert!(config.templates.iter().any(|t| t == id), "{id} missing from {:?}", config.templates);
+    }
+    std::fs::create_dir_all(dir.path().join(".zerus")).unwrap();
+    std::fs::write(dir.path().join(".zerus").join("tests.toml"), "[build_broker]\ntemplates = [\"ue-build\"]\n").unwrap();
+    assert_eq!(config_of(dir.path()), vec!["ue-build".to_owned()]);
+}
+
+fn config_of(folder: &std::path::Path) -> Vec<String> {
+    config(folder).templates
+}
+

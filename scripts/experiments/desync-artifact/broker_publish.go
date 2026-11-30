@@ -1,7 +1,10 @@
 // Broker publication: index an output folder into a new immutable generation.
+// With "store" storage the chunks go into the broker's chunk store, so the
+// generation stays servable while the next build rewrites the folder.
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	d "github.com/folbricht/desync"
+	"golang.org/x/sys/windows"
 )
 
 type BrokerPublished struct {
@@ -26,7 +30,11 @@ type BrokerPublished struct {
 	Bytes      int64  `json:"bytes"`
 	Indexed    int    `json:"indexed"`
 	Reused     int    `json:"reused"`
+	Carried    int    `json:"carried,omitempty"`
+	Skipped    int    `json:"skipped,omitempty"`
+	StoredGB   string `json:"stored_new,omitempty"`
 	Pruned     int    `json:"pruned"`
+	StoreGB    string `json:"store_size,omitempty"`
 }
 
 // listOutput returns the output's file paths, sorted, below its root.
@@ -79,8 +87,9 @@ func listOutput(o *BrokerOutput) ([]string, error) {
 	return paths, nil
 }
 
-// indexFile chunks a file with the broker's parameters and hashes it whole.
-func indexFile(f *os.File, size int64, average uint64) (d.Index, string, error) {
+// indexFile chunks a file with the broker's parameters and hashes it whole;
+// keep, when set, receives every chunk (the chunk store).
+func indexFile(f *os.File, size int64, average uint64, keep func(d.ChunkID, []byte) error) (d.Index, string, error) {
 	h := sha256.New()
 	reader := io.TeeReader(io.NewSectionReader(f, 0, size), h)
 	idx := d.Index{Index: d.FormatIndex{
@@ -102,7 +111,13 @@ func indexFile(f *os.File, size int64, average uint64) (d.Index, string, error) 
 		if len(idx.Chunks) >= maxWireChunks {
 			return idx, "", errors.New("a file has too many chunks; raise the output's average")
 		}
-		idx.Chunks = append(idx.Chunks, d.IndexChunk{ID: d.Digest.Sum(data), Start: offset, Size: uint64(len(data))})
+		id := d.Digest.Sum(data)
+		if keep != nil {
+			if err := keep(id, data); err != nil {
+				return idx, "", err
+			}
+		}
+		idx.Chunks = append(idx.Chunks, d.IndexChunk{ID: id, Start: offset, Size: uint64(len(data))})
 	}
 	return idx, hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -122,19 +137,28 @@ func saveIndex(path string, idx d.Index) error {
 	return err
 }
 
-// previousSources walks the newest ready generation's private pages in path
-// order, so a new publication reuses indexes of unchanged files.
+// previousSources walks the newest generation's pages in path order, so a
+// new publication reuses indexes of unchanged files and, in a chunk store,
+// carries a file the producer is still writing.
 type previousSources struct {
 	gen   *brokerGen
 	page  int
 	pos   int
 	cur   *brokerPrivatePage
+	pub   *brokerPage
 	ready bool
 }
 
-func (p *previousSources) find(path string) (brokerPrivate, string, bool) {
+type previousFile struct {
+	private brokerPrivate
+	entry   BrokerEntry
+	index   string
+	stored  bool
+}
+
+func (p *previousSources) find(path string) (previousFile, bool) {
 	if p == nil || p.gen == nil {
-		return brokerPrivate{}, "", false
+		return previousFile{}, false
 	}
 	for {
 		if p.cur == nil || p.pos >= len(p.cur.Entries) {
@@ -143,13 +167,13 @@ func (p *previousSources) find(path string) (brokerPrivate, string, bool) {
 			}
 			p.ready = true
 			if p.page >= p.gen.meta.Pages {
-				return brokerPrivate{}, "", false
+				return previousFile{}, false
 			}
-			_, q, err := p.gen.page(p.page)
+			pub, q, err := p.gen.page(p.page)
 			if err != nil {
-				return brokerPrivate{}, "", false
+				return previousFile{}, false
 			}
-			p.cur, p.pos = q, 0
+			p.cur, p.pub, p.pos = q, pub, 0
 			continue
 		}
 		e := p.cur.Entries[p.pos]
@@ -158,14 +182,62 @@ func (p *previousSources) find(path string) (brokerPrivate, string, bool) {
 			continue
 		}
 		if e.Path == path {
+			found := previousFile{private: e, entry: p.pub.Entries[p.pos], index: filepath.Join(p.gen.dir, "indexes", entryKey(path)+".caibx"),
+				stored: p.gen.meta.Storage == "store"}
 			p.pos++
-			return e, filepath.Join(p.gen.dir, "indexes", entryKey(path)+".caibx"), true
+			return found, true
 		}
-		return brokerPrivate{}, "", false
+		return previousFile{}, false
 	}
 }
 
+// storeLock serializes publications and store cleanup across processes: a
+// cleanup must never remove chunks of a publication still in progress.
+func storeLock(cfg *BrokerConfig, log io.Writer) (func(), error) {
+	path := filepath.Join(cfg.State, "publish.lock")
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(6 * time.Hour)
+	said := false
+	for {
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS,
+			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+		if err == nil {
+			return func() { windows.CloseHandle(h) }, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("another publication held the broker for six hours")
+		}
+		if !said && log != nil {
+			fmt.Fprintln(log, "waiting for another publication to finish")
+			said = true
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+type storeSize struct {
+	Bytes int64 `json:"bytes"`
+	Exact bool  `json:"exact"`
+}
+
+func storeSizePath(cfg *BrokerConfig) string { return filepath.Join(cfg.State, "store-size.json") }
+
+func readStoreSize(cfg *BrokerConfig) storeSize {
+	var s storeSize
+	_ = readJSONFile(storeSizePath(cfg), 4096, &s)
+	return s
+}
+
+func gb(n int64) string { return fmt.Sprintf("%.2f GB", float64(n)/1e9) }
+
 func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (BrokerPublished, error) {
+	return publishOutputLog(cfg, name, labels, nil)
+}
+
+func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, log io.Writer) (BrokerPublished, error) {
 	var result BrokerPublished
 	o, err := cfg.output(name)
 	if err != nil {
@@ -177,7 +249,23 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 		}
 	}
 	d.Digest = d.SHA256{}
-	store := brokerStore{cfg.State}
+	if err := os.MkdirAll(cfg.State, 0700); err != nil {
+		return result, err
+	}
+	unlock, err := storeLock(cfg, log)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
+	store, err := newBrokerStore(cfg)
+	if err != nil {
+		return result, err
+	}
+	if o.Zen != nil {
+		if err := mirrorZen(o, log); err != nil {
+			return result, err
+		}
+	}
 	paths, err := listOutput(o)
 	if err != nil {
 		return result, err
@@ -204,7 +292,7 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 		}
 	}()
 	root := o.Path
-	if o.Snapshot {
+	if o.Storage == "snapshot" {
 		root = filepath.Join(store.generationDir(o.Name, id), "snapshot")
 	}
 	var prev *previousSources
@@ -221,15 +309,38 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 			}
 		}
 	}
+	pub := &publisher2{o: o, tmp: tmp, root: root, store: store}
 	meta := BrokerGeneration{Protocol: brokerProtocol, ID: id, Output: o.Name, Created: now.UTC().Format(time.RFC3339),
-		Files: len(paths), Average: o.Average, Snapshot: o.Snapshot, Labels: labels, Parts: map[string]BrokerPartStat{}, State: "ready"}
+		Average: o.Average, Storage: o.Storage, Labels: labels, Parts: map[string]BrokerPartStat{}, State: "ready"}
 	keys := make([]byte, 0, len(paths)*brokerKeyRecord)
 	var bounds []string
+	var pageEntries []BrokerEntry
+	var pagePrivate []brokerPrivate
+	flush := func() error {
+		if len(pageEntries) == 0 {
+			return nil
+		}
+		pageNo := len(bounds)
+		bounds = append(bounds, pageEntries[0].Path)
+		for i, e := range pageEntries {
+			k, _ := hex.DecodeString(e.Key)
+			var rec [8]byte
+			binary.BigEndian.PutUint32(rec[:4], uint32(pageNo))
+			binary.BigEndian.PutUint32(rec[4:], uint32(i))
+			keys = append(append(keys, k...), rec[:]...)
+		}
+		if err := writeJSONFile(filepath.Join(tmp, "pages", pageName(pageNo)), brokerPage{Entries: pageEntries}); err != nil {
+			return err
+		}
+		if err := writeJSONFile(filepath.Join(tmp, "private", pageName(pageNo)), brokerPrivatePage{Root: root, Entries: pagePrivate}); err != nil {
+			return err
+		}
+		pageEntries, pagePrivate = nil, nil
+		return nil
+	}
 	type job struct {
-		pos  int
 		path string
-		prev brokerPrivate
-		idx  string
+		prev previousFile
 		ok   bool
 	}
 	for start := 0; start < len(paths); start += brokerPageEntries {
@@ -237,56 +348,59 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 		if end > len(paths) {
 			end = len(paths)
 		}
-		pageNo := len(bounds)
-		bounds = append(bounds, paths[start])
-		entries := make([]BrokerEntry, end-start)
-		privs := make([]brokerPrivate, end-start)
 		jobs := make([]job, 0, end-start)
-		for i, path := range paths[start:end] {
-			p, idx, ok := prev.find(path)
-			jobs = append(jobs, job{pos: i, path: path, prev: p, idx: idx, ok: ok})
+		for _, path := range paths[start:end] {
+			p, ok := prev.find(path)
+			jobs = append(jobs, job{path: path, prev: p, ok: ok})
 		}
+		outcomes := make([]fileOutcome, len(jobs))
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		var firstErr error
-		next := make(chan job)
+		next := make(chan int)
 		for w := 0; w < cfg.Workers; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for j := range next {
-					e, p, reused, err := publishFile(o, tmp, root, j.path, j.prev, j.idx, j.ok)
+				for i := range next {
+					out := pub.file(jobs[i].path, jobs[i].prev, jobs[i].ok)
 					mu.Lock()
-					if err != nil && firstErr == nil {
-						firstErr = err
+					if out.err != nil && firstErr == nil {
+						firstErr = out.err
 					}
-					entries[j.pos], privs[j.pos] = e, p
-					if err == nil {
-						if reused {
-							result.Reused++
-						} else {
-							result.Indexed++
-						}
-					}
+					outcomes[i] = out
 					mu.Unlock()
 				}
 			}()
 		}
-		for _, j := range jobs {
+		for i := range jobs {
 			mu.Lock()
 			failed := firstErr != nil
 			mu.Unlock()
 			if failed {
 				break
 			}
-			next <- j
+			next <- i
 		}
 		close(next)
 		wg.Wait()
 		if firstErr != nil {
 			return result, firstErr
 		}
-		for i, e := range entries {
+		for _, out := range outcomes {
+			switch out.kind {
+			case "skipped":
+				result.Skipped++
+				continue
+			case "carried":
+				result.Carried++
+			case "reused":
+				result.Reused++
+			default:
+				result.Indexed++
+			}
+			e := out.entry
+			meta.Files++
 			meta.Bytes += e.Size
 			if e.Part != "" {
 				s := meta.Parts[e.Part]
@@ -294,18 +408,17 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 				s.Bytes += e.Size
 				meta.Parts[e.Part] = s
 			}
-			k, _ := hex.DecodeString(e.Key)
-			var rec [8]byte
-			binary.BigEndian.PutUint32(rec[:4], uint32(pageNo))
-			binary.BigEndian.PutUint32(rec[4:], uint32(i))
-			keys = append(append(keys, k...), rec[:]...)
+			pageEntries = append(pageEntries, e)
+			pagePrivate = append(pagePrivate, out.private)
+			if len(pageEntries) == brokerPageEntries {
+				if err := flush(); err != nil {
+					return result, err
+				}
+			}
 		}
-		if err := writeJSONFile(filepath.Join(tmp, "pages", pageName(pageNo)), brokerPage{Entries: entries}); err != nil {
-			return result, err
-		}
-		if err := writeJSONFile(filepath.Join(tmp, "private", pageName(pageNo)), brokerPrivatePage{Root: root, Entries: privs}); err != nil {
-			return result, err
-		}
+	}
+	if err := flush(); err != nil {
+		return result, err
 	}
 	n := len(keys) / brokerKeyRecord
 	order := make([]int, n)
@@ -326,6 +439,7 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 		bounds = []string{}
 	}
 	meta.Pages = len(bounds)
+	meta.Carried = result.Carried
 	if err := writeJSONFile(filepath.Join(tmp, "bounds.json"), bounds); err != nil {
 		return result, err
 	}
@@ -336,68 +450,164 @@ func publishOutput(cfg *BrokerConfig, name string, labels map[string]string) (Br
 		return result, err
 	}
 	committed = true
+	if prev != nil && prev.gen != nil {
+		prev.gen.Close()
+		prev.gen = nil
+	}
+	size := readStoreSize(cfg)
+	size.Bytes += pub.stored
+	size.Exact = size.Exact && pub.stored == 0
+	_ = writeJSONFile(storeSizePath(cfg), size)
 	result.Output, result.Generation, result.Files, result.Bytes = o.Name, id, meta.Files, meta.Bytes
+	result.StoredGB = gb(pub.stored)
 	result.Pruned = pruneGenerations(store, o.Name, cfg.Retain)
+	if result.Pruned > 0 || (cfg.StoreLimitGB > 0 && float64(size.Bytes) > cfg.StoreLimitGB*1e9) {
+		dropped, total, err := cleanStore(cfg, store)
+		if err != nil {
+			return result, fmt.Errorf("published %s, but the store cleanup failed: %w", id, err)
+		}
+		result.Pruned += dropped
+		result.StoreGB = gb(total)
+	}
 	return result, nil
 }
 
-// publishFile indexes one file (or reuses the previous generation's index of
-// the same unchanged object) into the new generation folder.
-func publishFile(o *BrokerOutput, tmp, root, path string, prev brokerPrivate, prevIndex string, hasPrev bool) (BrokerEntry, brokerPrivate, bool, error) {
+type fileOutcome struct {
+	kind    string // indexed, reused, carried, skipped
+	entry   BrokerEntry
+	private brokerPrivate
+	err     error
+}
+
+type publisher2 struct {
+	o      *BrokerOutput
+	tmp    string
+	root   string
+	store  brokerStore
+	mu     sync.Mutex
+	stored int64
+}
+
+// keep puts a chunk into the chunk store unless it is there already.
+func (p *publisher2) keep(id d.ChunkID, data []byte) error {
+	if ok, _ := p.store.chunks.HasChunk(id); ok {
+		return nil
+	}
+	if err := p.store.chunks.StoreChunk(d.NewChunk(append([]byte(nil), data...))); err != nil {
+		return err
+	}
+	if n, err := p.store.chunks.GetChunkSize(id); err == nil {
+		p.mu.Lock()
+		p.stored += n
+		p.mu.Unlock()
+	}
+	return nil
+}
+
+// file publishes one file. A file that keeps changing (the producer is
+// writing it) is retried; in a chunk store its previous version is carried,
+// otherwise a new file is left for the next publication.
+func (p *publisher2) file(path string, prev previousFile, hasPrev bool) fileOutcome {
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		out := p.fileOnce(path, prev, hasPrev)
+		if errors.Is(out.err, errYoung) {
+			last = out.err
+			break // a young file is carried at once; no waiting
+		}
+		if out.err == nil || !errors.Is(out.err, errChanging) {
+			return out
+		}
+		last = out.err
+	}
+	if p.o.Storage == "store" {
+		if hasPrev && prev.stored && prev.entry.SHA256 != "" {
+			idx := filepath.Join(p.tmp, "indexes", entryKey(path)+".caibx")
+			if os.Link(prev.index, idx) == nil {
+				return fileOutcome{kind: "carried", entry: prev.entry, private: prev.private}
+			}
+		}
+		return fileOutcome{kind: "skipped"}
+	}
+	return fileOutcome{err: last}
+}
+
+var errChanging = errors.New("the file changed while it was published")
+var errYoung = fmt.Errorf("%w (settling)", errChanging)
+
+func (p *publisher2) fileOnce(path string, prev previousFile, hasPrev bool) fileOutcome {
+	o := p.o
 	key := entryKey(path)
 	e := BrokerEntry{Path: path, Key: key, Part: o.partOf(path)}
+	fail := func(err error) fileOutcome { return fileOutcome{err: err} }
 	source := filepath.Join(o.Path, filepath.FromSlash(path))
-	if o.Snapshot {
+	if o.Storage == "snapshot" {
 		// The snapshot keeps this object even when the producer replaces the path.
-		link := filepath.Join(tmp, "snapshot", filepath.FromSlash(path))
+		link := filepath.Join(p.tmp, "snapshot", filepath.FromSlash(path))
 		if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
-			return e, brokerPrivate{}, false, err
+			return fail(err)
 		}
+		os.Remove(link)
 		if err := os.Link(source, link); err != nil {
-			return e, brokerPrivate{}, false, errors.New("snapshot needs the state folder on the output's volume")
+			return fail(errors.New("snapshot needs the state folder on the output's volume"))
 		}
 		source = link
 	}
 	f, err := os.Open(source)
+	if os.IsNotExist(err) {
+		return fileOutcome{err: fmt.Errorf("%w: %q vanished", errChanging, path)}
+	}
 	if err != nil {
-		return e, brokerPrivate{}, false, err
+		return fail(err)
 	}
 	defer f.Close()
 	identity, written, err := brokerIdentity(f)
 	if err != nil {
-		return e, brokerPrivate{}, false, err
+		return fail(err)
 	}
 	info, err := f.Stat()
 	if err != nil {
-		return e, brokerPrivate{}, false, err
+		return fail(err)
+	}
+	if o.Storage == "store" && o.SettleSeconds > 0 && time.Since(time.Unix(0, filetimeUnix(written))) < time.Duration(o.SettleSeconds)*time.Second {
+		return fileOutcome{err: fmt.Errorf("%w: %q was written moments ago", errYoung, path)}
 	}
 	e.Size, e.Modified = info.Size(), written
-	p := brokerPrivate{Path: path, Identity: identity, Size: info.Size(), Written: written}
-	indexPath := filepath.Join(tmp, "indexes", key+".caibx")
-	if hasPrev && prev.Identity == identity && prev.Size == p.Size && prev.Written == written {
-		if os.Link(prevIndex, indexPath) == nil {
-			p.SHA256, p.Chunks = prev.SHA256, prev.Chunks
-			e.SHA256, e.Chunks = prev.SHA256, prev.Chunks
-			return e, p, true, nil
+	priv := brokerPrivate{Path: path, Identity: identity, Size: info.Size(), Written: written}
+	indexPath := filepath.Join(p.tmp, "indexes", key+".caibx")
+	os.Remove(indexPath)
+	if hasPrev && prev.private.Identity == identity && prev.private.Size == priv.Size && prev.private.Written == written &&
+		(o.Storage != "store" || prev.stored) {
+		if os.Link(prev.index, indexPath) == nil {
+			priv.SHA256, priv.Chunks = prev.private.SHA256, prev.private.Chunks
+			e.SHA256, e.Chunks = prev.private.SHA256, prev.private.Chunks
+			return fileOutcome{kind: "reused", entry: e, private: priv}
 		}
 	}
-	idx, sum, err := indexFile(f, info.Size(), o.Average)
+	var keep func(d.ChunkID, []byte) error
+	if o.Storage == "store" {
+		keep = p.keep
+	}
+	idx, sum, err := indexFile(f, info.Size(), o.Average, keep)
 	if err != nil {
-		return e, p, false, err
+		return fail(err)
 	}
 	// A producer still writing would publish a torn state.
 	if again, writtenAgain, err := brokerIdentity(f); err != nil || again != identity || writtenAgain != written {
-		return e, p, false, fmt.Errorf("output changed while publishing: %q", path)
+		return fileOutcome{err: fmt.Errorf("%w: %q", errChanging, path)}
 	}
-	if after, err := f.Stat(); err != nil || after.Size() != info.Size() {
-		return e, p, false, fmt.Errorf("output changed while publishing: %q", path)
+	if after, err := os.Stat(source); err != nil || after.Size() != info.Size() {
+		return fileOutcome{err: fmt.Errorf("%w: %q", errChanging, path)}
 	}
 	if err := saveIndex(indexPath, idx); err != nil {
-		return e, p, false, err
+		return fail(err)
 	}
-	p.SHA256, p.Chunks = sum, len(idx.Chunks)
+	priv.SHA256, priv.Chunks = sum, len(idx.Chunks)
 	e.SHA256, e.Chunks = sum, len(idx.Chunks)
-	return e, p, false, nil
+	return fileOutcome{kind: "indexed", entry: e, private: priv}
 }
 
 // pruneGenerations keeps the newest generations and removes the rest. A
@@ -425,11 +635,100 @@ func pruneGenerations(store brokerStore, output string, retain int) int {
 		if i < retain {
 			continue
 		}
-		trash := filepath.Join(dir, ".trash-"+id)
-		if os.Rename(filepath.Join(dir, id), trash) == nil {
+		if dropGeneration(store, output, id) {
 			pruned++
-			os.RemoveAll(trash)
 		}
 	}
 	return pruned
+}
+
+func dropGeneration(store brokerStore, output, id string) bool {
+	dir := filepath.Join(store.outputDir(output), "generations")
+	trash := filepath.Join(dir, ".trash-"+id)
+	if os.Rename(filepath.Join(dir, id), trash) != nil {
+		return false
+	}
+	os.RemoveAll(trash)
+	return true
+}
+
+// referencedChunks reads the indexes of every retained chunk-store generation.
+func referencedChunks(cfg *BrokerConfig, store brokerStore) (map[d.ChunkID]struct{}, error) {
+	refs := map[d.ChunkID]struct{}{}
+	outputs, err := os.ReadDir(filepath.Join(cfg.State, "outputs"))
+	if os.IsNotExist(err) {
+		return refs, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range outputs {
+		list, err := store.generations(o.Name())
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range list {
+			if g.Storage != "store" {
+				continue
+			}
+			indexes, err := os.ReadDir(filepath.Join(store.generationDir(o.Name(), g.ID), "indexes"))
+			if err != nil {
+				return nil, err
+			}
+			for _, entry := range indexes {
+				idx, err := readIndex(filepath.Join(store.generationDir(o.Name(), g.ID), "indexes", entry.Name()))
+				if err != nil {
+					return nil, err
+				}
+				for _, c := range idx.Chunks {
+					refs[c.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	return refs, nil
+}
+
+// cleanStore removes chunks no retained generation uses and, over the size
+// limit, drops the oldest generations (keeping each output's newest) until
+// the store fits. It runs under the publication lock.
+func cleanStore(cfg *BrokerConfig, store brokerStore) (int, int64, error) {
+	dropped := 0
+	for {
+		refs, err := referencedChunks(cfg, store)
+		if err != nil {
+			return dropped, 0, err
+		}
+		if err := store.chunks.Prune(context.Background(), refs); err != nil {
+			return dropped, 0, err
+		}
+		var total int64
+		filepath.WalkDir(cfg.Store, func(path string, e fs.DirEntry, err error) error {
+			if err == nil && e.Type().IsRegular() {
+				if info, err := e.Info(); err == nil {
+					total += info.Size()
+				}
+			}
+			return nil
+		})
+		_ = writeJSONFile(storeSizePath(cfg), storeSize{Bytes: total, Exact: true})
+		if cfg.StoreLimitGB <= 0 || float64(total) <= cfg.StoreLimitGB*1e9 {
+			return dropped, total, nil
+		}
+		// The oldest generation of any output that keeps another one.
+		oldestOutput, oldestID := "", ""
+		for _, o := range cfg.Outputs {
+			list, _ := store.generations(o.Name)
+			if len(list) > 1 {
+				last := list[len(list)-1]
+				if oldestID == "" || last.ID < oldestID {
+					oldestOutput, oldestID = o.Name, last.ID
+				}
+			}
+		}
+		if oldestID == "" || !dropGeneration(store, oldestOutput, oldestID) {
+			return dropped, total, nil // only the newest generations remain
+		}
+		dropped++
+	}
 }

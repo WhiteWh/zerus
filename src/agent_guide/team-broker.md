@@ -19,3 +19,9 @@ builds run in the folder itself, one at a time, with no copy. Each build
 waits (ready_wait_s, 300 by default) until the others have asked for a
 build since they last changed their files. So ask for a build when your
 edits compile, never mid-edit, and name your files as above.
+
+Unreal: ue-build, ue-cook and ue-stage all queue through the broker.
+ue-cook {"project":"Game.uproject","platform":"TargetA"} cooks one
+platform; "cookdirs":["Content/Part1"] cooks one part only. ue-stage
+stages and paks what was cooked. People without Zerus fetch published
+results with hgs-executor broker-pull (artifact executor README).

@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	d "github.com/folbricht/desync"
@@ -41,6 +42,9 @@ type BrokerPullConfig struct {
 	RemoveExtra bool     `json:"remove_extra,omitempty"`
 	Full        bool     `json:"full,omitempty"`
 	StashBytes  int64    `json:"stash_bytes,omitempty"`
+	// Parallel transfers (1..16, default 4): a relayed, high-latency link
+	// moves more with several streams.
+	Parallel int `json:"parallel,omitempty"`
 	ReadIdle    int      `json:"read_idle_seconds,omitempty"`
 }
 
@@ -60,6 +64,12 @@ func loadPullConfig(path string) (*BrokerPullConfig, error) {
 	}
 	if cfg.StashBytes == 0 {
 		cfg.StashBytes = 256 * MiB
+	}
+	if cfg.Parallel == 0 {
+		cfg.Parallel = 4
+	}
+	if cfg.Parallel < 1 || cfg.Parallel > 16 {
+		return nil, errors.New("parallel is 1..16")
 	}
 	if cfg.StashBytes < 0 {
 		return nil, errors.New("stash_bytes must be positive")
@@ -94,7 +104,7 @@ func newBrokerClient(cfg *BrokerPullConfig) (*brokerClient, error) {
 	address := u.Host
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}, InsecureSkipVerify: true,
 		VerifyConnection: verifyPeer(cfg.Broker, x509.ExtKeyUsageServerAuth), SessionTicketsDisabled: true}
-	transport := &http.Transport{Proxy: nil, DisableCompression: true, MaxConnsPerHost: 4, MaxIdleConnsPerHost: 4,
+	transport := &http.Transport{Proxy: nil, DisableCompression: true, MaxConnsPerHost: cfg.Parallel + 1, MaxIdleConnsPerHost: cfg.Parallel + 1,
 		IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 16384, TLSHandshakeTimeout: 10 * time.Second, TLSClientConfig: tlsConfig,
 		DialContext: func(ctx context.Context, _, target string) (net.Conn, error) {
 			if target != address {
@@ -188,6 +198,9 @@ func hashLocal(path string) (string, error) {
 }
 
 type puller struct {
+	mu      sync.Mutex
+	jobs    chan func() error
+	failed  error
 	cfg     *BrokerPullConfig
 	client  *brokerClient
 	gen     BrokerGeneration
@@ -248,12 +261,41 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 		p.state.Files = map[string]localRecord{}
 	}
 	wanted := map[string]bool{}
+	if cfg.Parallel < 1 {
+		cfg.Parallel = 1
+	}
+	p.jobs = make(chan func() error)
+	var workers sync.WaitGroup
+	for i := 0; i < cfg.Parallel; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for job := range p.jobs {
+				if p.err() != nil {
+					continue
+				}
+				if err := job(); err != nil {
+					p.fail(err)
+				}
+			}
+		}()
+	}
+	finish := func() error {
+		if p.jobs != nil {
+			close(p.jobs)
+			p.jobs = nil
+			workers.Wait()
+		}
+		return p.err()
+	}
+	defer finish()
 	for page := 0; ; {
 		var answer struct {
 			Entries []BrokerEntry `json:"entries"`
 			Next    *int          `json:"next"`
 		}
 		if err := client.getJSON(fmt.Sprintf("%s/catalog?page=%d", p.prefix, page), &answer); err != nil {
+			finish()
 			return p.result, err
 		}
 		for _, e := range answer.Entries {
@@ -265,8 +307,13 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 			}
 			wanted[strings.ToLower(e.Path)] = true
 			p.result.Files++
+			if err := p.err(); err != nil {
+				finish()
+				return p.result, p.retired(err)
+			}
 			if err := p.file(e); err != nil {
-				return p.result, fmt.Errorf("%s: %w", e.Path, err)
+				finish()
+				return p.result, p.retired(fmt.Errorf("%s: %w", e.Path, err))
 			}
 		}
 		if answer.Next == nil {
@@ -274,7 +321,8 @@ func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 		}
 		page = *answer.Next
 	}
-	if err := p.flushBundle(); err != nil {
+	p.flushBundle()
+	if err := finish(); err != nil {
 		return p.result, p.retired(err)
 	}
 	if cfg.RemoveExtra {
@@ -328,14 +376,37 @@ func (p *puller) retired(err error) error {
 	return err
 }
 
-func (p *puller) file(e BrokerEntry) error {
-	if err := p.fileOnce(e); err != nil {
-		return p.retired(err)
-	}
-	return nil
+func (p *puller) err() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.failed
 }
 
-func (p *puller) fileOnce(e BrokerEntry) error {
+func (p *puller) fail(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failed == nil {
+		p.failed = err
+	}
+}
+
+func (p *puller) add(f func(r *BrokerPulled)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f(&p.result)
+}
+
+// submit runs a transfer on a worker.
+func (p *puller) submit(e BrokerEntry, job func() error) {
+	p.jobs <- func() error {
+		if err := job(); err != nil {
+			return fmt.Errorf("%s: %w", e.Path, err)
+		}
+		return nil
+	}
+}
+
+func (p *puller) file(e BrokerEntry) error {
 	path := p.local(e)
 	info, err := os.Lstat(path)
 	switch {
@@ -355,8 +426,7 @@ func (p *puller) fileOnce(e BrokerEntry) error {
 			return err
 		}
 		if sum == e.SHA256 {
-			p.result.Same++
-			p.result.ReusedBytes += e.Size
+			p.add(func(r *BrokerPulled) { r.Same++; r.ReusedBytes += e.Size })
 			if filetimeUnix(e.Modified) != info.ModTime().UnixNano() {
 				_ = setWritten(path, e.Modified)
 			}
@@ -366,7 +436,8 @@ func (p *puller) fileOnce(e BrokerEntry) error {
 	if p.cfg.Full || info.Size() == 0 || e.Size < brokerSmallFile {
 		return p.full(e)
 	}
-	return p.delta(e, path)
+	p.submit(e, func() error { return p.delta(e, path) })
+	return nil
 }
 
 func (p *puller) remember(e BrokerEntry, path string) error {
@@ -374,7 +445,9 @@ func (p *puller) remember(e BrokerEntry, path string) error {
 	if err != nil {
 		return err
 	}
+	p.mu.Lock()
 	p.state.Files[e.Path] = localRecord{Size: info.Size(), Written: info.ModTime().UnixNano(), SHA256: e.SHA256}
+	p.mu.Unlock()
 	return nil
 }
 
@@ -382,15 +455,14 @@ func (p *puller) remember(e BrokerEntry, path string) error {
 func (p *puller) full(e BrokerEntry) error {
 	if e.Size < brokerSmallFile {
 		if p.bundleN+e.Size > brokerBundleBytes || len(p.bundle) >= brokerBundleFiles {
-			if err := p.flushBundle(); err != nil {
-				return err
-			}
+			p.flushBundle()
 		}
 		p.bundle = append(p.bundle, e)
 		p.bundleN += e.Size
 		return nil
 	}
-	return p.content(e)
+	p.submit(e, func() error { return p.content(e) })
+	return nil
 }
 
 func partName(path string) string {
@@ -457,17 +529,21 @@ func (p *puller) content(e BrokerEntry) error {
 	if err != nil || syncErr != nil || closeErr != nil || offset+n != e.Size {
 		return errors.New("transfer interrupted; pull again to resume")
 	}
-	p.result.ReceivedBytes += n
-	p.result.Full++
+	p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 	return p.install(e, tmp, sum)
 }
 
-func (p *puller) flushBundle() error {
+// flushBundle hands the collected small files to a worker as one request.
+func (p *puller) flushBundle() {
 	if len(p.bundle) == 0 {
-		return nil
+		return
 	}
 	items := p.bundle
 	p.bundle, p.bundleN = nil, 0
+	p.jobs <- func() error { return p.fetchBundle(items) }
+}
+
+func (p *puller) fetchBundle(items []BrokerEntry) error {
 	keys := make([]string, len(items))
 	for i, e := range items {
 		keys[i] = e.Key
@@ -502,8 +578,7 @@ func (p *puller) flushBundle() error {
 		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
 			return errors.New("bundle interrupted; pull again")
 		}
-		p.result.ReceivedBytes += n
-		p.result.Full++
+		p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 		if err := p.install(e, tmp, sum); err != nil {
 			return fmt.Errorf("%s: %w", e.Path, err)
 		}
@@ -594,8 +669,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
 			return errors.New("transfer interrupted; pull again")
 		}
-		p.result.ReceivedBytes += n
-		p.result.Full++
+		p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 		return p.install(e, tmp, sum)
 	}
 	if head.Mode != "delta" || head.IndexBytes <= 0 || head.IndexBytes > maxWireIndex || head.Chunks < 0 || head.Chunks > maxWireChunks {
@@ -609,7 +683,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	if err != nil || target.Length() != e.Size || len(target.Chunks) != e.Chunks {
 		return errors.New("the broker sent an index that does not match the catalog")
 	}
-	spoolPath := filepath.Join(p.cfg.State, "delta.spool")
+	spoolPath := filepath.Join(p.cfg.State, "delta-"+e.Key[:16]+".spool")
 	spool, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
@@ -643,7 +717,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		store.at[id] = [2]int64{at, size}
 		at += size
 	}
-	p.result.ReceivedBytes += at
+	p.add(func(r *BrokerPulled) { r.ReceivedBytes += at })
 	seed, err := d.NewFileSeed(path, path, local)
 	if err != nil {
 		return err
@@ -664,8 +738,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	if err := setWritten(path, e.Modified); err != nil {
 		return err
 	}
-	p.result.Delta++
-	p.result.ReusedBytes += e.Size - at
+	p.add(func(r *BrokerPulled) { r.Delta++; r.ReusedBytes += e.Size - at })
 	return p.remember(e, path)
 }
 

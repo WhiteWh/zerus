@@ -25,6 +25,8 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
   broker-access CONFIG revoke NAME            remove a client
   broker-access CONFIG list                   list admitted clients
   broker-connection CONFIG                    print what a client needs to connect
+  broker-drop CONFIG OUTPUT                   remove an output's generations, then clean the store
+  broker-clean CONFIG                         remove unused chunks; apply the store limit
   broker-job CONFIG start NAME [KEY=VALUE]    register an outside job; prints its id
   broker-job CONFIG update ID KEY=VALUE...    report stage, part, progress or message
   broker-job CONFIG finish ID succeeded|failed [KEY=VALUE]
@@ -188,11 +190,40 @@ func brokerCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		result, err := publishOutput(cfg, rest[0], labels)
+		result, err := publishOutputLog(cfg, rest[0], labels, os.Stderr)
 		if err != nil {
 			return err
 		}
 		printJSON(result)
+		return nil
+	case "broker-drop", "broker-clean":
+		if (command == "broker-drop") != (len(rest) == 1) || (len(rest) == 1 && !brokerName.MatchString(rest[0])) {
+			return errors.New(brokerUsage)
+		}
+		unlock, err := storeLock(cfg, os.Stderr)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		store, err := newBrokerStore(cfg)
+		if err != nil {
+			return err
+		}
+		removed := 0
+		if command == "broker-drop" {
+			list, _ := store.generations(rest[0])
+			for _, g := range list {
+				if dropGeneration(store, rest[0], g.ID) {
+					removed++
+				}
+			}
+			os.RemoveAll(store.outputDir(rest[0]))
+		}
+		dropped, total, err := cleanStore(cfg, store)
+		if err != nil {
+			return err
+		}
+		printJSON(map[string]any{"removed_generations": removed + dropped, "store_size": gb(total)})
 		return nil
 	case "broker-access":
 		clients, err := accessCommand(cfg, rest)

@@ -74,7 +74,7 @@ start-up task and, run by an administrator, opens its ports to private
 networks only:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File broker.ps1 -Config D:\Brokerroker.json
+powershell -NoProfile -ExecutionPolicy Bypass -File broker.ps1 -Config D:\Broker\broker.json
 ```
 
 `-NoSignIn` starts it now without a task (a person reached only over SSH);

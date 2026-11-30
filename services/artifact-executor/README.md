@@ -403,34 +403,55 @@ Create an identity (`identity-init`, as above), then a configuration:
 
 ```json
 {
-  "state": "D:\Broker\state",
-  "identity": "D:\Broker\identity",
+  "state": "D:\\Broker\\state",
+  "identity": "D:\\Broker\\identity",
   "listen": ["10.0.0.5:7450"],
   "outputs": [
-    {"name": "game-staged", "path": "D:\Project\Saved\StagedBuilds\TargetA", "average": 1048576, "snapshot": true,
+    {"name": "game-staged", "path": "D:\\Project\\Saved\\StagedBuilds\\TargetA", "average": 1048576,
      "parts": [{"name": "chapter-1", "prefixes": ["Content/Chapter1"]}], "exclude": ["Logs"]}
   ],
-  "retain": 3,
+  "retain": 10,
+  "store": "E:\\BrokerStore",
+  "store_limit_gb": 800,
   "modules": {"ue": {}}
 }
 ```
 
 ```powershell
-hgs-executor broker-publish D:\Brokerroker.json game-staged commit=abc123
-hgs-executor broker-access D:\Brokerroker.json add alex FINGERPRINT
-hgs-executor broker-connection D:\Brokerroker.json
-hgs-executor broker-serve D:\Brokerroker.json
+hgs-executor broker-publish D:\Broker\broker.json game-staged commit=abc123
+hgs-executor broker-access D:\Broker\broker.json add alex FINGERPRINT
+hgs-executor broker-connection D:\Broker\broker.json
+hgs-executor broker-serve D:\Broker\broker.json
 ```
 
 `broker-publish` indexes the folder into a new generation; files whose object,
 size and last write are unchanged reuse the previous index, so a republish of a
 mostly unchanged 400 GB output reads only what changed. It keeps `retain`
-generations. `snapshot` keeps hard links of the published files in the state
-folder (same volume as the output), so a producer that replaces files keeps the
-generation servable; a producer that rewrites a published file in place retires
-the generation (status `stale` with a reason) and clients are told to pull after
-the next publication. Without `snapshot`, any change of a published file
-retires the generation.
+generations per output.
+
+An output's `storage` decides where served bytes come from:
+
+- `store` (default): the published chunks go into the broker's chunk store
+  (`store`, default `STATE\store`, any local drive), compressed and shared
+  by every generation and output, so each publication adds only the chunks
+  that are new. Generations stay fetchable while the next build rewrites the
+  folder, which is what a computer that builds all the time needs. Chunks no
+  retained generation uses are removed after pruning; above `store_limit_gb`
+  the oldest generations go first, and each output keeps its newest one.
+  `store_compress: false` stores chunks uncompressed.
+- `snapshot`: hard links of the published files in the state folder (same
+  volume as the output). Useful only for producers that replace files.
+- `live`: the folder itself, no extra space; any change of a published file
+  retires the generation (status `stale` with a reason) and clients are told to
+  pull after the next publication.
+
+Publishing during a build: a file written less than `settle_seconds` ago (10 by
+default; -1 turns the rule off) or changing while it is read is taken as still
+being written. In a chunk store the previous generation's version of that file
+is carried into the new generation (`carried` in the result) and a new file is
+left for the next publication (`skipped`), so publishing between cook parts
+never serves a torn file. One publication runs at a time per broker; another
+waits for it.
 
 Access: by default `clients.json` in the state folder lists admitted client
 certificate fingerprints (`broker-access add|revoke|list`); changes apply to the
@@ -459,9 +480,26 @@ With `"modules": {"ue": {}}`:
   and `publish` names an output, the output is published with the job's ID as a
   label. A log silent for `idle` minutes (60 by default) fails the job.
 
-Zen is optional: when a project cooks into Zen, publish the staged output, or
-let the cook write loose files and publish the cooked folder. Either way the
-broker serves its own generations.
+Zen is optional. Without it the cook writes loose files and the cooked folder is
+an ordinary output. When a project cooks into Zen, an output may name its
+oplog; before each publication the broker refills that output's folder (a
+folder it made, never another one) with `zen oplog mirror --decompress` and then
+publishes it like a loose cook:
+
+```json
+{"name": "game-cooked", "path": "E:\\BrokerZen\\TargetA",
+ "zen": {"exe": "D:\\Engine\\Engine\\Binaries\\Win64\\zen.exe", "project": "PROJECT-ID", "oplog": "OPLOG-ID",
+         "host": "http://127.0.0.1:8558"}}
+```
+
+The broker's chunk store keeps every generation of it either way, so Zen is
+never required to keep or serve cooked data.
+
+In Teams, `ue-build`, `ue-cook` and `ue-stage` of an Unreal project queue
+through the build broker's shared-folder lock, so cooks and stages never race
+agent builds. `ue-cook` takes `platform` and optional `cookdirs` (one part:
+only those folders); `ue-stage` takes `platform` and optional `config`
+(`Development` by default) and stages what was cooked.
 
 ### Client computer
 
@@ -471,13 +509,13 @@ fingerprint) through a trusted channel. Pull configuration:
 
 ```json
 {
-  "identity": "C:\Pull\identity",
+  "identity": "C:\\Pull\\identity",
   "endpoint": "https://10.0.0.5:7450",
   "broker_fingerprint": "BROKER-FINGERPRINT",
   "output": "game-staged",
   "parts": [],
-  "destination": "D:\Builds\game",
-  "state": "D:\Builds\.game-pull",
+  "destination": "D:\\Builds\\game",
+  "state": "D:\\Builds\\.game-pull",
   "remove_extra": false
 }
 ```

@@ -25,7 +25,9 @@ type viewStatus struct {
 		Parts       []string           `json:"parts"`
 		Generations []BrokerGeneration `json:"generations"`
 	} `json:"outputs"`
-	Jobs []BrokerJob `json:"jobs"`
+	Jobs       []BrokerJob `json:"jobs"`
+	StoreBytes int64       `json:"store_bytes"`
+	StoreLimit float64     `json:"store_limit_gb"`
 }
 
 func humanBytes(n int64) string {
@@ -86,6 +88,13 @@ func renderStatus(w io.Writer, s viewStatus) {
 			sort.Strings(labels)
 			fmt.Fprintf(w, "    %s\n", strings.Join(labels, "  "))
 		}
+	}
+	if s.StoreBytes > 0 {
+		fmt.Fprintf(w, "  chunk store %s", humanBytes(s.StoreBytes))
+		if s.StoreLimit > 0 {
+			fmt.Fprintf(w, " of %.0f GB", s.StoreLimit)
+		}
+		fmt.Fprintln(w)
 	}
 	fmt.Fprintf(w, "\nJobs\n")
 	if len(s.Jobs) == 0 {
@@ -161,6 +170,7 @@ code{font:12px ui-monospace,monospace;background:var(--line);padding:2px 5px;bor
 {{else}}<td colspan="5" class="muted">not published yet</td>{{end}}</tr>
 {{else}}<tr><td colspan="6" class="muted">No readable outputs.</td></tr>{{end}}
 </table>
+{{if .Status.StoreBytes}}<p class="muted">Chunk store {{bytes .Status.StoreBytes}}{{if .Status.StoreLimit}} of {{.Status.StoreLimit}} GB{{end}}; earlier generations stay fetchable while new builds run.</p>{{end}}
 <h2>Jobs</h2>
 <table><tr><th>Job</th><th>State</th><th>Stage</th><th>Progress</th><th>Details</th><th>Updated</th></tr>
 {{range .Status.Jobs}}<tr><td>{{.Name}}</td><td class="{{.State}}">{{.State}}</td><td>{{index .Fields "stage"}} {{index .Fields "part"}}</td>

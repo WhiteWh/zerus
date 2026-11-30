@@ -17,7 +17,8 @@ Without it Zerus only proposes detected tests and enforces nothing.
 Sources refresh the map; its snapshot covers unavailable builds. Only tracked
 files count: git add new tests. Each run line names its command and folder.
 Send printed hgs team run requests, build first: cargo-test,
-cmake-build/ctest, cython-build/py-test, msbuild-build/vstest, ue-build/ue-test.
+cmake-build/ctest, cython-build/py-test, msbuild-build/vstest, ue-build/ue-test
+(ue-cook and ue-stage cook and stage).
 hgs run takes other kinds. QtTest function changes name binary:function.
 Unknown files run their whole area; files in no area are named, never skipped.
 Manual tests (real agents, hosts) run by hand; elsewhere tests run in CI.

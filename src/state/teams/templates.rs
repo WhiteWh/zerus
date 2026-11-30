@@ -239,7 +239,28 @@ pub(crate) const BUILTIN: &[Template] = &[
         args: &["{project}", "-nullrhi", "-unattended", "-saveddir=.zerus-team/ue/Saved", "-abslog=.zerus-team/ue/Unreal.log", "-ExecCmds=Automation RunTests {filters};Quit", "-ReportExportPath=.zerus-team/results/unreal"],
         params: &[optional("engine", Kind::Text), param("project", Kind::Path), optional("filters", Kind::Text), optional("files", Kind::Paths)],
         timeout_secs: 3600,
-    },    // Task 85 (owner, 2026-11-06: builds and tests of any stack): any CMake
+    },
+    // zerus-812c.5: cook and stage for the broker's published outputs. A part
+    // is a set of cook folders inside the project (the cook then skips the
+    // default maps and always-cook content); the platform is the project's
+    // own target platform name.
+    Template {
+        id: "ue-cook",
+        summary: "UnrealEditor-Cmd cooks content for one target platform (-run=Cook); optional cookdirs cook one part only",
+        program: "{engine}/Engine/Binaries/Win64/UnrealEditor-Cmd.exe",
+        args: &["{project}", "-run=Cook", "-TargetPlatform={platform}", "-unattended", "-stdout", "-CrashForUAT", "-unversioned", "-COOKDIR={cookdirs}", "-abslog=.zerus-team/ue/Cook.log"],
+        params: &[optional("engine", Kind::Text), param("project", Kind::Path), param("platform", Kind::Identifier), optional("cookdirs", Kind::Paths), optional("files", Kind::Paths)],
+        timeout_secs: 6 * 3600,
+    },
+    Template {
+        id: "ue-stage",
+        summary: "RunUAT BuildCookRun stages and paks the cooked content of one platform (-skipcook -skipbuild -stage -pak)",
+        program: "{engine}/Engine/Build/BatchFiles/RunUAT.bat",
+        args: &["BuildCookRun", "-project={project}", "-platform={platform}", "-clientconfig={config}", "-skipcook", "-skipbuild", "-stage", "-pak", "-unattended", "-utf8output", "-nop4"],
+        params: &[optional("engine", Kind::Text), param("project", Kind::Path), param("platform", Kind::Identifier), optional("config", Kind::Identifier), optional("files", Kind::Paths)],
+        timeout_secs: 4 * 3600,
+    },
+    // Task 85 (owner, 2026-11-06: builds and tests of any stack): any CMake
     // project.
     Template {
         id: "cmake-configure",
@@ -881,6 +902,34 @@ fn unreal(template: &Template, args: &Value, folder: &Path) -> anyhow::Result<Pl
     let project = folder.join(&project).display().to_string();
     let engine = unreal_engine(Path::new(&project), one(template, args, "engine", folder)?.as_deref(), &SystemRegistry)?;
     let ue = folder.join(".zerus-team").join("ue");
+    if id == "ue-cook" {
+        let platform = one(template, args, "platform", folder)?.context("The template ue-cook needs the target platform")?;
+        let bin = Path::new(&engine).join("Engine").join("Binaries").join("Win64");
+        ensure!(bin.join("UnrealEditor-Cmd.exe").is_file(), "The Unreal engine {engine} holds no Engine/Binaries/Win64/UnrealEditor-Cmd.exe");
+        let mut argv = vec![project, "-run=Cook".to_owned(), format!("-TargetPlatform={platform}"), "-unattended".to_owned(), "-stdout".to_owned(), "-CrashForUAT".to_owned(), "-unversioned".to_owned()];
+        let cookdirs = many(template, args, "cookdirs", folder)?;
+        if !cookdirs.is_empty() {
+            // One part: only these folders.
+            argv.push("-NoGameAlwaysCook".to_owned());
+            argv.push("-NoDefaultMaps".to_owned());
+            for dir in cookdirs {
+                argv.push(format!("-COOKDIR={}", folder.join(&dir).display()));
+            }
+        }
+        argv.push(format!("-abslog={}", ue.join("Cook.log").display()));
+        let program = format!("{}/Engine/Binaries/Win64/UnrealEditor-Cmd.exe", engine.trim_end_matches(['/', '\\']));
+        return Ok(Plan { template: id.to_owned(), program, argv, commit: None, more: Vec::new(), cwd: None });
+    }
+    if id == "ue-stage" {
+        let platform = one(template, args, "platform", folder)?.context("The template ue-stage needs the target platform")?;
+        let config = one(template, args, "config", folder)?.unwrap_or_else(|| "Development".to_owned());
+        let argv = vec![
+            "BuildCookRun".to_owned(), format!("-project={project}"), format!("-platform={platform}"), format!("-clientconfig={config}"),
+            "-skipcook".to_owned(), "-skipbuild".to_owned(), "-stage".to_owned(), "-pak".to_owned(), "-unattended".to_owned(), "-utf8output".to_owned(), "-nop4".to_owned(),
+        ];
+        let program = format!("{}/Engine/Build/BatchFiles/RunUAT.bat", engine.trim_end_matches(['/', '\\']));
+        return Ok(Plan { template: id.to_owned(), program, argv, commit: None, more: Vec::new(), cwd: None });
+    }
     if id == "ue-build" {
         let target = one(template, args, "target", folder)?.context("The template ue-build needs a target")?;
         let mut argv = vec![project.clone(), target];
@@ -955,7 +1004,7 @@ pub(crate) fn plan(id: &str, args: &Value, folder: &Path) -> anyhow::Result<Plan
             let job=one(template,args,"job",folder)?.context("Name a stable artifact job")?;
             return super::artifacts::plan(&profile,&job);
         }
-        "ue-build" | "ue-test" => return unreal(template, args, folder),
+        "ue-build" | "ue-test" | "ue-cook" | "ue-stage" => return unreal(template, args, folder),
         "cmake-configure" => return cmake_configure(template, args, folder),
         "cmake-build" => return cmake_build(template, args, folder),
         "ctest" => return ctest(template, args, folder),
@@ -3539,6 +3588,40 @@ kind = "path"
         // A shell-style path is refused as before.
         let error = plan("ue-build", &json!({"engine":"UE_5.5","project":"../Game.uproject","target":"Game"}), dir.path()).unwrap_err().to_string();
         assert!(error.contains("stays inside your folder"), "{error}");
+    }
+
+    /// zerus-812c.5: ue-cook cooks one platform, a part through its cook
+    /// folders only; ue-stage stages and paks what was cooked.
+    #[test]
+    fn unreal_cook_and_stage_templates() {
+        let dir = temp();
+        std::fs::write(dir.path().join("Game.uproject"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("Content").join("Part1")).unwrap();
+        let project = dir.path().join("Game.uproject").display().to_string();
+        let engine = fake_engine("UnrealEditor-Cmd.exe");
+        let root = engine.path().to_string_lossy().into_owned();
+        let whole = plan("ue-cook", &json!({"engine":root,"project":"Game.uproject","platform":"TargetA"}), dir.path()).unwrap();
+        assert!(whole.program.ends_with("Engine/Binaries/Win64/UnrealEditor-Cmd.exe"), "{}", whole.program);
+        assert_eq!(whole.argv[0], project);
+        assert!(whole.argv.contains(&"-run=Cook".to_owned()) && whole.argv.contains(&"-TargetPlatform=TargetA".to_owned()));
+        assert!(!whole.argv.iter().any(|arg| arg.starts_with("-COOKDIR") || arg == "-NoDefaultMaps"), "{:?}", whole.argv);
+        let log = dir.path().join(".zerus-team").join("ue").join("Cook.log");
+        assert!(whole.argv.contains(&format!("-abslog={}", log.display())), "{:?}", whole.argv);
+        let part = plan("ue-cook", &json!({"engine":root,"project":"Game.uproject","platform":"TargetA","cookdirs":["Content/Part1"]}), dir.path()).unwrap();
+        assert!(part.argv.contains(&"-NoGameAlwaysCook".to_owned()) && part.argv.contains(&"-NoDefaultMaps".to_owned()));
+        assert!(part.argv.contains(&format!("-COOKDIR={}", dir.path().join("Content/Part1").display())), "{:?}", part.argv);
+        assert!(plan("ue-cook", &json!({"engine":root,"project":"Game.uproject"}), dir.path()).is_err(), "a cook names its platform");
+        let error = plan("ue-cook", &json!({"engine":root,"project":"Game.uproject","platform":"TargetA","cookdirs":["../Other"]}), dir.path()).unwrap_err().to_string();
+        assert!(error.contains("stays inside your folder"), "{error}");
+        let stage = plan("ue-stage", &json!({"engine":"UE_5.5","project":"Game.uproject","platform":"TargetA"}), dir.path()).unwrap();
+        assert!(stage.program.ends_with("Engine/Build/BatchFiles/RunUAT.bat"), "{}", stage.program);
+        let expected: Vec<String> = vec![
+            "BuildCookRun".into(), format!("-project={project}"), "-platform=TargetA".into(), "-clientconfig=Development".into(),
+            "-skipcook".into(), "-skipbuild".into(), "-stage".into(), "-pak".into(), "-unattended".into(), "-utf8output".into(), "-nop4".into(),
+        ];
+        assert_eq!(stage.argv, expected);
+        let shipping = plan("ue-stage", &json!({"engine":"UE_5.5","project":"Game.uproject","platform":"TargetA","config":"Shipping"}), dir.path()).unwrap();
+        assert!(shipping.argv.contains(&"-clientconfig=Shipping".to_owned()));
     }
 
     /// Task 210: UnrealEditor-Cmd writes its run to `-abslog`, so a failed

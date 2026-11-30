@@ -57,8 +57,8 @@ type brokerServer struct {
 	used  []string
 }
 
-func newBrokerServer(cfg *BrokerConfig, gate *admission) *brokerServer {
-	return &brokerServer{cfg: cfg, gate: gate, store: brokerStore{cfg.State}, heavy: make(chan struct{}, 4), open: map[string]*brokerGen{}}
+func newBrokerServer(cfg *BrokerConfig, gate *admission, store brokerStore) *brokerServer {
+	return &brokerServer{cfg: cfg, gate: gate, store: store, heavy: make(chan struct{}, 8), open: map[string]*brokerGen{}}
 }
 
 func (s *brokerServer) gen(output, id string) (*brokerGen, error) {
@@ -167,7 +167,7 @@ func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 		outputs = append(outputs, outputStatus{Name: o.Name, Parts: parts, Generations: list})
 	}
 	brokerWriteJSON(w, 200, map[string]any{"protocol": brokerProtocol, "product": "hgs-broker", "source_sha256": executorSourceIdentity,
-		"outputs": outputs, "jobs": readJobs(s.cfg, 50)})
+		"outputs": outputs, "jobs": readJobs(s.cfg, 50), "store_bytes": readStoreSize(s.cfg).Bytes, "store_limit_gb": s.cfg.StoreLimitGB})
 }
 
 func (s *brokerServer) generation(w http.ResponseWriter, r *http.Request, g *brokerGen, rest []string) {
@@ -325,7 +325,7 @@ func (s *brokerServer) delta(w http.ResponseWriter, r *http.Request, g *brokerGe
 		missingBytes += int64(c.Size)
 	}
 	full := e.Size > 0 && float64(e.Size-missingBytes)/float64(e.Size) < s.cfg.FullBelowReuse
-	f, err := g.source(e, p, root)
+	f, err := g.reader(e, p, root)
 	if err != nil {
 		brokerFail(w, 410, err.Error())
 		return
@@ -337,7 +337,7 @@ func (s *brokerServer) delta(w http.ResponseWriter, r *http.Request, g *brokerGe
 	if full {
 		header, _ := json.Marshal(map[string]any{"mode": "full", "bytes": e.Size})
 		out.Write(append(header, '\n'))
-		streamChunks(out, g, f, idx.Chunks, 0)
+		streamChunks(out, f, idx.Chunks, 0)
 		return
 	}
 	indexFile, err := os.Open(filepath.Join(g.dir, "indexes", e.Key+".caibx"))
@@ -354,7 +354,7 @@ func (s *brokerServer) delta(w http.ResponseWriter, r *http.Request, g *brokerGe
 	}
 	buf := make([]byte, 4*MiB)
 	for _, c := range missing {
-		b, err := g.readChunk(f, c, buf)
+		b, err := f.read(c, buf)
 		if err != nil {
 			return // the client sees a truncated stream and fails the file
 		}
@@ -369,11 +369,11 @@ func (s *brokerServer) delta(w http.ResponseWriter, r *http.Request, g *brokerGe
 }
 
 // streamChunks writes the file's bytes from offset on, each chunk verified.
-func streamChunks(out io.Writer, g *brokerGen, f *os.File, chunks []d.IndexChunk, offset int64) error {
+func streamChunks(out io.Writer, f chunkReader, chunks []d.IndexChunk, offset int64) error {
 	buf := make([]byte, 4*MiB)
 	i := sort.Search(len(chunks), func(i int) bool { return int64(chunks[i].Start+chunks[i].Size) > offset })
 	for ; i < len(chunks); i++ {
-		b, err := g.readChunk(f, chunks[i], buf)
+		b, err := f.read(chunks[i], buf)
 		if err != nil {
 			return err
 		}
@@ -404,7 +404,7 @@ func (s *brokerServer) content(w http.ResponseWriter, r *http.Request, g *broker
 		brokerFail(w, 500, "index unavailable")
 		return
 	}
-	f, err := g.source(e, p, root)
+	f, err := g.reader(e, p, root)
 	if err != nil {
 		brokerFail(w, 410, err.Error())
 		return
@@ -418,7 +418,7 @@ func (s *brokerServer) content(w http.ResponseWriter, r *http.Request, g *broker
 	}
 	out := bufio.NewWriterSize(w, 1<<20)
 	defer out.Flush()
-	streamChunks(out, g, f, idx.Chunks, offset)
+	streamChunks(out, f, idx.Chunks, offset)
 }
 
 // bundle streams several whole files in one response: for each, the key, the
@@ -461,7 +461,7 @@ func (s *brokerServer) bundle(w http.ResponseWriter, r *http.Request, g *brokerG
 		if err != nil {
 			return
 		}
-		f, err := g.source(it.e, it.p, it.root)
+		f, err := g.reader(it.e, it.p, it.root)
 		if err != nil {
 			return
 		}
@@ -470,7 +470,7 @@ func (s *brokerServer) bundle(w http.ResponseWriter, r *http.Request, g *brokerG
 		copy(head[:32], key)
 		binary.BigEndian.PutUint64(head[32:], uint64(it.e.Size))
 		out.Write(head[:])
-		err = streamChunks(out, g, f, idx.Chunks, 0)
+		err = streamChunks(out, f, idx.Chunks, 0)
 		f.Close()
 		if err != nil {
 			return
@@ -493,13 +493,13 @@ func (s *brokerServer) chunk(w http.ResponseWriter, g *brokerGen, e BrokerEntry,
 		if subtle.ConstantTimeCompare(c.ID[:], want) != 1 {
 			continue
 		}
-		f, err := g.source(e, p, root)
+		f, err := g.reader(e, p, root)
 		if err != nil {
 			brokerFail(w, 410, err.Error())
 			return
 		}
 		defer f.Close()
-		b, err := g.readChunk(f, c, nil)
+		b, err := f.read(c, nil)
 		if err != nil {
 			brokerFail(w, 410, err.Error())
 			return
@@ -538,7 +538,11 @@ func serveBrokerUntil(ctx context.Context, cfg *BrokerConfig, ready func([]strin
 	d.Digest = d.SHA256{}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequireAnyClientCert,
 		VerifyConnection: gate.verify, SessionTicketsDisabled: true}
-	server := newBrokerServer(cfg, gate)
+	store, err := newBrokerStore(cfg)
+	if err != nil {
+		return err
+	}
+	server := newBrokerServer(cfg, gate, store)
 	defer server.closeAll()
 	var listeners []net.Listener
 	var addresses []string

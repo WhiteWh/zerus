@@ -20,6 +20,7 @@ import (
 	"unicode/utf16"
 
 	"golang.org/x/sys/windows/registry"
+	"os/exec"
 )
 
 var (
@@ -342,12 +343,12 @@ func inspectUnreal(file string) ueProject {
 	for _, platform := range subdirs(filepath.Join(dir, "Saved", "StagedBuilds")) {
 		p.Staged = append(p.Staged, platform)
 		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-" + outputName(platform) + "-staged",
-			Path: filepath.Join(dir, "Saved", "StagedBuilds", platform), Average: 1024 * 1024, Snapshot: true})
+			Path: filepath.Join(dir, "Saved", "StagedBuilds", platform), Average: 1024 * 1024, Storage: "store"})
 	}
 	for _, platform := range subdirs(filepath.Join(dir, "Saved", "Cooked")) {
 		p.Cooked = append(p.Cooked, platform)
 		p.Outputs = append(p.Outputs, BrokerOutput{Name: base + "-" + outputName(platform) + "-cooked",
-			Path: filepath.Join(dir, "Saved", "Cooked", platform), Average: 256 * 1024, Snapshot: true})
+			Path: filepath.Join(dir, "Saved", "Cooked", platform), Average: 256 * 1024, Storage: "store"})
 	}
 	if logs, err := filepath.Glob(filepath.Join(dir, "Saved", "Logs", "*.log")); err == nil {
 		p.Logs = logs
@@ -371,7 +372,7 @@ func ueCommandLine(cfg *BrokerConfig, args []string) error {
 			projects = []ueProject{}
 		}
 		printJSON(map[string]any{"projects": projects,
-			"note": "Suggestions only: review names, paths, parts and snapshot before adding outputs to the configuration."})
+			"note": "Suggestions only: review names, paths, parts and storage before adding outputs to the configuration."})
 		return nil
 	case len(args) >= 3 && args[0] == "follow":
 		options, err := keyValues(args[3:])
@@ -392,7 +393,7 @@ func ueCommandLine(cfg *BrokerConfig, args []string) error {
 		}
 		fmt.Println(state)
 		if output, ok := options["publish"]; ok && state == "succeeded" {
-			result, err := publishOutput(cfg, output, map[string]string{"job": args[1]})
+			result, err := publishOutputLog(cfg, output, map[string]string{"job": args[1]}, os.Stderr)
 			if err != nil {
 				return fmt.Errorf("publish after the job: %w", err)
 			}
@@ -404,4 +405,60 @@ func ueCommandLine(cfg *BrokerConfig, args []string) error {
 		return nil
 	}
 	return errors.New(brokerUsage)
+}
+
+// mirrorZen refills a zen output's broker-owned folder from its oplog. The
+// files are decompressed, so the folder holds the loose cooked files a cook
+// without Zen would write.
+func mirrorZen(o *BrokerOutput, log io.Writer) error {
+	if err := os.MkdirAll(o.Path, 0700); err != nil {
+		return err
+	}
+	marker := filepath.Join(o.Path, ".hgs-broker-zen")
+	entries, err := os.ReadDir(o.Path)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		if _, err := os.Stat(marker); err != nil {
+			return fmt.Errorf("output %s: the zen mirror folder is not empty and was not made by the broker; give it an empty folder", o.Name)
+		}
+		for _, e := range entries {
+			if err := os.RemoveAll(filepath.Join(o.Path, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	args := []string{"oplog", "mirror", o.Zen.Project, o.Zen.Oplog, o.Path, "--decompress"}
+	if o.Zen.Host != "" {
+		args = append(args, "--hosturl", o.Zen.Host)
+	}
+	cmd := exec.Command(o.Zen.Exe, args...)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if log != nil {
+		fmt.Fprintf(log, "mirroring zen oplog %s/%s\n", o.Zen.Project, o.Zen.Oplog)
+	}
+	if err := cmd.Run(); err != nil {
+		tail := output.String()
+		if len(tail) > 2000 {
+			tail = tail[len(tail)-2000:]
+		}
+		return fmt.Errorf("zen oplog mirror failed: %v: %s", err, strings.TrimSpace(tail))
+	}
+	if err := os.WriteFile(marker, []byte("This folder is refilled from Zen by the broker before each publication.\n"), 0600); err != nil {
+		return err
+	}
+	// The marker is the broker's own; it is never published.
+	o.Exclude = appendOnce(o.Exclude, ".hgs-broker-zen")
+	return nil
+}
+
+func appendOnce(list []string, value string) []string {
+	for _, v := range list {
+		if v == value {
+			return list
+		}
+	}
+	return append(list, value)
 }
