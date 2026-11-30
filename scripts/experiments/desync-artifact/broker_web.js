@@ -173,6 +173,7 @@ function renderBroker(b, d) {
   const isTest = (j) => (j.fields || {}).kind === "test";
   const tests = (b.jobs || []).filter(isTest);
   const failing = tests.filter((j) => Number((j.fields || {}).failed || 0) > 0).length;
+  const busyDevices = (b.devices || []).filter((d) => d.state === "busy").length;
   const head = `<div class="broker-head"><div>
       <h2>${esc(b.name)} <span class="pill ${b.online ? "on" : "off"}"><span class="dot ${b.online ? "on" : "off"}"></span>${b.online ? "Online" : "Unavailable"}</span></h2>
       <div class="meta"><span>${esc(b.endpoint)}</span><span>Updated ${esc(d.now)}</span>
@@ -182,7 +183,7 @@ function renderBroker(b, d) {
     </div>
     <div class="tabs" role="tablist">
       <button role="tab" class="tab${tab === "files" ? " selected" : ""}" data-action="tab" data-tab="files">Files Broker</button>
-      <button role="tab" class="tab${tab === "tests" ? " selected" : ""}" data-action="tab" data-tab="tests">Tests Broker${tests.length ? ` <span class="tab-count${failing ? " bad" : ""}">${failing ? failing + " failing" : tests.length}</span>` : ""}</button>
+      <button role="tab" class="tab${tab === "tests" ? " selected" : ""}" data-action="tab" data-tab="tests">Tests Broker${tests.length ? ` <span class="tab-count${failing ? " bad" : ""}">${failing ? failing + " failing" : tests.length}</span>` : ""}${busyDevices ? ` <span class="tab-count busy">${busyDevices} busy</span>` : ""}</button>
     </div>`;
   if (!b.online) {
     return head + card("offline", `<div class="card-title"><h3>The broker does not answer</h3><p>${esc(b.error || "")}</p></div>`,
@@ -195,7 +196,7 @@ function renderBroker(b, d) {
 
 function renderFilesTab(b, d) {
   const pulls = (d.pulls || []).filter((p) => p.broker === b.name);
-  const jobs = (b.jobs || []).filter((j) => (j.fields || {}).kind !== "test");
+  const jobs = (b.jobs || []).filter((j) => (j.fields || {}).kind !== "test" && (j.fields || {}).kind !== "device");
   const running = jobs.filter((j) => j.state === "running");
   const finished = jobs.filter((j) => j.state !== "running");
   let html = "";
@@ -294,9 +295,73 @@ function renderOutput(b, o) {
   return card("out:" + key, head, body, "output");
 }
 
+function clock(iso) {
+  const d = iso ? new Date(iso) : null;
+  return d && !isNaN(d) ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+}
+function minutesFrom(iso) {
+  const d = iso ? new Date(iso) : null;
+  return d && !isNaN(d) ? Math.round((d.getTime() - Date.now()) / 60000) : null;
+}
+function span(m) {
+  const a = Math.abs(m);
+  return a < 60 ? `${a} min` : `${Math.floor(a / 60)} h ${a % 60} min`;
+}
+
+function renderDevices(b) {
+  const list = b.devices || [];
+  if (!list.length) return card(b.name + ":devices", `<div class="card-title"><h3>Devices</h3><p>No devices are configured on this broker.</p></div>`,
+    `<p class="muted">The operator lists consoles, test computers and phones under "devices" in the broker's configuration. A test job with <code>device=NAME</code> then holds its device until it finishes.</p>`, "", true);
+  const busy = list.filter((d) => d.state === "busy").length;
+  const tiles = list.map((d) => {
+    const left = minutesFrom(d.expected_end);
+    let status = "Free", cls = "free";
+    if (d.state === "busy") { status = d.overdue ? "Busy, overdue" : "Busy"; cls = d.overdue ? "overdue" : "busy"; }
+    if (d.state === "maintenance") { status = "Maintenance"; cls = "maint"; }
+    if (d.state === "offline") { status = "Offline"; cls = "offline"; }
+    let detail = "";
+    if (d.state === "busy") {
+      const started = d.since ? new Date(d.since) : null;
+      const end = d.expected_end ? new Date(d.expected_end) : null;
+      let pct = d.progress ? Number(d.progress) : (started && end ? (Date.now() - started) / (end - started) * 100 : 0);
+      const eta = end ? (left >= 0 ? `until about ${clock(d.expected_end)}, in ${span(left)}` : `expected at ${clock(d.expected_end)}, ${span(left)} late`) : "no end given";
+      detail = `<div class="dev-line"><b>${esc(d.holder)}</b>${d.purpose ? ` for ${esc(d.purpose)}` : ""}</div>
+        <div class="dev-line dim">since ${esc(clock(d.since))}, ${esc(eta)}</div>
+        <div class="progress${d.overdue ? " fail" : ""}"><i data-pct="${Math.max(2, Math.min(100, pct || 0)).toFixed(1)}"></i></div>`;
+    } else if (d.state !== "free") {
+      detail = `<div class="dev-line dim">${esc(d.purpose || "")}${d.since ? ` since ${esc(clock(d.since))}` : ""}</div>`;
+    } else {
+      detail = `<div class="dev-line dim">Ready for tests</div>`;
+    }
+    const actions = [];
+    if (d.state === "free" && d.reserve) actions.push(`<button class="btn small" data-action="reserve" data-device="${esc(d.name)}">Reserve</button>`);
+    if (d.state === "busy") actions.push(`<button class="btn ghost small" data-action="devact" data-act="release" data-device="${esc(d.name)}">Release</button>`);
+    if (d.manage && d.state !== "maintenance") actions.push(`<button class="btn ghost small" data-action="devact" data-act="maintenance" data-device="${esc(d.name)}">Maintenance</button>`);
+    if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(`<button class="btn ghost small" data-action="devact" data-act="free" data-device="${esc(d.name)}">Make free</button>`);
+    return `<div class="device ${cls}"><div class="dev-top"><div><div class="dev-name">${esc(d.name)}</div>
+        <div class="dim">${esc([d.kind, d.label].filter(Boolean).join(", "))}</div></div><span class="dev-state ${cls}">${esc(status)}</span></div>
+      ${detail}${d.note ? `<div class="dev-line dim">${esc(d.note)}</div>` : ""}<div class="dev-actions">${actions.join("")}</div></div>`;
+  }).join("");
+  return card(b.name + ":devices", `<div class="card-title"><h3>Devices <span class="kind-badge ${busy ? "kind-cooked" : "kind-other"}">${busy} of ${list.length} busy</span></h3>
+    <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="devices">${tiles}</div>`);
+}
+
+function reserveDialog(b, name) {
+  openModal(`<form id="reserve-form" data-device="${esc(name)}"><div class="dlg-head"><h3>Reserve ${esc(name)}</h3>
+    <p>Others see that you hold it, for what and until when. Release it when you are done.</p></div>
+    <div class="dlg-body">
+      <div class="field"><label for="rpurpose">For</label><input type="text" id="rpurpose" class="full" placeholder="manual check of the new build" maxlength="200"></div>
+      <div class="field"><label for="rminutes">For about</label><select id="rminutes">
+        <option value="30">30 minutes</option><option value="60" selected>1 hour</option><option value="120">2 hours</option>
+        <option value="240">4 hours</option><option value="480">a working day</option><option value="0">until I release it</option></select></div>
+      <div id="reserve-error"></div></div>
+    <div class="dlg-foot"><button type="button" class="btn ghost" data-action="close">Cancel</button><button class="btn" type="submit">Reserve</button></div></form>`);
+}
+
 function renderTestsTab(b, tests) {
+  const devices = renderDevices(b);
   if (!tests.length) {
-    return card(b.name + ":tests-empty", `<div class="card-title"><h3>No test runs yet</h3><p>Test runs appear here when a test step reports to the broker.</p></div>`,
+    return devices + card(b.name + ":tests-empty", `<div class="card-title"><h3>No test runs yet</h3><p>Test runs appear here when a test step reports to the broker.</p></div>`,
       `<ol class="muted"><li>Start a job that names the build it tests: <code>hgs-executor broker-job CONFIG start NAME kind=test output=OUTPUT branch=BRANCH generation=ID</code></li>
       <li>Finish it from the report: <code>hgs-executor broker-test CONFIG JOB REPORT</code> (JUnit XML or an automation index.json).</li>
       <li>Automation runs followed with <code>broker-ue follow</code> are counted from their log.</li></ol>`);
@@ -313,7 +378,7 @@ function renderTestsTab(b, tests) {
     return `<div class="row compact"><div><div class="title">${esc(f.output || "unnamed build")}</div><div class="sub">${esc(f.branch ? "branch " + f.branch : "")}${f.generation ? `, build ${esc(when(f.generation))}` : ""}</div></div>
       <div>${testCounts(j)}</div><div>${testBadge(j)}</div></div>`;
   }).join("");
-  let html = card(b.name + ":tests-latest", `<div class="card-title"><h3>Latest result per build</h3><p>The newest test run of every tested output and branch.</p></div>`, summary);
+  let html = devices + card(b.name + ":tests-latest", `<div class="card-title"><h3>Latest result per build</h3><p>The newest test run of every tested output and branch.</p></div>`, summary);
   for (const j of tests) {
     const f = j.fields || {};
     const failed = Number(f.failed || 0);
@@ -529,6 +594,8 @@ document.addEventListener("click", async (ev) => {
     else if (a === "key") keyDialog(d);
     else if (a === "remove") removeDialog(el.dataset.broker);
     else if (a === "delete") deleteDialog(b, el.dataset.output, el.dataset.gen, el.dataset.branch);
+    else if (a === "reserve") reserveDialog(b, el.dataset.device);
+    else if (a === "devact") { await api("/api/device", { broker: b.name, device: el.dataset.device, action: el.dataset.act, purpose: "", minutes: 0 }); toast("Done"); refresh(); }
     else if (a === "confirm-remove") { await api("/api/brokers/remove", { name: el.dataset.broker }); closeModal(); refresh(); }
     else if (a === "cancel") { await api("/api/cancel", { id: el.dataset.id }); refresh(); }
     else if (a === "open") await api("/api/open", { id: el.dataset.id });
@@ -551,6 +618,13 @@ document.addEventListener("toggle", (ev) => {
 document.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   if (ev.target.id === "fetch-form") submitFetch(ev.target);
+  if (ev.target.id === "reserve-form") {
+    try {
+      await api("/api/device", { broker: currentBroker().name, device: ev.target.dataset.device, action: "reserve",
+        purpose: $("#rpurpose").value.trim(), minutes: Number($("#rminutes").value) });
+      closeModal(); toast("Reserved"); refresh();
+    } catch (e) { $("#reserve-error").innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+  }
   if (ev.target.id === "delete-form") {
     const [kind, value] = ev.target.querySelector('input[name="what"]:checked').value.split(/:(.*)/s);
     const body = { broker: currentBroker().name, output: ev.target.dataset.output };

@@ -33,6 +33,8 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
   broker-job CONFIG start NAME [KEY=VALUE]    register an outside job; prints its id
   broker-job CONFIG update ID KEY=VALUE...    report stage, part, progress or message
   broker-job CONFIG finish ID succeeded|failed [KEY=VALUE]
+  broker-device CONFIG list|reserve|release|maintenance|offline|free NAME [holder= purpose= minutes=]
+                                              devices tests run on; a job with device=NAME holds it
   broker-test CONFIG ID REPORT                finish a test job (kind=test output=... branch=...
                                               generation=...) from a JUnit XML or automation JSON report
   broker-ue CONFIG detect ROOT                module ue: suggest outputs for projects below ROOT
@@ -40,7 +42,7 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
                                               module ue: follow a cook or automation log into a job
   broker-pull PULLCONFIG                      fetch an output into a local folder
   broker-status PULLCONFIG [watch]            print the broker's status (watch: redraw every 5 s)
-  broker-web CLIENTCONFIG [127.0.0.1:PORT]    web page for every broker of a client configuration
+  broker-web CLIENTCONFIG [127.0.0.1:PORT] [quiet]  web page for every broker of a client configuration
                                               ({"identity", "state", "brokers": [{"name", "endpoint",
                                               "broker_fingerprint"}]}) or of one pull configuration`
 
@@ -162,10 +164,16 @@ func brokerCommand(args []string) error {
 	}
 	if command == "broker-web" {
 		address := "127.0.0.1:7451"
-		if len(rest) == 1 {
-			address = rest[0]
+		var ready func(string)
+		for _, arg := range rest {
+			if arg == "quiet" {
+				// A start-up task: print the address, open no browser.
+				ready = func(string) {}
+			} else {
+				address = arg
+			}
 		}
-		return serveView(config, address, nil)
+		return serveView(config, address, ready)
 	}
 	cfg, err := loadBrokerConfig(config)
 	if err != nil {
@@ -252,6 +260,8 @@ func brokerCommand(args []string) error {
 		return jobCommand(cfg, rest)
 	case "broker-test":
 		return testCommand(cfg, rest)
+	case "broker-device":
+		return deviceCommand(cfg, rest)
 	}
 	return errors.New(brokerUsage)
 }
@@ -372,6 +382,13 @@ func jobCommand(cfg *BrokerConfig, args []string) error {
 		if err := writeJSONFile(filepath.Join(jobsDir(cfg), id+".json"), j); err != nil {
 			return err
 		}
+		// A job on a device holds it; a device someone else holds stops the job.
+		if err := jobTakesDevice(cfg, id, args[1], fields); err != nil {
+			j.State, j.Finished = "failed", now
+			j.Fields["message"] = "not started: " + err.Error()
+			_ = writeJSONFile(filepath.Join(jobsDir(cfg), id+".json"), j)
+			return err
+		}
 		pruneJobs(cfg, 500)
 		fmt.Println(id)
 		return nil
@@ -406,7 +423,13 @@ func jobCommand(cfg *BrokerConfig, args []string) error {
 			return errors.New("a job keeps up to 32 fields")
 		}
 		j.Updated = now
-		return writeJSONFile(path, j)
+		if err := writeJSONFile(path, j); err != nil {
+			return err
+		}
+		if j.Finished != "" {
+			jobFreesDevice(cfg, j)
+		}
+		return nil
 	}
 	return errors.New(brokerUsage)
 }

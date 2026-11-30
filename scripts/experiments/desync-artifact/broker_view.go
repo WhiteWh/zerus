@@ -24,10 +24,11 @@ type viewOutput struct {
 }
 
 type viewStatus struct {
-	Outputs    []viewOutput `json:"outputs"`
-	Jobs       []BrokerJob  `json:"jobs"`
-	StoreBytes int64        `json:"store_bytes"`
-	StoreLimit float64      `json:"store_limit_gb"`
+	Outputs    []viewOutput  `json:"outputs"`
+	Jobs       []BrokerJob   `json:"jobs"`
+	Devices    []DeviceState `json:"devices"`
+	StoreBytes int64         `json:"store_bytes"`
+	StoreLimit float64       `json:"store_limit_gb"`
 }
 
 type kindGroup struct {

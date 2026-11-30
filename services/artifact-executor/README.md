@@ -585,6 +585,17 @@ REPORT` (JUnit XML, or an automation `index.json`); `broker-ue follow` also
 counts automation results in a log. The page shows passed, failed and skipped
 counts, the failed tests, and the latest result on the build it tested.
 
+Devices: `"devices": [{"name": "...", "kind": "console|computer|mobile|other",
+"label": "...", "note": "..."}]` in the broker configuration lists what tests
+run on. A device is free, busy (holder, purpose, since, expected end, overdue),
+in maintenance or offline. A person reserves one from the page or with
+`broker-device CONFIG reserve NAME holder= purpose= minutes=`; only the holder
+or an admin releases it. A job started with `device=NAME` holds the device
+until it finishes and is refused while someone else holds it; its expected end
+is the median of the same job's earlier runs, or `expected_minutes=`. The
+Tests Broker tab shows the devices, the latest result per tested build and
+every run.
+
 `generation` pins a generation instead of the newest ready one; `parts` limits a
 pull to named parts; `remove_extra` (whole outputs only) deletes local files the
 generation does not contain; `full` disables deltas. The state folder must be

@@ -245,6 +245,8 @@ func (s *webServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.openFolder(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/pick":
 		s.pickFolder(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/device":
+		s.deviceRemote(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/delete":
 		s.deleteRemote(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/brokers/add":
@@ -259,14 +261,15 @@ func (s *webServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // ---- status of every broker ----
 
 type webBroker struct {
-	Name        string       `json:"name"`
-	Endpoint    string       `json:"endpoint"`
-	Fingerprint string       `json:"fingerprint"`
-	Online      bool         `json:"online"`
-	Error       string       `json:"error,omitempty"`
-	Groups      []kindGroup  `json:"groups"`
-	Jobs        []BrokerJob  `json:"jobs"`
-	Store       storeSummary `json:"store"`
+	Name        string        `json:"name"`
+	Endpoint    string        `json:"endpoint"`
+	Fingerprint string        `json:"fingerprint"`
+	Online      bool          `json:"online"`
+	Error       string        `json:"error,omitempty"`
+	Groups      []kindGroup   `json:"groups"`
+	Jobs        []BrokerJob   `json:"jobs"`
+	Devices     []DeviceState `json:"devices"`
+	Store       storeSummary  `json:"store"`
 }
 
 type storeSummary struct {
@@ -284,7 +287,7 @@ func (s *webServer) status(w http.ResponseWriter) {
 		wg.Add(1)
 		go func(i int, b BrokerRef) {
 			defer wg.Done()
-			out := webBroker{Name: b.Name, Endpoint: b.Endpoint, Fingerprint: b.Broker, Groups: []kindGroup{}, Jobs: []BrokerJob{}}
+			out := webBroker{Name: b.Name, Endpoint: b.Endpoint, Fingerprint: b.Broker, Groups: []kindGroup{}, Jobs: []BrokerJob{}, Devices: []DeviceState{}}
 			client, _, err := s.client(b.Name)
 			var st viewStatus
 			if err == nil {
@@ -302,6 +305,9 @@ func (s *webServer) status(w http.ResponseWriter) {
 				out.Online = true
 				out.Groups = groups(st)
 				out.Jobs = st.Jobs
+				if st.Devices != nil {
+					out.Devices = st.Devices
+				}
 				out.Store = storeSummary{st.StoreBytes, st.StoreLimit}
 			}
 			brokers[i] = out
@@ -445,6 +451,39 @@ func (s *webServer) deleteRemote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
+	webJSON(w, 200, answer)
+}
+
+// deviceRemote reserves, releases or marks a broker's device; the broker
+// checks the right itself.
+func (s *webServer) deviceRemote(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Broker  string `json:"broker"`
+		Device  string `json:"device"`
+		Action  string `json:"action"`
+		Purpose string `json:"purpose"`
+		Minutes int    `json:"minutes"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&req) != nil || !brokerName.MatchString(req.Device) {
+		webError(w, 400, "invalid request")
+		return
+	}
+	client, _, err := s.client(req.Broker)
+	if err != nil {
+		webError(w, 400, err.Error())
+		return
+	}
+	body, _ := json.Marshal(map[string]any{"action": req.Action, "purpose": req.Purpose, "minutes": req.Minutes})
+	resp, err := client.do(http.MethodPost, "/broker/v1/devices/"+req.Device, strings.NewReader(string(body)), map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		webError(w, 409, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	var answer map[string]any
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&answer)
 	webJSON(w, 200, answer)
 }
 

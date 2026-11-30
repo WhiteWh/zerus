@@ -1149,3 +1149,93 @@ func TestOnlyAdminClientsDeleteBuilds(t *testing.T) {
 		t.Fatalf("an empty delete: %d %s", code, msg)
 	}
 }
+
+func TestDevicesAreHeldByPeopleAndTestJobs(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Devices = []BrokerDevice{{Name: "console-a", Kind: "console", Label: "dev kit"}, {Name: "phone-b", Kind: "mobile"}}
+	f.cfg.Listen = []string{"127.0.0.1:7450"}
+	if err := f.cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Listen = []string{"127.0.0.1:0"}
+	// A person reserves; another holder is refused with who holds it and until when.
+	s, err := changeDevice(f.cfg, "console-a", deviceChange{Action: "reserve", Holder: "alex", Purpose: "manual check", Minutes: 30})
+	if err != nil || s.State != "busy" || s.Holder != "alex" || s.Expected == "" {
+		t.Fatalf("reserve %+v %v", s, err)
+	}
+	if _, err := changeDevice(f.cfg, "console-a", deviceChange{Action: "reserve", Holder: "sam"}); err == nil || !strings.Contains(err.Error(), "alex") {
+		t.Fatalf("a second holder: %v", err)
+	}
+	if _, err := changeDevice(f.cfg, "console-a", deviceChange{Action: "release", Holder: "sam"}); err == nil {
+		t.Fatal("someone else released the reservation")
+	}
+	// A test job on a held device does not start.
+	quiet := func(args ...string) error {
+		old := os.Stdout
+		_, w, _ := os.Pipe()
+		os.Stdout = w
+		defer func() { w.Close(); os.Stdout = old }()
+		return jobCommand(f.cfg, args)
+	}
+	if err := quiet("start", "smoke", "kind=test", "device=console-a"); err == nil {
+		t.Fatal("a test started on a held device")
+	}
+	if _, err := changeDevice(f.cfg, "console-a", deviceChange{Action: "release", Holder: "alex"}); err != nil {
+		t.Fatal(err)
+	}
+	// Earlier runs give the expected end; the job holds the device until it finishes.
+	recordDuration(f.cfg, "smoke", 600)
+	recordDuration(f.cfg, "smoke", 1200)
+	recordDuration(f.cfg, "smoke", 900)
+	id, err := startJob(f.cfg, "smoke", map[string]string{"kind": "test", "device": "console-a", "output": "game"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := jobTakesDevice(f.cfg, id, "smoke", map[string]string{"kind": "test", "device": "console-a", "output": "game"}); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := f.cfg.device("console-a")
+	held := readDevice(f.cfg, d)
+	end, _ := time.Parse(time.RFC3339, held.Expected)
+	if held.State != "busy" || held.Job != id || held.Purpose != "smoke on game" || time.Until(end) < 14*time.Minute || time.Until(end) > 16*time.Minute {
+		t.Fatalf("held by the job %+v", held)
+	}
+	if err := updateJob(f.cfg, id, "succeeded", map[string]string{"passed": "3"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := readDevice(f.cfg, d); s.State != "free" {
+		t.Fatalf("the finished job kept the device: %+v", s)
+	}
+	// The service lists devices with the caller's rights; only an admin marks maintenance.
+	f.start()
+	client, _ := newBrokerClient(f.pullConfig(filepath.Join(f.root, "x")))
+	var status struct {
+		Devices []DeviceState `json:"devices"`
+	}
+	if err := client.getJSON("/broker/v1/status", &status); err != nil || len(status.Devices) != 2 || !status.Devices[0].Reserve || status.Devices[0].Manage {
+		t.Fatalf("devices %+v %v", status.Devices, err)
+	}
+	post := func(body string) int {
+		resp, err := client.do("POST", "/broker/v1/devices/phone-b", strings.NewReader(body), map[string]string{"Content-Type": "application/json"})
+		if err != nil {
+			if strings.Contains(err.Error(), "(409)") {
+				return 409
+			}
+			if strings.Contains(err.Error(), "(403)") {
+				return 403
+			}
+			return 0
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := post(`{"action":"reserve","purpose":"perf","minutes":60}`); code != 200 {
+		t.Fatalf("reserve over the service: %d", code)
+	}
+	if code := post(`{"action":"maintenance"}`); code != 409 {
+		t.Fatalf("a plain client marked maintenance: %d", code)
+	}
+	if code := post(`{"action":"release"}`); code != 200 {
+		t.Fatalf("the holder's release: %d", code)
+	}
+}

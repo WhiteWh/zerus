@@ -291,3 +291,21 @@ details.card.failing { border-color: var(--danger); }
 .previous .icon-btn { width: 24px; height: 24px; }
 .previous .icon-btn svg { width: 14px; height: 14px; }
 .branches { margin: 4px 0 12px; }
+
+/* devices */
+.devices { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.device { border: 1px solid var(--divider); border-left: 3px solid var(--accent); border-radius: var(--r-md); padding: 10px 12px; background: var(--page);
+  display: flex; flex-direction: column; gap: 6px; }
+.device.busy { border-left-color: var(--warn); }
+.device.overdue { border-left-color: var(--danger); }
+.device.maint, .device.offline { border-left-color: var(--dim); }
+.dev-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.dev-name { font-weight: 600; font-size: 14px; }
+.dev-state { font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.dev-state.free { color: var(--accent); background: var(--accent-bg); }
+.dev-state.busy { color: var(--warn); background: var(--warn-bg); }
+.dev-state.overdue { color: var(--danger); background: var(--danger-bg); }
+.dev-state.maint, .dev-state.offline { color: var(--muted); background: var(--field); }
+.dev-line { font-size: 12px; }
+.dev-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.tab-count.busy { color: var(--warn); border-color: var(--warn); background: var(--warn-bg); }

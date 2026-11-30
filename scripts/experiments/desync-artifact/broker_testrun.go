@@ -164,5 +164,9 @@ func finishTests(cfg *BrokerConfig, id string, summary TestSummary) error {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	j.Updated, j.Finished = now, now
-	return writeJSONFile(path, j)
+	if err := writeJSONFile(path, j); err != nil {
+		return err
+	}
+	jobFreesDevice(cfg, j)
+	return nil
 }

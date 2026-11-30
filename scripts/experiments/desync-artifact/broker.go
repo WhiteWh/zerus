@@ -106,6 +106,9 @@ type BrokerConfig struct {
 	Store         string  `json:"store,omitempty"`
 	StoreLimitGB  float64 `json:"store_limit_gb,omitempty"`
 	StoreCompress *bool   `json:"store_compress,omitempty"`
+	// Devices tests run on (consoles, test computers, phones), reserved
+	// while a test or a person uses them.
+	Devices []BrokerDevice `json:"devices,omitempty"`
 }
 
 // BrokerEntry is one published file as clients see it.
@@ -210,6 +213,9 @@ func (c *BrokerConfig) normalize() error {
 		if c.Access.Operator == "" {
 			return errors.New("access needs the operator's SID")
 		}
+	}
+	if err := validateDevices(c); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for i := range c.Outputs {
