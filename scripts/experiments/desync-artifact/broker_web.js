@@ -476,7 +476,7 @@ function fetchScript(b, output, branch) {
   return `# Fetch ${output} (branch ${branch}) from ${b.name}.
 # Needs hgs-executor.exe: it comes with every Zerus release, beside hgs.exe.
 $exe  = 'hgs-executor.exe'                      # or its full path
-$dir  = Join-Path $env:LOCALAPPDATA 'BrokerClient'
+$dir  = Join-Path $env:LOCALAPPDATA 'ZerusBrokerClient'   # the key Zerus and the page use too
 $dest = ${q("D:\\Pulled\\" + output)}           # where the files go
 
 New-Item -ItemType Directory -Force $dir | Out-Null
