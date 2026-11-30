@@ -325,3 +325,25 @@ details.card.failing { border-color: var(--danger); }
 .dev-row .dev-actions { display: flex; flex-wrap: nowrap; gap: 4px; margin-left: auto; }
 .dot.busy { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
 .progress.mini { height: 5px; }
+
+/* compact output cards */
+.card.output.flat { background: var(--page); border: 1px solid var(--divider); border-radius: var(--r-card); margin: 8px 0 0; padding: 8px 12px 8px 33px; }
+.out-head { flex-wrap: wrap; row-gap: 4px; font-size: 12px; }
+.out-head .output-name { font-size: 13px; }
+.out-head .br { font-weight: 600; color: var(--text); }
+.out-head .grow { flex: 1; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
+.seg button { border: none; background: transparent; color: var(--text-2); padding: 2px 9px; cursor: pointer; font-size: 12px; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button.on { background: var(--segment-on); color: var(--text); font-weight: 600; }
+.kv-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; padding: 3px 0; }
+.kv-line .k { color: var(--label); min-width: 64px; }
+/* "fetch by hand" as a list */
+.how-list { display: flex; flex-direction: column; gap: 6px; }
+.how-row { display: flex; align-items: center; gap: 8px; }
+.how-row .k { color: var(--label); min-width: 80px; font-size: 12px; }
+.how-row code { flex: 1; min-width: 0; background: var(--code); border: 1px solid var(--divider); border-radius: var(--r-sm); padding: 3px 8px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.how-row select { flex: 1; min-width: 0; height: 26px; }
+.how-note { color: var(--muted); font-size: 12px; padding-left: 88px; }
+.how-list pre { margin: 0 0 0 88px; max-height: 220px; }

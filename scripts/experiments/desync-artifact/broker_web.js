@@ -261,7 +261,7 @@ function testBadge(j) {
 function renderOutput(b, o) {
   const gens = o.generations || [];
   const key = b.name + "/" + o.name;
-  if (!gens.length) return card("out:" + key, `<div class="out-head"><span class="output-name">${esc(o.name)}</span><span class="muted">not published yet</span></div>`, "", "output");
+  if (!gens.length) return `<div class="card output flat"><div class="out-head"><span class="output-name">${esc(o.name)}</span><span class="muted">not published yet</span></div></div>`;
   const byBranch = branchesOf(o);
   let sel = state.branch[key];
   if (!byBranch.has(sel)) sel = byBranch.keys().next().value;
@@ -269,29 +269,33 @@ function renderOutput(b, o) {
   const g = list[0];
   const prev = list[1];
   const ready = g.state === "ready";
-  const tabs = [...byBranch.keys()].map((br) => `<button class="branch-tab${br === sel ? " selected" : ""}" data-action="branch" data-key="${esc(key)}" data-branch="${esc(br)}"><span class="branch-glyph"></span>${esc(br)}</button>`).join("");
-  const sources = sourcesOf(o, g).map((s) => `<div class="source-line">${s.name ? `<span class="src">${esc(s.name)}</span>` : ""}<span class="br">${esc(s.branch)}</span>${s.commit ? `<span class="commit">${esc(short(s.commit))}</span>` : ""}${s.dirty ? `<span class="changed">with local changes</span>` : ""}</div>`).join("");
-  const parts = Object.keys(g.parts || {}).sort().map((p) => `<span class="chip">${esc(p)}</span>`).join("");
+  const srcs = sourcesOf(o, g);
+  const primary = srcs[0];
+  const branchView = byBranch.size > 1
+    ? `<span class="seg">${[...byBranch.keys()].map((br) => `<button class="${br === sel ? "on" : ""}" data-action="branch" data-key="${esc(key)}" data-branch="${esc(br)}">${esc(br)}</button>`).join("")}</span>`
+    : `<span class="br">${esc(sel)}</span>`;
   const test = testOf(b, o, g);
   const tools = `<span class="tools">
       ${iconBtn("fetch", "Fetch to a folder", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}"${ready ? "" : " disabled"}`, "primary")}
       ${iconBtn("browse", "Browse files", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}"${ready ? "" : " disabled"}`)}
       ${iconBtn("copyconfig", "Copy pull.json", `data-output="${esc(o.name)}" data-branch="${esc(sel)}"`)}
       ${o.manage ? iconBtn("delete", "Delete", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(sel)}"`, "danger") : ""}</span>`;
-  const head = `<div class="out-head"><span class="output-name">${esc(o.name)}</span>
-      <span class="out-sum">${esc(sel)}${g.source && g.source.commit ? ` <span class="commit">${esc(short(g.source.commit))}</span>` : ""} <span class="dim">${esc(ago(g.id))}, ${bytes(g.bytes)}</span>${test ? " " + testBadge(test) : ""}</span>
-      ${tools}</div>`;
-  const body = `<div class="branches">${tabs}</div>
-    <div class="facts">
-      <div class="fact"><div class="k">Built from</div><div class="v">${sources}</div></div>
-      <div class="fact"><div class="k">Published</div><div class="v">${esc(when(g.id))} <span class="dim">${esc(ago(g.id))}</span></div></div>
-      <div class="fact"><div class="k">Size</div><div class="v">${bytes(g.bytes)} <span class="dim">${g.files} files</span></div></div>
-      ${parts ? `<div class="fact"><div class="k">Parts</div><div class="v chips">${parts}</div></div>` : ""}
-      ${test ? `<div class="fact"><div class="k">Tests</div><div class="v">${testBadge(test)} <button class="link" data-action="tab" data-tab="tests">details</button></div></div>` : ""}
-    </div>${ready ? "" : `<p class="state-stale">This build is no longer available: ${esc(g.stale_reason || "its files changed")}. The next publication replaces it.</p>`}
-    ${prev ? `<div class="previous"><span>Previous build of ${esc(sel)}: ${esc(when(prev.id))}${prev.source && prev.source.commit ? `, <span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</span>
-      ${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div>` : ""}`;
-  return card("out:" + key, head, body, "output");
+  const head = `<div class="out-head"><span class="output-name">${esc(o.name)}</span>${branchView}
+      ${primary.commit ? `<span class="commit">${esc(short(primary.commit))}</span>` : ""}${primary.dirty ? `<span class="changed">local changes</span>` : ""}
+      <span class="dim" title="${esc(when(g.id))}">${esc(ago(g.id))}</span>
+      <span class="dim">${bytes(g.bytes)}, ${g.files} files</span>
+      ${test ? testBadge(test) : ""}${ready ? "" : `<span class="test-badge bad">no longer available</span>`}
+      <span class="grow"></span>${tools}</div>`;
+  // The body only holds what the header does not show.
+  const extra = [];
+  for (const s of srcs.slice(1)) extra.push(`<div class="kv-line"><span class="k">${esc(s.name)}</span><span class="br">${esc(s.branch)}</span>${s.commit ? `<span class="commit">${esc(short(s.commit))}</span>` : ""}${s.dirty ? `<span class="changed">local changes</span>` : ""}</div>`);
+  const parts = Object.keys(g.parts || {}).sort();
+  if (parts.length) extra.push(`<div class="kv-line"><span class="k">parts</span><span class="chips">${parts.map((x) => `<span class="chip" title="${g.parts[x].files} files, ${bytes(g.parts[x].bytes)}">${esc(x)}</span>`).join("")}</span></div>`);
+  if (!ready) extra.push(`<div class="kv-line state-stale">${esc(g.stale_reason || "its files changed")}; the next publication replaces it.</div>`);
+  if (prev) extra.push(`<div class="kv-line"><span class="k">previous</span><span class="dim" title="${esc(when(prev.id))}">${esc(ago(prev.id))}</span>${prev.source && prev.source.commit ? `<span class="commit">${esc(short(prev.source.commit))}</span>` : ""}<span class="dim">${bytes(prev.bytes)}</span>
+      ${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div>`);
+  if (!extra.length) return `<div class="card output flat">${head}</div>`;
+  return card("out:" + key, head, extra.join(""), "output", true);
 }
 
 function clock(iso) {
@@ -414,30 +418,22 @@ function renderHow(b, d) {
   const pick = state.howOutput && options.find(([o, br]) => o + "|" + br === state.howOutput) ? state.howOutput : options.length ? options[0][0] + "|" + options[0][1] : "";
   const [po, pb] = pick ? pick.split("|") : ["OUTPUT", "BRANCH"];
   const fp = (d.client && d.client.fingerprint) || "";
+  const cfg = pullConfig(b, po, pb);
+  const line = (label, value, what) => `<div class="how-row"><span class="k">${label}</span><code>${esc(value)}</code>
+    <button class="mini" data-action="copy" data-text="${esc(value)}" data-what="${what}">Copy</button></div>`;
   return card(b.name + ":how", `<div class="card-title"><h3>Fetch by hand or from a script</h3>
-      <p>Access, connection details, commands and a ready configuration for scripts and agents.</p></div>`, `<div class="how">
-      <div class="how-card"><h4><span class="step">1</span>Your access</h4>
-        <ol><li>Send your key's fingerprint to the broker's operator:</li></ol>
-        <div class="copyline"><code>${esc(fp || "no key yet")}</code><button class="btn ghost small" data-action="copy" data-text="${esc(fp)}" data-what="Fingerprint">Copy</button></div>
-        <ol start="2"><li>The operator admits it on the broker with <code>hgs-executor broker-access CONFIG add YOUR-NAME FINGERPRINT</code>.</li>
-        <li>Your computer reaches the broker over the network you share.</li></ol></div>
-      <div class="how-card"><h4><span class="step">2</span>This broker</h4>
-        <div class="muted">Address</div>
-        <div class="copyline"><code>${esc(b.endpoint)}</code><button class="btn ghost small" data-action="copy" data-text="${esc(b.endpoint)}" data-what="Address">Copy</button></div>
-        <div class="muted">Broker fingerprint, to compare with what the operator told you</div>
-        <div class="copyline"><code>${esc(b.fingerprint)}</code><button class="btn ghost small" data-action="copy" data-text="${esc(b.fingerprint)}" data-what="Fingerprint">Copy</button></div></div>
-      <div class="how-card"><h4><span class="step">3</span>Command line</h4>
-        <p class="muted" class="tight-bottom">hgs-executor.exe comes with every Zerus release, beside hgs.exe, and as a standalone zip.</p>
-        <pre>hgs-executor broker-pull pull.json
-hgs-executor broker-status pull.json watch
-hgs-executor broker-web pull.json</pre>
-        <p class="muted" class="tight-top">A repeated pull brings only what changed and resumes an interrupted one.</p></div>
-      <div class="how-card"><h4><span class="step">4</span>pull.json</h4>
-        ${options.length ? `<select data-action="howpick">${options.map(([o, br]) => `<option value="${esc(o + "|" + br)}"${o + "|" + br === pick ? " selected" : ""}>${esc(o)}, ${esc(br)}</option>`).join("")}</select>` : ""}
-        <pre>${esc(pullConfig(b, po, pb))}</pre>
-        <div class="actions"><button class="btn ghost small" data-action="copy" data-text="${esc(pullConfig(b, po, pb))}" data-what="pull.json">Copy</button>
-        <span class="muted">Change destination and state to your folders. "parts" picks parts; "remove_extra": true deletes local files the build does not have.</span></div></div>
-    </div>`, "", true);
+      <p>Access, connection details, commands and a ready configuration for scripts and agents.</p></div>`, `<div class="how-list">
+    ${line("Your key", fp || "no key yet", "Fingerprint")}
+    <div class="how-note">Send it to the broker's operator, who admits it with <code>hgs-executor broker-access CONFIG add YOUR-NAME FINGERPRINT</code>.</div>
+    ${line("Address", b.endpoint, "Address")}
+    ${line("Broker key", b.fingerprint, "Fingerprint")}
+    <div class="how-row"><span class="k">Commands</span><code>hgs-executor broker-pull pull.json</code><button class="mini" data-action="copy" data-text="hgs-executor broker-pull pull.json" data-what="Command">Copy</button></div>
+    <div class="how-note"><code>broker-status pull.json watch</code> in a terminal, <code>broker-web pull.json</code> for this page. hgs-executor.exe comes with every Zerus release, beside hgs.exe. A repeated pull brings only what changed and resumes an interrupted one.</div>
+    <div class="how-row"><span class="k">pull.json</span>${options.length ? `<select data-action="howpick">${options.map(([o, br]) => `<option value="${esc(o + "|" + br)}"${o + "|" + br === pick ? " selected" : ""}>${esc(o)}, ${esc(br)}</option>`).join("")}</select>` : ""}
+      <button class="mini" data-action="copy" data-text="${esc(cfg)}" data-what="pull.json">Copy</button></div>
+    <pre>${esc(cfg)}</pre>
+    <div class="how-note">Change destination and state to your folders; "parts" picks parts; "remove_extra": true deletes local files the build does not have.</div>
+  </div>`, "", true);
 }
 
 // ---------- dialogs ----------
