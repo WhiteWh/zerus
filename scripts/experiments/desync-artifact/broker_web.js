@@ -363,7 +363,10 @@ function renderOutputRows(b, o, withTests) {
       <td>${actions}</td></tr>`;
     if (prev) html += `<tr class="older"><td></td><td class="dim">previous</td><td>${prev.source && prev.source.commit ? `<span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</td>
       <td class="dim" title="${esc(when(prev.id))}">${esc(builtAt(prev.id))}</td><td class="dim">${bytes(prev.bytes)}</td>${withTests ? "<td></td>" : ""}
-      <td><div class="row-actions">${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div></td></tr>`;
+      <td><div class="row-actions">${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}
+        ${iconBtn("browse", "Browse the previous build's files", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}
+        <span class="icon-spacer"></span>
+        ${o.manage ? iconBtn("delete", "Delete the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}" data-branch="${esc(branch)}"`, "danger") : ""}</div></td></tr>`;
     first = false;
   }
   return html;

@@ -417,3 +417,5 @@ table.builds td:last-child, table.builds th:last-child { width: 1%; white-space:
 table.builds th, table.builds td { padding-left: 8px; padding-right: 8px; }
 table.builds td.br { max-width: 170px; }
 table.builds td.name { white-space: normal; min-width: 110px; }
+
+.icon-spacer { display: inline-block; width: 28px; flex: none; }
