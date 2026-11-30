@@ -9,7 +9,7 @@ import {
   type Definition, type PreviewStep, type Problem, type Sample,
 } from "../../../store/sessionWorkflow";
 import { applyItems, defaultChoice, diffProposal } from "../../../store/workflowDiff";
-import { autoLayout, boxes, NODE_W, type Layout, type Point } from "../../../store/workflowLayout";
+import { autoLayout, boxes, NODE_W, reshaped, type Layout, type Point } from "../../../store/workflowLayout";
 import { Uncertain, clearStepFocus, rememberShow, stepFocus, workflowCall, workflowShow, type WorkflowSession, type WorkflowShow } from "../../../store/workflowStatus";
 import type { PaletteKind } from "./kinds";
 import type { ProposalView, ThreadItem } from "./Designer";
@@ -315,7 +315,9 @@ export function createWorkflow(session: () => WorkflowSession) {
     if (!view) return;
     if (accept) {
       const merged = applyItems(def(), view.proposal, view.items, view.chosen);
-      change({ def: merged, layout: placed(merged, layout()) });
+      // Steps added, removed or moved: the draft takes a fresh layout (Undo
+      // brings back the old one); otherwise the person's positions stay.
+      change({ def: merged, layout: reshaped(def(), merged) ? autoLayout(merged) : placed(merged, layout()) });
       await save();
     }
     const all = view.chosen.size === view.items.length;

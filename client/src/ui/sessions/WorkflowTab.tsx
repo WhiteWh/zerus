@@ -11,6 +11,7 @@ import { TextInput } from "../lib/TextField";
 import type { Session } from "./types";
 import { emptyDefinition, isContainer, measurementLoop } from "../../store/sessionWorkflow";
 import { applyItems } from "../../store/workflowDiff";
+import { autoLayout, reshaped } from "../../store/workflowLayout";
 import { stepFocus } from "../../store/workflowStatus";
 import { num, setSetting } from "../../store/settings";
 import { Canvas, PALETTE_MIME } from "./workflow/Canvas";
@@ -47,6 +48,19 @@ function WorkflowView(props: { session: Session }) {
   const shownDef = createMemo(() => {
     const view = diffShown() ? w.proposalView() : null;
     return view ? applyItems(w.def(), view.proposal, view.items, view.chosen) : w.def();
+  });
+  // A proposal that adds, removes or moves steps is shown in a fresh layout
+  // of the whole proposal (with what it removes), so it reads as one flow
+  // instead of new steps scattered among the old positions; toggling items
+  // keeps it still.
+  const canvasLayout = createMemo(() => {
+    const view = diffShown() ? w.proposalView() : null;
+    if (!view || !reshaped(w.def(), view.proposal)) return w.layout();
+    const proposal = view.proposal;
+    const gone = w.def().nodes.filter((n) => !proposal.nodes.some((p) => p.id === n.id));
+    const ids = new Set([...proposal.nodes, ...gone].map((n) => n.id));
+    const kept = w.def().edges.filter((e) => ids.has(e.from) && ids.has(e.to) && !proposal.edges.some((p) => p.from === e.from && p.outcome === e.outcome));
+    return autoLayout({ ...proposal, nodes: [...proposal.nodes, ...gone], edges: [...proposal.edges, ...kept] });
   });
   const previewing = () => w.ui().tab === "preview" && w.ui().bottom && !!w.steps();
   const marks = createMemo(() => {
@@ -108,7 +122,7 @@ function WorkflowView(props: { session: Session }) {
                 <StepList def={shownDef()} marks={marks()} selection={w.selection()} readOnly={readOnly()} onSelect={w.setSelection} onAdd={(k) => w.add(k)} />
               </Match>
               <Match when={true}>
-                <Canvas def={shownDef()} layout={w.layout()} marks={marks()} selection={w.selection()} readOnly={readOnly()} reveal={w.reveal()}
+                <Canvas def={shownDef()} layout={canvasLayout()} marks={marks()} selection={w.selection()} readOnly={readOnly()} reveal={w.reveal()}
                   legend={{ diff: diffShown(), run: !!w.run() && !diffShown() && !previewing() }}
                   note={<CanvasNote w={w} diff={diffShown()} previewing={previewing()} />}
                   onSelect={w.setSelection} onLayout={(layout) => w.change({ layout })} onParent={w.reparent} onConnect={w.connect}

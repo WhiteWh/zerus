@@ -247,7 +247,8 @@ export function Canvas(props: CanvasProps) {
     const list: { edge: Edge; cls: string[] }[] = props.def.edges.map((edge) => ({ edge, cls: [...(props.marks.edge[`${edge.from}|${edge.outcome}`] ?? [])] }));
     for (const edge of props.marks.removedEdges) list.push({ edge, cls: ["d-rem"] });
     return list.map(({ edge, cls }) => {
-      const r = route(shownDef(), all(), edge, (() => { const k = edge.to; const n = lanes.get(k) ?? 0; lanes.set(k, n + 1); return n; })());
+      // One lane per target: connections into the same step share their detour.
+      const r = route(shownDef(), all(), edge, (() => { const n = lanes.get(edge.to) ?? lanes.size; lanes.set(edge.to, n); return n; })());
       if (!r) return null;
       const classes = [...cls];
       if (r.back) classes.push("back");

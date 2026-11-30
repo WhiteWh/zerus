@@ -3,7 +3,7 @@
 // status panel. No CLI, no session, no owner data: the only IPC answered is
 // the settings read and `session_workflow`. Served by Vite:
 //   npx vite --port <free port> --strictPort, then open
-//   http://127.0.0.1:<port>/scripts/workflow-smoke.html?state=draft|running|review|designer|empty|list|preview|held[&skin=whitewh-light]
+//   http://127.0.0.1:<port>/scripts/workflow-smoke.html?state=draft|flow|running|review|designer|empty|list|preview|held[&skin=whitewh-light]
 // and capture it (Page.captureScreenshot over CDP, scripts/cdp-drive.mjs).
 import { measurementLoop, type Definition } from "../store/sessionWorkflow";
 
@@ -56,11 +56,41 @@ const runView = (next: unknown, extra: unknown[] = []) => ({
   visits: [...visits.map(([visit, node, outcome, result]) => ({ key: `r/v${visit}`, visit: { visit, node, outcome, result, delivery: node === "candidate" || node === "analyse" ? "delivered" : "ran" } })), ...extra],
   visit_total: 9, definition: def,
 });
+// A long flow with one shared exit from every working step, to judge the
+// automatic layout.
+const work = (id: string, label: string, parent?: string) => ({ id, label, ...(parent ? { parent } : {}), kind: { type: "agent" as const, role: "engineer", outcomes: ["done", "blocked"] } });
+const flow: Definition = {
+  schema: 1, revision: 0,
+  nodes: [
+    { id: "start", label: "Request", kind: { type: "start" } },
+    work("research", "Research"),
+    { id: "hyp", label: "Hypothesis loop", kind: { type: "loop", max_iterations: 8, on_exhausted: "ask_person" } },
+    { id: "test", label: "Hypothesis and test", parent: "hyp", kind: { type: "agent", role: "engineer", outcomes: ["satisfied", "again", "blocked"] } },
+    work("feature", "Feature commit"),
+    { id: "rev", label: "Review loop", kind: { type: "loop", max_iterations: 5, on_exhausted: "ask_person" } },
+    { id: "review", label: "Review", parent: "rev", kind: { type: "review", reviewer: { type: "role", role: "auditor" }, outcomes: ["clean", "findings"] } },
+    work("fixit", "Fix review findings", "rev"),
+    work("final", "Final commit"),
+    { id: "done", label: "Done", kind: { type: "finish" } },
+    { id: "blocked", label: "Blocked", kind: { type: "finish" } },
+  ],
+  edges: [
+    { from: "start", outcome: "next", to: "research" },
+    { from: "research", outcome: "done", to: "hyp" }, { from: "research", outcome: "blocked", to: "blocked" },
+    { from: "hyp", outcome: "enter", to: "test" },
+    { from: "test", outcome: "satisfied", to: "feature" }, { from: "test", outcome: "again", to: "hyp" }, { from: "test", outcome: "blocked", to: "blocked" },
+    { from: "feature", outcome: "done", to: "rev" }, { from: "feature", outcome: "blocked", to: "blocked" },
+    { from: "rev", outcome: "enter", to: "review" },
+    { from: "review", outcome: "clean", to: "final" }, { from: "review", outcome: "findings", to: "fixit" },
+    { from: "fixit", outcome: "done", to: "rev" }, { from: "fixit", outcome: "blocked", to: "blocked" },
+    { from: "final", outcome: "done", to: "done" }, { from: "final", outcome: "blocked", to: "blocked" },
+  ],
+};
 const attachment = { revision: 3, enabled: true, heads: ["a"], executors: {}, definition: def };
 const show = () => {
   switch (state) {
     case "empty": return { attachment: null, run: null, store: "lore/workflows" };
-    case "draft": case "designer": case "list": case "preview": return { attachment: null, run: null, store: "lore/workflows" };
+    case "draft": case "flow": case "designer": case "list": case "preview": return { attachment: null, run: null, store: "lore/workflows" };
     case "review": return { attachment, run: runView({ next: "wait", node: "review", visit: 9 }, [{ key: "r/v8", visit: { visit: 8, node: "verdict", outcome: "improved" } }, { key: "r/v9", visit: { visit: 9, node: "review" } }]), store: "lore/workflows" };
     case "held": return { attachment, run: runView({ next: "wait", node: "candidate", visit: 8 }, [{ key: "r/v8", visit: { visit: 8, node: "candidate", attempt: "a1b2c3d4e5", delivery: "uncertain: timed out" } }]), store: "lore/workflows" };
     default: return { attachment, run: runView({ next: "wait", node: "mcand", visit: 8 }, [{ key: "r/v8", visit: { visit: 8, node: "mcand", attempt: "c0ffee00", delivery: "reserved" } }]), store: "lore/workflows" };
@@ -76,7 +106,7 @@ const proposal: Definition = {
 };
 const replies: Record<string, unknown> = {
   show: show(),
-  "draft-get": state === "empty" ? { definition: null, layout: {}, executors: {}, heads: [] } : { definition: state === "draft" ? measurementLoop() : def, layout: {}, executors: {}, heads: ["d"] },
+  "draft-get": state === "empty" ? { definition: null, layout: {}, executors: {}, heads: [] } : { definition: state === "draft" ? measurementLoop() : state === "flow" ? flow : def, layout: {}, executors: {}, heads: ["d"] },
   "design-get": state === "designer" ? { heads: ["t"], items: [
     { id: "q1", who: "person", text: "Wrap the experiment in a loop: measure and judge again up to 3 times before giving up on a hypothesis.", selection: ["mcand", "verdict"], delivery: "delivered" },
     { id: "p1", who: "agent", request: "q1", text: "Measurements on lab-01 are noisy right after a build. I put Measure candidate and Verdict in one loop, so an inconclusive verdict measures the same candidate again.", proposal: { status: "open", definition: proposal, base: def, problems: [] } },

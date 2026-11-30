@@ -11,8 +11,9 @@ describe("workflow canvas layout", () => {
     const def = measurementLoop();
     const all = boxes(def, {});
     for (const node of def.nodes) expect(all[node.id], node.id).toBeDefined();
-    // A frame wider than a step starts a band of its own, below the request.
-    expect(all["measure-loop"].y).toBeGreaterThan(all.start.y + all.start.h);
+    // The loop follows the request along the flow; the finish closes it.
+    expect(all["measure-loop"].x).toBeGreaterThan(all.start.x + all.start.w);
+    expect(all.finish.x).toBeGreaterThan(all.review.x);
     for (const id of ["measure", "hotspot", "fix"]) expect(inside(all["measure-loop"], all[id]), id).toBe(true);
     // The frame keeps its header band above the body.
     expect(all.measure.y - all["measure-loop"].y).toBeGreaterThanOrEqual(HEAD);
@@ -55,6 +56,49 @@ describe("workflow canvas layout", () => {
     expect(resized(start, "nw", 20, 10)).toEqual({ x: 120, y: 110, w: 380, h: 190 });
     expect(resized(start, "w", 1000, 0)).toEqual({ x: 500 - FRAME_MIN_W, y: 100, w: FRAME_MIN_W, h: 200 });
     expect(resized(start, "n", 0, 1000).h).toBe(FRAME_MIN_H);
+  });
+
+  it("lays out a long flow with shared exits without overlaps and routes around the steps", () => {
+    const agent = (id: string, parent?: string) => ({ id, label: id, ...(parent ? { parent } : {}), kind: { type: "agent" as const, role: "engineer", outcomes: ["done", "blocked"] } });
+    const def: Definition = {
+      schema: 1, revision: 0,
+      nodes: [
+        { id: "start", label: "Request", kind: { type: "start" } },
+        agent("research"),
+        { id: "hyp", label: "Hypothesis loop", kind: { type: "loop", max_iterations: 8, on_exhausted: "ask_person" } },
+        { id: "test", label: "Hypothesis test", parent: "hyp", kind: { type: "agent", role: "engineer", outcomes: ["satisfied", "again", "blocked"] } },
+        agent("feature"),
+        { id: "rev", label: "Review loop", kind: { type: "loop", max_iterations: 5, on_exhausted: "ask_person" } },
+        { id: "review", label: "Review", parent: "rev", kind: { type: "review", reviewer: { type: "role", role: "auditor" }, outcomes: ["clean", "findings"] } },
+        agent("fixit", "rev"),
+        agent("final"),
+        { id: "done", label: "Done", kind: { type: "finish" } },
+        { id: "blocked", label: "Blocked", kind: { type: "finish" } },
+      ],
+      edges: [
+        { from: "start", outcome: "next", to: "research" },
+        { from: "research", outcome: "done", to: "hyp" }, { from: "research", outcome: "blocked", to: "blocked" },
+        { from: "hyp", outcome: "enter", to: "test" },
+        { from: "test", outcome: "satisfied", to: "feature" }, { from: "test", outcome: "again", to: "hyp" }, { from: "test", outcome: "blocked", to: "blocked" },
+        { from: "feature", outcome: "done", to: "rev" }, { from: "feature", outcome: "blocked", to: "blocked" },
+        { from: "rev", outcome: "enter", to: "review" },
+        { from: "review", outcome: "clean", to: "final" }, { from: "review", outcome: "findings", to: "fixit" },
+        { from: "fixit", outcome: "done", to: "rev" }, { from: "fixit", outcome: "blocked", to: "blocked" },
+        { from: "final", outcome: "done", to: "done" }, { from: "final", outcome: "blocked", to: "blocked" },
+      ],
+    } as Definition;
+    const all = boxes(def, autoLayout(def));
+    const top = def.nodes.filter((n) => !n.parent).map((n) => [n.id, all[n.id]] as const);
+    const overlaps = (a: { x: number; y: number; w: number; h: number }, b: typeof a) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    for (const [i, [id, box]] of top.entries()) for (const [other, b] of top.slice(i + 1)) expect(overlaps(box, b), `${id} and ${other}`).toBe(false);
+    // Both finishes share the last column; the chain reads left to right,
+    // or on in the band below when a long flow wraps.
+    expect(all.done.x).toBe(all.blocked.x);
+    const ahead = (a: string, b: string) => all[b].x > all[a].x || all[b].y > all[a].y + all[a].h;
+    for (const [a, b] of [["start", "research"], ["research", "hyp"], ["hyp", "feature"], ["feature", "rev"], ["rev", "final"], ["final", "done"]]) expect(ahead(a, b), `${a} to ${b}`).toBe(true);
+    // Every route is drawn, and the straight chain of the request stays level.
+    for (const edge of def.edges) expect(route(def, all, edge), `${edge.from} ${edge.outcome}`).not.toBeNull();
+    expect(route(def, all, def.edges[0])!.d).toMatch(/^M[\d.]+ [\d.]+ H[\d.]+$/);
   });
 
   it("routes a return to the loop as a back edge and hits the innermost step", () => {
