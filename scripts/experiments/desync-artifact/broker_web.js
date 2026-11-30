@@ -18,6 +18,7 @@ const state = {
   open: JSON.parse(localStorage.getItem("open") || "{}"),
   howOutput: "",
   tab: localStorage.getItem("tab") || "files",
+  checked: {},
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -265,14 +266,16 @@ function renderJob(j) {
       <span class="status-word status-${esc(j.state)}">${esc(j.state)}</span><span class="grow"></span>
       ${running && updated !== null && updated > 15 * 60 ? `<span class="stale-note" title="The job reports its own progress; it has said nothing for a while">no report for ${span(Math.round(updated / 60))}</span>`
         : `<span class="dim">${updated !== null && running ? `updated ${updated < 90 ? updated + " s" : span(Math.round(updated / 60))} ago` : esc((j.updated || "").replace("T", " ").replace("Z", ""))}</span>`}
-      ${running ? iconBtn("refresh", "Refresh the status now", "", "small") : ""}</div>
+      ${running && state.checked[j.id] ? `<span class="dim">checked ${esc(state.checked[j.id])}</span>` : ""}
+      ${running ? iconBtn("refresh", "Ask the broker again now. The job reports its own progress; if it has stopped reporting, nothing new arrives.", `data-job="${esc(j.id)}"`, "small") : ""}</div>
     ${bar}<div class="progress-text">${esc(facts)}${f.message ? `<div class="job-msg">${esc(f.message)}</div>` : ""}</div></div>`;
 }
 
 function renderGroup(b, grp) {
   const outs = grp.outputs || [];
-  const rows = outs.map((o) => renderOutputRows(b, o)).join("");
-  const body = outs.length ? `<div class="table-wrap"><table class="builds"><thead><tr><th>Output</th><th>Branch</th><th>Commit</th><th>Built</th><th>Size</th><th>Tests</th><th></th></tr></thead>
+  const withTests = outs.some((o) => (o.generations || []).some((g) => testOf(b, o, g)));
+  const rows = outs.map((o) => renderOutputRows(b, o, withTests)).join("");
+  const body = outs.length ? `<div class="table-wrap"><table class="builds"><thead><tr><th>Output</th><th>Branch</th><th>Commit</th><th>Built</th><th>Size</th>${withTests ? "<th>Tests</th>" : ""}<th></th></tr></thead>
     <tbody>${rows}</tbody></table></div>` : `<p class="none">none</p>`;
   return card(b.name + ":kind:" + grp.kind, `<div class="card-title"><h3>${esc(grp.title || KIND_TITLE[grp.kind] || grp.kind)} <span class="kind-badge kind-${esc(grp.kind)}">${outs.length}</span></h3><p>${esc(KIND_TEXT[grp.kind] || "")}</p></div>`,
     body, "kind");
@@ -291,12 +294,12 @@ function testBadge(j) {
 
 function builtAt(id) {
   const d = genTime(id);
-  return d ? d.toLocaleString([], { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+  return d ? d.toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
 }
 
-function renderOutputRows(b, o) {
+function renderOutputRows(b, o, withTests) {
   const gens = o.generations || [];
-  if (!gens.length) return `<tr><td class="name">${esc(o.name)}</td><td colspan="6" class="dim">not published yet</td></tr>`;
+  if (!gens.length) return `<tr><td class="name">${esc(o.name)}</td><td colspan="${withTests ? 6 : 5}" class="dim">not published yet</td></tr>`;
   const byBranch = branchesOf(o);
   const parts = Object.keys(gens[0].parts || {}).sort();
   let first = true, html = "";
@@ -312,14 +315,14 @@ function renderOutputRows(b, o) {
       ${iconBtn("copyconfig", "Copy pull.json", `data-output="${esc(o.name)}" data-branch="${esc(branch)}"`)}
       ${o.manage ? iconBtn("delete", "Delete", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(branch)}"`, "danger") : ""}</div>`;
     html += `<tr class="${first ? "first" : "more"}"><td class="name">${first ? `${esc(o.name)}${parts.length ? `<div class="dim small">parts: ${parts.map(esc).join(", ")}</div>` : ""}` : ""}</td>
-      <td class="br">${esc(branch)}</td>
+      <td class="br" title="${esc(branch)}">${esc(branch)}${ready ? "" : `<div class="state-stale small">${esc(g.stale_reason || "no longer available")}</div>`}</td>
       <td>${srcs[0].commit ? `<span class="commit">${esc(short(srcs[0].commit))}</span>` : `<span class="dim">none</span>`}${srcs[0].dirty ? ` <span class="changed">local changes</span>` : ""}${others}</td>
-      <td title="${esc(ago(g.id))}">${esc(builtAt(g.id))}</td>
+      <td title="${esc(when(g.id))}, ${esc(ago(g.id))}">${esc(builtAt(g.id))}</td>
       <td>${bytes(g.bytes)}<div class="dim small">${g.files} files</div></td>
-      <td>${test ? testBadge(test) : `<span class="dim">none</span>`}${ready ? "" : `<div class="state-stale small">${esc(g.stale_reason || "no longer available")}</div>`}</td>
+      ${withTests ? `<td>${test ? testBadge(test) : `<span class="dim">none</span>`}</td>` : ""}
       <td>${actions}</td></tr>`;
     if (prev) html += `<tr class="older"><td></td><td class="dim">previous</td><td>${prev.source && prev.source.commit ? `<span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</td>
-      <td class="dim">${esc(builtAt(prev.id))}</td><td class="dim">${bytes(prev.bytes)}</td><td></td>
+      <td class="dim" title="${esc(when(prev.id))}">${esc(builtAt(prev.id))}</td><td class="dim">${bytes(prev.bytes)}</td>${withTests ? "<td></td>" : ""}
       <td><div class="row-actions">${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div></td></tr>`;
     first = false;
   }
@@ -385,8 +388,12 @@ function renderDevices(b) {
   const grouped = groupNames.map((g) => {
     const members = list.filter((d) => (d.group || d.kind || "other") === g);
     const busyHere = members.filter((d) => d.state === "busy").length;
-    return `<div class="dev-group"><div class="dev-group-head">${esc(g)} <span class="dim">${members.length ? `${members.length}, ${busyHere} busy` : ""}</span></div>
-      ${members.length ? members.map((d) => rowOf.get(d.name)).join("") : `<p class="none">none</p>`}</div>`;
+    const key = b.name + ":devgroup:" + g;
+    const remembered = state.open[key];
+    const open = remembered === undefined ? members.length > 0 : remembered;
+    return `<details class="dev-group" data-open="${esc(key)}"${open ? " open" : ""}><summary><span class="dev-group-name">${esc(g)}</span>
+        <span class="group-count${busyHere ? " busy" : ""}" title="${busyHere} busy of ${members.length}">${busyHere}/${members.length} busy</span></summary>
+      ${members.length ? members.map((d) => rowOf.get(d.name)).join("") : `<p class="none">none</p>`}</details>`;
   }).join("");
   return card(b.name + ":devices", `<div class="card-title"><h3>Devices <span class="kind-badge ${busy ? "kind-cooked" : "kind-other"}">${busy} of ${list.length} busy</span></h3>
     <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="dev-list">${grouped}</div>`);
@@ -662,9 +669,18 @@ document.addEventListener("click", async (ev) => {
     else if (a === "tab") { state.tab = el.dataset.tab; save(); render(); window.scrollTo(0, 0); }
     else if (a === "howway") { state.howWay = el.dataset.way; render(); }
     else if (a === "refresh") {
-      for (const b of document.querySelectorAll('[data-action="refresh"]')) b.classList.add("spinning");
+      const id = el.dataset.job;
+      const before = (b.jobs || []).find((j) => j.id === id);
+      for (const btn of document.querySelectorAll('[data-action="refresh"]')) btn.classList.add("spinning");
       await refresh();
-      toast("Status refreshed");
+      const after = (currentBroker().jobs || []).find((j) => j.id === id);
+      state.checked[id] = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      render();
+      if (!after) toast("The job has finished; see Recent jobs");
+      else if (before && after.updated === before.updated) {
+        const mins = Math.max(0, Math.round((Date.now() - new Date(after.updated)) / 60000));
+        toast(`Nothing new from ${after.name} since ${mins} min ago: the job reports its own progress`, true);
+      } else toast("Updated");
     }
     else if (a === "download") {
       const url = URL.createObjectURL(new Blob([el.dataset.text], { type: "text/plain" }));
