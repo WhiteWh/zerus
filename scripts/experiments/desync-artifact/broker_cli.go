@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	d "github.com/folbricht/desync"
 )
 
 const brokerUsage = `hgs-executor broker commands (see services/artifact-executor/README.md):
@@ -103,6 +105,8 @@ func brokerCommand(args []string) error {
 		return errors.New(brokerUsage)
 	}
 	command, config, rest := args[0], args[1], args[2:]
+	// Every broker index uses SHA-256 chunk IDs; desync checks it on reading.
+	d.Digest = d.SHA256{}
 	if !filepath.IsAbs(config) {
 		abs, err := filepath.Abs(config)
 		if err != nil {

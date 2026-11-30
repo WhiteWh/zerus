@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	d "github.com/folbricht/desync"
 )
 
 type brokerFixture struct {
@@ -702,6 +704,7 @@ func TestBrokerDropRemovesAnOutputAndItsChunks(t *testing.T) {
 	old := os.Stdout
 	_, w, _ := os.Pipe()
 	os.Stdout = w
+	d.Digest = d.SHA512256{} // a fresh process has no SHA-256 setting yet
 	err := brokerCommand([]string{"broker-drop", f.configPath(), "game"})
 	w.Close()
 	os.Stdout = old
