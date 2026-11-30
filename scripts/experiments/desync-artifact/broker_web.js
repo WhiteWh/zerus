@@ -3,6 +3,9 @@
 // which reaches each broker over the client's pinned connection.
 
 const TOKEN = document.querySelector('meta[name="broker-token"]').content;
+// Set when Zerus embeds the page: every request carries the launch secret.
+const LAUNCH = (document.querySelector('meta[name="broker-launch"]') || {}).content || "";
+const EMBEDDED = !!LAUNCH;
 const MAIN_KINDS = ["build", "binaries", "cooked"];
 const KIND_TITLE = { build: "Builds", binaries: "Binaries", cooked: "Cooked content", other: "Other" };
 const KIND_TEXT = {
@@ -51,7 +54,8 @@ const short = (c) => (c || "").slice(0, 10);
 const branchOf = (g) => (g.source && g.source.branch) || "unknown";
 
 async function api(path, body) {
-  const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Broker-Token": TOKEN }, body: JSON.stringify(body) };
+  const headers = LAUNCH ? { "X-Broker-Launch": LAUNCH } : {};
+  const opts = body === undefined ? { headers } : { method: "POST", headers: { ...headers, "Content-Type": "application/json", "X-Broker-Token": TOKEN }, body: JSON.stringify(body) };
   const r = await fetch(path, opts);
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || r.statusText);
@@ -598,7 +602,7 @@ async function loadBrowse() {
     let acc = "";
     if (!browse.find) for (const seg of r.dir ? r.dir.split("/") : []) { acc = acc ? acc + "/" + seg : seg; crumbs.push(`<span class="dim">/</span><button data-action="dir" data-dir="${esc(acc)}">${esc(seg)}</button>`); }
     const file = (f) => {
-      const href = "/api/file?" + new URLSearchParams({ broker: b.name, output: browse.output, generation: browse.gen, key: f.key, name: f.name, token: TOKEN });
+      const href = "/api/file?" + new URLSearchParams({ broker: b.name, output: browse.output, generation: browse.gen, key: f.key, name: f.name, token: TOKEN, ...(LAUNCH ? { launch: LAUNCH } : {}) });
       return `<div class="file-row"><span class="file-glyph"></span><span class="n" title="${esc(f.path)}">${esc(browse.find ? f.path : f.name)}</span>
         <span class="s">${bytes(f.size)}</span><span class="s"><a href="${esc(href)}" download>Download</a></span></div>`;
     };

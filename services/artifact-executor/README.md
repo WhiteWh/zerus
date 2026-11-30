@@ -573,6 +573,14 @@ stop), browses a build's files and downloads single files, adds or removes
 brokers, and copies a pull configuration. `#broker=NAME&fetch=OUTPUT` (or
 `&browse=OUTPUT`) opens a dialog directly.
 
+In Zerus the same page is the Build brokers tab, shown where `hgs-executor`
+sits beside `hgs`. Zerus starts `broker-web` with this computer's client
+configuration (`%LOCALAPPDATA%\ZerusBrokerClient\brokers.json`, or
+`~/.local/share/zerus-broker-client/brokers.json`, created empty), a free
+loopback port and `parent=PID`, so the page ends with Zerus. It shows the page
+from `/embed?k=SECRET`: the page then sends the launch secret as a header,
+since a framed page gets no cookie, and only the Zerus window may frame it.
+
 Deleting published builds: `broker-access CONFIG add NAME FINGERPRINT admin`
 lets that client delete a build or all builds of a branch from the page (under
 an access policy: the contributor role of the output's project). The broker

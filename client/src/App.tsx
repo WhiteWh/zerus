@@ -33,6 +33,7 @@ import { appLog } from "./store/appLog";
 import { bus } from "./store/notices";
 import { staleNote } from "./ui/status-summary";
 import { ModelServersScreen } from "./ui/screens/ModelServers";
+import { BuildBrokersScreen } from "./ui/screens/BuildBrokers";
 import { TeamConfirmDialog } from "./ui/teams/TeamConfirmDialog";
 import { SandboxWarning } from "./ui/SandboxWarning";
 import { BootSplash } from "./ui/BootSplash";
@@ -165,6 +166,7 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
           <Match when={page() === "catalog"}><LazyBoundary><CatalogPage /></LazyBoundary></Match>
           <Match when={page() === "designer"}><LazyBoundary><TeamDesigner onClose={() => setPage("sessions")} /></LazyBoundary></Match>
           <Match when={page() === "modelservers"}><ModelServersScreen /></Match>
+          <Match when={page() === "brokers"}><BuildBrokersScreen /></Match>
         </Switch>
       </main>
       <MenuLayer />

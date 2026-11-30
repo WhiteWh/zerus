@@ -1027,6 +1027,39 @@ func TestWebFaceServesSeveralBrokersAndFetchesForAPerson(t *testing.T) {
 	if rec.code != http.StatusSeeOther || !strings.Contains(rec.header.Get("Set-Cookie"), "HttpOnly") {
 		t.Fatalf("the launch address did not set the cookie: %d %v", rec.code, rec.header)
 	}
+	// The page Zerus embeds: the secret travels in the page and as a header;
+	// only the Zerus window may frame it, and a wrong secret gets nothing.
+	serve := func(target string, header map[string]string) *recorder {
+		req, _ := http.NewRequest("GET", "http://127.0.0.1:7451"+target, nil)
+		req.Host = "127.0.0.1:7451"
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		rec := &recorder{header: http.Header{}, code: 200}
+		s.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := serve("/embed?k=wrong", nil); rec.code != 403 || strings.Contains(rec.body.String(), "launch") {
+		t.Fatalf("a wrong secret embedded the page: %d", rec.code)
+	}
+	rec = serve("/embed?k=launch", nil)
+	if rec.code != 200 || !strings.Contains(rec.body.String(), `name="broker-launch" content="launch"`) ||
+		!strings.Contains(rec.header.Get("Content-Security-Policy"), "frame-ancestors 'self' http://tauri.localhost") {
+		t.Fatalf("embed %d %v", rec.code, rec.header)
+	}
+	if rec := serve("/api/status", map[string]string{"X-Broker-Launch": "launch"}); rec.code != 200 {
+		t.Fatalf("the embedded page's header was refused: %d", rec.code)
+	}
+	if rec := serve("/api/status", map[string]string{"X-Broker-Launch": "wrong"}); rec.code != 403 {
+		t.Fatal("a wrong header was accepted")
+	}
+	// The script and style hold no secret and load without it.
+	if rec := serve("/app.js", nil); rec.code != 200 || !strings.Contains(rec.body.String(), "X-Broker-Launch") {
+		t.Fatalf("app.js %d", rec.code)
+	}
+	if !processAlive(os.Getpid()) || processAlive(0x7ffffff0) {
+		t.Fatal("processAlive")
+	}
 }
 
 type recorder struct {

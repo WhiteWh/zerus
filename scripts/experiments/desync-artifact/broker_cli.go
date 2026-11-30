@@ -43,7 +43,7 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
                                               module ue: follow a cook or automation log into a job
   broker-pull PULLCONFIG                      fetch an output into a local folder
   broker-status PULLCONFIG [watch]            print the broker's status (watch: redraw every 5 s)
-  broker-web CLIENTCONFIG [127.0.0.1:PORT] [quiet]  web page for every broker of a client configuration
+  broker-web CLIENTCONFIG [127.0.0.1:PORT] [quiet] [parent=PID]  web page for every broker of a client configuration
                                               ({"identity", "state", "brokers": [{"name", "endpoint",
                                               "broker_fingerprint"}]}) or of one pull configuration`
 
@@ -170,6 +170,14 @@ func brokerCommand(args []string) error {
 			if arg == "quiet" {
 				// A start-up task: print the address, open no browser.
 				ready = func(string) {}
+			} else if pid, ok := strings.CutPrefix(arg, "parent="); ok {
+				// Started by Zerus: end with it.
+				n, err := strconv.Atoi(pid)
+				if err != nil || n <= 0 {
+					return errors.New("parent= takes a process ID")
+				}
+				ready = func(string) {}
+				go endWithParent(n)
 			} else {
 				address = arg
 			}

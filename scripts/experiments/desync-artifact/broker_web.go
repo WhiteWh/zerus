@@ -162,6 +162,9 @@ func (s *webServer) client(name string) (*brokerClient, BrokerRef, error) {
 
 const launchCookie = "broker_launch"
 
+// frameAncestors lets only the Zerus window (and the page itself) frame it.
+const frameAncestors = "frame-ancestors 'self' http://tauri.localhost https://tauri.localhost tauri://localhost"
+
 // allowed: only whoever opened the launch address (it carries a secret that
 // becomes an HttpOnly cookie), so another account or program on this
 // computer cannot use this client's key. Actions also need the page's token
@@ -170,8 +173,18 @@ func (s *webServer) allowed(r *http.Request, action bool) bool {
 	if h, _, _ := net.SplitHostPort(r.Host); !net.ParseIP(h).IsLoopback() {
 		return false
 	}
-	c, err := r.Cookie(launchCookie)
-	if err != nil || subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.launch)) != 1 {
+	// The launch secret arrives as the cookie of the browser page, or, for the
+	// page Zerus embeds, as a header (a download link carries it as a parameter).
+	secret := r.Header.Get("X-Broker-Launch")
+	if secret == "" {
+		secret = r.URL.Query().Get("launch")
+	}
+	if secret == "" {
+		if c, err := r.Cookie(launchCookie); err == nil {
+			secret = c.Value
+		}
+	}
+	if subtle.ConstantTimeCompare([]byte(secret), []byte(s.launch)) != 1 {
 		return false
 	}
 	if !action {
@@ -214,23 +227,49 @@ func (s *webServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this address has expired; start the page again", http.StatusForbidden)
 		return
 	}
+	// Zerus embeds the page: /embed?k=SECRET serves it with the secret, which
+	// its requests then send as a header; only the Zerus window may frame it.
+	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+	w.Header().Set("Cross-Origin-Embedder-Policy", "require-corp")
+	if r.Method == http.MethodGet && r.URL.Path == "/embed" {
+		if h, _, _ := net.SplitHostPort(r.Host); net.ParseIP(h).IsLoopback() &&
+			subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("k")), []byte(s.launch)) == 1 {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "+frameAncestors)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			page := strings.Replace(webPage, "{{TOKEN}}", s.token, 1)
+			page = strings.Replace(page, `<meta name="broker-launch" content="">`, `<meta name="broker-launch" content="`+s.launch+`">`, 1)
+			io.WriteString(w, page)
+			return
+		}
+		http.Error(w, "this address has expired; open the page from Zerus again", http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodGet && (r.URL.Path == "/app.js" || r.URL.Path == "/app.css") {
+		if h, _, _ := net.SplitHostPort(r.Host); !net.ParseIP(h).IsLoopback() {
+			http.Error(w, "loopback only", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/app.js" {
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			io.WriteString(w, webScript)
+		} else {
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			io.WriteString(w, webStyle)
+		}
+		return
+	}
 	action := r.Method == http.MethodPost || r.URL.Path == "/api/file"
 	if !s.allowed(r, action) {
 		http.Error(w, "Open this page from the address hgs-executor broker-web printed, or from Zerus.", http.StatusForbidden)
 		return
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "+frameAncestors)
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		io.WriteString(w, strings.Replace(webPage, "{{TOKEN}}", s.token, 1))
-	case r.Method == http.MethodGet && r.URL.Path == "/app.js":
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		io.WriteString(w, webScript)
-	case r.Method == http.MethodGet && r.URL.Path == "/app.css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		io.WriteString(w, webStyle)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/status":
 		s.status(w)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/browse":
@@ -865,4 +904,14 @@ func serveView(configPath, address string, ready func(string)) error {
 		return err
 	}
 	return nil
+}
+
+// endWithParent ends the view when the process that started it is gone.
+func endWithParent(pid int) {
+	for {
+		time.Sleep(2 * time.Second)
+		if !processAlive(pid) {
+			os.Exit(0)
+		}
+	}
 }

@@ -8235,5 +8235,9 @@
   "Each role runs in this chat by prompt, in this chat with a clean context, in another session, or in a session Zerus starts for it.": "Каждая роль выполняется в этом чате по промпту, в этом чате с чистым контекстом, в другой сессии или в сессии, которую Zerus для неё запускает.",
   "%1 reviews work done in the same context; that is not an independent review. Give it a clean context or its own session, or let the person review.": "%1 проверяет работу, сделанную в том же контексте; это не независимое ревью. Дайте роли чистый контекст или свою сессию либо пусть проверяет человек.",
   "Performed by": "Кто выполняет",
-  "Give the verdict yourself": "Вынести вердикт самому"
+  "Give the verdict yourself": "Вынести вердикт самому",
+  "Build brokers": "Брокеры сборок",
+  "Build brokers: builds, jobs, tests and devices": "Брокеры сборок: сборки, задачи, тесты и устройства",
+  "The build brokers page did not open": "Страница брокеров сборок не открылась",
+  "Opening the build brokers page": "Открывается страница брокеров сборок"
 }

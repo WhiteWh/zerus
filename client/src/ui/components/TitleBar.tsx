@@ -3,6 +3,7 @@ import { appBuildInfo, refreshAppBuildInfo } from "../../store/buildInfo";
 import { Icon } from "../lib/icons";
 import { ZerusLogo } from "./ZerusLogo";
 import { ITEMS } from "./Rail";
+import { brokersAvailable, checkBrokers } from "../../store/brokers";
 import { page, setPage, counts, logoMotion, setMenu, stripMode, toggleSessionsList, toast } from "../../store/ui";
 import { markAllEntry } from "../sessions/mark-entries";
 import { expandAllCollapsedEntry } from "../sessions/background-menu";
@@ -45,7 +46,8 @@ export function TitleBar(props: { mode?: () => BridgeMode | "starting"; logTitle
   // What the rail reads when it shows: the build (the status bar's version) and the model servers.
   onMount(() => { void refreshAppBuildInfo(); void modelServers.refreshList(); });
   createEffect(() => { if (!modelServers.available() && modelServers.listed() && page() === "modelservers") setPage("sessions"); });
-  const shown = () => ITEMS.filter((item) => item.id !== "modelservers" || modelServers.available());
+  onMount(checkBrokers);
+  const shown = () => ITEMS.filter((item) => (item.id !== "modelservers" || modelServers.available()) && (item.id !== "brokers" || brokersAvailable()));
   return (
     <header class="titlebar" data-tauri-drag-region aria-label={tr("Window title bar")}>
       <button class="tb-btn tb-brand" classList={{ on: page() === "dashboard" }} data-tip={shortcutTooltip(tr("Home"), "go.overview")} onClick={() => setPage("dashboard")}>

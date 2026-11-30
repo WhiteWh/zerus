@@ -266,6 +266,7 @@ mod wsl_mapping;
 // Task 102: Qt's presets and raised notices, read once at the first start.
 mod private_store_notices;
 mod model_servers;
+mod brokers;
 // G1: the Windows session host that stays for other computers.
 mod resident_host;
 // Task 258: Team Waiting notices while the window is closed.
@@ -987,6 +988,8 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 app.manage(wsl_mapping::WslDialogs::new(dir.join("wsl-path-mappings.json"), replay));
                 // Task 67: the Model servers tab and Settings > Model servers.
                 app.manage(model_servers::ModelServers::new(replay));
+                // Build brokers: the brokers' own page, run while Zerus runs.
+                app.manage(brokers::Brokers::new(replay));
                 // Task 8: a stream's team heads reach the computer's poller.
                 let heads_app = app.handle().clone();
                 app.state::<commands::AppState>().pump().on_team_heads(std::sync::Arc::new(move |computer, heads| {
@@ -2091,6 +2094,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         wsl_mapping::wsl_file_open_original,
         wsl_mapping::wsl_dialog_close,
         model_servers::model_servers_list,
+        brokers::brokers_available,
+        brokers::brokers_page,
         model_servers::model_server_status,
         model_servers::model_server_up,
         model_servers::model_server_up_result,

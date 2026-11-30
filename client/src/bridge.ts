@@ -816,6 +816,9 @@ export interface ModelServerLogs { lines: string[]; truncated: boolean }
 export interface ModelServerForm { was: string; name: string; base_url: string; kind: string; ssh: string; key_change: "" | "replace" | "remove"; key: string; status: string; up: string; down: string; logs: string }
 export interface ModelServerTest { tone: "ok" | "warn" | "error"; text: Text; raw: string[] }
 const desktopOnly = <T>(run: () => Promise<T>): Promise<T> => (inTauri() ? run() : Promise.reject(new Error(DESKTOP_ONLY)));
+// Build brokers: the brokers' own page, started on this computer's loopback.
+export const brokersAvailable = () => (inTauri() ? invoke<boolean>("brokers_available") : Promise.resolve(false));
+export const brokersPage = () => desktopOnly(() => invoke<string>("brokers_page"));
 export const modelServersList = () => desktopOnly(() => invoke<ModelServer[]>("model_servers_list"));
 export const modelServerStatus = (server: string) => desktopOnly(() => invoke<ModelServerStatus>("model_server_status", { server }));
 export const modelServerUp = (server: string, model: string) => desktopOnly(() => invoke<ModelServerUpStart>("model_server_up", { server, model }));

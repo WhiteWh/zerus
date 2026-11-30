@@ -1,5 +1,6 @@
 import { For, Show, createEffect, onMount } from "solid-js";
 import { Icon } from "../lib/icons";
+import { brokersAvailable, checkBrokers } from "../../store/brokers";
 import { ZerusLogo } from "./ZerusLogo";
 import { page, setPage, counts, setMenu, logoMotion, type Page } from "../../store/ui";
 import { markAllEntry } from "../sessions/mark-entries";
@@ -34,6 +35,8 @@ export const ITEMS: { id: Page; icon: string; label: string; tip: string; comman
   { id: "waiting", icon: "bell", label: "Waiting for you", tip: trNoop("Waiting for you"), command: "go.waiting" },
   // Task 67: Model servers, shown while this computer has one (SessionsWindow.cpp:2242).
   { id: "modelservers", icon: "hard-drive", label: "Model servers", tip: trNoop("Model servers"), command: "go.modelservers" },
+  // Build brokers, shown where this computer has the broker executor.
+  { id: "brokers", icon: "layers", label: "Build brokers", tip: trNoop("Build brokers: builds, jobs, tests and devices"), command: "go.brokers" },
 ];
 
 export function Rail() {
@@ -42,7 +45,8 @@ export function Rail() {
   // The list is read once at start; the tab shows only while a server exists.
   onMount(() => { void modelServers.refreshList(); });
   createEffect(() => { if (!modelServers.available() && modelServers.listed() && page() === "modelservers") setPage("sessions"); });
-  const shown = () => ITEMS.filter((item) => item.id !== "modelservers" || modelServers.available());
+  onMount(checkBrokers);
+  const shown = () => ITEMS.filter((item) => (item.id !== "modelservers" || modelServers.available()) && (item.id !== "brokers" || brokersAvailable()));
   return (
     <nav class="rail" classList={{ labeled: labeled() }} aria-label={tr("Screens")}>
       <button class="rail-brand" aria-label={tr("Overview")} classList={{ on: page() === "dashboard" }} data-tip={shortcutTooltip(tr("Home — %1", installedAppName(appBuildInfo())), "go.overview")} data-tip-pos="right" onClick={() => setPage("dashboard")}>
