@@ -64,3 +64,19 @@ its own:
 
 Changing the account's password later breaks these tasks: register them again
 with the new one.
+
+## Build broker (optional)
+
+A computer that builds may also publish its outputs to people who fetch them
+without Zerus: `hgs-executor broker-*` (services/artifact-executor/README.md,
+"Broker pull"). After the broker configuration exists, `broker.ps1` runs it as a
+start-up task and, run by an administrator, opens its ports to private
+networks only:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File broker.ps1 -Config D:\Brokerroker.json
+```
+
+`-NoSignIn` starts it now without a task (a person reached only over SSH);
+`-Remove` removes the task and the firewall rule.
+

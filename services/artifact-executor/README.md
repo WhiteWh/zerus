@@ -374,6 +374,126 @@ Migration and rollback:
   binary's SHA-256): multi-person mode refuses to start until the new binary
   has its own record.
 
+## Broker pull: outputs for people without Zerus
+
+`hgs-executor broker-*` commands publish build outputs from a build computer and
+let people fetch them with the same desync engine, without Zerus, a model or a
+source checkout on their side. The design is
+`docs/superpowers/specs/2026-11-30-broker-pull-design.md`. The tool is generic:
+outputs, parts, projects and labels are local configuration, and nothing names
+a project, studio service or platform.
+
+For each file of a published generation the broker answers the client with
+`same` (the client's file already matches), `delta` (only the chunks the client
+lacks travel; its own file is the seed and is rebuilt in place) or `full` (the
+whole file travels: no local file, a small file, or less reusable data than
+`full_below_reuse`, 0.3 by default). Small files travel in bundles of up to
+64 MiB, so a cook output of many small files does not need a request per file.
+Interrupted whole-file transfers resume; every chunk is verified by its hash on
+the broker and on the client, and every file by its SHA-256.
+
+The broker listens only on configured literal private addresses (RFC 1918,
+100.64.0.0/10, loopback, IPv6 unique-local), so it works over any overlay
+network: Nebula, Firezone, Tailscale or a plain LAN. It never relies on the
+overlay's identity. Transport is TLS 1.3 with pinned certificates on both sides.
+
+### Broker computer
+
+Create an identity (`identity-init`, as above), then a configuration:
+
+```json
+{
+  "state": "D:\Broker\state",
+  "identity": "D:\Broker\identity",
+  "listen": ["10.0.0.5:7450"],
+  "outputs": [
+    {"name": "game-staged", "path": "D:\Project\Saved\StagedBuilds\TargetA", "average": 1048576, "snapshot": true,
+     "parts": [{"name": "chapter-1", "prefixes": ["Content/Chapter1"]}], "exclude": ["Logs"]}
+  ],
+  "retain": 3,
+  "modules": {"ue": {}}
+}
+```
+
+```powershell
+hgs-executor broker-publish D:\Brokerroker.json game-staged commit=abc123
+hgs-executor broker-access D:\Brokerroker.json add alex FINGERPRINT
+hgs-executor broker-connection D:\Brokerroker.json
+hgs-executor broker-serve D:\Brokerroker.json
+```
+
+`broker-publish` indexes the folder into a new generation; files whose object,
+size and last write are unchanged reuse the previous index, so a republish of a
+mostly unchanged 400 GB output reads only what changed. It keeps `retain`
+generations. `snapshot` keeps hard links of the published files in the state
+folder (same volume as the output), so a producer that replaces files keeps the
+generation servable; a producer that rewrites a published file in place retires
+the generation (status `stale` with a reason) and clients are told to pull after
+the next publication. Without `snapshot`, any change of a published file
+retires the generation.
+
+Access: by default `clients.json` in the state folder lists admitted client
+certificate fingerprints (`broker-access add|revoke|list`); changes apply to the
+next request without a restart. With an `"access": {"policy": ..., "operator":
+SID}` section the broker uses the host access contract above instead: any
+device enrolled in the operator's current policy may connect, and reading an
+output needs `artifacts.read` on the output's `project` (every output then
+names one). Policy rollback and replacement are refused across restarts.
+
+Outside jobs report into the same status: `broker-job CONFIG start NAME
+[KEY=VALUE]` prints a job ID, then `update ID KEY=VALUE...` and `finish ID
+succeeded|failed`.
+
+### Module `ue`
+
+With `"modules": {"ue": {}}`:
+
+- `broker-ue CONFIG detect ROOT` lists Unreal projects below ROOT with their
+  engine association, packaging settings and the staged and cooked folders
+  that exist, and suggests outputs. It is input for the setup agent, which
+  chooses names, parts and paths and writes the configuration.
+- `broker-ue CONFIG follow JOB LOG [idle=MINUTES] [publish=OUTPUT]` follows a
+  cook or automation log (UTF-8 or UTF-16) into the job: the automation stage
+  (`COOK`, `STAGE`, `PACKAGE`, ... `COMMAND STARTED`), cooked, remaining and
+  total packages, a percentage and the exit code. When the log reports success
+  and `publish` names an output, the output is published with the job's ID as a
+  label. A log silent for `idle` minutes (60 by default) fails the job.
+
+Zen is optional: when a project cooks into Zen, publish the staged output, or
+let the cook write loose files and publish the cooked folder. Either way the
+broker serves its own generations.
+
+### Client computer
+
+Create an identity and send its `identity/public.json` fingerprint to the broker
+operator, who admits it. Receive the broker's connection details (endpoint and
+fingerprint) through a trusted channel. Pull configuration:
+
+```json
+{
+  "identity": "C:\Pull\identity",
+  "endpoint": "https://10.0.0.5:7450",
+  "broker_fingerprint": "BROKER-FINGERPRINT",
+  "output": "game-staged",
+  "parts": [],
+  "destination": "D:\Builds\game",
+  "state": "D:\Builds\.game-pull",
+  "remove_extra": false
+}
+```
+
+```powershell
+hgs-executor broker-status C:\Pull\pull.json text     # once; "watch" redraws every 5 s
+hgs-executor broker-pull C:\Pull\pull.json            # prints same/delta/full counts and bytes
+hgs-executor broker-web C:\Pull\pull.json             # status page on http://127.0.0.1:7451/
+```
+
+`generation` pins a generation instead of the newest ready one; `parts` limits a
+pull to named parts; `remove_extra` (whole outputs only) deletes local files the
+generation does not contain; `full` disables deltas. The state folder must be
+outside the destination; it keeps file digests so an unchanged file is not
+hashed again.
+
 ## Teams and test broker
 
 The profile selects `source: snapshot` for the member's existing build-broker

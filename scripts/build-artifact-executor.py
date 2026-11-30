@@ -64,7 +64,8 @@ def fetch_go(work):
 
 def fetch_desync(work):
     source = work / "source" / f"desync-{REVISION}"
-    if not (source / "go.mod").is_file():
+    # A copy without its own .git (an earlier --desync copy) would report the enclosing repository.
+    if not (source / "go.mod").is_file() or not (source / ".git").is_dir():
         shutil.rmtree(source, ignore_errors=True)
         source.mkdir(parents=True)
         git = ["git", "-c", "core.autocrlf=false", "-C", str(source)]
