@@ -127,10 +127,9 @@ function renderSide(d, sel) {
     const fetching = (d.pulls || []).filter((p) => p.broker === b.name && p.state === "running").length;
     const n = outputsOf(b).length;
     const sub = b.online ? `${n} output${n === 1 ? "" : "s"}${running ? `, ${running} running` : ""}` : "unavailable";
-    return `<button class="broker-item${sel && sel.name === b.name ? " selected" : ""}" data-action="select" data-broker="${esc(b.name)}">
+    return `<button class="broker-item${sel && sel.name === b.name ? " selected" : ""}" data-action="select" data-broker="${esc(b.name)}" title="${esc(b.endpoint + ", " + sub)}">
       <span class="dot ${b.online ? "on" : "off"}"></span><span class="name">${esc(b.name)}</span>
-      ${fetching ? `<span class="count busy">${fetching} fetching</span>` : running ? `<span class="count busy">${running}</span>` : `<span class="count">${n}</span>`}
-      <span class="sub">${esc(sub)}</span></button>`;
+      ${fetching ? `<span class="count busy">${fetching}</span>` : running ? `<span class="count busy">${running}</span>` : `<span class="count">${n}</span>`}</button>`;
   }).join("");
   $("#side").innerHTML = `<div class="side-title"><span>Brokers</span><span class="tools">
       <button class="mini accent" data-action="add" title="Add a broker">Add</button>
@@ -313,37 +312,34 @@ function renderDevices(b) {
   if (!list.length) return card(b.name + ":devices", `<div class="card-title"><h3>Devices</h3><p>No devices are configured on this broker.</p></div>`,
     `<p class="muted">The operator lists consoles, test computers and phones under "devices" in the broker's configuration. A test job with <code>device=NAME</code> then holds its device until it finishes.</p>`, "", true);
   const busy = list.filter((d) => d.state === "busy").length;
-  const tiles = list.map((d) => {
+  const rows = list.map((d) => {
     const left = minutesFrom(d.expected_end);
     let status = "Free", cls = "free";
-    if (d.state === "busy") { status = d.overdue ? "Busy, overdue" : "Busy"; cls = d.overdue ? "overdue" : "busy"; }
+    if (d.state === "busy") { status = d.overdue ? "Overdue" : "Busy"; cls = d.overdue ? "overdue" : "busy"; }
     if (d.state === "maintenance") { status = "Maintenance"; cls = "maint"; }
     if (d.state === "offline") { status = "Offline"; cls = "offline"; }
-    let detail = "";
+    let who = "", bar = "";
     if (d.state === "busy") {
       const started = d.since ? new Date(d.since) : null;
       const end = d.expected_end ? new Date(d.expected_end) : null;
-      let pct = d.progress ? Number(d.progress) : (started && end ? (Date.now() - started) / (end - started) * 100 : 0);
-      const eta = end ? (left >= 0 ? `until about ${clock(d.expected_end)}, in ${span(left)}` : `expected at ${clock(d.expected_end)}, ${span(left)} late`) : "no end given";
-      detail = `<div class="dev-line"><b>${esc(d.holder)}</b>${d.purpose ? ` for ${esc(d.purpose)}` : ""}</div>
-        <div class="dev-line dim">since ${esc(clock(d.since))}, ${esc(eta)}</div>
-        <div class="progress${d.overdue ? " fail" : ""}"><i data-pct="${Math.max(2, Math.min(100, pct || 0)).toFixed(1)}"></i></div>`;
+      const pct = d.progress ? Number(d.progress) : (started && end ? (Date.now() - started) / (end - started) * 100 : 0);
+      const eta = end ? (left >= 0 ? `until ${clock(d.expected_end)}, ${span(left)} left` : `${span(left)} late`) : `since ${clock(d.since)}`;
+      who = `<b>${esc(d.holder)}</b>${d.purpose ? ` <span class="dim">${esc(d.purpose)}</span>` : ""} <span class="dim">${esc(eta)}</span>`;
+      bar = `<div class="progress mini${d.overdue ? " fail" : ""}"><i data-pct="${Math.max(2, Math.min(100, pct || 0)).toFixed(1)}"></i></div>`;
     } else if (d.state !== "free") {
-      detail = `<div class="dev-line dim">${esc(d.purpose || "")}${d.since ? ` since ${esc(clock(d.since))}` : ""}</div>`;
-    } else {
-      detail = `<div class="dev-line dim">Ready for tests</div>`;
+      who = `<span class="dim">${esc(d.purpose || "")}</span>`;
     }
     const actions = [];
-    if (d.state === "free" && d.reserve) actions.push(`<button class="btn small" data-action="reserve" data-device="${esc(d.name)}">Reserve</button>`);
-    if (d.state === "busy") actions.push(`<button class="btn ghost small" data-action="devact" data-act="release" data-device="${esc(d.name)}">Release</button>`);
-    if (d.manage && d.state !== "maintenance") actions.push(`<button class="btn ghost small" data-action="devact" data-act="maintenance" data-device="${esc(d.name)}">Maintenance</button>`);
-    if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(`<button class="btn ghost small" data-action="devact" data-act="free" data-device="${esc(d.name)}">Make free</button>`);
-    return `<div class="device ${cls}"><div class="dev-top"><div><div class="dev-name">${esc(d.name)}</div>
-        <div class="dim">${esc([d.kind, d.label].filter(Boolean).join(", "))}</div></div><span class="dev-state ${cls}">${esc(status)}</span></div>
-      ${detail}${d.note ? `<div class="dev-line dim">${esc(d.note)}</div>` : ""}<div class="dev-actions">${actions.join("")}</div></div>`;
+    if (d.state === "free" && d.reserve) actions.push(`<button class="mini accent" data-action="reserve" data-device="${esc(d.name)}">Reserve</button>`);
+    if (d.state === "busy") actions.push(`<button class="mini" data-action="devact" data-act="release" data-device="${esc(d.name)}">Release</button>`);
+    if (d.manage && d.state !== "maintenance" && d.state !== "busy") actions.push(`<button class="mini" data-action="devact" data-act="maintenance" data-device="${esc(d.name)}" title="Take out of use">Service</button>`);
+    if (d.manage && (d.state === "maintenance" || d.state === "offline")) actions.push(`<button class="mini" data-action="devact" data-act="free" data-device="${esc(d.name)}">Make free</button>`);
+    return `<div class="dev-row ${cls}" title="${esc(d.note || "")}"><span class="dot ${cls === "free" ? "on" : cls === "busy" || cls === "overdue" ? "busy" : ""}"></span>
+      <span class="dev-name">${esc(d.name)}</span><span class="dim dev-kind">${esc([d.kind, d.label].filter(Boolean).join(", "))}</span>
+      <span class="dev-state ${cls}">${esc(status)}</span><span class="dev-who">${who}</span>${bar || "<span></span>"}<span class="dev-actions">${actions.join("")}</span></div>`;
   }).join("");
   return card(b.name + ":devices", `<div class="card-title"><h3>Devices <span class="kind-badge ${busy ? "kind-cooked" : "kind-other"}">${busy} of ${list.length} busy</span></h3>
-    <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="devices">${tiles}</div>`);
+    <p>Who holds a device, for what and until about when. A test job on a device holds it until it finishes.</p></div>`, `<div class="dev-list">${rows}</div>`);
 }
 
 function reserveDialog(b, name) {
