@@ -242,3 +242,52 @@ input.full { width: 100%; }
 .fails summary { cursor: pointer; color: var(--danger); font-size: 12px; margin-top: 6px; }
 .fails ul { margin: 6px 0 0; padding-left: 18px; max-height: 180px; overflow: auto; }
 .fails li { margin: 2px 0; }
+
+/* tabs */
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--divider); margin: 4px 0 16px; }
+.tab { background: none; border: none; border-bottom: 2px solid transparent; padding: 8px 14px; cursor: pointer; color: var(--muted);
+  font-weight: 600; display: inline-flex; gap: 8px; align-items: center; margin-bottom: -1px; }
+.tab:hover { color: var(--text); }
+.tab.selected { color: var(--text); border-bottom-color: var(--accent); }
+.tab-count { font-size: 11px; border-radius: 999px; padding: 0 7px; background: var(--field); border: 1px solid var(--border); color: var(--muted); font-weight: 600; }
+.tab-count.bad { color: var(--danger); border-color: var(--danger); background: var(--danger-bg); }
+
+/* collapsible cards */
+details.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-card); margin-bottom: 12px; }
+details.card > summary { list-style: none; cursor: pointer; padding: 12px 14px; display: flex; align-items: center; gap: 10px; }
+details.card > summary::-webkit-details-marker { display: none; }
+details.card > summary::before { content: ""; flex: none; width: 7px; height: 7px; border-right: 2px solid var(--dim); border-bottom: 2px solid var(--dim);
+  transform: rotate(-45deg); transition: transform .15s; margin: 0 4px 0 2px; }
+details.card[open] > summary::before { transform: rotate(45deg); }
+details.card > summary:hover { background: var(--card-hover); border-radius: var(--r-card); }
+.card-body { padding: 0 14px 14px 35px; }
+.card-title h3 { font-size: 14px; display: flex; align-items: center; gap: 8px; }
+.card-title p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+details.card.kind { border-color: var(--border); }
+details.card.kind > .card-body { padding: 0 12px 12px 12px; }
+details.card.output { background: var(--page); border-color: var(--divider); margin: 8px 0 0; }
+details.card.output > summary { padding: 9px 12px; }
+details.card.output > .card-body { padding: 2px 14px 14px 33px; }
+details.card.failing { border-color: var(--danger); }
+.out-head { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; }
+.out-head .output-name { font-weight: 600; white-space: nowrap; }
+.out-sum { color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;
+  display: flex; align-items: center; gap: 6px; }
+.out-head .tools { display: flex; gap: 4px; flex: none; }
+.k-title { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--label); margin: 12px 0 4px; }
+.fail-list { margin: 0; padding-left: 18px; max-height: 220px; overflow: auto; }
+.fail-list li { margin: 2px 0; }
+.row.compact { padding: 7px 0; }
+
+/* icon buttons */
+.icon-btn { width: 28px; height: 28px; display: inline-grid; place-items: center; border-radius: var(--r-md); border: 1px solid var(--border);
+  background: var(--surface); color: var(--text-2); cursor: pointer; padding: 0; }
+.icon-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.icon-btn:hover { background: var(--hover); color: var(--text); }
+.icon-btn.primary { background: var(--accent-bg); border-color: var(--accent-muted); color: var(--accent); }
+.icon-btn.primary:hover { background: var(--accent); color: var(--accent-text); }
+.icon-btn.danger:hover { background: var(--danger-bg); border-color: var(--danger); color: var(--danger); }
+.icon-btn:disabled { opacity: .4; cursor: default; }
+.previous .icon-btn { width: 24px; height: 24px; }
+.previous .icon-btn svg { width: 14px; height: 14px; }
+.branches { margin: 4px 0 12px; }

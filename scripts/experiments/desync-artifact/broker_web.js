@@ -15,6 +15,7 @@ const state = {
   branch: JSON.parse(localStorage.getItem("branches") || "{}"),
   open: JSON.parse(localStorage.getItem("open") || "{}"),
   howOutput: "",
+  tab: localStorage.getItem("tab") || "files",
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -69,6 +70,7 @@ function save() {
   localStorage.setItem("broker", state.broker);
   localStorage.setItem("branches", JSON.stringify(state.branch));
   localStorage.setItem("open", JSON.stringify(state.open));
+  localStorage.setItem("tab", state.tab || "files");
 }
 
 // ---------- data shaping ----------
@@ -148,45 +150,67 @@ function renderWelcome(d) {
     <button class="btn" data-action="add">Add broker</button></div></div>`;
 }
 
+const ICON = {
+  fetch: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>',
+  browse: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M9 13h6"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg>',
+  delete: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 7h15M10 7V4.5h4V7M6.5 7l1 12.5h9l1-12.5M10 11v5m4-5v5"/></svg>',
+};
+function iconBtn(action, title, attrs, kind) {
+  return `<button class="icon-btn${kind ? " " + kind : ""}" data-action="${action}" title="${esc(title)}" aria-label="${esc(title)}" ${attrs}>${ICON[action === "copyconfig" ? "copy" : action]}</button>`;
+}
+// A collapsible card; its open state is remembered per key (open by default).
+function card(key, head, body, cls, closedByDefault) {
+  const remembered = state.open[key];
+  const open = remembered === undefined ? !closedByDefault : remembered;
+  return `<details class="card ${cls || ""}" data-open="${esc(key)}"${open ? " open" : ""}><summary>${head}</summary><div class="card-body">${body}</div></details>`;
+}
+
 function renderBroker(b, d) {
   const store = b.store || {};
   const limit = store.limit_gb ? store.limit_gb * 1e9 : 0;
+  const tab = state.tab === "tests" ? "tests" : "files";
+  const isTest = (j) => (j.fields || {}).kind === "test";
+  const tests = (b.jobs || []).filter(isTest);
+  const failing = tests.filter((j) => Number((j.fields || {}).failed || 0) > 0).length;
   const head = `<div class="broker-head"><div>
       <h2>${esc(b.name)} <span class="pill ${b.online ? "on" : "off"}"><span class="dot ${b.online ? "on" : "off"}"></span>${b.online ? "Online" : "Unavailable"}</span></h2>
       <div class="meta"><span>${esc(b.endpoint)}</span><span>Updated ${esc(d.now)}</span>
       <button class="link" data-action="remove" data-broker="${esc(b.name)}">Remove</button></div></div>
       ${b.online && store.bytes ? `<div class="storage"><div class="label"><span>Kept on the broker</span><span>${bytes(store.bytes)}${limit ? ` of ${store.limit_gb} GB` : ""}</span></div>
         <div class="meter"><i data-pct="${limit ? Math.max(0.5, (store.bytes / limit) * 100).toFixed(1) : 0}"></i></div></div>` : ""}
+    </div>
+    <div class="tabs" role="tablist">
+      <button role="tab" class="tab${tab === "files" ? " selected" : ""}" data-action="tab" data-tab="files">Files Broker</button>
+      <button role="tab" class="tab${tab === "tests" ? " selected" : ""}" data-action="tab" data-tab="tests">Tests Broker${tests.length ? ` <span class="tab-count${failing ? " bad" : ""}">${failing ? failing + " failing" : tests.length}</span>` : ""}</button>
     </div>`;
   if (!b.online) {
-    return head + `<section class="block"><div class="block-head"><div><h3>The broker does not answer</h3>
-      <p>${esc(b.error || "")}</p></div></div><div class="block-body"><ol class="muted">
-      <li>Is the computer on, and is the network you share with it up (LAN, Nebula, Firezone, Tailscale)?</li>
+    return head + card("offline", `<div class="card-title"><h3>The broker does not answer</h3><p>${esc(b.error || "")}</p></div>`,
+      `<ol class="muted"><li>Is the computer on, and is the network you share with it up (LAN, Nebula, Firezone, Tailscale)?</li>
       <li>Has the operator admitted your key? <button class="link" data-action="key">Show my key</button></li>
-      <li>Is the broker's service running on that computer?</li></ol></div></section>` + renderHow(b, d);
+      <li>Is the broker's service running on that computer?</li></ol>`) + renderHow(b, d);
   }
+  return head + (tab === "tests" ? renderTestsTab(b, tests) : renderFilesTab(b, d));
+}
+
+function renderFilesTab(b, d) {
   const pulls = (d.pulls || []).filter((p) => p.broker === b.name);
-  const isTest = (j) => (j.fields || {}).kind === "test";
-  const tests = (b.jobs || []).filter(isTest);
-  const running = (b.jobs || []).filter((j) => !isTest(j) && j.state === "running");
-  const finished = (b.jobs || []).filter((j) => !isTest(j) && j.state !== "running");
-  let html = head;
-  if (pulls.length) html += renderPulls(pulls);
-  if (running.length) html += `<section class="block"><div class="block-head"><div><h3>Running on the broker</h3><p>Jobs the broker reports while it builds.</p></div></div>
-    <div class="block-body">${running.map(renderJob).join("")}</div></section>`;
-  if (!(b.groups || []).length) html += `<section class="block"><div class="block-head"><div><h3>Nothing published yet</h3>
-    <p>The operator adds outputs to the broker's configuration; they appear here after their first publication.</p></div></div></section>`;
+  const jobs = (b.jobs || []).filter((j) => (j.fields || {}).kind !== "test");
+  const running = jobs.filter((j) => j.state === "running");
+  const finished = jobs.filter((j) => j.state !== "running");
+  let html = "";
+  if (pulls.length) html += renderPulls(b, pulls);
+  if (running.length) html += card(b.name + ":running", `<div class="card-title"><h3>Running on the broker</h3><p>Jobs the broker reports while it builds.</p></div>`,
+    running.map(renderJob).join(""));
+  if (!(b.groups || []).length) html += card(b.name + ":nothing", `<div class="card-title"><h3>Nothing published yet</h3>
+    <p>The operator adds outputs to the broker's configuration; they appear after their first publication.</p></div>`, "");
   for (const grp of b.groups || []) html += renderGroup(b, grp);
-  html += renderTests(tests);
-  if (finished.length) {
-    const open = state.open["jobs"] ? " open" : "";
-    html += `<details class="block" data-open="jobs"${open}><summary><div><h3>Recent jobs</h3><p>${finished.length} finished</p></div></summary>
-      <div class="block-body">${finished.map(renderJob).join("")}</div></details>`;
-  }
+  if (finished.length) html += card(b.name + ":jobs", `<div class="card-title"><h3>Recent jobs</h3><p>${finished.length} finished</p></div>`,
+    finished.map(renderJob).join(""), "", true);
   return html + renderHow(b, d);
 }
 
-function renderPulls(pulls) {
+function renderPulls(b, pulls) {
   const rows = pulls.map((p) => {
     const pct = p.total ? Math.min(100, (p.done / p.total) * 100) : p.state === "done" ? 100 : 0;
     let text = `${p.done} of ${p.total || "?"} files, ${bytes(p.received)} received`;
@@ -204,24 +228,23 @@ function renderPulls(pulls) {
       <div class="progress-text"><span class="status-word status-${esc(p.state)}">${esc(p.state === "done" ? "Done" : p.state === "running" ? "Fetching" : p.state === "failed" ? "Failed" : "Stopped")}</span> ${esc(text)}</div></div>
       <div>${actions}</div></div>`;
   }).join("");
-  return `<section class="block"><div class="block-head"><div><h3>My fetches</h3><p>Fetches from this computer. A repeated fetch brings only what changed.</p></div></div>
-    <div class="block-body">${rows}</div></section>`;
+  return card(b.name + ":fetches", `<div class="card-title"><h3>My fetches</h3><p>Fetches from this computer. A repeated fetch brings only what changed.</p></div>`, rows);
 }
 
 function renderJob(j) {
   const f = j.fields || {};
   const pct = Number(f.progress || (j.state === "succeeded" ? 100 : 0));
   const detail = [f.output, f.branch && `branch ${f.branch}`, f.stage, f.part && `part ${f.part}`,
-    f.total && `${f.cooked || 0} of ${f.total} packages`, f.exit_code && `exit ${f.exit_code}`, f.message].filter(Boolean).join(", ");
+    f.total && `${f.cooked || 0} of ${f.total} packages`, f.exit_code && `exit ${f.exit_code}`, f.by && `by ${f.by}`, f.message].filter(Boolean).join(", ");
   return `<div class="row"><div><div class="title">${esc(j.name)}</div><div class="sub">${esc((j.updated || "").replace("T", " ").replace("Z", ""))}</div></div>
     <div><div class="progress${j.state === "failed" ? " fail" : ""}"><i data-pct="${Math.min(100, pct)}"></i></div>
     <div class="progress-text"><span class="status-word status-${esc(j.state)}">${esc(j.state)}</span> ${esc(detail)}</div></div><div></div></div>`;
 }
 
 function renderGroup(b, grp) {
-  return `<section class="block"><div class="block-head"><div><h3>${esc(grp.title)}</h3><p>${esc(KIND_TEXT[grp.kind] || "")}</p></div>
-    <span class="kind-badge kind-${esc(grp.kind)}">${(grp.outputs || []).length} output${(grp.outputs || []).length === 1 ? "" : "s"}</span></div>
-    <div class="block-body">${(grp.outputs || []).map((o) => renderOutput(b, o, grp.kind)).join("")}</div></section>`;
+  const n = (grp.outputs || []).length;
+  return card(b.name + ":kind:" + grp.kind, `<div class="card-title"><h3>${esc(grp.title)} <span class="kind-badge kind-${esc(grp.kind)}">${n}</span></h3><p>${esc(KIND_TEXT[grp.kind] || "")}</p></div>`,
+    (grp.outputs || []).map((o) => renderOutput(b, o)).join(""), "kind");
 }
 
 function testOf(b, o, g) {
@@ -235,57 +258,85 @@ function testBadge(j) {
   return failed ? `<span class="test-badge bad">Tests: ${failed} failed of ${esc(f.total)}</span>` : `<span class="test-badge ok">Tests: ${esc(f.passed)} passed</span>`;
 }
 
-function renderTests(tests) {
-  const open = state.open["tests"] !== false ? " open" : "";
-  const body = tests.length ? tests.map((j) => {
-    const f = j.fields || {};
-    const total = Number(f.total || 0), failed = Number(f.failed || 0), passed = Number(f.passed || 0), skipped = Number(f.skipped || 0);
-    const target = [f.output, f.branch && `branch ${f.branch}`, f.generation && `build ${when(f.generation)}`].filter(Boolean).join(", ");
-    const fails = (j.failures || []).length ? `<details class="fails"><summary>${(j.failures || []).length} failed test${j.failures.length === 1 ? "" : "s"}</summary>
-      <ul>${j.failures.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}</ul></details>` : "";
-    return `<div class="row"><div><div class="title">${esc(j.name)}</div><div class="sub">${esc(target || "no build named")}</div></div>
-      <div><div class="test-counts">${j.state === "running" ? `<span class="status-word status-running">running</span>` : ""}
-        <span class="count-pill ok">${passed} passed</span>${failed ? `<span class="count-pill bad">${failed} failed</span>` : ""}${skipped ? `<span class="count-pill">${skipped} skipped</span>` : ""}
-        ${total ? `<div class="stack"><i class="ok" data-pct="${(passed / total * 100).toFixed(1)}"></i><i class="bad" data-pct="${(failed / total * 100).toFixed(1)}"></i></div>` : ""}</div>${fails}</div>
-      <div class="sub">${esc((j.updated || "").replace("T", " ").replace("Z", ""))}</div></div>`;
-  }).join("") : `<p class="muted">No test runs reported yet. A test step reports with <code>hgs-executor broker-test CONFIG JOB REPORT</code> (JUnit XML or an automation report), naming the build it tested.</p>`;
-  return `<details class="block" data-open="tests"${open}><summary><div><h3>Tests</h3><p>Test runs the broker reports, and the build each one tested.</p></div></summary>
-    <div class="block-body">${body}</div></details>`;
-}
-
-function renderOutput(b, o, kind) {
+function renderOutput(b, o) {
   const gens = o.generations || [];
-  if (!gens.length) return `<div class="output"><div class="output-name">${esc(o.name)}</div><p class="muted">Not published yet.</p></div>`;
-  const byBranch = branchesOf(o);
   const key = b.name + "/" + o.name;
+  if (!gens.length) return card("out:" + key, `<div class="out-head"><span class="output-name">${esc(o.name)}</span><span class="muted">not published yet</span></div>`, "", "output");
+  const byBranch = branchesOf(o);
   let sel = state.branch[key];
   if (!byBranch.has(sel)) sel = byBranch.keys().next().value;
   const list = byBranch.get(sel);
   const g = list[0];
   const prev = list[1];
+  const ready = g.state === "ready";
   const tabs = [...byBranch.keys()].map((br) => `<button class="branch-tab${br === sel ? " selected" : ""}" data-action="branch" data-key="${esc(key)}" data-branch="${esc(br)}"><span class="branch-glyph"></span>${esc(br)}</button>`).join("");
   const sources = sourcesOf(o, g).map((s) => `<div class="source-line">${s.name ? `<span class="src">${esc(s.name)}</span>` : ""}<span class="br">${esc(s.branch)}</span>${s.commit ? `<span class="commit">${esc(short(s.commit))}</span>` : ""}${s.dirty ? `<span class="changed">with local changes</span>` : ""}</div>`).join("");
   const parts = Object.keys(g.parts || {}).sort().map((p) => `<span class="chip">${esc(p)}</span>`).join("");
-  const stale = g.state !== "ready" ? `<p class="state-stale">This build is no longer available: ${esc(g.stale_reason || "its files changed")}. The next publication replaces it.</p>` : "";
-  return `<div class="output"><div class="output-top"><span class="output-name">${esc(o.name)}</span>
-      <span class="muted">${byBranch.size} branch${byBranch.size === 1 ? "" : "es"}</span></div>
-    <div class="branches">${tabs}</div>
+  const test = testOf(b, o, g);
+  const tools = `<span class="tools">
+      ${iconBtn("fetch", "Fetch to a folder", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}"${ready ? "" : " disabled"}`, "primary")}
+      ${iconBtn("browse", "Browse files", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}"${ready ? "" : " disabled"}`)}
+      ${iconBtn("copyconfig", "Copy pull.json", `data-output="${esc(o.name)}" data-branch="${esc(sel)}"`)}
+      ${o.manage ? iconBtn("delete", "Delete", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(sel)}"`, "danger") : ""}</span>`;
+  const head = `<div class="out-head"><span class="output-name">${esc(o.name)}</span>
+      <span class="out-sum">${esc(sel)}${g.source && g.source.commit ? ` <span class="commit">${esc(short(g.source.commit))}</span>` : ""} <span class="dim">${esc(ago(g.id))}, ${bytes(g.bytes)}</span>${test ? " " + testBadge(test) : ""}</span>
+      ${tools}</div>`;
+  const body = `<div class="branches">${tabs}</div>
     <div class="facts">
       <div class="fact"><div class="k">Built from</div><div class="v">${sources}</div></div>
       <div class="fact"><div class="k">Published</div><div class="v">${esc(when(g.id))} <span class="dim">${esc(ago(g.id))}</span></div></div>
       <div class="fact"><div class="k">Size</div><div class="v">${bytes(g.bytes)} <span class="dim">${g.files} files</span></div></div>
-      ${testOf(b, o, g) ? `<div class="fact"><div class="k">Tests</div><div class="v">${testBadge(testOf(b, o, g))}</div></div>` : ""}
       ${parts ? `<div class="fact"><div class="k">Parts</div><div class="v chips">${parts}</div></div>` : ""}
-    </div>${stale}
-    <div class="actions">
-      <button class="btn" data-action="fetch" data-output="${esc(o.name)}" data-gen="${esc(g.id)}" ${g.state !== "ready" ? "disabled" : ""}>Fetch to a folder</button>
-      <button class="btn ghost" data-action="browse" data-output="${esc(o.name)}" data-gen="${esc(g.id)}" ${g.state !== "ready" ? "disabled" : ""}>Browse files</button>
-      <button class="btn ghost" data-action="copyconfig" data-output="${esc(o.name)}" data-branch="${esc(sel)}">Copy pull.json</button>
-      ${o.manage ? `<span class="spacer"></span><button class="btn danger small" data-action="delete" data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(sel)}">Delete</button>` : ""}
-    </div>
+      ${test ? `<div class="fact"><div class="k">Tests</div><div class="v">${testBadge(test)} <button class="link" data-action="tab" data-tab="tests">details</button></div></div>` : ""}
+    </div>${ready ? "" : `<p class="state-stale">This build is no longer available: ${esc(g.stale_reason || "its files changed")}. The next publication replaces it.</p>`}
     ${prev ? `<div class="previous"><span>Previous build of ${esc(sel)}: ${esc(when(prev.id))}${prev.source && prev.source.commit ? `, <span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</span>
-      <button class="link" data-action="fetch" data-output="${esc(o.name)}" data-gen="${esc(prev.id)}">Fetch this one</button></div>` : ""}
-  </div>`;
+      ${iconBtn("fetch", "Fetch the previous build", `data-output="${esc(o.name)}" data-gen="${esc(prev.id)}"`)}</div>` : ""}`;
+  return card("out:" + key, head, body, "output");
+}
+
+function renderTestsTab(b, tests) {
+  if (!tests.length) {
+    return card(b.name + ":tests-empty", `<div class="card-title"><h3>No test runs yet</h3><p>Test runs appear here when a test step reports to the broker.</p></div>`,
+      `<ol class="muted"><li>Start a job that names the build it tests: <code>hgs-executor broker-job CONFIG start NAME kind=test output=OUTPUT branch=BRANCH generation=ID</code></li>
+      <li>Finish it from the report: <code>hgs-executor broker-test CONFIG JOB REPORT</code> (JUnit XML or an automation index.json).</li>
+      <li>Automation runs followed with <code>broker-ue follow</code> are counted from their log.</li></ol>`);
+  }
+  // The latest result of every tested build first, then every run.
+  const latest = new Map();
+  for (const j of tests) {
+    const f = j.fields || {};
+    const k = `${f.output || ""}|${f.branch || ""}`;
+    if (!latest.has(k)) latest.set(k, j);
+  }
+  const summary = [...latest.values()].map((j) => {
+    const f = j.fields || {};
+    return `<div class="row compact"><div><div class="title">${esc(f.output || "unnamed build")}</div><div class="sub">${esc(f.branch ? "branch " + f.branch : "")}${f.generation ? `, build ${esc(when(f.generation))}` : ""}</div></div>
+      <div>${testCounts(j)}</div><div>${testBadge(j)}</div></div>`;
+  }).join("");
+  let html = card(b.name + ":tests-latest", `<div class="card-title"><h3>Latest result per build</h3><p>The newest test run of every tested output and branch.</p></div>`, summary);
+  for (const j of tests) {
+    const f = j.fields || {};
+    const failed = Number(f.failed || 0);
+    const head = `<div class="out-head"><span class="output-name">${esc(j.name)}</span>
+      <span class="out-sum">${esc([f.output, f.branch].filter(Boolean).join(", "))} <span class="dim">${esc((j.updated || "").replace("T", " ").replace("Z", ""))}</span></span>
+      <span class="tools">${testBadge(j)}</span></div>`;
+    const fails = (j.failures || []).length ? `<div class="k-title">Failed tests</div><ul class="fail-list">${j.failures.map((x) => `<li><code>${esc(x)}</code></li>`).join("")}</ul>` : "";
+    const body = `<div class="facts">
+        <div class="fact"><div class="k">Tested build</div><div class="v">${esc(f.output || "not named")}${f.branch ? `, branch <b>${esc(f.branch)}</b>` : ""}${f.generation ? `<div class="dim">${esc(when(f.generation))}</div>` : ""}</div></div>
+        <div class="fact"><div class="k">Result</div><div class="v">${testCounts(j)}</div></div>
+        <div class="fact"><div class="k">Started</div><div class="v">${esc((j.started || "").replace("T", " ").replace("Z", ""))}</div></div>
+      </div>${fails}`;
+    html += card("test:" + j.id, head, body, "output" + (failed ? " failing" : ""), !failed);
+  }
+  return html;
+}
+
+function testCounts(j) {
+  const f = j.fields || {};
+  const total = Number(f.total || 0), failed = Number(f.failed || 0), passed = Number(f.passed || 0), skipped = Number(f.skipped || 0);
+  return `<div class="test-counts">${j.state === "running" ? `<span class="status-word status-running">running</span>` : ""}
+    <span class="count-pill ok">${passed} passed</span>${failed ? `<span class="count-pill bad">${failed} failed</span>` : ""}${skipped ? `<span class="count-pill">${skipped} skipped</span>` : ""}
+    ${total ? `<div class="stack"><i class="ok" data-pct="${(passed / total * 100).toFixed(1)}"></i><i class="bad" data-pct="${(failed / total * 100).toFixed(1)}"></i></div>` : ""}</div>`;
 }
 
 function pullConfig(b, output, branch) {
@@ -301,11 +352,9 @@ function renderHow(b, d) {
   for (const o of outs) for (const br of branchesOf(o).keys()) options.push([o.name, br]);
   const pick = state.howOutput && options.find(([o, br]) => o + "|" + br === state.howOutput) ? state.howOutput : options.length ? options[0][0] + "|" + options[0][1] : "";
   const [po, pb] = pick ? pick.split("|") : ["OUTPUT", "BRANCH"];
-  const open = state.open["how"] ? " open" : "";
   const fp = (d.client && d.client.fingerprint) || "";
-  return `<details class="block" data-open="how"${open}><summary><div><h3>Fetch by hand or from a script</h3>
-      <p>Access, connection details, commands and a ready configuration for scripts and agents.</p></div></summary>
-    <div class="how">
+  return card(b.name + ":how", `<div class="card-title"><h3>Fetch by hand or from a script</h3>
+      <p>Access, connection details, commands and a ready configuration for scripts and agents.</p></div>`, `<div class="how">
       <div class="how-card"><h4><span class="step">1</span>Your access</h4>
         <ol><li>Send your key's fingerprint to the broker's operator:</li></ol>
         <div class="copyline"><code>${esc(fp || "no key yet")}</code><button class="btn ghost small" data-action="copy" data-text="${esc(fp)}" data-what="Fingerprint">Copy</button></div>
@@ -327,7 +376,7 @@ hgs-executor broker-web pull.json</pre>
         <pre>${esc(pullConfig(b, po, pb))}</pre>
         <div class="actions"><button class="btn ghost small" data-action="copy" data-text="${esc(pullConfig(b, po, pb))}" data-what="pull.json">Copy</button>
         <span class="muted">Change destination and state to your folders. "parts" picks parts; "remove_extra": true deletes local files the build does not have.</span></div></div>
-    </div></details>`;
+    </div>`, "", true);
 }
 
 // ---------- dialogs ----------
@@ -467,7 +516,9 @@ document.addEventListener("click", async (ev) => {
   const d = state.data;
   const b = currentBroker();
   try {
+    if (el.closest("summary")) ev.preventDefault();
     if (a === "select") { state.broker = el.dataset.broker; save(); render(); }
+    else if (a === "tab") { state.tab = el.dataset.tab; save(); render(); window.scrollTo(0, 0); }
     else if (a === "branch") { state.branch[el.dataset.key] = el.dataset.branch; save(); render(); }
     else if (a === "fetch") fetchDialog(b, el.dataset.output, el.dataset.gen, d);
     else if (a === "browse") browseDialog(el.dataset.output, el.dataset.gen);
@@ -529,6 +580,7 @@ function followLink() {
   linked = true;
   const q = new URLSearchParams(location.hash.slice(1));
   if (q.get("broker")) { state.broker = q.get("broker"); save(); render(); }
+  if (q.get("tab")) { state.tab = q.get("tab"); save(); render(); }
   const b = currentBroker();
   const name = q.get("fetch") || q.get("browse");
   const o = b && name ? findOutput(b, name) : null;

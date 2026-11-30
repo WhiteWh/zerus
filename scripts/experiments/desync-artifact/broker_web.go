@@ -747,6 +747,25 @@ func (s *webServer) file(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
+// launchSecret keeps the launch address stable across restarts, so it can be
+// bookmarked; the file sits in the client's own folder, beside its key.
+func launchSecret(path string) (string, error) {
+	if b, err := os.ReadFile(path); err == nil && validHex(strings.TrimSpace(string(b)), 16) {
+		return strings.TrimSpace(string(b)), nil
+	}
+	secret, err := newIdentity()
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, []byte(secret), 0600); err != nil {
+		return "", err
+	}
+	if err := privateDirectory(path); err != nil {
+		return "", err
+	}
+	return secret, nil
+}
+
 // serveView serves the web face on a loopback address of this computer.
 // ready, when set, receives the launch address (Zerus embeds the page);
 // otherwise the default browser opens it.
@@ -784,7 +803,7 @@ func serveView(configPath, address string, ready func(string)) error {
 	if err != nil {
 		return err
 	}
-	launch, err := newIdentity()
+	launch, err := launchSecret(filepath.Join(filepath.Dir(configPath), "web-launch.key"))
 	if err != nil {
 		return err
 	}
