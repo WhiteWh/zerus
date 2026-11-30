@@ -179,6 +179,9 @@ if ($Stage -eq 'System') {
     Step 'setup-folder' {
         New-Item -ItemType Directory -Force -Path (Join-Path $setupHome 'reports') | Out-Null
         & icacls (Join-Path $setupHome 'reports') /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+        # The SSH server's folder is closed to ordinary users: publish its public host key for the report.
+        $pub = "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
+        if (Test-Path $pub) { Copy-Item -LiteralPath $pub -Destination (Join-Path $setupHome 'ssh_host_ed25519_key.pub') -Force }
         'ready'
     }
     if ($StageFor) {
@@ -237,7 +240,7 @@ if ($Stage -eq 'User') {
             addresses = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { "$($_.InterfaceAlias)=$($_.IPAddress)" })
             networks = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" })
             sshd = if ($s) { "$($s.Status) $($s.StartType)" } else { 'missing' }
-            ssh_host_key = "$(Get-Content "$env:ProgramData\ssh\ssh_host_ed25519_key.pub" -Raw -ErrorAction SilentlyContinue)".Trim()
+            ssh_host_key = "$(@("$env:ProgramData\ssh\ssh_host_ed25519_key.pub", (Join-Path $setupHome 'ssh_host_ed25519_key.pub')) | ForEach-Object { Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue } | Select-Object -First 1)".Trim()
         }
     }
 

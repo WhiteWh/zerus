@@ -23,7 +23,7 @@ foreach ($f in $failed) { Say "   failed on that side: $($f.Name): $($f.Value.de
 
 $user = ($r.user -split '\\')[-1]
 $hostKey = "$($r.steps.system.detail.ssh_host_key)".Trim()
-if (-not $hostKey) { throw 'the report has no SSH host key: the SSH server is not installed there' }
+if (-not $hostKey -and $r.steps.system.detail.sshd -notlike 'Running*') { throw 'the report has no SSH host key: the SSH server is not running there' }
 
 # Address: given, or the first private one that answers on 22
 $candidates = if ($Address) { @($Address) } else {
@@ -42,6 +42,21 @@ if (-not $hostName) { throw "no address answers on port 22 ($($candidates -join 
 # Host key, pinned from the report
 $known = Join-Path $env:USERPROFILE '.ssh\known_hosts'
 New-Item -ItemType Directory -Force -Path (Split-Path $known) | Out-Null
+if (-not $hostKey) {
+    # An installer run without administrator rights cannot read the SSH server's key:
+    # fetch it over the network and let the person compare it on that computer.
+    $scanned = @(& ssh-keyscan.exe -t ed25519 -T 5 $hostName 2>$null | Where-Object { $_ -match '^\S+ ssh-ed25519 ' })
+    if (-not $scanned) { throw "could not read the SSH host key of $hostName" }
+    $hostKey = ($scanned[0] -split '\s+', 2)[1]
+    $tmpKey = [IO.Path]::GetTempFileName()
+    Set-Content -LiteralPath $tmpKey -Value "$hostName $hostKey" -Encoding ascii
+    $print = (& ssh-keygen.exe -lf $tmpKey) -join ' '
+    Remove-Item -LiteralPath $tmpKey
+    Say "   the report has no host key; $hostName presents:" Yellow
+    Say "   $print" Yellow
+    Say '   On that computer, compare with: ssh-keygen -lf C:\ProgramData\ssh\ssh_host_ed25519_key.pub (as administrator)' Yellow
+    if ((Read-Host '   Type yes if they match') -ne 'yes') { throw 'host key not confirmed' }
+}
 $type, $blob = ($hostKey -split '\s+')[0, 1]
 $line = "$hostName $type $blob"
 $existing = if (Test-Path $known) { @(Get-Content -LiteralPath $known) } else { @() }
