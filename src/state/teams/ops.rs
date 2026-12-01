@@ -7905,11 +7905,16 @@ fn apply_with_checks(team: &mut Team, op: &str, input: &Value, actor: &Actor, of
         "pause" => {
             ensure!(human_or_lead, "Only the lead or you pause the team");
             ensure!(team.status == TeamStatus::Running, "Only a running team can pause");
-            Ok(set_status(team, TeamStatus::Paused, "paused", actor, events))
+            team.pause_settled = false;
+            let mut answer = set_status(team, TeamStatus::Paused, "paused", actor, events);
+            // Owner, 2026-12-01: the pause stops the team, its lead included.
+            answer["note"] = json!("Zerus pauses every session of the team as it goes idle, the lead's included, and sends nothing until hgs team resume, which brings them back.");
+            Ok(answer)
         }
         "resume" => {
             ensure!(human_or_lead, "Only the lead or you resume the team");
             ensure!(team.status == TeamStatus::Paused, "Only a paused team can resume");
+            team.pause_settled = false;
             Ok(set_status(team, TeamStatus::Running, "resumed", actor, events))
         }
         "stop" => {

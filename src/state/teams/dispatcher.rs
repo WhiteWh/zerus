@@ -523,6 +523,12 @@ pub(crate) enum Step {
     RefreshLimitResume { member: String },
     /// H1: the limit episode ended or the setting is off: stop waiting.
     StopLimitResume { member: String },
+    /// Owner, 2026-12-01: the team is paused: pause this member's idle session.
+    PauseForTeam { member: String },
+    /// Owner, 2026-12-01: the team resumed: resume the session its pause paused.
+    ResumeForTeam { member: String },
+    /// Owner, 2026-12-01: no session of the paused team runs any more.
+    PauseSettled,
     /// Gives the member the lead's answer as a message (A3).
     AnswerQuestion { task: u32, question: String },
     TurnEnded { task: u32, at: f64, reply: String },
@@ -862,6 +868,40 @@ pub(crate) fn steps(team: &Team, seen: &[Seen], now: f64) -> Vec<Step> {
     steps_with(team, seen, now, None)
 }
 
+/// Owner, 2026-12-01: the steps of a team the owner or the lead paused. Each
+/// member's live session is paused once it is idle (a turn in flight finishes
+/// first); a usage-limit wait is withdrawn. Nothing is handed out, told,
+/// reminded, compacted or resumed. Once no session of the team runs, the team
+/// is settled and the worker stops ticking it.
+fn paused_steps(team: &Team, seen: &[Seen], listed: Option<&BTreeSet<String>>) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut running = false;
+    for member in team.members.iter().filter(|member| member.state != MemberState::Removed) {
+        if member.limit_resume {
+            steps.push(Step::StopLimitResume { member: member.id.clone() });
+        }
+        let Some(session) = member.session.as_ref() else { continue };
+        // A computer that did not answer this tick decides nothing (N7).
+        if listed.is_some_and(|hosts| !hosts.contains(&session.host)) {
+            running = true;
+            continue;
+        }
+        let Some(found) = session_of(member, seen).filter(|found| found.live) else { continue };
+        running = true;
+        if found.free && !found.asking {
+            steps.push(Step::PauseForTeam { member: member.id.clone() });
+        }
+    }
+    // Nobody waits on a paused lead: a stall it showed is cleared (task 95).
+    if team.lead_stall.is_some() {
+        steps.push(Step::LeadStall { stall: None });
+    }
+    if !running && !team.pause_settled {
+        steps.push(Step::PauseSettled);
+    }
+    steps
+}
+
 /// The dispatcher's decision for one team. `listed` names the computers whose
 /// session listing answered this tick; a member whose computer did not answer is
 /// not decided on absence (N7). None means every member is taken from `seen`.
@@ -872,6 +912,11 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
     // waits for the owner to create it.
     let drafting = team.status == TeamStatus::Draft && matches!(team.brief, Notice::Pending | Notice::Sending);
     let active = matches!(team.status, TeamStatus::Running | TeamStatus::Paused);
+    // Owner, 2026-12-01 ("a team's pause must pause the team"): a paused team
+    // sends nothing to anybody; its sessions are paused as they go idle.
+    if team.fully_paused() {
+        return paused_steps(team, seen, listed);
+    }
     if !active && !planning && !drafting {
         // N29: a team that ended withdraws its members' reset waits.
         for member in team.members.iter().filter(|member| member.limit_resume) {
@@ -880,6 +925,11 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
         return steps;
     }
     let mut launching = BTreeSet::new();
+    if team.status == TeamStatus::Running {
+        for member in team.members.iter().filter(|member| member.team_paused && member.state != MemberState::Removed) {
+            steps.push(Step::ResumeForTeam { member: member.id.clone() });
+        }
+    }
     for member in &team.members {
         if member.state == MemberState::Removed {
             continue;
@@ -10592,6 +10642,69 @@ fn tell_lead_starved(store: &mut Store, team: &Team, members: &[String]) -> anyh
 /// an agent that keeps failing cannot loop. Task #334: the same launch covers
 /// an exit that interrupted a held task and a member the owner or the lead
 /// resumed, and the feed says which.
+/// Owner, 2026-12-01: `hgs pause` saves the idle agent's conversation and
+/// closes it; the member is marked so the team's resume brings it back.
+fn pause_for_team(store: &mut Store, team: &Team, member_id: &str) -> anyhow::Result<()> {
+    let current = store.load(&team.id)?.context("Unknown team")?;
+    if !current.fully_paused() {
+        return Ok(());
+    }
+    let Some(session) = current.member(member_id).and_then(|member| member.session.clone()) else { return Ok(()) };
+    let output = hgs(&session.host, &["pause", &session.name], None, Duration::from_secs(60))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "the session of {} was not paused for the team's pause: {}",
+        current.name_of(member_id),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    change(store, &team.id, |team, events| {
+        let role = team.role_of(member_id);
+        if let Some(found) = team.members.iter_mut().find(|found| found.id == member_id) {
+            found.team_paused = true;
+            // A paused session is not a crash to relaunch.
+            found.relaunch_exited = false;
+        }
+        events.push(Event::new("member_session_paused", json!({"by":"Zerus","member":role,"why":"team paused"})));
+        Ok(())
+    })
+}
+
+/// Owner, 2026-12-01: the team resumed: the session its pause closed comes
+/// back with its own conversation. A failure is recorded once and the mark
+/// stays, so the next tick tries again.
+fn resume_for_team(store: &mut Store, team: &Team, member_id: &str) -> anyhow::Result<()> {
+    let current = store.load(&team.id)?.context("Unknown team")?;
+    if current.status != TeamStatus::Running {
+        return Ok(());
+    }
+    let Some(member) = current.member(member_id).filter(|member| member.team_paused) else { return Ok(()) };
+    let Some(session) = member.session.clone() else {
+        return change(store, &team.id, |team, _| {
+            if let Some(found) = team.members.iter_mut().find(|found| found.id == member_id) {
+                found.team_paused = false;
+            }
+            Ok(())
+        });
+    };
+    let output = hgs(&session.host, &["resume", session.name.as_str(), "-d"], None, Duration::from_secs(120))?;
+    let resumed = output.status.success();
+    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    change(store, &team.id, |team, events| {
+        let role = team.role_of(member_id);
+        if let Some(found) = team.members.iter_mut().find(|found| found.id == member_id) {
+            if resumed {
+                found.team_paused = false;
+            }
+        }
+        if resumed {
+            events.push(Event::new("member_session_resumed", json!({"by":"Zerus","member":role,"why":"team resumed"})));
+        } else {
+            events.push(Event::new("restart_failed", json!({"member":role,"error":error})));
+        }
+        Ok(())
+    })
+}
+
 fn restart_crashed(store: &mut Store, team: &Team, member_id: &str) -> anyhow::Result<()> {
     let session = team.member(member_id).and_then(|member| member.session.clone()).context("the member has no session")?;
     let at = now();
@@ -11848,6 +11961,15 @@ fn run_step(store: &mut Store, team: &Team, step: &Step, host: &str) -> anyhow::
         // minute is enough inside the request's expiry.
         Step::RefreshLimitResume { member } => refresh_limit_resume(store, team, member),
         Step::StopLimitResume { member } => set_limit_resume(store, &team.id, member, false),
+        Step::PauseForTeam { member } => pause_for_team(store, team, member),
+        Step::ResumeForTeam { member } => resume_for_team(store, team, member),
+        Step::PauseSettled => change(store, &team.id, |team, events| {
+            if team.fully_paused() && !team.pause_settled {
+                team.pause_settled = true;
+                events.push(Event::new("pause_settled", json!({"by":"Zerus"})));
+            }
+            Ok(())
+        }),
         Step::Started { task } => change(store, &team.id, |team, events| {
             let Some(member) = team.task(*task).and_then(|t| t.attempts.last()).map(|a| a.member.clone()) else {
                 return Ok(());
@@ -12021,7 +12143,9 @@ fn tick_teams(store: &mut Store, host: &str, full: bool) -> anyhow::Result<bool>
     let teams: Vec<Team> = loaded
         .into_iter()
         .filter(|team| {
-            matches!(team.status, TeamStatus::Running | TeamStatus::Paused)
+            (team.status == TeamStatus::Running
+                // Owner, 2026-12-01: a paused team is ticked until its sessions are paused.
+                || (team.status == TeamStatus::Paused && !(team.fully_paused() && team.pause_settled)))
                 // N6: a draft still starting (or briefing) its lead is ticked too.
                 || (matches!(team.status, TeamStatus::Planning | TeamStatus::Draft)
                     && matches!(team.brief, Notice::Pending | Notice::Sending))
@@ -14118,6 +14242,50 @@ pub(crate) fn worker() -> Result<i32> {
 
 /// `hgs team worker --stop`: asks the running worker to end and waits briefly
 /// (U2). Agents and the session host are never touched.
+/// Owner, 2026-12-01 ("Quit Zerus must close the Zerus app completely, but
+/// not break sessions"): while the app is closed the team worker is not
+/// started by anybody - the session host's keeper, a team command, the
+/// recovery round - and keep cache warm sends nothing. Sessions keep running.
+pub(crate) fn app_closed_path() -> PathBuf {
+    worker_dir().join("app-closed")
+}
+
+pub(crate) fn app_closed() -> bool {
+    app_closed_path().exists()
+}
+
+/// `hgs team worker --app-quit`: the desktop's Quit. Marks the app closed and
+/// stops the team worker.
+pub(crate) fn app_quit() -> Result<i32> {
+    std::fs::create_dir_all(worker_dir()).map_err(|error| error.to_string())?;
+    std::fs::write(app_closed_path(), b"").map_err(|error| error.to_string())?;
+    stop_worker()
+}
+
+/// `hgs team worker --app-open`: the desktop's start. The app is open again,
+/// and the worker starts when a team needs it.
+pub(crate) fn app_open() -> Result<i32> {
+    match std::fs::remove_file(app_closed_path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string().into()),
+    }
+    let store = if super::store::path().exists() { Some(Store::open(false).map_err(|error| error.to_string())?) } else { None };
+    if let Some(store) = store {
+        if worker_needed(&store).map_err(|error| error.to_string())? {
+            ensure_worker().map_err(|error| error.to_string())?;
+        }
+    }
+    println!("hgs: the Zerus app is open");
+    Ok(0)
+}
+
+/// Owner, 2026-12-01: whether any team needs the worker: an active team other
+/// than a paused one whose sessions are all paused.
+pub(crate) fn worker_needed(store: &Store) -> anyhow::Result<bool> {
+    Ok(store.active_teams(200)?.iter().any(|team| !(team.fully_paused() && team.pause_settled)))
+}
+
 pub(crate) fn stop_worker() -> Result<i32> {
     let files = WorkerFiles::new(worker_dir());
     if !crate::status::locked(&lock_path()) {
@@ -14155,7 +14323,7 @@ pub(crate) fn ensure_worker() -> anyhow::Result<()> {
 
 #[cfg(not(test))]
 fn ensure_worker_now() -> anyhow::Result<()> {
-    if crate::status::locked(&lock_path()) {
+    if crate::status::locked(&lock_path()) || app_closed() {
         return Ok(());
     }
     let mut command = Command::new(std::env::current_exe()?);
@@ -14331,6 +14499,9 @@ mod dispatcher_shadow;
 #[cfg(test)]
 #[path = "tests/dispatcher_park.rs"]
 mod dispatcher_park;
+#[cfg(test)]
+#[path = "tests/dispatcher_team_pause.rs"]
+mod dispatcher_team_pause;
 #[cfg(test)]
 #[path = "tests/dispatcher_wait_loops.rs"]
 mod dispatcher_wait_loops;

@@ -291,7 +291,15 @@ admitted at its spawn; a merge is admitted at its ref update. Closed-task key
 maintenance uses bounded replica writes without adding history. An unknown
 delivery is never replayed. Quitting
 a member's agent by hand stops neither the member nor the team. Zerus never
-stops a team's agents by itself.
+stops a team's agents by itself; a pause the owner or the lead gives the team
+is not by itself: it pauses the team's sessions as they go idle, sends nothing
+until the resume, and the resume brings back the sessions it paused (owner,
+2026-12-01). A replan's pause keeps the lead working.
+
+Quit closes the whole Zerus app (owner, 2026-12-01): the team worker stops and
+nothing starts it again until the app opens, keep cache warm sends nothing and
+the mobile relay stops; peer connections end after two idle minutes. The
+session host and its agents keep running.
 
 Dev publication is build-gated: successful distributables, package/source identity,
 signatures and installation checks admit Dev without waiting for the full regression

@@ -269,9 +269,11 @@ fn an_urgent_task_goes_before_the_members_other_ready_tasks() {
 #[test]
 fn a_paused_teams_lead_hears_one_message_a_tick() {
     // N35 (spec 2.5): the inbox and the late-report reminder do not both
-    // go out in one tick because the team is paused.
+    // go out in one tick because the team is paused. Owner, 2026-12-01: only a
+    // replan's pause keeps its lead hearing; the team's own pause is silent.
     let mut team = team();
     team.status = TeamStatus::Paused;
+    team.paused = Some(crate::state::teams::model::TeamPause { at: 1.0, by: "You".into(), reason: "replan".into() });
     {
         let task = team.task_mut(1).unwrap();
         task.attempts.push(Attempt {

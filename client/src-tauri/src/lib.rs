@@ -266,6 +266,7 @@ mod wsl_mapping;
 // Task 102: Qt's presets and raised notices, read once at the first start.
 mod private_store_notices;
 mod model_servers;
+mod app_presence;
 mod brokers;
 // G1: the Windows session host that stays for other computers.
 mod resident_host;
@@ -990,6 +991,8 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                 app.manage(model_servers::ModelServers::new(replay));
                 // Build brokers: the brokers' own page, run while Zerus runs.
                 app.manage(brokers::Brokers::new(replay));
+                // Owner, 2026-12-01: the app is open again (Quit closed it).
+                app_presence::open();
                 // Task 8: a stream's team heads reach the computer's poller.
                 let heads_app = app.handle().clone();
                 app.state::<commands::AppState>().pump().on_team_heads(std::sync::Arc::new(move |computer, heads| {
@@ -1837,6 +1840,8 @@ pub(crate) fn exit_work(app: &AppHandle) {
     });
     creations::flush_on_exit(app);
     actions::flush_on_exit(app);
+    // Owner, 2026-12-01: Quit closes the whole app; sessions keep running.
+    app_presence::quit();
 }
 
 /// The composers close before the store's last flush: an attach read under

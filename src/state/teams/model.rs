@@ -950,6 +950,10 @@ pub(crate) struct Member {
     /// the hourly restart bound) instead of leaving it stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relaunch_exited: bool,
+    /// Owner, 2026-12-01 ("a team's pause must pause the team"): the team's
+    /// pause paused this member's session; the team's resume resumes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub team_paused: bool,
 }
 
 /// U45: a model a member may run a task on, with its effort (empty: the
@@ -3595,6 +3599,11 @@ pub(crate) struct Team {
     /// was paused, by whom and why; only while it is paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<TeamPause>,
+    /// Owner, 2026-12-01: every session of the paused team is paused or not
+    /// running, so the worker no longer ticks it (and leaves when nothing
+    /// else needs it). Cleared by a pause and a resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_settled: bool,
     /// Task #227: a retry on a task its member is working on does not revoke
     /// it; the notice to continue reaches the member at its turn's safe point,
     /// newest last, at most 20.
@@ -3628,6 +3637,15 @@ pub(crate) struct ContinueNotice {
     /// A refused send is tried on later ticks, ten times at most.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub tries: u32,
+}
+
+impl Team {
+    /// Owner, 2026-12-01: a team the owner or the lead paused is silent: its
+    /// sessions are paused and nothing reaches its lead or members until it
+    /// resumes. A team a replan paused keeps its lead working on the replan.
+    pub(crate) fn fully_paused(&self) -> bool {
+        self.status == TeamStatus::Paused && self.paused.as_ref().is_none_or(|pause| pause.reason != "replan")
+    }
 }
 
 /// Task 112: the pause of a team, as the team bar, Waiting for you and the

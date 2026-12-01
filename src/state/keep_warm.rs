@@ -954,6 +954,11 @@ fn round(owner: &str, entry: &Entry, panes: &Snapshot, now: f64,
 /// never overlap: a second one (the CLI `recovery tick` beside the worker)
 /// skips, so one window never gets two pings.
 pub(super) fn tick() -> Result<()> {
+    // Owner, 2026-12-01: nothing keeps a cache warm while the Zerus app is
+    // closed; the sessions themselves keep running.
+    if super::teams::dispatcher::app_closed() {
+        return Ok(());
+    }
     let Some(store) = load() else { return Ok(()) };
     if !store.sessions.values().any(|entry| entry.enabled) {
         return Ok(());

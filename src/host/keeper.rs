@@ -151,14 +151,14 @@ fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
-/// The team worker while a team is active and none runs; it leaves by itself
-/// once no team runs.
+/// The team worker while a team needs it and none runs; it leaves by itself
+/// once no team does. Never while the Zerus app is closed (owner, 2026-12-01).
 fn keep_team_worker() -> anyhow::Result<()> {
     use crate::state::teams::{dispatcher, store::Store};
-    if crate::status::locked(&dispatcher::lock_path()) {
+    if crate::status::locked(&dispatcher::lock_path()) || dispatcher::app_closed() {
         return Ok(());
     }
-    if Store::open(false)?.active_teams(1)?.is_empty() {
+    if !crate::state::teams::store::path().exists() || !dispatcher::worker_needed(&Store::open(false)?)? {
         return Ok(());
     }
     dispatcher::ensure_worker()

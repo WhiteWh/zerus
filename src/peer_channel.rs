@@ -8,7 +8,7 @@
 //! this computer's hgs processes over a named pipe only this user can open.
 //!
 //! The peer runs each request as its own `hgs.exe` with the request's argv, so
-//! arguments never pass through `cmd.exe`. A broker leaves after ten idle
+//! arguments never pass through `cmd.exe`. A broker leaves after two idle
 //! minutes or when its connection ends; the next request starts a new one.
 //! Interactive commands and anything not listed in [`routed`] keep their own
 //! ssh process. A request that never reached the broker falls back to that path.
@@ -47,7 +47,8 @@ const MAX_FRAME: usize = 96 << 20;
 /// Requests the peer runs at once; more wait their turn.
 const PARALLEL: usize = 8;
 /// A broker without requests for this long leaves.
-const IDLE: Duration = Duration::from_secs(10 * 60);
+// Owner, 2026-12-01: once Zerus is closed its connections end within minutes.
+const IDLE: Duration = Duration::from_secs(2 * 60);
 /// How long a request may take before its client gives up on it.
 const REQUEST: Duration = Duration::from_secs(15 * 60);
 /// How long the first request waits for a new broker to connect.
