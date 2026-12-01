@@ -2378,7 +2378,7 @@ mod tests {
         let ids: Vec<&str> = BUILTIN.iter().map(|template| template.id).collect();
         // Task 85: the CMake and MSBuild templates of any project after them; task 86: the Python and Cython ones; task 87: Unreal.
         assert_eq!(ids, ["artifact-test", "cargo-build", "cargo-test", "cargo-clippy", "py-test", "cython-build", "tauri-build", "tauri-dev", "tauri-launch", "android-test", "release-candidate",
-                         "clean-build", "git-merge-lead", "git-commit", "ue-build", "ue-test", "cmake-configure", "cmake-build", "ctest", "msbuild-build", "vstest", "web-test"]);
+                         "clean-build", "git-merge-lead", "git-commit", "ue-build", "ue-test", "ue-cook", "ue-stage", "cmake-configure", "cmake-build", "ctest", "msbuild-build", "vstest", "web-test"]);
     }
 
     // Run by hand on a Windows machine with Visual Studio (cargo test -- --ignored).
