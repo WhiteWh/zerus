@@ -50,13 +50,21 @@ const EXECUTOR: &str = if cfg!(windows) {
     "hgs-executor"
 };
 
-/// The executor installed beside `hgs` (every Zerus release ships it there),
-/// or the one `ZERUS_CLIENT_HGS_EXECUTOR` names.
+/// The executor `ZERUS_CLIENT_HGS_EXECUTOR` names, else the one beside this
+/// app (a Windows release ships it in the app's folder, while the `hgs` it
+/// uses is the copy installed in `~/.local/bin`), else the one beside `hgs`.
 fn executor() -> Option<PathBuf> {
     if let Some(path) =
         std::env::var_os("ZERUS_CLIENT_HGS_EXECUTOR").filter(|value| !value.is_empty())
     {
         return Some(PathBuf::from(path));
+    }
+    if let Some(beside_app) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join(EXECUTOR)))
+        .filter(|path| path.is_file())
+    {
+        return Some(beside_app);
     }
     let hgs = default_hgs();
     let folder = if hgs
