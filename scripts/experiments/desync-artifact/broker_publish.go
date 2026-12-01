@@ -513,28 +513,52 @@ type fileOutcome struct {
 }
 
 type publisher2 struct {
-	o      *BrokerOutput
-	tmp    string
-	root   string
-	store  brokerStore
-	mu     sync.Mutex
-	stored int64
+	o       *BrokerOutput
+	tmp     string
+	root    string
+	store   brokerStore
+	mu      sync.Mutex
+	stored  int64
+	writing map[d.ChunkID]*chunkWrite
 }
 
-// keep puts a chunk into the chunk store unless it is there already.
+// chunkWrite is a chunk one worker is writing; the others wait for it.
+type chunkWrite struct {
+	done chan struct{}
+	err  error
+}
+
+// keep puts a chunk into the chunk store unless it is there already. An
+// output with repeated files or data meets the same chunk in several workers at
+// once: one of them writes it and the others wait for that write.
 func (p *publisher2) keep(id d.ChunkID, data []byte) error {
 	if ok, _ := p.store.chunks.HasChunk(id); ok {
 		return nil
 	}
-	if err := p.store.chunks.StoreChunk(d.NewChunk(append([]byte(nil), data...))); err != nil {
-		return err
-	}
-	if n, err := p.store.chunks.GetChunkSize(id); err == nil {
-		p.mu.Lock()
-		p.stored += n
+	p.mu.Lock()
+	if w := p.writing[id]; w != nil {
 		p.mu.Unlock()
+		<-w.done
+		return w.err
 	}
-	return nil
+	if p.writing == nil {
+		p.writing = map[d.ChunkID]*chunkWrite{}
+	}
+	w := &chunkWrite{done: make(chan struct{})}
+	p.writing[id] = w
+	p.mu.Unlock()
+	written, err := p.store.storeChunk(d.NewChunk(append([]byte(nil), data...)))
+	w.err = err
+	var n int64
+	if written {
+		n, _ = p.store.chunks.GetChunkSize(id)
+	}
+	p.mu.Lock()
+	delete(p.writing, id) // the store answers for it from now on
+	p.stored += n
+	p.mu.Unlock()
+	close(w.done)
+	return w.err
 }
 
 // file publishes one file. A file that keeps changing (the producer is

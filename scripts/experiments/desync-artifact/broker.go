@@ -400,8 +400,47 @@ func entryKey(path string) string { return sumBytes([]byte(path)) }
 // ---- generation storage ----
 
 type brokerStore struct {
-	root   string
-	chunks *d.LocalStore
+	root       string
+	chunks     *d.LocalStore
+	converters d.Converters
+}
+
+// storeChunk writes a chunk as desync's LocalStore does, through a temporary
+// file renamed into place, except that a chunk already in place counts as
+// stored. A chunk's name is the hash of its contents, so a copy another worker
+// or an earlier publication wrote is the same chunk; Windows refuses to rename
+// over it while a reader holds it open or another rename is replacing it.
+func (s brokerStore) storeChunk(chunk *d.Chunk) (written bool, err error) {
+	id := chunk.ID()
+	name := id.String()
+	dir := filepath.Join(s.chunks.Base, name[:4])
+	path := filepath.Join(dir, name) + s.converters.StorageExtension()
+	b, err := chunk.Storage(s.converters)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-cacnk")
+	if err != nil {
+		return false, err
+	}
+	_, err = tmp.Write(b)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err == nil {
+		return true, nil
+	}
+	_ = os.Remove(tmp.Name())
+	if stored, gerr := s.chunks.GetChunk(id); gerr == nil && stored != nil {
+		return false, nil // GetChunk verified the copy in place against its name
+	}
+	return false, err
 }
 
 // newBrokerStore opens the state and the chunk store of a configuration.
@@ -414,6 +453,9 @@ func newBrokerStore(cfg *BrokerConfig) (brokerStore, error) {
 	opt.Uncompressed = cfg.StoreCompress != nil && !*cfg.StoreCompress
 	local, err := d.NewLocalStore(cfg.Store, opt)
 	if err != nil {
+		return s, err
+	}
+	if s.converters, err = opt.StorageConverters(); err != nil {
 		return s, err
 	}
 	s.chunks = &local
