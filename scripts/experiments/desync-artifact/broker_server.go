@@ -254,6 +254,29 @@ func (s *brokerServer) generation(w http.ResponseWriter, r *http.Request, g *bro
 	}
 }
 
+// brokerWriteIdle bounds one write to a client. A client that stopped
+// reading, or a link that died, frees its handler (and the file it streams)
+// instead of holding it forever.
+var brokerWriteIdle = 2 * time.Minute
+
+type deadlineWriter struct {
+	w  http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func writeWithin(w http.ResponseWriter) *deadlineWriter {
+	return &deadlineWriter{w: w, rc: http.NewResponseController(w)}
+}
+
+func (d *deadlineWriter) Write(b []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(brokerWriteIdle))
+	return d.w.Write(b)
+}
+
+// clear lifts the deadline, so the kept-alive connection's next request
+// starts without it.
+func (d *deadlineWriter) clear() { _ = d.rc.SetWriteDeadline(time.Time{}) }
+
 func (s *brokerServer) withHeavy(w http.ResponseWriter, run func()) {
 	select {
 	case s.heavy <- struct{}{}:
@@ -353,7 +376,9 @@ func (s *brokerServer) delta(w http.ResponseWriter, r *http.Request, g *brokerGe
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
-	out := bufio.NewWriterSize(w, 1<<20)
+	send := writeWithin(w)
+	defer send.clear()
+	out := bufio.NewWriterSize(send, 1<<20)
 	defer out.Flush()
 	if full {
 		header, _ := json.Marshal(map[string]any{"mode": "full", "bytes": e.Size})
@@ -437,7 +462,9 @@ func (s *brokerServer) content(w http.ResponseWriter, r *http.Request, g *broker
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, e.Size-1, e.Size))
 		w.WriteHeader(http.StatusPartialContent)
 	}
-	out := bufio.NewWriterSize(w, 1<<20)
+	send := writeWithin(w)
+	defer send.clear()
+	out := bufio.NewWriterSize(send, 1<<20)
 	defer out.Flush()
 	streamChunks(out, f, idx.Chunks, offset)
 }
@@ -475,7 +502,9 @@ func (s *brokerServer) bundle(w http.ResponseWriter, r *http.Request, g *brokerG
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	out := bufio.NewWriterSize(w, 1<<20)
+	send := writeWithin(w)
+	defer send.clear()
+	out := bufio.NewWriterSize(send, 1<<20)
 	defer out.Flush()
 	for _, it := range items {
 		idx, err := g.index(it.e.Key)

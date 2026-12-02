@@ -114,7 +114,9 @@ what goes wrong and how to avoid it.
     about two minutes: a request that could not connect, timed out or broke
     off (a whole file, a bundle of small files, a delta, a catalog page) is
     repeated, and each repetition is logged on stderr as `...; retrying in
-    5s`. A file continues from its partial copy; a bundle asks again only for
+    5s`. A connection that stays open but carries no data for two minutes (a
+    link that died silently) is broken off the same way, logged as `the broker
+    sent nothing for too long`. A file continues from its partial copy; a bundle asks again only for
     the files it did not install. After a longer outage the pull ends with the
     last error: run it again; it verifies the partial file and continues. A
     partial file continues only for the content it was started for: after a

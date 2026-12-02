@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -86,3 +89,115 @@ func TestPullWaitsOutABrokerRestart(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (w writerFunc) Write(b []byte) (int, error) { return w(b) }
+
+// A connection that stops carrying data without breaking (a link between
+// sites that died silently) is given up after brokerIdle, and the pull
+// resumes the file on a new connection instead of waiting forever.
+func TestPullGivesUpAStalledConnection(t *testing.T) {
+	idle, pause := brokerIdle, pullPause
+	brokerIdle, pullPause = 500*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { brokerIdle, pullPause = idle, pause })
+
+	f := newBrokerFixture(t, "store")
+	content := randomBytes(t, 4*int(MiB))
+	writeFile(t, filepath.Join(f.source, "game.pkg"), content)
+	if _, err := publishOutput(f.cfg, "game", nil); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	proxy := stallingProxy(t, strings.TrimPrefix(f.endpoint, "https://"), 2*int64(MiB))
+
+	dest := filepath.Join(t.TempDir(), "dest")
+	cfg := f.pullConfig(dest)
+	cfg.Endpoint = "https://" + proxy
+	var log bytes.Buffer
+	var logMu sync.Mutex
+	done := make(chan error, 1)
+	var got BrokerPulled
+	go func() {
+		var err error
+		got, err = pullOutput(cfg, writerFunc(func(b []byte) (int, error) {
+			logMu.Lock()
+			defer logMu.Unlock()
+			return log.Write(b)
+		}))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("pull failed: %v\n%s", err, log.String())
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the pull waited on the stalled connection")
+	}
+	sameTree(t, f.source, dest, "")
+	if !strings.Contains(log.String(), "sent nothing for too long") {
+		t.Fatalf("the stall was not reported as one:\n%s", log.String())
+	}
+	if got.ReceivedBytes >= 2*int64(len(content)) {
+		t.Fatalf("received %d bytes for a %d-byte file: the resumed pull started over", got.ReceivedBytes, len(content))
+	}
+}
+
+// stallingProxy forwards connections to target. The first connection to
+// carry more than after bytes towards the client stops forwarding there and
+// stays open, as a dead link does; later connections pass normally.
+func stallingProxy(t *testing.T, target string, after int64) string {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stalled atomic.Bool
+	var mu sync.Mutex
+	var conns []net.Conn
+	keep := func(c ...net.Conn) {
+		mu.Lock()
+		defer mu.Unlock()
+		conns = append(conns, c...)
+	}
+	t.Cleanup(func() {
+		l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp4", target)
+			if err != nil {
+				client.Close()
+				continue
+			}
+			keep(client, server)
+			go func() { io.Copy(server, client); server.Close() }()
+			go func() {
+				buf := make([]byte, 32*1024)
+				var sent int64
+				for {
+					n, err := server.Read(buf)
+					if n > 0 {
+						if sent+int64(n) > after && stalled.CompareAndSwap(false, true) {
+							return // stop forwarding, keep both ends open
+						}
+						if _, werr := client.Write(buf[:n]); werr != nil {
+							return
+						}
+						sent += int64(n)
+					}
+					if err != nil {
+						client.Close()
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
+}

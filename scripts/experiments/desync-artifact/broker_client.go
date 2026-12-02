@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	d "github.com/folbricht/desync"
@@ -124,19 +125,83 @@ func newBrokerClient(cfg *BrokerPullConfig) (*brokerClient, error) {
 	return &brokerClient{http: client, base: "https://" + address}, nil
 }
 
+// brokerIdle bounds one wait on the broker: for the answer to a request and
+// for each read of its body. A connection that stalls (a link between sites
+// that died without the operating system noticing) then breaks off as an
+// interruption a pull repeats, instead of waiting forever.
+var brokerIdle = 2 * time.Minute
+
+var errStalled = fmt.Errorf("the broker sent nothing for too long: %w", errInterrupted)
+
+// interrupted is the error of a transfer that stopped early: a stall keeps
+// its own message, so the log says why the transfer was repeated.
+func interrupted(err error) error {
+	if errors.Is(err, errStalled) {
+		return errStalled
+	}
+	return errInterrupted
+}
+
+// brokerRefusal is an error answer from the broker. Busy (429) and
+// unavailable (503) are worth repeating; the others are not.
+type brokerRefusal struct {
+	status  int
+	message string
+}
+
+func (e *brokerRefusal) Error() string {
+	return fmt.Sprintf("broker refused (%d): %s", e.status, e.message)
+}
+
+// idleBody arms the stall timer only while a read waits, so a consumer that
+// reads slowly (a browser download) is never mistaken for a stalled broker.
+type idleBody struct {
+	io.ReadCloser
+	timer  *time.Timer
+	fired  *atomic.Bool
+	cancel context.CancelFunc
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	b.timer.Reset(brokerIdle)
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && b.fired.Load() {
+		err = errStalled
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
+	b.timer.Stop()
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
 func (c *brokerClient) do(method, path string, body io.Reader, header map[string]string) (*http.Response, error) {
-	req, err := http.NewRequest(method, c.base+path, body)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
+	fired := new(atomic.Bool)
+	timer := time.AfterFunc(brokerIdle, func() { fired.Store(true); cancel() })
 	resp, err := c.http.Do(req)
+	timer.Stop()
 	if err != nil {
+		cancel()
+		if fired.Load() {
+			return nil, errStalled
+		}
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
+		defer cancel()
 		defer resp.Body.Close()
 		var e struct {
 			Error string `json:"error"`
@@ -146,8 +211,9 @@ func (c *brokerClient) do(method, path string, body io.Reader, header map[string
 		if e.Error == "" {
 			e.Error = resp.Status
 		}
-		return nil, fmt.Errorf("broker refused (%d): %s", resp.StatusCode, e.Error)
+		return nil, &brokerRefusal{status: resp.StatusCode, message: e.Error}
 	}
+	resp.Body = &idleBody{ReadCloser: resp.Body, timer: timer, fired: fired, cancel: cancel}
 	return resp, nil
 }
 
@@ -580,7 +646,8 @@ var pullRetryFor, pullPause, pullPauseMax = 2 * time.Minute, 5 * time.Second, 15
 
 // transient is a failure a repeated request can get past: the connection
 // could not be made, broke or timed out, or a transfer stopped early. A
-// refusal by the broker, a wrong hash or an identity mismatch is not.
+// refusal by the broker (other than busy), a wrong hash or an identity
+// mismatch is not.
 func transient(err error) bool {
 	if errors.Is(err, errInterrupted) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
@@ -588,6 +655,10 @@ func transient(err error) bool {
 	var op *net.OpError
 	if errors.As(err, &op) {
 		return true
+	}
+	var refused *brokerRefusal
+	if errors.As(err, &refused) {
+		return refused.status == http.StatusTooManyRequests || refused.status == http.StatusServiceUnavailable
 	}
 	var network net.Error
 	return errors.As(err, &network) && network.Timeout()
@@ -662,7 +733,7 @@ func (p *puller) contentOnce(e BrokerEntry) error {
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if err != nil || syncErr != nil || closeErr != nil || offset+n != e.Size {
-		return errInterrupted
+		return interrupted(err)
 	}
 	p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 	return p.install(e, tmp, sum)
@@ -704,7 +775,7 @@ func (p *puller) fetchBundle(pending *[]BrokerEntry) error {
 	for _, e := range items {
 		var head [40]byte
 		if _, err := io.ReadFull(in, head[:]); err != nil {
-			return errInterrupted
+			return interrupted(err)
 		}
 		if hex.EncodeToString(head[:32]) != e.Key || int64(binary.BigEndian.Uint64(head[32:])) != e.Size {
 			return errors.New("bundle order mismatch")
@@ -723,7 +794,7 @@ func (p *puller) fetchBundle(pending *[]BrokerEntry) error {
 		n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(in, e.Size))
 		syncErr, closeErr := out.Sync(), out.Close()
 		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
-			return errInterrupted
+			return interrupted(err)
 		}
 		p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 		if err := p.install(e, tmp, sum); err != nil {
@@ -794,7 +865,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	in := bufio.NewReaderSize(resp.Body, 1<<20)
 	line, err := in.ReadSlice('\n')
 	if err != nil && err != bufio.ErrBufferFull {
-		return errInterrupted
+		return interrupted(err)
 	}
 	if err != nil || len(line) > 4096 {
 		return errors.New("invalid delta answer")
@@ -819,7 +890,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(in, e.Size))
 		syncErr, closeErr := out.Sync(), out.Close()
 		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
-			return errInterrupted
+			return interrupted(err)
 		}
 		p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 		return p.install(e, tmp, sum)
@@ -829,7 +900,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	}
 	indexBytes := make([]byte, head.IndexBytes)
 	if _, err := io.ReadFull(in, indexBytes); err != nil {
-		return errInterrupted
+		return interrupted(err)
 	}
 	target, err := d.IndexFromReader(bytes.NewReader(indexBytes))
 	if err != nil || target.Length() != e.Size || len(target.Chunks) != e.Chunks {
@@ -848,7 +919,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	for i := 0; i < head.Chunks; i++ {
 		var frame [36]byte
 		if _, err := io.ReadFull(in, frame[:]); err != nil {
-			return errInterrupted
+			return interrupted(err)
 		}
 		size := int64(binary.BigEndian.Uint32(frame[32:]))
 		if size <= 0 || size > maxChunk {
@@ -856,7 +927,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		}
 		b := buf[:size]
 		if _, err := io.ReadFull(in, b); err != nil {
-			return errInterrupted
+			return interrupted(err)
 		}
 		var id d.ChunkID
 		copy(id[:], frame[:32])
