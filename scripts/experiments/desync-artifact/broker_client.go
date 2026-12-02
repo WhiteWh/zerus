@@ -549,7 +549,31 @@ func (p *puller) install(e BrokerEntry, tmp string, sum hash.Hash) error {
 	return p.remember(e, path)
 }
 
+// errInterrupted is a whole-file transfer that stopped before its end: the
+// partial file stays and the next attempt continues from it.
+var errInterrupted = errors.New("transfer interrupted; pull again to resume")
+
+// pullAttempts and pullPause bound how long a pull keeps resuming a
+// file through a dropped connection or a broker restart (about 75 seconds).
+var pullAttempts, pullPause = 6, 5 * time.Second
+
+// content receives a whole file, resuming it after an interruption or a
+// network failure; a refusal by the broker or a wrong hash ends at once.
 func (p *puller) content(e BrokerEntry) error {
+	var err error
+	for attempt := 0; attempt < pullAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * pullPause)
+		}
+		var network net.Error
+		if err = p.contentOnce(e); err == nil || !(errors.Is(err, errInterrupted) || errors.As(err, &network)) {
+			return err
+		}
+	}
+	return err
+}
+
+func (p *puller) contentOnce(e BrokerEntry) error {
 	path := p.local(e)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -591,7 +615,7 @@ func (p *puller) content(e BrokerEntry) error {
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if err != nil || syncErr != nil || closeErr != nil || offset+n != e.Size {
-		return errors.New("transfer interrupted; pull again to resume")
+		return errInterrupted
 	}
 	p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 	return p.install(e, tmp, sum)

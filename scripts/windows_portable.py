@@ -71,7 +71,7 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 # WhiteWh fork (zerus-y0cj): the model-free artifact executor and its notices.
 EXECUTOR = "hgs-executor.exe"
 EXECUTOR_REQUIRED = (EXECUTOR, "licenses/executor/build.json", "licenses/executor/inventory.json",
-                     "licenses/executor/NOTICES.md", "executor/README.md")
+                     "licenses/executor/NOTICES.md", "executor/README.md", "executor/AGENT.md")
 EXECUTOR_LIMIT = 128 * 1024 * 1024
 
 

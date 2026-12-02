@@ -122,7 +122,7 @@ class ForkExecutorPackageTests(unittest.TestCase):
                  "inventory_sha256": hashlib.sha256(inventory).hexdigest()}
         files = {"hgs-executor.exe": binary, "licenses/build.json": json.dumps(build).encode(),
                  "licenses/inventory.json": inventory, "licenses/NOTICES.md": b"notices\n",
-                 "licenses/00/LICENSE": b"BSD-3-Clause\n", "README.md": b"# executor\n",
+                 "licenses/00/LICENSE": b"BSD-3-Clause\n", "README.md": b"# executor\n", "AGENT.md": b"# agents\n",
                  "examples/executor.json": b"{}\n", "examples/scenario/run.ps1": b"exit 0\n", **(extra or {})}
         path = self.directory / "hgs-executor-windows-x86_64.zip"
         with zipfile.ZipFile(path, "w") as archive:
@@ -143,7 +143,7 @@ class ForkExecutorPackageTests(unittest.TestCase):
             names = set(archive.namelist())
             self.assertEqual(archive.read(f"{portable.TOP}/hgs-executor.exe"), b"synthetic executor")
         for name in ["hgs.exe", "hgs-executor.exe", "licenses/executor/build.json", "licenses/executor/inventory.json",
-                     "licenses/executor/NOTICES.md", "licenses/executor/00/LICENSE", "executor/README.md",
+                     "licenses/executor/NOTICES.md", "licenses/executor/00/LICENSE", "executor/README.md", "executor/AGENT.md",
                      "executor/examples/executor.json", "executor/examples/scenario/run.ps1"]:
             self.assertIn(f"{portable.TOP}/{name}", names)
 

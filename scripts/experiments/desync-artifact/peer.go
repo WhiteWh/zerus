@@ -81,7 +81,13 @@ func initializeIdentity(configPath string) error {
 		}
 	}
 	hash := sha256.Sum256(der)
-	return durableJSON(filepath.Join(dir, "public.json"), map[string]any{"protocol": deliveryProtocol, "fingerprint": hex.EncodeToString(hash[:])})
+	public := map[string]any{"protocol": deliveryProtocol, "fingerprint": hex.EncodeToString(hash[:])}
+	if err := durableJSON(filepath.Join(dir, "public.json"), public); err != nil {
+		return err
+	}
+	// The key an operator admits (broker-access CONFIG add NAME FINGERPRINT).
+	printJSON(map[string]any{"identity": dir, "fingerprint": public["fingerprint"]})
+	return nil
 }
 
 func loadIdentity(dir string) (tls.Certificate, string, error) {

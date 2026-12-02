@@ -379,7 +379,9 @@ Migration and rollback:
 `hgs-executor broker-*` commands publish build outputs from a build computer and
 let people fetch them with the same desync engine, without Zerus, a model or a
 source checkout on their side. The design is
-`docs/superpowers/specs/2026-11-30-broker-pull-design.md`. The tool is generic:
+`docs/superpowers/specs/2026-11-30-broker-pull-design.md`. Agents that build,
+publish or test through a broker read `AGENT.md` beside this file: the traps
+met in real use and how to avoid them. The tool is generic:
 outputs, parts, projects and labels are local configuration, and nothing names
 a project, studio service or platform.
 

@@ -25,6 +25,7 @@ def package(binary,notices,output,examples_root=None):
             files["licenses/"+relative]=path
     here=Path(__file__).resolve().parent
     files["README.md"]=here/"README.md"
+    files["AGENT.md"]=here/"AGENT.md"
     files["install-shared-executor.ps1"]=here/"install-shared-executor.ps1"
     examples_root=(examples_root or here/"examples").resolve()
     for relative in EXAMPLES:
