@@ -141,4 +141,6 @@ what goes wrong and how to avoid it.
     so a scheduled task named like `Build Broker (user)` arrives split, and
     `Start-ScheduledTask` finds nothing. Let the script find such names itself
     (`Get-ScheduledTask | Where-Object TaskName -like "Build Broker*"`) instead
-    of passing them, or pass the script with `-EncodedCommand`.
+    of passing them. `-EncodedCommand` is only a fallback: antivirus software
+    may block an encoded command, and the `ssh` that sent it, when the command
+    touches security settings (for example antivirus exclusions).
