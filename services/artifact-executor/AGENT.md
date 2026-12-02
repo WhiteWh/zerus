@@ -27,16 +27,17 @@ avoid it; numbers in it are examples from real runs.
 4. **`workers` exists only at the top level** of the configuration and affects
    the whole broker, not one output.
 5. **Restarting the broker interrupts every running transfer.** Pulls wait out
-   a short restart (item 24); publishes from other computers fail. Before you
+   a short restart (item 26); publishes from other computers fail. Before you
    stop `broker-serve` to apply a configuration change, check on the broker's
    computer that nobody is connected and nothing is publishing:
    `Get-NetTCPConnection -LocalPort <port> -State Established` lists the
-   connected clients, and no `hgs-executor` process with `broker-publish` or
-   `broker-pull` in its command line may be running.
+   connected clients, and no `hgs-executor.exe` process with `broker-publish`
+   or `broker-pull` in its command line may be running (item 34 says how to
+   look without finding your own query).
 6. **A scheduled task that only launches the broker shows `Ready`, not
    `Running`, after a start.** After every restart, check the `broker-serve`
    process and that the listen port answers: a start that silently did nothing
-   (item 31) leaves the broker down.
+   (item 33) leaves the broker down.
 7. **One device, one broker.** Brokers do not see each other's reservations: a
    device listed in two brokers can be reserved twice. List a device only in
    the broker of the computer it is connected to.
@@ -78,20 +79,29 @@ avoid it; numbers in it are examples from real runs.
     script: the script then reaches its `broker-test` or cleanup step and
     releases the device itself. Killing the script's own process skips its
     cleanup.
+14. **Leave the device as you found it.** A test that installs another build
+    puts the previous one back inside the same job, before the device is
+    released. Otherwise the next user tests the wrong build without noticing
+    (item 12 shows how easily that goes unseen).
+15. **Waiting for a busy device.** `start ... device=NAME` is refused with
+    `device is busy: held by ...` while another job holds the device. A script
+    that must run polls every couple of minutes up to an upper limit, neither
+    failing at once nor looping tightly, and at the limit gives up with a
+    clear message naming the holder.
 
 ## Delivering a large rebuilt artifact to another site
 
 Any large artifact rebuilt with a small change (an application package, an
-installer, an archive, a disk image, cooked data, engine binaries), packed or
-encrypted ones included, usually shares most of its chunks with the previous
-build. Delivered right, only the changed chunks cross the link: in one run a
-57 GB package arrived as about 1 GB instead of a two-hour download.
+installer, an archive, a disk image, generated data, application binaries),
+packed or encrypted ones included, usually shares most of its chunks with the
+previous build. Delivered right, only the changed chunks cross the link: in
+one run a 57 GB package arrived as about 1 GB instead of a two-hour download.
 
-14. **Check at publication what will really travel:** `broker-publish` reports
+16. **Check at publication what will really travel:** `broker-publish` reports
     `stored_new` against `bytes`. A small `stored_new` means the new build
     shares most chunks with something the broker already has; a `stored_new`
     close to `bytes` means it is new data, and every client downloads it whole.
-15. **Give the client a local base.** The client sends only what it lacks from
+17. **Give the client a local base.** The client sends only what it lacks from
     a local file, the seed:
     - Publish the new build as a new generation of the same output, with the
       same file names. A pull into the destination that holds the previous
@@ -103,29 +113,31 @@ build. Delivered right, only the changed chunks cross the link: in one run a
       path there, or else the same file name; the seed is only read.
     - Without either, copy the previous file to the new file's path in the new
       destination before the first pull (a copy, not a link: the file is
-      rebuilt in place).
-16. **Read the pull's first lines before it costs hours.** For every large file
+      rebuilt in place). A copy on the same local disk costs seconds to minutes
+      even for tens of gigabytes, far less than any download: when in doubt,
+      give the pull a seed.
+18. **Read the pull's first lines before it costs hours.** For every large file
     the pull says what will travel: `reusing 56.4 GB from seed ..., fetching
     1.1 GB`, or `no local copy to reuse; downloading 57.5 GB whole`. A whole
     download you did not expect means the base is missing: stop the pull and
-    give it one (item 15). The result shows `delta` (files rebuilt from a seed)
+    give it one (item 17). The result shows `delta` (files rebuilt from a seed)
     and `reused_bytes`.
-17. **Plan the bandwidth of whole downloads.** Between sites a link can carry
+19. **Plan the bandwidth of whole downloads.** Between sites a link can carry
     as little as 8-30 MB/s: one to two hours for 60 GB.
 
 ## Publishing
 
-18. **Publish only a finished folder.** `broker-publish` reads the output folder
+20. **Publish only a finished folder.** `broker-publish` reads the output folder
     as it is at that moment: files a producer is still writing end up
     half-written in the generation.
-19. **Older broker builds failed with `rename ... .cacnk: Access is denied`** on
+21. **Older broker builds failed with `rename ... .cacnk: Access is denied`** on
     outputs with repeated data (many identical files or chunks). Current builds
     write a repeated chunk once and keep a verified copy already in the store.
     If you still see it, the executable is old: report it to the broker's
     operator and never delete store files.
-20. **Large outputs** (around a million files, 150 GB and more) take tens of
+22. **Large outputs** (around a million files, 150 GB and more) take tens of
     minutes to publish. Never run two publishes of the same output at once.
-21. **A client loop waiting for a publication:** `broker-pull` answers `no
+23. **A client loop waiting for a publication:** `broker-pull` answers `no
     ready generation` until the publication finishes, and says whether one is
     running: `a publication of it has been running since <UTC time>`, or `no
     publication of it is running`. Keep waiting in the first case; in the
@@ -134,18 +146,18 @@ build. Delivered right, only the changed chunks cross the link: in one run a
 
 ## Clients on other computers
 
-22. **Use a client executable that matches the broker.** An older
+24. **Use a client executable that matches the broker.** An older
     `hgs-executor` from an executor installation answers `unsupported command`
-    to `broker-*`, and an older client lacks the protections of item 24. Copy
+    to `broker-*`, and an older client lacks the protections of item 26. Copy
     the broker's executable into a separate client folder; do not replace an
     installed executor. Compare the SHA-256 of the executable you actually run
     with the broker's.
-23. **Client identity:** `hgs-executor identity-init <folder>\identity-init.json`
+25. **Client identity:** `hgs-executor identity-init <folder>\identity-init.json`
     (file content `{}`) creates `<folder>\identity` and prints its
     `fingerprint`, also kept in `identity\public.json`. The operator admits it
     with `broker-access CONFIG add NAME FINGERPRINT`; with a broker that takes
     access requests the client can ask from its web page instead.
-24. **`broker-pull` rides out network trouble by itself.** A request that could
+26. **`broker-pull` rides out network trouble by itself.** A request that could
     not connect, timed out or broke off (a whole file, a bundle of small
     files, a delta, a catalog page) is repeated for about two minutes of
     failures in a row; an attempt that received data starts the two minutes
@@ -161,21 +173,21 @@ build. Delivered right, only the changed chunks cross the link: in one run a
     it was started for: after a new generation replaced that file, the pull
     starts it again. In `cmd`, do not read `%ERRORLEVEL%` on the same line
     after `&`: it is expanded before the command runs.
-25. **Watch a pull by what it reports.** Every 30 seconds the pull logs a
+27. **Watch a pull by what it reports.** Every 30 seconds the pull logs a
     progress line: files done of the total, bytes received, the current rate
     and the bytes reused from local files. A client's web page shows the bytes
     received and the rate, with the latest line about the transfer (what will
-    travel, a retry). Do
-    not judge progress by the partial file's size or by the process's I/O
-    counters: on Windows both can stay at zero or stall for minutes while data
-    flows. The network adapter's receive rate is a last resort.
-26. **The web page's broker list** is the client's `brokers.json`
+    travel, a retry). Do not judge progress by the partial file's size or by
+    the process's I/O counters: on Windows both can stay at zero or stall for
+    minutes while data flows. The network adapter's receive rate is a last
+    resort.
+28. **The web page's broker list** is the client's `brokers.json`
     (`"brokers": [{name, endpoint, broker_fingerprint}]`). Adding a broker there,
     or with the page's Add, makes it appear on the left.
 
 ## Several sites, several clocks
 
-27. **Compare times in UTC.** Computers at different sites often keep
+29. **Compare times in UTC.** Computers at different sites often keep
     different time zones, and some clocks are simply wrong; comparing local
     times of a publication on one computer with a pull on another can invent
     a gap of hours. The broker records generations (`created`) and jobs
@@ -185,18 +197,18 @@ build. Delivered right, only the changed chunks cross the link: in one run a
 
 ## Your own scripts around the broker (Windows)
 
-28. **PowerShell variable names are case-insensitive:** `$p = Start-Process ...`
+30. **PowerShell variable names are case-insensitive:** `$p = Start-Process ...`
     overwrites `$P` (for example a log path), and a later `Add-Content $P`
     writes into a file named after the process object. A loop does the same:
     `foreach ($c in ...)` overwrites `$C`, for example the path to
     `broker.json`.
-29. **`Select-String` takes the pattern first and the path second:**
+31. **`Select-String` takes the pattern first and the path second:**
     `Select-String $file -SimpleMatch "text"` searches for the file name. Name
     `-Path` and `-Pattern` explicitly.
-30. **Do not replace a running `.bat` file:** `cmd` reads it line by line while
+32. **Do not replace a running `.bat` file:** `cmd` reads it line by line while
     it runs. Write the new version next to it and switch after the run, or stop
     only the top `cmd` (its children keep running) and start the new file.
-31. **Names with spaces or brackets do not survive `ssh ... "powershell -File
+33. **Names with spaces or brackets do not survive `ssh ... "powershell -File
     script.ps1 -Name ..."`:** the quoting falls apart between the two shells,
     so a scheduled task named like `Build Broker (user)` arrives split, and
     `Start-ScheduledTask` finds nothing. Let the script find such names itself
@@ -204,7 +216,25 @@ build. Delivered right, only the changed chunks cross the link: in one run a
     of passing them. `-EncodedCommand` is only a fallback: antivirus software
     may block an encoded command, and the `ssh` that sent it, when the command
     touches security settings (for example antivirus exclusions).
-32. **A long pull or publish started over SSH with `Start-Process` ends with
+34. **Looking for a process by its command line finds your own query.**
+    `Get-CimInstance Win32_Process | Where-Object CommandLine -like
+    '*broker-pull*'` also matches the shell running that very query: "a pull
+    is still running" can be a false alarm, and a script that kills what it
+    finds can kill itself. Filter by the program as well
+    (`Name -eq 'hgs-executor.exe'`) or leave out your own process (`$PID` and
+    its parent).
+35. **On a Windows SSH server the default shell is `cmd`.** In `ssh host
+    "powershell -File a.ps1; Get-Content log | select -Last 5"`, `cmd` splits
+    the line: `;` is no separator for it, and `|` pipes PowerShell's output
+    into a `cmd` program (`'select' is not recognized`). The first command may
+    run while the rest silently does not. Put the whole chain inside one
+    `powershell -Command "..."`, or in a script file.
+36. **Windows PowerShell 5.1 sends text piped to a native program as ASCII**
+    (`$OutputEncoding`): every character outside ASCII arrives as `?`. Hand
+    such text (JSON on stdin, a message with non-ASCII words) to a native
+    command through a UTF-8 file, or set `$OutputEncoding =
+    [System.Text.UTF8Encoding]::new($false)` first.
+37. **A long pull or publish started over SSH with `Start-Process` ends with
     the SSH session**, without any output. Start it as an independent process,
     with its output redirected to a log: `Invoke-CimMethod Win32_Process
     -MethodName Create -Arguments @{CommandLine='cmd /c "... > log.txt 2>&1"'}`,
