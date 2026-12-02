@@ -337,7 +337,9 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 			Entries []BrokerEntry `json:"entries"`
 			Next    *int          `json:"next"`
 		}
-		if err := client.getJSON(fmt.Sprintf("%s/catalog?page=%d", p.prefix, page), &answer); err != nil {
+		if err := p.retry("catalog", func() error {
+			return client.getJSON(fmt.Sprintf("%s/catalog?page=%d", p.prefix, page), &answer)
+		}); err != nil {
 			finish()
 			return p.result, err
 		}
@@ -488,7 +490,7 @@ func (p *puller) file(e BrokerEntry) error {
 	if p.cfg.Full || info.Size() == 0 || e.Size < brokerSmallFile {
 		return p.full(e)
 	}
-	p.submit(e, func() error { return p.delta(e, path) })
+	p.submit(e, func() error { return p.retry(e.Path, func() error { return p.delta(e, path) }) })
 	return nil
 }
 
@@ -571,24 +573,48 @@ func (p *puller) install(e BrokerEntry, tmp string, sum hash.Hash) error {
 // partial file stays and the next attempt continues from it.
 var errInterrupted = errors.New("transfer interrupted; pull again to resume")
 
-// pullAttempts and pullPause bound how long a pull keeps resuming a
-// file through a dropped connection or a broker restart (about 75 seconds).
-var pullAttempts, pullPause = 6, 5 * time.Second
+// pullRetryFor bounds how long a pull keeps repeating a request through a
+// dropped connection or a broker restart; pullPause grows the wait between
+// attempts up to pullPauseMax.
+var pullRetryFor, pullPause, pullPauseMax = 2 * time.Minute, 5 * time.Second, 15 * time.Second
+
+// transient is a failure a repeated request can get past: the connection
+// could not be made, broke or timed out, or a transfer stopped early. A
+// refusal by the broker, a wrong hash or an identity mismatch is not.
+func transient(err error) bool {
+	if errors.Is(err, errInterrupted) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return true
+	}
+	var network net.Error
+	return errors.As(err, &network) && network.Timeout()
+}
+
+// retry runs a request again after a transient failure, for up to
+// pullRetryFor; each retry is logged. Another worker's failure ends it.
+func (p *puller) retry(what string, request func() error) error {
+	deadline := time.Now().Add(pullRetryFor)
+	for attempt := 1; ; attempt++ {
+		err := request()
+		if err == nil || !transient(err) || p.err() != nil {
+			return err
+		}
+		pause := min(time.Duration(attempt)*pullPause, pullPauseMax)
+		if time.Now().Add(pause).After(deadline) {
+			return err
+		}
+		p.progress("%s: %v; retrying in %s", what, err, pause)
+		time.Sleep(pause)
+	}
+}
 
 // content receives a whole file, resuming it after an interruption or a
 // network failure; a refusal by the broker or a wrong hash ends at once.
 func (p *puller) content(e BrokerEntry) error {
-	var err error
-	for attempt := 0; attempt < pullAttempts; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * pullPause)
-		}
-		var network net.Error
-		if err = p.contentOnce(e); err == nil || !(errors.Is(err, errInterrupted) || errors.As(err, &network)) {
-			return err
-		}
-	}
-	return err
+	return p.retry(e.Path, func() error { return p.contentOnce(e) })
 }
 
 func (p *puller) contentOnce(e BrokerEntry) error {
@@ -649,10 +675,21 @@ func (p *puller) flushBundle() {
 	}
 	items := p.bundle
 	p.bundle, p.bundleN = nil, 0
-	p.jobs <- func() error { return p.fetchBundle(items) }
+	p.jobs <- func() error {
+		// A retry asks only for the files the broken bundle did not install.
+		return p.retry("bundle", func() error {
+			if err := p.fetchBundle(&items); err != nil {
+				return fmt.Errorf("%d files left: %w", len(items), err)
+			}
+			return nil
+		})
+	}
 }
 
-func (p *puller) fetchBundle(items []BrokerEntry) error {
+// fetchBundle receives the files of one bundle request, removing each from
+// items once it is installed.
+func (p *puller) fetchBundle(pending *[]BrokerEntry) error {
+	items := *pending
 	keys := make([]string, len(items))
 	for i, e := range items {
 		keys[i] = e.Key
@@ -667,7 +704,7 @@ func (p *puller) fetchBundle(items []BrokerEntry) error {
 	for _, e := range items {
 		var head [40]byte
 		if _, err := io.ReadFull(in, head[:]); err != nil {
-			return errors.New("bundle interrupted; pull again")
+			return errInterrupted
 		}
 		if hex.EncodeToString(head[:32]) != e.Key || int64(binary.BigEndian.Uint64(head[32:])) != e.Size {
 			return errors.New("bundle order mismatch")
@@ -686,12 +723,13 @@ func (p *puller) fetchBundle(items []BrokerEntry) error {
 		n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(in, e.Size))
 		syncErr, closeErr := out.Sync(), out.Close()
 		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
-			return errors.New("bundle interrupted; pull again")
+			return errInterrupted
 		}
 		p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 		if err := p.install(e, tmp, sum); err != nil {
 			return fmt.Errorf("%s: %w", e.Path, err)
 		}
+		*pending = (*pending)[1:]
 	}
 	return nil
 }
@@ -755,6 +793,9 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	defer resp.Body.Close()
 	in := bufio.NewReaderSize(resp.Body, 1<<20)
 	line, err := in.ReadSlice('\n')
+	if err != nil && err != bufio.ErrBufferFull {
+		return errInterrupted
+	}
 	if err != nil || len(line) > 4096 {
 		return errors.New("invalid delta answer")
 	}
@@ -778,7 +819,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(in, e.Size))
 		syncErr, closeErr := out.Sync(), out.Close()
 		if err != nil || syncErr != nil || closeErr != nil || n != e.Size {
-			return errors.New("transfer interrupted; pull again")
+			return errInterrupted
 		}
 		p.add(func(r *BrokerPulled) { r.ReceivedBytes += n; r.Full++ })
 		return p.install(e, tmp, sum)
@@ -788,7 +829,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	}
 	indexBytes := make([]byte, head.IndexBytes)
 	if _, err := io.ReadFull(in, indexBytes); err != nil {
-		return errors.New("delta interrupted; pull again")
+		return errInterrupted
 	}
 	target, err := d.IndexFromReader(bytes.NewReader(indexBytes))
 	if err != nil || target.Length() != e.Size || len(target.Chunks) != e.Chunks {
@@ -807,7 +848,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	for i := 0; i < head.Chunks; i++ {
 		var frame [36]byte
 		if _, err := io.ReadFull(in, frame[:]); err != nil {
-			return errors.New("delta interrupted; pull again")
+			return errInterrupted
 		}
 		size := int64(binary.BigEndian.Uint32(frame[32:]))
 		if size <= 0 || size > maxChunk {
@@ -815,7 +856,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		}
 		b := buf[:size]
 		if _, err := io.ReadFull(in, b); err != nil {
-			return errors.New("delta interrupted; pull again")
+			return errInterrupted
 		}
 		var id d.ChunkID
 		copy(id[:], frame[:32])

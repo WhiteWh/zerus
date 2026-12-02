@@ -97,19 +97,32 @@ func newBrokerFixture(t *testing.T, storage string) *brokerFixture {
 func (f *brokerFixture) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	f.stop = cancel
-	f.done = make(chan error, 1)
+	done := make(chan error, 1)
+	f.done = done
 	ready := make(chan string, 1)
 	go func() {
-		f.done <- serveBrokerUntil(ctx, f.cfg, func(addresses []string) { ready <- addresses[0] })
+		done <- serveBrokerUntil(ctx, f.cfg, func(addresses []string) { ready <- addresses[0] })
 	}()
 	select {
 	case f.endpoint = <-ready:
-	case err := <-f.done:
+	case err := <-done:
 		f.t.Fatal(err)
 	case <-time.After(10 * time.Second):
 		f.t.Fatal("broker did not start")
 	}
-	f.t.Cleanup(func() { cancel(); <-f.done })
+	f.t.Cleanup(func() { cancel(); err := <-done; done <- err })
+}
+
+// restart stops the broker, waits and starts it again on the same address,
+// as an operator restarting broker-serve does; stopped runs once it is down.
+func (f *brokerFixture) restart(down time.Duration, stopped func()) {
+	f.stop()
+	err := <-f.done
+	f.done <- err
+	stopped()
+	time.Sleep(down)
+	f.cfg.Listen = []string{strings.TrimPrefix(f.endpoint, "https://")}
+	f.start()
 }
 
 func (f *brokerFixture) pullConfig(dest string) *BrokerPullConfig {

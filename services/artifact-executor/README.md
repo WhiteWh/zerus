@@ -391,8 +391,11 @@ lacks travel; its own file is the seed and is rebuilt in place) or `full` (the
 whole file travels: no local file, a small file, or less reusable data than
 `full_below_reuse`, 0.3 by default). Small files travel in bundles of up to
 64 MiB, so a cook output of many small files does not need a request per file.
-Interrupted whole-file transfers resume; every chunk is verified by its hash on
-the broker and on the client, and every file by its SHA-256.
+Interrupted whole-file transfers resume. A pull repeats a request that could
+not connect or broke off (a broker restart, a dropped connection) for about two
+minutes, logging each retry; a partial file continues only for the content it
+was started for. Every chunk is verified by its hash on the broker and on the
+client, and every file by its SHA-256.
 
 The broker listens only on configured literal private addresses (RFC 1918,
 100.64.0.0/10, loopback, IPv6 unique-local), so it works over any overlay
@@ -596,7 +599,8 @@ the client.
 
 Test runs: a job with `kind=test` naming the build it tested (`output`,
 `branch`, `generation`) is finished from a report with `broker-test CONFIG JOB
-REPORT` (JUnit XML, or an automation `index.json`); `broker-ue follow` also
+REPORT` (JUnit XML, or an automation `index.json`), which prints the finished
+job; `broker-ue follow` also
 counts automation results in a log. The page shows passed, failed and skipped
 counts, the failed tests, and the latest result on the build it tested.
 

@@ -132,7 +132,15 @@ func testCommand(cfg *BrokerConfig, args []string) error {
 	if err != nil {
 		return err
 	}
-	return finishTests(cfg, args[0], summary)
+	j, err := finishTests(cfg, args[0], summary)
+	if err != nil {
+		return err
+	}
+	// The finished job, so a script sees what was recorded (and which
+	// device it released) rather than nothing.
+	printJSON(map[string]any{"job": j.ID, "state": j.State, "passed": summary.Passed, "failed": summary.Failed,
+		"skipped": summary.Skipped, "device": j.Fields["device"]})
+	return nil
 }
 
 func setFailures(cfg *BrokerConfig, id string, failures []string) error {
@@ -145,11 +153,11 @@ func setFailures(cfg *BrokerConfig, id string, failures []string) error {
 	return writeJSONFile(path, j)
 }
 
-func finishTests(cfg *BrokerConfig, id string, summary TestSummary) error {
+func finishTests(cfg *BrokerConfig, id string, summary TestSummary) (BrokerJob, error) {
 	path := filepath.Join(jobsDir(cfg), id+".json")
 	var j BrokerJob
 	if err := readJSONFile(path, 1024*1024, &j); err != nil {
-		return errors.New("unknown job id")
+		return j, errors.New("unknown job id")
 	}
 	if j.Fields == nil {
 		j.Fields = map[string]string{}
@@ -165,8 +173,8 @@ func finishTests(cfg *BrokerConfig, id string, summary TestSummary) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	j.Updated, j.Finished = now, now
 	if err := writeJSONFile(path, j); err != nil {
-		return err
+		return j, err
 	}
 	jobFreesDevice(cfg, j)
-	return nil
+	return j, nil
 }
