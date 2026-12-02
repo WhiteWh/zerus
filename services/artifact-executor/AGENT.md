@@ -33,8 +33,9 @@ what goes wrong and how to avoid it.
    connected clients, and no `hgs-executor` process with `broker-publish` or
    `broker-pull` in its command line may be running.
 6. **A scheduled task that only launches the broker shows `Ready`, not
-   `Running`, after a start.** Check the `broker-serve` process and that the
-   listen port answers.
+   `Running`, after a start.** After every restart, check the `broker-serve`
+   process and that the listen port answers: a start that silently did nothing
+   (item 26) leaves the broker down.
 7. **One device, one broker.** Brokers do not see each other's reservations: a
    device listed in two brokers can be reserved twice. List a device only in
    the broker of the computer it is connected to.
@@ -135,3 +136,9 @@ what goes wrong and how to avoid it.
     with its output redirected to a log: `Invoke-CimMethod Win32_Process
     -MethodName Create -Arguments @{CommandLine='cmd /c "... > log.txt 2>&1"'}`,
     or from a scheduled task.
+26. **Names with spaces or brackets do not survive `ssh ... "powershell -File
+    script.ps1 -Name ..."`:** the quoting falls apart between the two shells,
+    so a scheduled task named like `Build Broker (user)` arrives split, and
+    `Start-ScheduledTask` finds nothing. Let the script find such names itself
+    (`Get-ScheduledTask | Where-Object TaskName -like "Build Broker*"`) instead
+    of passing them, or pass the script with `-EncodedCommand`.
