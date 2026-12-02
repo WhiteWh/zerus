@@ -86,11 +86,20 @@ what goes wrong and how to avoid it.
     write a repeated chunk once and keep a verified copy already in the store.
     If you still see it, the executable is old: report it to the broker's
     operator and never delete store files.
-16. **Encrypted or signed packages do not deduplicate.** Any change to such a
-    package produces entirely new bytes: the broker stores it whole again and
-    every client downloads it whole again. Plan the bandwidth (between sites it
-    can be as low as 8-30 MB/s, one to two hours for 60 GB) and avoid
-    republishing a package for a small change.
+16. **A large package travels as its changed chunks only to a client that has
+    the previous version at the same path.** A repacked package, encrypted or
+    signed ones included, can share most of its chunks with the previous build
+    (one whose executable alone was rebuilt shared 98%); `broker-publish`
+    shows it as `stored_new` against `bytes`. A pull into a destination that
+    holds the previous version of the same file fetches only the missing
+    chunks and rebuilds the file in place, so the destination keeps one
+    version. A pull into a new destination, or of a file under a new name,
+    downloads it whole. Publish a new build as a new generation of the same
+    output with the same file names, or, to keep both versions on a client,
+    copy the previous file to the new file's path in the new destination
+    before the pull (a copy, not a link: the file is rebuilt in place).
+    Between sites the bandwidth can be as low as 8-30 MB/s: one to two hours
+    for 60 GB downloaded whole.
 17. **Large outputs** (around a million files, 150 GB and more) take tens of
     minutes to publish. Never run two publishes of the same output at once.
 
