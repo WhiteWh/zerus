@@ -244,3 +244,141 @@ fn a_digest_is_sent_once_with_one_event_and_nothing_without_an_action() {
         assert_eq!(event_kinds(&store, &team.id).iter().filter(|kind| *kind == "plan_starved").count(), 1);
     });
 }
+
+
+fn due_delivery_team() -> Team {
+    let mut team = team();
+    team.id = uuid::Uuid::new_v4().to_string();
+    for id in [1, 2] {
+        team.task_mut(id).unwrap().assignee = "qa".into();
+    }
+    team.members.iter_mut().find(|member| member.id == "dev").unwrap().starved_since = Some(10.0);
+    team
+}
+
+#[test]
+fn a_stopped_lead_does_not_start_a_starved_delivery() {
+    let team = due_delivery_team();
+    let mut seen = seen_all();
+    seen[0].state = "stopped".into();
+    seen[0].live = false;
+    seen[0].free = false;
+    assert!(digest(&steps(&team, &seen, LATE)).is_none());
+    let mut seen = seen_all();
+    assert_eq!(digest(&steps(&team, &seen, LATE)), Some(vec!["dev".into()]));
+    seen[0].run_id = "replacement".into();
+    assert!(digest(&steps(&team, &seen, LATE)).is_none());
+}
+
+#[test]
+fn refusals_persist_backoff_without_advancing_the_delivery_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::state::with_test_state_root(dir.path(), || {
+        let team = due_delivery_team();
+        let path = super::super::super::store::path();
+        let mut store = Store::open_at(&path, true).unwrap();
+        store.create(&uuid::Uuid::new_v4().to_string(), &json!({}), team.clone(), vec![]).unwrap();
+        let sends = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = sends.clone();
+        set_fake_hgs(Some(Box::new(move |_, args, _| {
+            if args.first().copied() == Some("send") {
+                count.set(count.get()+1);
+            }
+            Ok(fake_output(1, "", "refused before input"))
+        })));
+        let step = Step::PlanStarved { members: vec!["dev".into()] };
+        let at = crate::state::now();
+        run_step(&mut store, &team, &step, "").unwrap();
+        drop(store);
+        let mut store = Store::open_at(&path, true).unwrap();
+        let saved = store.load(&team.id).unwrap().unwrap();
+        let first = saved.starved_retry.as_ref().unwrap().at;
+        assert!((at + 60.0..at + 65.0).contains(&first), "{first} after {at}");
+        assert!(saved.starved_digest_at.is_none());
+        assert!(!saved.member("dev").unwrap().starved_told);
+        assert!(saved.starved_delivery.is_none());
+        run_step(&mut store, &team, &step, "").unwrap();
+        assert_eq!(sends.get(), 1);
+        store.mutate(None, &team.id, None, |stored, _| {
+            stored.starved_retry.as_mut().unwrap().at = 0.0;
+            Ok(Value::Null)
+        }).unwrap();
+        let at = crate::state::now();
+        run_step(&mut store, &team, &step, "").unwrap();
+        set_fake_hgs(None);
+        let saved = store.load(&team.id).unwrap().unwrap();
+        assert_eq!(sends.get(), 2);
+        assert!((at + 300.0..at + 305.0).contains(&saved.starved_retry.unwrap().at));
+        assert!(saved.starved_digest_at.is_none());
+    });
+}
+
+#[test]
+fn an_uncertain_digest_checks_its_original_and_does_not_send_again() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::state::with_test_state_root(dir.path(), || {
+        let mut team = due_delivery_team();
+        team.members.iter_mut().find(|member| member.id == "lead").unwrap()
+            .session.as_mut().unwrap().conversation_id = "c0".into();
+        let path = super::super::super::store::path();
+        let mut store = Store::open_at(&path, true).unwrap();
+        store.create(&uuid::Uuid::new_v4().to_string(), &json!({}), team.clone(), vec![]).unwrap();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let recorded = requests.clone();
+        let confirmed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let outcome = confirmed.clone();
+        set_fake_hgs(Some(Box::new(move |_, args, input| {
+            match args[0] {
+                "reference" => Ok(fake_output(0, &json!({
+                    "name":"claude/x/lead","run_id":"r0","conversation_id":"c0","archive_id":"",
+                    "machine_id":"55555555-5555-4555-8555-555555555555",
+                    "session_id":"66666666-6666-4666-8666-666666666666"
+                }).to_string(), "")),
+                "send" => {
+                    recorded.borrow_mut().push(input.unwrap()["request_id"].as_str().unwrap().to_owned());
+                    Ok(fake_output(255,"","transport failed"))
+                }
+                "delivery" => {
+                    let input = input.unwrap();
+                    assert_eq!(input["message_request_id"].as_str(), recorded.borrow().first().map(String::as_str));
+                    let output = json!({"name":"claude/x/lead","schema":2,"request_id":input["request_id"],
+                        "message_request_id":input["message_request_id"],"machine_id":input["expected_machine_id"],
+                        "session_id":input["expected_session_id"],"run_id":input["expected_run_id"],"conversation_id":input["expected_conversation_id"],
+                        "provider":input["provider"],"native_digest":input["native_digest"],
+                        "status":if outcome.get() {"submitted"} else {"unknown"}});
+                    Ok(fake_output(0,&output.to_string(),""))
+                }
+                _ => panic!("Unexpected operation {args:?}"),
+            }
+        })));
+        let step = Step::PlanStarved { members: vec!["dev".into()] };
+        run_step(&mut store, &team, &step, "").unwrap();
+        drop(store);
+        let mut store = Store::open_at(&path, true).unwrap();
+        let saved = store.load(&team.id).unwrap().unwrap();
+        let request_id = saved.starved_delivery.as_ref().unwrap().request_id.clone();
+        let message = super::super::super::working::by_request(store.connection(), &request_id).unwrap().unwrap();
+        assert!(super::super::super::working::next_ring(&message, None, 5.0).is_none());
+        assert!(saved.starved_digest_at.is_none());
+        let due = |store: &mut Store| {
+            store.mutate(None, &team.id, None, |stored, _| {
+                stored.starved_delivery.as_mut().unwrap().check_at = 0.0;
+                Ok(Value::Null)
+            }).unwrap();
+        };
+        due(&mut store);
+        run_step(&mut store, &team, &step, "").unwrap();
+        let saved = store.load(&team.id).unwrap().unwrap();
+        assert_eq!(saved.starved_delivery.unwrap().request_id, request_id);
+        assert_eq!(requests.borrow().len(), 1);
+        confirmed.set(true);
+        due(&mut store);
+        run_step(&mut store, &team, &step, "").unwrap();
+        set_fake_hgs(None);
+        let saved = store.load(&team.id).unwrap().unwrap();
+        assert!(saved.starved_delivery.is_none());
+        assert!(saved.starved_digest_at.is_some());
+        assert!(saved.member("dev").unwrap().starved_told);
+        assert_eq!(requests.borrow().len(), 1);
+    });
+}
