@@ -26,7 +26,7 @@ what goes wrong and how to avoid it.
 4. **`workers` exists only at the top level** of the configuration and affects
    the whole broker, not one output.
 5. **Restarting the broker interrupts every running transfer.** Pulls wait out
-   a short restart (item 20); publishes from other computers fail. Before you
+   a short restart (item 21); publishes from other computers fail. Before you
    stop `broker-serve` to apply a configuration change, check on the broker's
    computer that nobody is connected and nothing is publishing:
    `Get-NetTCPConnection -LocalPort <port> -State Established` lists the
@@ -35,7 +35,7 @@ what goes wrong and how to avoid it.
 6. **A scheduled task that only launches the broker shows `Ready`, not
    `Running`, after a start.** After every restart, check the `broker-serve`
    process and that the listen port answers: a start that silently did nothing
-   (item 26) leaves the broker down.
+   (item 27) leaves the broker down.
 7. **One device, one broker.** Brokers do not see each other's reservations: a
    device listed in two brokers can be reserved twice. List a device only in
    the broker of the computer it is connected to.
@@ -67,42 +67,50 @@ what goes wrong and how to avoid it.
     looks like a failed test of the new one. Decide each device step by the
     tool's success line, not its exit code. To install the same version again,
     uninstall it first when the tool has no option to force the installation.
+13. **Give every device tool call inside a test job a time limit.** A device
+    tool (for example a frame-capture command line) can hang forever. The
+    script then never reaches its cleanup, the test job stays `running` and
+    its device stays held for hours. Start such tools as separate processes,
+    wait for them with a limit and kill them when it runs out. To recover a
+    stuck run, kill only the hung tool process: the script then reaches its
+    `broker-test` or cleanup step and releases the device itself. Killing the
+    script's own process skips its cleanup.
 
 ## Publishing
 
-13. **Publish only a finished folder.** `broker-publish` reads the output folder
+14. **Publish only a finished folder.** `broker-publish` reads the output folder
     as it is at that moment: files a producer is still writing end up
     half-written in the generation.
-14. **Older broker builds failed with `rename ... .cacnk: Access is denied`** on
+15. **Older broker builds failed with `rename ... .cacnk: Access is denied`** on
     outputs with repeated data (many identical files or chunks). Current builds
     write a repeated chunk once and keep a verified copy already in the store.
     If you still see it, the executable is old: report it to the broker's
     operator and never delete store files.
-15. **Encrypted or signed packages do not deduplicate.** Any change to such a
+16. **Encrypted or signed packages do not deduplicate.** Any change to such a
     package produces entirely new bytes: the broker stores it whole again and
     every client downloads it whole again. Plan the bandwidth (between sites it
     can be as low as 8-30 MB/s, one to two hours for 60 GB) and avoid
     republishing a package for a small change.
-16. **Large outputs** (around a million files, 150 GB and more) take tens of
+17. **Large outputs** (around a million files, 150 GB and more) take tens of
     minutes to publish. Never run two publishes of the same output at once.
 
 ## Clients on other computers
 
-17. **Use a client executable that matches the broker.** An older
+18. **Use a client executable that matches the broker.** An older
     `hgs-executor` from an executor installation answers `unsupported command`
-    to `broker-*`, and an older client lacks the retries of item 20. Copy the
+    to `broker-*`, and an older client lacks the retries of item 21. Copy the
     broker's executable into a separate client folder; do not replace an
     installed executor. Compare the SHA-256 of the executable you actually run
     with the broker's.
-18. **Client identity:** `hgs-executor identity-init <folder>\identity-init.json`
+19. **Client identity:** `hgs-executor identity-init <folder>\identity-init.json`
     (file content `{}`) creates `<folder>\identity` and prints its
     `fingerprint`, also kept in `identity\public.json`. The operator admits it
     with `broker-access CONFIG add NAME FINGERPRINT`; with a broker that takes
     access requests the client can ask from its web page instead.
-19. **The web page's broker list** is the client's `brokers.json`
+20. **The web page's broker list** is the client's `brokers.json`
     (`"brokers": [{name, endpoint, broker_fingerprint}]`). Adding a broker there,
     or with the page's Add, makes it appear on the left.
-20. **`broker-pull` waits out a dropped connection or a broker restart** for
+21. **`broker-pull` waits out a dropped connection or a broker restart** for
     about two minutes: a request that could not connect, timed out or broke
     off (a whole file, a bundle of small files, a delta, a catalog page) is
     repeated, and each repetition is logged on stderr as `...; retrying in
@@ -113,30 +121,30 @@ what goes wrong and how to avoid it.
     new generation replaced that file, the pull starts it again. In `cmd`, do
     not read `%ERRORLEVEL%` on the same line after `&`: it is expanded before
     the command runs.
-21. **Watching a pull of a large file:** the partial file's size shown by
+22. **Watching a pull of a large file:** the partial file's size shown by
     Explorer or `dir` lags far behind while the file is being written. Follow
     the process's write counter instead (`WriteTransferCount` of its
     `Win32_Process`) or the pull's log.
 
 ## Your own scripts around the broker (Windows)
 
-22. **PowerShell variable names are case-insensitive:** `$p = Start-Process ...`
+23. **PowerShell variable names are case-insensitive:** `$p = Start-Process ...`
     overwrites `$P` (for example a log path), and a later `Add-Content $P`
     writes into a file named after the process object. A loop does the same:
     `foreach ($c in ...)` overwrites `$C`, for example the path to
     `broker.json`.
-23. **`Select-String` takes the pattern first and the path second:**
+24. **`Select-String` takes the pattern first and the path second:**
     `Select-String $file -SimpleMatch "text"` searches for the file name. Name
     `-Path` and `-Pattern` explicitly.
-24. **Do not replace a running `.bat` file:** `cmd` reads it line by line while
+25. **Do not replace a running `.bat` file:** `cmd` reads it line by line while
     it runs. Write the new version next to it and switch after the run, or stop
     only the top `cmd` (its children keep running) and start the new file.
-25. **A long pull or publish started over SSH with `Start-Process` ends with
+26. **A long pull or publish started over SSH with `Start-Process` ends with
     the SSH session**, without any output. Start it as an independent process,
     with its output redirected to a log: `Invoke-CimMethod Win32_Process
     -MethodName Create -Arguments @{CommandLine='cmd /c "... > log.txt 2>&1"'}`,
     or from a scheduled task.
-26. **Names with spaces or brackets do not survive `ssh ... "powershell -File
+27. **Names with spaces or brackets do not survive `ssh ... "powershell -File
     script.ps1 -Name ..."`:** the quoting falls apart between the two shells,
     so a scheduled task named like `Build Broker (user)` arrives split, and
     `Start-ScheduledTask` finds nothing. Let the script find such names itself
