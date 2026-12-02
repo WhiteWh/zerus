@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -219,9 +220,18 @@ func clientsLock(cfg *BrokerConfig) (func(), error) {
 	}
 }
 
+// brokerPublishing is what the publication lock says about its holder: the
+// output being published ("" for a store cleanup) and since when (UTC).
+type brokerPublishing struct {
+	Output  string `json:"output"`
+	Started string `json:"started"`
+}
+
 // storeLock serializes publications and store cleanup across processes: a
-// cleanup must never remove chunks of a publication still in progress.
-func storeLock(cfg *BrokerConfig, log io.Writer) (func(), error) {
+// cleanup must never remove chunks of a publication still in progress. The
+// lock file holds a brokerPublishing that readers may see while it is held;
+// it disappears with its holder, also when that process dies.
+func storeLock(cfg *BrokerConfig, output string, log io.Writer) (func(), error) {
 	path := filepath.Join(cfg.State, "publish.lock")
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -230,9 +240,13 @@ func storeLock(cfg *BrokerConfig, log io.Writer) (func(), error) {
 	deadline := time.Now().Add(6 * time.Hour)
 	said := false
 	for {
-		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS,
-			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
+		h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
+			nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_DELETE_ON_CLOSE, 0)
 		if err == nil {
+			state, _ := json.Marshal(brokerPublishing{Output: output, Started: time.Now().UTC().Format(time.RFC3339)})
+			var written uint32
+			_ = windows.SetEndOfFile(h)
+			_ = windows.WriteFile(h, state, &written, nil)
 			return func() { windows.CloseHandle(h) }, nil
 		}
 		if time.Now().After(deadline) {
@@ -244,6 +258,31 @@ func storeLock(cfg *BrokerConfig, log io.Writer) (func(), error) {
 		}
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// publishingNow reads the publication lock: what is being published, if
+// anything.
+func publishingNow(cfg *BrokerConfig) *brokerPublishing {
+	name, err := windows.UTF16PtrFromString(filepath.Join(cfg.State, "publish.lock"))
+	if err != nil {
+		return nil
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]byte, 4096)
+	var n uint32
+	if windows.ReadFile(h, buf, &n, nil) != nil || n == 0 {
+		return nil
+	}
+	var state brokerPublishing
+	if json.Unmarshal(buf[:n], &state) != nil || state.Started == "" {
+		return nil
+	}
+	return &state
 }
 
 type storeSize struct {
@@ -280,7 +319,7 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return result, err
 	}
-	unlock, err := storeLock(cfg, log)
+	unlock, err := storeLock(cfg, name, log)
 	if err != nil {
 		return result, err
 	}

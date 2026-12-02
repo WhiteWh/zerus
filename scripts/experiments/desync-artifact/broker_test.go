@@ -1195,6 +1195,10 @@ func TestOnlyAdminClientsDeleteBuilds(t *testing.T) {
 	if code, msg := del(`{}`); code != 0 || !strings.Contains(msg, "400") {
 		t.Fatalf("an empty delete: %d %s", code, msg)
 	}
+	// The branch deletion runs on; the test ends once it has finished.
+	for jobs = readJobs(f.cfg, 1); jobs[0].State == "running" && time.Now().Before(deadline.Add(10*time.Second)); jobs = readJobs(f.cfg, 1) {
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func TestDevicesAreHeldByPeopleAndTestJobs(t *testing.T) {

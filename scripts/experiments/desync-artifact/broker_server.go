@@ -144,7 +144,11 @@ func (s *brokerServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if list == nil {
 			list = []BrokerGeneration{}
 		}
-		brokerWriteJSON(w, 200, map[string]any{"generations": list})
+		answer := map[string]any{"generations": list}
+		if now := publishingNow(s.cfg); now != nil && now.Output == parts[3] {
+			answer["publishing"] = now
+		}
+		brokerWriteJSON(w, 200, answer)
 	case len(parts) >= 6 && parts[2] == "generations":
 		g, err := s.gen(parts[3], parts[4])
 		if err != nil {

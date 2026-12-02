@@ -49,6 +49,11 @@ type BrokerPullConfig struct {
 	// moves more with several streams.
 	Parallel int `json:"parallel,omitempty"`
 	ReadIdle int `json:"read_idle_seconds,omitempty"`
+	// SeedFrom lists local folders with earlier builds (for example the
+	// destination of another output). A file missing from the destination
+	// is built from a file there with the same relative path or name, so
+	// only its changed chunks travel; the seed is only read.
+	SeedFrom []string `json:"seed_from,omitempty"`
 }
 
 func loadPullConfig(path string) (*BrokerPullConfig, error) {
@@ -136,8 +141,8 @@ var errStalled = fmt.Errorf("the broker sent nothing for too long: %w", errInter
 // interrupted is the error of a transfer that stopped early: a stall keeps
 // its own message, so the log says why the transfer was repeated.
 func interrupted(err error) error {
-	if errors.Is(err, errStalled) {
-		return errStalled
+	if err != nil && errors.Is(err, errInterrupted) {
+		return err
 	}
 	return errInterrupted
 }
@@ -273,6 +278,9 @@ type PullHooks struct {
 	Progress func(done, total int, received int64, generation BrokerGeneration)
 	// Cancel stops the pull at the next file when it returns true.
 	Cancel func() bool
+	// Note receives what the pull says about a transfer: what will travel
+	// for a large file, and each retry.
+	Note func(line string)
 }
 
 var errCancelled = errors.New("cancelled")
@@ -293,6 +301,11 @@ type puller struct {
 	log     io.Writer
 	bundle  []BrokerEntry
 	bundleN int64
+	// wire counts the bytes received from the broker as they arrive;
+	// fastest is the best rate one transfer reached (bytes a second).
+	wire    atomic.Int64
+	fastest atomic.Int64
+	seeds   seedFinder
 }
 
 func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
@@ -319,8 +332,14 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 		return BrokerPulled{}, err
 	}
 	p := &puller{cfg: cfg, client: client, log: log, hooks: hooks, state: localState{Files: map[string]localRecord{}}}
+	for _, folder := range cfg.SeedFrom {
+		if err := localPath(folder); err != nil {
+			return BrokerPulled{}, fmt.Errorf("seed_from: %w", err)
+		}
+	}
 	var list struct {
 		Generations []BrokerGeneration `json:"generations"`
+		Publishing  *brokerPublishing  `json:"publishing"`
 	}
 	if err := client.getJSON("/broker/v1/outputs/"+cfg.Output+"/generations", &list); err != nil {
 		return p.result, err
@@ -339,10 +358,16 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 		}
 	}
 	if p.gen.ID == "" {
-		if cfg.Branch != "" {
-			return p.result, fmt.Errorf("the broker has no ready generation of this output from branch %q", cfg.Branch)
+		// A client waiting in a loop learns whether a publication is on its
+		// way or nothing is happening.
+		waiting := "; no publication of it is running"
+		if list.Publishing != nil {
+			waiting = fmt.Sprintf("; a publication of it has been running since %s", list.Publishing.Started)
 		}
-		return p.result, errors.New("the broker has no ready generation of this output")
+		if cfg.Branch != "" {
+			return p.result, fmt.Errorf("the broker has no ready generation of this output from branch %q%s", cfg.Branch, waiting)
+		}
+		return p.result, errors.New("the broker has no ready generation of this output" + waiting)
 	}
 	p.prefix = "/broker/v1/generations/" + cfg.Output + "/" + p.gen.ID
 	p.result.Output, p.result.Generation = cfg.Output, p.gen.ID
@@ -355,6 +380,10 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 		}
 	}
 	p.report()
+	p.progress("%s pulling %s generation %s (published %s): %d files, %s", utcNow(), cfg.Output, p.gen.ID, p.gen.Created, p.total, human(p.gen.Bytes))
+	stopReports := make(chan struct{})
+	go p.reportProgress(stopReports)
+	defer close(stopReports)
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return p.result, err
 	}
@@ -403,7 +432,7 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 			Entries []BrokerEntry `json:"entries"`
 			Next    *int          `json:"next"`
 		}
-		if err := p.retry("catalog", func() error {
+		if err := p.retry("catalog", func(*int64) error {
 			return client.getJSON(fmt.Sprintf("%s/catalog?page=%d", p.prefix, page), &answer)
 		}); err != nil {
 			finish()
@@ -531,7 +560,13 @@ func (p *puller) file(e BrokerEntry) error {
 	info, err := os.Lstat(path)
 	switch {
 	case os.IsNotExist(err):
-		return p.full(e)
+		if seed := p.seedFor(e); seed != "" && !p.cfg.Full {
+			p.submit(e, func() error {
+				return p.retry(e.Path, func(moved *int64) error { return p.delta(e, seed, path, moved) })
+			})
+			return nil
+		}
+		return p.full(e, "no local copy to reuse")
 	case err != nil:
 		return err
 	case !info.Mode().IsRegular():
@@ -554,9 +589,11 @@ func (p *puller) file(e BrokerEntry) error {
 		}
 	}
 	if p.cfg.Full || info.Size() == 0 || e.Size < brokerSmallFile {
-		return p.full(e)
+		return p.full(e, "a whole download was asked for or the local copy is empty")
 	}
-	p.submit(e, func() error { return p.retry(e.Path, func() error { return p.delta(e, path) }) })
+	p.submit(e, func() error {
+		return p.retry(e.Path, func(moved *int64) error { return p.delta(e, path, path, moved) })
+	})
 	return nil
 }
 
@@ -578,13 +615,15 @@ func (p *puller) report() {
 		return
 	}
 	p.mu.Lock()
-	done, total, received := p.done, p.total, p.result.ReceivedBytes
+	done, total := p.done, p.total
 	p.mu.Unlock()
+	received := p.wire.Load()
 	p.hooks.Progress(done, total, received, p.gen)
 }
 
-// full fetches a whole file: small ones ride in a bundle.
-func (p *puller) full(e BrokerEntry) error {
+// full fetches a whole file: small ones ride in a bundle. why says, for a
+// large file, why nothing local helps.
+func (p *puller) full(e BrokerEntry, why string) error {
 	if e.Size < brokerSmallFile {
 		if p.bundleN+e.Size > brokerBundleBytes || len(p.bundle) >= brokerBundleFiles {
 			p.flushBundle()
@@ -593,6 +632,7 @@ func (p *puller) full(e BrokerEntry) error {
 		p.bundleN += e.Size
 		return nil
 	}
+	p.announce(e, "%s: %s; downloading %s whole", e.Path, why, human(e.Size))
 	p.submit(e, func() error { return p.content(e) })
 	return nil
 }
@@ -665,19 +705,28 @@ func transient(err error) bool {
 }
 
 // retry runs a request again after a transient failure, for up to
-// pullRetryFor; each retry is logged. Another worker's failure ends it.
-func (p *puller) retry(what string, request func() error) error {
-	deadline := time.Now().Add(pullRetryFor)
-	for attempt := 1; ; attempt++ {
-		err := request()
+// pullRetryFor of failures in a row; each retry is logged. An attempt that
+// received data before it failed starts a new run of failures, so a long
+// transfer that breaks after hours is resumed like one that breaks at once.
+// Another worker's failure ends it.
+func (p *puller) retry(what string, request func(moved *int64) error) error {
+	var failing time.Time
+	attempt := 0
+	for {
+		var moved int64
+		err := request(&moved)
 		if err == nil || !transient(err) || p.err() != nil {
 			return err
 		}
+		if failing.IsZero() || moved > 0 {
+			failing, attempt = time.Now(), 0
+		}
+		attempt++
 		pause := min(time.Duration(attempt)*pullPause, pullPauseMax)
-		if time.Now().Add(pause).After(deadline) {
+		if time.Since(failing)+pause > pullRetryFor {
 			return err
 		}
-		p.progress("%s: %v; retrying in %s", what, err, pause)
+		p.note(fmt.Sprintf("%s: %v; retrying in %s", what, err, pause))
 		time.Sleep(pause)
 	}
 }
@@ -685,10 +734,10 @@ func (p *puller) retry(what string, request func() error) error {
 // content receives a whole file, resuming it after an interruption or a
 // network failure; a refusal by the broker or a wrong hash ends at once.
 func (p *puller) content(e BrokerEntry) error {
-	return p.retry(e.Path, func() error { return p.contentOnce(e) })
+	return p.retry(e.Path, func(moved *int64) error { return p.contentOnce(e, moved) })
 }
 
-func (p *puller) contentOnce(e BrokerEntry) error {
+func (p *puller) contentOnce(e BrokerEntry, moved *int64) error {
 	path := p.local(e)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -729,7 +778,7 @@ func (p *puller) contentOnce(e BrokerEntry) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(resp.Body, e.Size-offset))
+	n, err := io.Copy(io.MultiWriter(out, sum), io.LimitReader(p.meter(resp.Body, moved), e.Size-offset))
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if err != nil || syncErr != nil || closeErr != nil || offset+n != e.Size {
@@ -748,8 +797,8 @@ func (p *puller) flushBundle() {
 	p.bundle, p.bundleN = nil, 0
 	p.jobs <- func() error {
 		// A retry asks only for the files the broken bundle did not install.
-		return p.retry("bundle", func() error {
-			if err := p.fetchBundle(&items); err != nil {
+		return p.retry("bundle", func(moved *int64) error {
+			if err := p.fetchBundle(&items, moved); err != nil {
 				return fmt.Errorf("%d files left: %w", len(items), err)
 			}
 			return nil
@@ -759,7 +808,7 @@ func (p *puller) flushBundle() {
 
 // fetchBundle receives the files of one bundle request, removing each from
 // items once it is installed.
-func (p *puller) fetchBundle(pending *[]BrokerEntry) error {
+func (p *puller) fetchBundle(pending *[]BrokerEntry, moved *int64) error {
 	items := *pending
 	keys := make([]string, len(items))
 	for i, e := range items {
@@ -771,7 +820,7 @@ func (p *puller) fetchBundle(pending *[]BrokerEntry) error {
 		return err
 	}
 	defer resp.Body.Close()
-	in := bufio.NewReaderSize(resp.Body, 1<<20)
+	in := bufio.NewReaderSize(p.meter(resp.Body, moved), 1<<20)
 	for _, e := range items {
 		var head [40]byte
 		if _, err := io.ReadFull(in, head[:]); err != nil {
@@ -839,11 +888,14 @@ func (s *spoolStore) HasChunk(id d.ChunkID) (bool, error) { return true, nil }
 func (s *spoolStore) Close() error                        { return nil }
 func (s *spoolStore) String() string                      { return "broker-delta" }
 
-// delta sends the local file's chunk list; the broker answers with the
-// missing chunks (rebuilt in place) or with the whole file.
-func (p *puller) delta(e BrokerEntry, path string) error {
+// delta sends the chunk list of a local file, the seed; the broker answers
+// with the missing chunks or with the whole file. The seed is the previous
+// version at the same path (rebuilt in place) or a similar file found in a
+// seed_from folder (left untouched; the new file is built beside it).
+func (p *puller) delta(e BrokerEntry, seedPath, path string, moved *int64) error {
+	inPlace := seedPath == path
 	avg := p.gen.Average
-	local, _, err := d.IndexFromFile(context.Background(), path, 1, avg/4, avg, avg*4, d.NullProgressBar{})
+	local, _, err := d.IndexFromFile(context.Background(), seedPath, 1, avg/4, avg, avg*4, d.NullProgressBar{})
 	if err != nil {
 		return err
 	}
@@ -862,7 +914,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	in := bufio.NewReaderSize(resp.Body, 1<<20)
+	in := bufio.NewReaderSize(p.meter(resp.Body, moved), 1<<20)
 	line, err := in.ReadSlice('\n')
 	if err != nil && err != bufio.ErrBufferFull {
 		return interrupted(err)
@@ -879,7 +931,12 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	if err := json.Unmarshal(line, &head); err != nil {
 		return errors.New("invalid delta answer")
 	}
+	from := "the local copy"
+	if !inPlace {
+		from = "seed " + seedPath
+	}
 	if head.Mode == "full" {
+		p.announce(e, "%s: too little of %s matches; downloading %s whole", e.Path, from, human(e.Size))
 		tmp := partName(path)
 		os.Remove(partFor(tmp))
 		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
@@ -906,6 +963,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	if err != nil || target.Length() != e.Size || len(target.Chunks) != e.Chunks {
 		return errors.New("the broker sent an index that does not match the catalog")
 	}
+	p.announce(e, "%s: reusing %s from %s, fetching %s", e.Path, human(e.Size-head.Bytes), from, human(head.Bytes))
 	spoolPath := filepath.Join(p.cfg.State, "delta-"+e.Key[:16]+".spool")
 	spool, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
 	if err != nil {
@@ -941,25 +999,46 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 		at += size
 	}
 	p.add(func(r *BrokerPulled) { r.ReceivedBytes += at })
-	seed, err := d.NewFileSeed(path, path, local)
+	// In place the file is its own seed; from another file the result is
+	// built in the partial name and renamed once it verifies.
+	out := path
+	if !inPlace {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		out = partName(path)
+		dropPart(out)
+	}
+	seed, err := d.NewFileSeed(out, seedPath, local)
 	if err != nil {
 		return err
 	}
 	stash := p.cfg.StashBytes
-	if _, err := d.AssembleFile(context.Background(), path, target, store, []d.Seed{seed}, d.AssembleOptions{N: 1, StashLimitBytes: &stash}); err != nil {
-		p.progress("delta assembly of %s failed; fetching it whole", e.Path)
+	if _, err := d.AssembleFile(context.Background(), out, target, store, []d.Seed{seed}, d.AssembleOptions{N: 1, StashLimitBytes: &stash}); err != nil {
+		p.progress("delta assembly of %s failed (%v); fetching it whole", e.Path, err)
+		if !inPlace {
+			dropPart(out)
+		}
 		return p.content(e)
 	}
-	sum, err := hashLocal(path)
+	sum, err := hashLocal(out)
 	if err != nil {
 		return err
 	}
 	if sum != e.SHA256 {
 		p.progress("delta result of %s did not verify; fetching it whole", e.Path)
+		if !inPlace {
+			dropPart(out)
+		}
 		return p.content(e)
 	}
-	if err := setWritten(path, e.Modified); err != nil {
+	if err := setWritten(out, e.Modified); err != nil {
 		return err
+	}
+	if !inPlace {
+		if err := os.Rename(out, path); err != nil {
+			return err
+		}
 	}
 	p.add(func(r *BrokerPulled) { r.Delta++; r.ReusedBytes += e.Size - at })
 	return p.remember(e, path)

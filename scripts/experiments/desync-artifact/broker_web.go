@@ -91,6 +91,7 @@ type webPull struct {
 	Done        int           `json:"done"`
 	Total       int           `json:"total"`
 	Received    int64         `json:"received"`
+	Note        string        `json:"note,omitempty"` // the latest line about a transfer
 	Started     string        `json:"started"`
 	Finished    string        `json:"finished,omitempty"`
 	Error       string        `json:"error,omitempty"`
@@ -637,6 +638,11 @@ func (s *webServer) startPull(w http.ResponseWriter, r *http.Request) {
 				s.mu.Unlock()
 			},
 			Cancel: pull.cancel.Load,
+			Note: func(line string) {
+				s.mu.Lock()
+				pull.Note = line
+				s.mu.Unlock()
+			},
 		})
 		s.mu.Lock()
 		defer s.mu.Unlock()

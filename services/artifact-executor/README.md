@@ -393,9 +393,14 @@ whole file travels: no local file, a small file, or less reusable data than
 64 MiB, so a cook output of many small files does not need a request per file.
 Interrupted whole-file transfers resume. A pull repeats a request that could
 not connect or broke off (a broker restart, a dropped connection) for about two
-minutes, logging each retry; a partial file continues only for the content it
-was started for. Every chunk is verified by its hash on the broker and on the
-client, and every file by its SHA-256.
+minutes of failures in a row, logging each retry; it breaks off and resumes a
+connection that carries nothing for two minutes or slowed to a crawl. A
+partial file continues only for the content it was started for. Every chunk is
+verified by its hash on the broker and on the client, and every file by its
+SHA-256. A pull logs, with UTC times, what will travel for each large file
+(its delta, or why it is downloaded whole) and a progress line every 30
+seconds; while no generation is ready it says whether a publication of the
+output is running and since when.
 
 The broker listens only on configured literal private addresses (RFC 1918,
 100.64.0.0/10, loopback, IPv6 unique-local), so it works over any overlay
@@ -625,7 +630,11 @@ every run.
 
 `generation` pins a generation instead of the newest ready one; `parts` limits a
 pull to named parts; `remove_extra` (whole outputs only) deletes local files the
-generation does not contain; `full` disables deltas. The state folder must be
+generation does not contain; `full` disables deltas. `seed_from` lists local
+folders holding earlier builds (another output's destination, for example): a
+file missing from the destination is built from the file with the same relative
+path there, or else the same name, so only its changed chunks travel; the seeds
+are only read. The state folder must be
 outside the destination; it keeps file digests so an unchanged file is not
 hashed again.
 

@@ -260,10 +260,32 @@ function renderFilesTab(b, d) {
   return html + renderHow(b, d);
 }
 
+// The rate of a running pull, from the received bytes of successive polls.
+const pullRates = new Map();
+
+function pullRate(p) {
+  const seen = pullRates.get(p.id);
+  const now = Date.now();
+  if (!seen || p.received < seen.received) {
+    pullRates.set(p.id, { received: p.received, at: now, rate: 0 });
+    return 0;
+  }
+  if (p.received > seen.received) {
+    seen.rate = (p.received - seen.received) / Math.max(1, (now - seen.at) / 1000);
+    seen.received = p.received;
+    seen.at = now;
+  }
+  return seen.rate;
+}
+
 function renderPulls(b, pulls) {
   const rows = pulls.map((p) => {
     const pct = p.total ? Math.min(100, (p.done / p.total) * 100) : p.state === "done" ? 100 : 0;
     let text = `${p.done} of ${p.total || "?"} files, ${bytes(p.received)} received`;
+    if (p.state === "running") {
+      const rate = pullRate(p);
+      if (rate > 0) text += `, ${bytes(rate)}/s`;
+    }
     if (p.state === "done" && p.result) {
       const r = p.result;
       text = `${r.files} files: ${r.same} already there, ${r.delta} updated by delta, ${r.full} fetched whole; ${bytes(r.received_bytes)} received`;
@@ -275,7 +297,8 @@ function renderPulls(b, pulls) {
       : `<button class="btn ghost small" data-action="open" data-id="${esc(p.id)}">Open folder</button>`;
     return `<div class="row"><div><div class="title">${esc(p.output)}</div><div class="sub">${esc(p.branch || "")} into ${esc(p.destination)}</div></div>
       <div><div class="progress${p.state === "failed" ? " fail" : ""}"><i data-pct="${pct.toFixed(1)}"></i></div>
-      <div class="progress-text"><span class="status-word status-${esc(p.state)}">${esc(p.state === "done" ? "Done" : p.state === "running" ? "Fetching" : p.state === "failed" ? "Failed" : "Stopped")}</span> ${esc(text)}</div></div>
+      <div class="progress-text"><span class="status-word status-${esc(p.state)}">${esc(p.state === "done" ? "Done" : p.state === "running" ? "Fetching" : p.state === "failed" ? "Failed" : "Stopped")}</span> ${esc(text)}</div>
+      ${p.state === "running" && p.note ? `<div class="sub">${esc(p.note)}</div>` : ""}</div>
       <div>${actions}</div></div>`;
   }).join("");
   return card(b.name + ":fetches", `<div class="card-title"><h3>My fetches</h3><p>Fetches from this computer. A repeated fetch brings only what changed.</p></div>`, rows);

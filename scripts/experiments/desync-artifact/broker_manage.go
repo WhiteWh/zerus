@@ -77,12 +77,11 @@ func (s *brokerServer) deleteGenerations(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	go func() {
-		unlock, err := storeLock(s.cfg, nil)
+		unlock, err := storeLock(s.cfg, "", nil)
 		if err != nil {
 			_ = updateJob(s.cfg, id, "failed", map[string]string{"message": err.Error()})
 			return
 		}
-		defer unlock()
 		removed := 0
 		for _, gid := range targets {
 			if dropGeneration(s.store, output, gid) {
@@ -90,6 +89,8 @@ func (s *brokerServer) deleteGenerations(w http.ResponseWriter, r *http.Request,
 			}
 		}
 		_, total, err := cleanStore(s.cfg, s.store)
+		// The store is free again before the job reads as finished.
+		unlock()
 		result := map[string]string{"removed": itoa(removed), "store_size": gb(total)}
 		if err != nil {
 			result["message"] = "deleted; the store cleanup failed: " + err.Error()

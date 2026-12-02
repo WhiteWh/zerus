@@ -282,7 +282,7 @@ func brokerCommand(args []string) error {
 		if (command == "broker-drop") != (len(rest) == 1) || (len(rest) == 1 && !brokerName.MatchString(rest[0])) {
 			return errors.New(brokerUsage)
 		}
-		unlock, err := storeLock(cfg, os.Stderr)
+		unlock, err := storeLock(cfg, "", os.Stderr)
 		if err != nil {
 			return err
 		}
