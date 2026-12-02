@@ -533,10 +533,27 @@ func partName(path string) string {
 	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".hgs-pull")
 }
 
+// partFor names the published content a partial file was started for: its
+// SHA-256 sits beside it. A partial file resumes only for that same content;
+// one started for an earlier generation (or by a client that wrote no name)
+// is begun again instead of being completed with another file's bytes.
+func partFor(tmp string) string { return tmp + ".sha256" }
+
+func partMatches(tmp, sha string) bool {
+	b, err := os.ReadFile(partFor(tmp))
+	return err == nil && strings.TrimSpace(string(b)) == sha
+}
+
+// dropPart removes a partial file and the name of its content.
+func dropPart(tmp string) {
+	os.Remove(tmp)
+	os.Remove(partFor(tmp))
+}
+
 // install verifies a written temporary file and puts it in place.
 func (p *puller) install(e BrokerEntry, tmp string, sum hash.Hash) error {
 	if hex.EncodeToString(sum.Sum(nil)) != e.SHA256 {
-		os.Remove(tmp)
+		dropPart(tmp)
 		return errors.New("received content does not match the published hash")
 	}
 	if err := setWritten(tmp, e.Modified); err != nil {
@@ -546,6 +563,7 @@ func (p *puller) install(e BrokerEntry, tmp string, sum hash.Hash) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
+	os.Remove(partFor(tmp))
 	return p.remember(e, path)
 }
 
@@ -581,7 +599,7 @@ func (p *puller) contentOnce(e BrokerEntry) error {
 	tmp := partName(path)
 	sum := sha256.New()
 	offset := int64(0)
-	if info, err := os.Lstat(tmp); err == nil && info.Mode().IsRegular() && info.Size() <= e.Size {
+	if info, err := os.Lstat(tmp); err == nil && info.Mode().IsRegular() && info.Size() <= e.Size && partMatches(tmp, e.SHA256) {
 		// Resume: the bytes already here count toward the hash.
 		f, err := os.Open(tmp)
 		if err == nil {
@@ -606,6 +624,9 @@ func (p *puller) contentOnce(e BrokerEntry) error {
 		flags = os.O_WRONLY | os.O_APPEND
 	} else {
 		offset, sum = 0, sha256.New()
+		if err := os.WriteFile(partFor(tmp), []byte(e.SHA256), 0600); err != nil {
+			return err
+		}
 	}
 	out, err := os.OpenFile(tmp, flags, 0600)
 	if err != nil {
@@ -656,6 +677,7 @@ func (p *puller) fetchBundle(items []BrokerEntry) error {
 			return err
 		}
 		tmp := partName(path)
+		os.Remove(partFor(tmp))
 		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			return err
@@ -747,6 +769,7 @@ func (p *puller) delta(e BrokerEntry, path string) error {
 	}
 	if head.Mode == "full" {
 		tmp := partName(path)
+		os.Remove(partFor(tmp))
 		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
 			return err

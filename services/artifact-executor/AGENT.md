@@ -85,8 +85,10 @@ what goes wrong and how to avoid it.
 18. **`broker-pull` resumes a dropped file by itself** for about a minute
     (network, broker restart). After a longer outage it ends with `transfer
     interrupted; pull again to resume`: run it again; it verifies the partial
-    file and continues. In `cmd`, do not read `%ERRORLEVEL%` on the same line
-    after `&`: it is expanded before the command runs.
+    file and continues. A partial file continues only for the content it was
+    started for: after a new generation replaced that file, the pull starts it
+    again. In `cmd`, do not read `%ERRORLEVEL%` on the same line after `&`: it
+    is expanded before the command runs.
 19. **The web page's broker list** is the client's `brokers.json`
     (`"brokers": [{name, endpoint, broker_fingerprint}]`). Adding a broker there,
     or with the page's Add, makes it appear on the left.
