@@ -645,7 +645,14 @@ in maintenance or offline. A person reserves one from the page or with
 `broker-device CONFIG reserve NAME holder= purpose= minutes=`; only the holder
 or an admin releases it. A job started with `device=NAME` holds the device
 until it finishes and is refused while someone else holds it; its expected end
-is the median of the same job's earlier runs, or `expected_minutes=`. The
+is the median of the same job's earlier runs, or `expected_minutes=`. A job
+that holds a device longer than its limit (`limit_minutes=` at start or in an
+update, else the device's `job_limit_minutes`, else 240 minutes, counted from
+the start) is ended as failed with a message saying so, and the device is
+released: a script that died or never reached its cleanup does not keep the
+device from everyone. The running broker checks every minute; a reservation and
+`broker-device list` check first. A device still held by a finished or missing
+job is released the same way. The
 Tests Broker tab shows the devices, the latest result per tested build and
 every run.
 

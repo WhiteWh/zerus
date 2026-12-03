@@ -36,6 +36,9 @@ type BrokerDevice struct {
 	Restricted bool `json:"restricted,omitempty"`
 	// Group lists alike devices together on the page (a console family).
 	Group string `json:"group,omitempty"`
+	// JobLimitMinutes: a job that holds the device longer is ended as failed
+	// and the device released, unless the job names its own limit_minutes.
+	JobLimitMinutes int `json:"job_limit_minutes,omitempty"`
 }
 
 // devicePolicy is a person's override of a device's restriction.
@@ -85,6 +88,9 @@ func validateDevices(c *BrokerConfig) error {
 		}
 		if !deviceKinds[d.Kind] || len(d.Group) > 60 || len(d.Label) > 80 || len(d.Note) > 200 || len(d.Serial) > 80 || len(d.Address) > 80 || len(d.Owner) > 80 {
 			return fmt.Errorf("device %s: kind is console, computer, mobile or other", d.Name)
+		}
+		if d.JobLimitMinutes < 0 || d.JobLimitMinutes > maxLimitMinutes {
+			return fmt.Errorf("device %s: job_limit_minutes is 0..%d", d.Name, maxLimitMinutes)
 		}
 		if c.Access != nil && d.Project != "" && !accessName(d.Project) {
 			return fmt.Errorf("device %s: project is invalid", d.Name)
@@ -173,6 +179,10 @@ func changeDevice(cfg *BrokerConfig, name string, c deviceChange) (DeviceState, 
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.State, "devices"), 0700); err != nil {
 		return DeviceState{}, err
+	}
+	// A job past its limit no longer keeps the device from a new holder.
+	if c.Action == "reserve" {
+		endOverdueDeviceJobs(cfg)
 	}
 	unlock, err := shortLock(filepath.Join(cfg.State, "devices", ".lock"))
 	if err != nil {
@@ -294,6 +304,7 @@ func expectedDuration(cfg *BrokerConfig, job string) time.Duration {
 // | release NAME [holder=] | maintenance|offline|free NAME [note=].
 func deviceCommand(cfg *BrokerConfig, args []string) error {
 	if len(args) == 1 && args[0] == "list" {
+		endOverdueDeviceJobs(cfg)
 		var list []DeviceState
 		for i := range cfg.Devices {
 			list = append(list, readDevice(cfg, &cfg.Devices[i]))

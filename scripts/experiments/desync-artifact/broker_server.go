@@ -627,6 +627,22 @@ func serveBrokerUntil(ctx context.Context, cfg *BrokerConfig, ready func([]strin
 	if ready != nil {
 		ready(addresses)
 	}
+	// Jobs that hold a device past their limit are ended while the broker
+	// runs, so a dead script's device comes free without anyone asking.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		tick := time.NewTicker(deviceSweepEvery)
+		defer tick.Stop()
+		for {
+			endOverdueDeviceJobs(cfg)
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
 	select {
 	case <-ctx.Done():
 		httpServer.Close()

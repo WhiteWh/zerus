@@ -39,6 +39,8 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
   broker-job CONFIG finish ID succeeded|failed [KEY=VALUE]
   broker-device CONFIG list|reserve|release|maintenance|offline|free NAME [holder= purpose= minutes=]
                                               devices tests run on; a job with device=NAME holds it
+                                              for up to limit_minutes= (the device's job_limit_minutes,
+                                              240 by default), then the broker ends it as failed
   broker-test CONFIG ID REPORT                finish a test job (kind=test output=... branch=...
                                               generation=...) from a JUnit XML or automation JSON report
   broker-ue CONFIG detect ROOT                module ue: suggest outputs for projects below ROOT
@@ -540,6 +542,9 @@ func jobCommand(cfg *BrokerConfig, args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := checkLimitField(fields); err != nil {
+			return err
+		}
 		id, err := newGenerationID(time.Now())
 		if err != nil {
 			return err
@@ -585,6 +590,10 @@ func jobCommand(cfg *BrokerConfig, args []string) error {
 		}
 		fields, err := keyValues(rest)
 		if err != nil {
+			return err
+		}
+		// A running job may move its own limit (limit_minutes counts from its start).
+		if err := checkLimitField(fields); err != nil {
 			return err
 		}
 		if j.Fields == nil {

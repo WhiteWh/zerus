@@ -78,7 +78,11 @@ avoid it; numbers in it are examples from real runs.
     runs out. To recover a stuck run, kill only the hung tool process, not the
     script: the script then reaches its `broker-test` or cleanup step and
     releases the device itself. Killing the script's own process skips its
-    cleanup.
+    cleanup. As a last resort the broker ends a job that holds a device past
+    its limit as `failed` and releases the device: `limit_minutes=` given at
+    `start`, else the device's `job_limit_minutes`, else 240 minutes, counted
+    from the start. A run that may take longer names its limit at `start`; a
+    running job moves it with `update ID limit_minutes=N`.
 14. **Leave the device as you found it.** A test that installs another build
     puts the previous one back inside the same job, before the device is
     released. Otherwise the next user tests the wrong build without noticing
