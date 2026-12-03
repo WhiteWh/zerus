@@ -132,6 +132,19 @@ func TestSetPullsMatchingGenerationsAndRunsAfterPull(t *testing.T) {
 		t.Fatalf("status %+v %v", s, err)
 	}
 
+	// A set may also list all its outputs, the configuration naming none.
+	all := *cfg
+	all.Output, all.Destination = "", ""
+	all.Set = &BrokerPullSet{Label: "build", Outputs: []BrokerPullMember{{Output: "game", Destination: filepath.Join(root, "code")}, cfg.Set.Outputs[0]}}
+	if got, err := pullOutput(&all, nil); err != nil || got.Output != "game" || got.Generation != code1 || got.Set[0].Generation != data1 {
+		t.Fatalf("a set listing every output: %+v %v", got, err)
+	}
+	twice := *cfg
+	twice.Set = &BrokerPullSet{Label: "build", Outputs: []BrokerPullMember{{Output: "game", Destination: filepath.Join(root, "other")}}}
+	if _, err := pullOutput(&twice, nil); err == nil || !strings.Contains(err.Error(), "named twice") {
+		t.Fatalf("an output named twice: %v", err)
+	}
+
 	writeFile(t, filepath.Join(data, "data.bin"), []byte("data 2"))
 	data2 := publish("data", "2")
 	failing := *cfg
@@ -155,5 +168,14 @@ func TestSetPullsMatchingGenerationsAndRunsAfterPull(t *testing.T) {
 	overlap.Set = &BrokerPullSet{Label: "build", Outputs: []BrokerPullMember{{Output: "data", Destination: filepath.Join(root, "code", "data")}}}
 	if _, err := pullOutput(&overlap, nil); err == nil || !strings.Contains(err.Error(), "overlap") {
 		t.Fatalf("overlapping destinations: %v", err)
+	}
+}
+
+// A configuration value of the wrong JSON type is named in JSON terms.
+func TestPullConfigNamesAWrongJSONType(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pull.json")
+	writeFile(t, path, []byte(`{"set": {"label": "build", "outputs": [{"output": "a", "destination": "C:/a", "seed_from": "C:/old"}]}}`))
+	if _, err := loadPullConfig(path); err == nil || !strings.Contains(err.Error(), `"set.outputs.0.seed_from" must be a list of strings`) {
+		t.Fatalf("%v", err)
 	}
 }

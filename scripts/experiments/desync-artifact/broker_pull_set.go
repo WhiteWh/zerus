@@ -45,17 +45,35 @@ func (cfg *BrokerPullConfig) checkSetAndAfterPull() error {
 	if cfg.Set == nil {
 		return nil
 	}
+	// A set may list all its outputs: the first is then the configuration's own.
+	if cfg.Output == "" && len(cfg.Set.Outputs) > 0 {
+		if cfg.Destination != "" || len(cfg.Parts) > 0 || len(cfg.SeedFrom) > 0 || cfg.RemoveExtra {
+			return errors.New("set: name the output of the top-level destination, parts or seed_from, or move them into the set's first output")
+		}
+		first := cfg.Set.Outputs[0]
+		cfg.Output, cfg.Destination, cfg.Parts, cfg.RemoveExtra, cfg.SeedFrom = first.Output, first.Destination, first.Parts, first.RemoveExtra, first.SeedFrom
+		cfg.Set.Outputs = cfg.Set.Outputs[1:]
+	}
+	if cfg.Output == "" || !brokerName.MatchString(cfg.Output) {
+		return errors.New("set: the configuration's output is missing or invalid")
+	}
+	if err := localPath(cfg.Destination); err != nil {
+		return fmt.Errorf("set: %s destination: %w", cfg.Output, err)
+	}
 	if !brokerLabel.MatchString(cfg.Set.Label) {
 		return errors.New("set: label is not a valid label name")
 	}
 	if len(cfg.Set.Outputs) == 0 || len(cfg.Set.Outputs) > 16 {
-		return errors.New("set: name 1..16 other outputs")
+		return errors.New("set: a set has 2..17 outputs")
 	}
 	seen := map[string]bool{strings.ToLower(cfg.Output): true}
 	dests := []string{cfg.Destination}
 	for _, m := range cfg.Set.Outputs {
-		if !brokerName.MatchString(m.Output) || seen[strings.ToLower(m.Output)] {
-			return fmt.Errorf("set: output %q is invalid or repeated", m.Output)
+		if !brokerName.MatchString(m.Output) {
+			return fmt.Errorf("set: output name %q is invalid", m.Output)
+		}
+		if seen[strings.ToLower(m.Output)] {
+			return fmt.Errorf("set: output %q is named twice (the top-level output is the set's first; the set's outputs list the others, or all of them when the top level names none)", m.Output)
 		}
 		seen[strings.ToLower(m.Output)] = true
 		if err := localPath(m.Destination); err != nil {

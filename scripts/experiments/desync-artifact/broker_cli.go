@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime/debug"
 	"sort"
@@ -70,9 +71,47 @@ func readStrictJSON(path string, limit int64, value any) error {
 	decoder := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
+		var wrong *json.UnmarshalTypeError
+		if errors.As(err, &wrong) && wrong.Field != "" {
+			return fmt.Errorf("configuration: %q must be %s, not %s", wrong.Field, jsonShape(wrong.Type), jsonValueName(wrong.Value))
+		}
 		return fmt.Errorf("configuration: %w", err)
 	}
 	return nil
+}
+
+// jsonShape names what a configuration field takes in JSON terms.
+func jsonShape(t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array:
+		if t.Elem().Kind() == reflect.String {
+			return `a list of strings, for example ["first", "second"]`
+		}
+		return "a list ([...])"
+	case reflect.Map, reflect.Struct, reflect.Pointer:
+		return "an object ({...})"
+	case reflect.String:
+		return "a string"
+	case reflect.Bool:
+		return "true or false"
+	default:
+		return "a number"
+	}
+}
+
+func jsonValueName(v string) string {
+	switch v {
+	case "array":
+		return "a list"
+	case "object":
+		return "an object"
+	case "bool":
+		return "true or false"
+	case "string":
+		return "a string"
+	default:
+		return "a " + v
+	}
 }
 
 func loadBrokerConfig(path string) (*BrokerConfig, error) {

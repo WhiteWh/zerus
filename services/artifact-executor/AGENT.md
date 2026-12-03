@@ -135,12 +135,14 @@ share their chunks too, but not all of them (item 17).
       build rebuilds each changed file in place from its old bytes; the
       destination then keeps one version.
     - To keep both builds on a client (a separate output, or a separate
-      destination), name the previous build's folder in the pull's
-      `seed_from`. A missing file is built from the file with the same relative
-      path there, or else the same file name; the seed is only read. The same
+      destination), list the previous build's folder in the pull's
+      `seed_from`, which is a list of folders even for one:
+      `"seed_from": ["D:\\old-build"]`. A missing file is built from the file with
+      the same relative path there, or else the same file name; the seed is
+      only read. The same
       works for the first pull of a new output when the client already has
       the content in another form, for example unpacked from an earlier
-      package: name that folder.
+      package: list that folder.
     - Without either, copy the previous file to the new file's path in the new
       destination before the first pull (a copy, not a link: the file is
       rebuilt in place). A copy on the same local disk costs seconds to minutes
@@ -164,7 +166,10 @@ share their chunks too, but not all of them (item 17).
     it are often separate outputs, and a client must never combine code of one
     build with data of another. Publish each output with the same label value
     (`build=1234`) and pull them with one configuration: `"set": {"label":
-    "build", "outputs": [{"output": ..., "destination": ...}]}`. The pull takes
+    "build", "outputs": [{"output": ..., "destination": ...}, ...]}`. Either
+    the configuration's own `output` and `destination` are the set's first
+    output and `outputs` lists the others, or the configuration names no
+    output and `outputs` lists them all. The pull takes
     the newest value every output has ready; while one output still lacks it,
     the pull takes the previous complete set, or says which output it waits
     for. `after_pull` runs once, after the whole set.

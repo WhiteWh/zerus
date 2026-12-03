@@ -652,9 +652,9 @@ every run.
 `generation` pins a generation instead of the newest ready one; `parts` limits a
 pull to named parts; `remove_extra` (whole outputs only) deletes local files the
 generation does not contain; `full` disables deltas. `seed_from` lists local
-folders holding earlier builds (another output's destination, for example): a
-file missing from the destination is built from the file with the same relative
-path there, or else the same name, so only its changed chunks travel; the seeds
+folders holding earlier builds (another output's destination, for example; a
+list also for one folder): a file missing from the destination is built from
+the file with the same relative path there, or else the same name, so only its changed chunks travel; the seeds
 are only read. The state folder must be
 outside the destination; it keeps file digests so an unchanged file is not
 hashed again.
@@ -667,6 +667,10 @@ code and the data built with it:
                                        "parts": [], "remove_extra": false, "seed_from": []}]}
 ```
 
+The configuration's own `output`, `destination`, `parts`, `remove_extra` and
+`seed_from` are the set's first output and `outputs` lists the others; or the
+configuration names no output and `outputs` lists them all, the first one
+taking the place of the configuration's own. An output named twice is refused.
 Publish each output of the set with the same `build=VALUE` label. The pull
 takes the newest generation of its own output whose value every other output
 has in a ready generation, so a client never gets code of one build with data
