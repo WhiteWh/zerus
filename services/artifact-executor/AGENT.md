@@ -27,17 +27,17 @@ avoid it; numbers in it are examples from real runs.
 4. **`workers` exists only at the top level** of the configuration and affects
    the whole broker, not one output.
 5. **Restarting the broker interrupts every running transfer.** Pulls wait out
-   a short restart (item 26); publishes from other computers fail. Before you
+   a short restart (item 30); publishes from other computers fail. Before you
    stop `broker-serve` to apply a configuration change, check on the broker's
    computer that nobody is connected and nothing is publishing:
    `Get-NetTCPConnection -LocalPort <port> -State Established` lists the
    connected clients, and no `hgs-executor.exe` process with `broker-publish`
-   or `broker-pull` in its command line may be running (item 34 says how to
+   or `broker-pull` in its command line may be running (item 38 says how to
    look without finding your own query).
 6. **A scheduled task that only launches the broker shows `Ready`, not
    `Running`, after a start.** After every restart, check the `broker-serve`
    process and that the listen port answers: a start that silently did nothing
-   (item 33) leaves the broker down.
+   (item 37) leaves the broker down.
 7. **One device, one broker.** Brokers do not see each other's reservations: a
    device listed in two brokers can be reserved twice. List a device only in
    the broker of the computer it is connected to.
@@ -92,16 +92,43 @@ avoid it; numbers in it are examples from real runs.
 ## Delivering a large rebuilt artifact to another site
 
 Any large artifact rebuilt with a small change (an application package, an
-installer, an archive, a disk image, generated data, application binaries),
-packed or encrypted ones included, usually shares most of its chunks with the
-previous build. Delivered right, only the changed chunks cross the link: in
-one run a 57 GB package arrived as about 1 GB instead of a two-hour download.
+installer, an archive, a disk image, generated data, application binaries)
+usually shares most of its chunks with the previous build. Delivered right,
+only the changed chunks cross the link: in one run a 57 GB package arrived as
+about 1 GB instead of a two-hour download. Packed or encrypted artifacts often
+share their chunks too, but not all of them (item 17).
 
-16. **Check at publication what will really travel:** `broker-publish` reports
-    `stored_new` against `bytes`. A small `stored_new` means the new build
-    shares most chunks with something the broker already has; a `stored_new`
-    close to `bytes` means it is new data, and every client downloads it whole.
-17. **Give the client a local base.** The client sends only what it lacks from
+16. **Check at publication what will really travel.** `broker-publish`
+    compares every file with its previous version, as a client holding the
+    previous generation would, and says so: `against generation P: 56.4 GB
+    reused (98.1%), 1.1 GB new data for a client holding it` (`reuse` and
+    `new_bytes` in the result). The generation keeps the figure, the page
+    shows it, and a pull's first line repeats it: `...; 1.1 GB of it is new
+    against generation P`. `stored_new` is something else: how much the
+    broker's store grew. New data far beyond the change behind it means every
+    client is about to download the artifact whole: find out why (item 17)
+    before anyone pulls it.
+17. **Do not publish a package that is encrypted or compressed as a whole;
+    publish what goes into it.** Some formats encrypt with a key stream that
+    depends on the position in the file, or compress the whole stream: a
+    change of a few kilobytes that shifts the content rewrites every byte
+    after it. In one run 20 KB of change made a 57 GB package travel whole,
+    three to four hours between sites, although the 54 GB archive inside it
+    was identical apart from that shift. The broker warns about such a file:
+    `its bytes look encrypted or compressed as a whole`, and about such a
+    generation: `only 0.2% of this generation matches generation P`. Publish
+    the package's inputs (its unpacked folder) instead and build the package
+    on the receiving side (item 21). Other encrypted formats encrypt in blocks
+    that follow the content and share their chunks well; the publication's
+    reuse line tells which kind you have.
+18. **Let the broker stop a costly mistake.** On an output that is large and
+    usually changes little, set `hold_new_gb` (more new data than this) or
+    `hold_reuse_below` (a percentage of reuse): a publication beyond it is
+    `held`. Clients keep getting the previous generation, and the pull says
+    `the newer generation ... is held until broker-confirm`. When the change
+    really was that large, the broker's operator runs `broker-confirm CONFIG
+    OUTPUT GENERATION`; otherwise fix the packaging and publish again.
+19. **Give the client a local base.** The client sends only what it lacks from
     a local file, the seed:
     - Publish the new build as a new generation of the same output, with the
       same file names. A pull into the destination that holds the previous
@@ -110,54 +137,75 @@ one run a 57 GB package arrived as about 1 GB instead of a two-hour download.
     - To keep both builds on a client (a separate output, or a separate
       destination), name the previous build's folder in the pull's
       `seed_from`. A missing file is built from the file with the same relative
-      path there, or else the same file name; the seed is only read.
+      path there, or else the same file name; the seed is only read. The same
+      works for the first pull of a new output when the client already has
+      the content in another form, for example unpacked from an earlier
+      package: name that folder.
     - Without either, copy the previous file to the new file's path in the new
       destination before the first pull (a copy, not a link: the file is
       rebuilt in place). A copy on the same local disk costs seconds to minutes
       even for tens of gigabytes, far less than any download: when in doubt,
       give the pull a seed.
-18. **Read the pull's first lines before it costs hours.** For every large file
+20. **Read the pull's first lines before it costs hours.** For every large file
     the pull says what will travel: `reusing 56.4 GB from seed ..., fetching
     1.1 GB`, or `no local copy to reuse; downloading 57.5 GB whole`. A whole
     download you did not expect means the base is missing: stop the pull and
-    give it one (item 17). The result shows `delta` (files rebuilt from a seed)
+    give it one (item 19). The result shows `delta` (files rebuilt from a seed)
     and `reused_bytes`.
-19. **Plan the bandwidth of whole downloads.** Between sites a link can carry
+21. **Build the artifact where it is used.** A pull configuration's
+    `after_pull` (a program and its arguments) runs in the destination once
+    the whole pull has succeeded, for example the packager that turns the
+    pulled inputs into a local package. It gets the output, generation,
+    destination and a file with the pull's result in `HGS_PULL_*` variables,
+    runs again only when a later pull changed something or it failed before,
+    and is stopped after `after_pull_minutes` (120 by default). A failure fails
+    the pull; the pulled files stay.
+22. **Outputs that must match travel as a set.** Code and the data built with
+    it are often separate outputs, and a client must never combine code of one
+    build with data of another. Publish each output with the same label value
+    (`build=1234`) and pull them with one configuration: `"set": {"label":
+    "build", "outputs": [{"output": ..., "destination": ...}]}`. The pull takes
+    the newest value every output has ready; while one output still lacks it,
+    the pull takes the previous complete set, or says which output it waits
+    for. `after_pull` runs once, after the whole set.
+23. **Plan the bandwidth of whole downloads.** Between sites a link can carry
     as little as 8-30 MB/s: one to two hours for 60 GB.
 
 ## Publishing
 
-20. **Publish only a finished folder.** `broker-publish` reads the output folder
+24. **Publish only a finished folder.** `broker-publish` reads the output folder
     as it is at that moment: files a producer is still writing end up
     half-written in the generation.
-21. **Older broker builds failed with `rename ... .cacnk: Access is denied`** on
+25. **Older broker builds failed with `rename ... .cacnk: Access is denied`** on
     outputs with repeated data (many identical files or chunks). Current builds
     write a repeated chunk once and keep a verified copy already in the store.
     If you still see it, the executable is old: report it to the broker's
     operator and never delete store files.
-22. **Large outputs** (around a million files, 150 GB and more) take tens of
+26. **Large outputs** (around a million files, 150 GB and more) take tens of
     minutes to publish. Never run two publishes of the same output at once.
-23. **A client loop waiting for a publication:** `broker-pull` answers `no
+27. **A client loop waiting for a publication:** `broker-pull` answers `no
     ready generation` until the publication finishes, and says whether one is
     running: `a publication of it has been running since <UTC time>`, or `no
     publication of it is running`. Keep waiting in the first case; in the
     second, nothing is coming and the loop should report it rather than wait
-    for hours. Poll every few minutes, not in a tight loop.
+    for hours. A generation `held until the broker's admin runs
+    broker-confirm` (item 18) is not coming by itself either: report it.
+    Poll every few minutes, not in a tight loop.
 
 ## Clients on other computers
 
-24. **Use a client executable that matches the broker.** An older
+28. **Use a client executable that matches the broker.** An older
     `hgs-executor` from an executor installation answers `unsupported command`
-    to `broker-*`, and an older client lacks the protections of item 26. Copy
+    to `broker-*`, and an older client lacks the protections of item 30. Copy
     the broker's executable into a separate client folder; do not replace an
     installed executor. Compare the SHA-256 of the executable you actually run
     with the broker's.
-25. **Client identity:** `hgs-executor identity-init <folder>\identity-init.json`
+29. **Client identity:** `hgs-executor identity-init <folder>\identity-init.json`
     (file content `{}`) creates `<folder>\identity` and prints its
     `fingerprint`, also kept in `identity\public.json`. The operator admits it
     with `broker-access CONFIG add NAME FINGERPRINT`; with a broker that takes
     access requests the client can ask from its web page instead.
-26. **`broker-pull` rides out network trouble by itself.** A request that could
+30. **`broker-pull` rides out network trouble by itself.** A request that could
     not connect, timed out or broke off (a whole file, a bundle of small
     files, a delta, a catalog page) is repeated for about two minutes of
     failures in a row; an attempt that received data starts the two minutes
@@ -173,21 +221,25 @@ one run a 57 GB package arrived as about 1 GB instead of a two-hour download.
     it was started for: after a new generation replaced that file, the pull
     starts it again. In `cmd`, do not read `%ERRORLEVEL%` on the same line
     after `&`: it is expanded before the command runs.
-27. **Watch a pull by what it reports.** Every 30 seconds the pull logs a
-    progress line: files done of the total, bytes received, the current rate
-    and the bytes reused from local files. A client's web page shows the bytes
+31. **Watch a pull by what it reports.** Every 30 seconds the pull logs a
+    progress line: files and bytes done of the total, bytes received of what
+    the files under way need, the current rate, an estimate of the time left
+    and the bytes reused from local files. `broker-pull PULLCONFIG status`
+    prints the same from another shell, and says `stopped` when the pulling
+    process ended without finishing. A client's web page shows the bytes
     received and the rate, with the latest line about the transfer (what will
     travel, a retry). Do not judge progress by the partial file's size or by
-    the process's I/O counters: on Windows both can stay at zero or stall for
-    minutes while data flows. The network adapter's receive rate is a last
+    the process's I/O counters: on Windows the size shown can lag far behind
+    (14 GB shown while 46 GB were written), and both can stall for minutes
+    while data flows. The network adapter's receive rate is a last
     resort.
-28. **The web page's broker list** is the client's `brokers.json`
+32. **The web page's broker list** is the client's `brokers.json`
     (`"brokers": [{name, endpoint, broker_fingerprint}]`). Adding a broker there,
     or with the page's Add, makes it appear on the left.
 
 ## Several sites, several clocks
 
-29. **Compare times in UTC.** Computers at different sites often keep
+33. **Compare times in UTC.** Computers at different sites often keep
     different time zones, and some clocks are simply wrong; comparing local
     times of a publication on one computer with a pull on another can invent
     a gap of hours. The broker records generations (`created`) and jobs
@@ -197,18 +249,18 @@ one run a 57 GB package arrived as about 1 GB instead of a two-hour download.
 
 ## Your own scripts around the broker (Windows)
 
-30. **PowerShell variable names are case-insensitive:** `$p = Start-Process ...`
+34. **PowerShell variable names are case-insensitive:** `$p = Start-Process ...`
     overwrites `$P` (for example a log path), and a later `Add-Content $P`
     writes into a file named after the process object. A loop does the same:
     `foreach ($c in ...)` overwrites `$C`, for example the path to
     `broker.json`.
-31. **`Select-String` takes the pattern first and the path second:**
+35. **`Select-String` takes the pattern first and the path second:**
     `Select-String $file -SimpleMatch "text"` searches for the file name. Name
     `-Path` and `-Pattern` explicitly.
-32. **Do not replace a running `.bat` file:** `cmd` reads it line by line while
+36. **Do not replace a running `.bat` file:** `cmd` reads it line by line while
     it runs. Write the new version next to it and switch after the run, or stop
     only the top `cmd` (its children keep running) and start the new file.
-33. **Names with spaces or brackets do not survive `ssh ... "powershell -File
+37. **Names with spaces or brackets do not survive `ssh ... "powershell -File
     script.ps1 -Name ..."`:** the quoting falls apart between the two shells,
     so a scheduled task named like `Build Broker (user)` arrives split, and
     `Start-ScheduledTask` finds nothing. Let the script find such names itself
@@ -216,25 +268,25 @@ one run a 57 GB package arrived as about 1 GB instead of a two-hour download.
     of passing them. `-EncodedCommand` is only a fallback: antivirus software
     may block an encoded command, and the `ssh` that sent it, when the command
     touches security settings (for example antivirus exclusions).
-34. **Looking for a process by its command line finds your own query.**
+38. **Looking for a process by its command line finds your own query.**
     `Get-CimInstance Win32_Process | Where-Object CommandLine -like
     '*broker-pull*'` also matches the shell running that very query: "a pull
     is still running" can be a false alarm, and a script that kills what it
     finds can kill itself. Filter by the program as well
     (`Name -eq 'hgs-executor.exe'`) or leave out your own process (`$PID` and
     its parent).
-35. **On a Windows SSH server the default shell is `cmd`.** In `ssh host
+39. **On a Windows SSH server the default shell is `cmd`.** In `ssh host
     "powershell -File a.ps1; Get-Content log | select -Last 5"`, `cmd` splits
     the line: `;` is no separator for it, and `|` pipes PowerShell's output
     into a `cmd` program (`'select' is not recognized`). The first command may
     run while the rest silently does not. Put the whole chain inside one
     `powershell -Command "..."`, or in a script file.
-36. **Windows PowerShell 5.1 sends text piped to a native program as ASCII**
+40. **Windows PowerShell 5.1 sends text piped to a native program as ASCII**
     (`$OutputEncoding`): every character outside ASCII arrives as `?`. Hand
     such text (JSON on stdin, a message with non-ASCII words) to a native
     command through a UTF-8 file, or set `$OutputEncoding =
     [System.Text.UTF8Encoding]::new($false)` first.
-37. **A long pull or publish started over SSH with `Start-Process` ends with
+41. **A long pull or publish started over SSH with `Start-Process` ends with
     the SSH session**, without any output. Start it as an independent process,
     with its output redirected to a log: `Invoke-CimMethod Win32_Process
     -MethodName Create -Arguments @{CommandLine='cmd /c "... > log.txt 2>&1"'}`,

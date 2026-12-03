@@ -54,6 +54,15 @@ type BrokerPullConfig struct {
 	// is built from a file there with the same relative path or name, so
 	// only its changed chunks travel; the seed is only read.
 	SeedFrom []string `json:"seed_from,omitempty"`
+	// Set pulls other outputs with this one, from the generations that
+	// carry the same value of a label (code and the data built with it).
+	Set *BrokerPullSet `json:"set,omitempty"`
+	// AfterPull is a command (program and arguments) run in the
+	// destination once everything pulled, for example a packager that
+	// builds a local package from the pulled files; AfterPullMinutes
+	// bounds it (default 120).
+	AfterPull        []string `json:"after_pull,omitempty"`
+	AfterPullMinutes int      `json:"after_pull_minutes,omitempty"`
 }
 
 func loadPullConfig(path string) (*BrokerPullConfig, error) {
@@ -84,6 +93,9 @@ func loadPullConfig(path string) (*BrokerPullConfig, error) {
 	}
 	if cfg.RemoveExtra && len(cfg.Parts) > 0 {
 		return nil, errors.New("remove_extra applies to a whole output, not to parts")
+	}
+	if err := cfg.checkSetAndAfterPull(); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }
@@ -244,6 +256,10 @@ type BrokerPulled struct {
 	ReceivedBytes int64  `json:"received_bytes"`
 	ReusedBytes   int64  `json:"reused_bytes"`
 	Seconds       int64  `json:"seconds"`
+	// Set holds the other outputs of a set pull; AfterPull says how the
+	// after_pull command went.
+	Set       []BrokerPulled `json:"set,omitempty"`
+	AfterPull string         `json:"after_pull,omitempty"`
 }
 
 type localRecord struct {
@@ -306,13 +322,19 @@ type puller struct {
 	wire    atomic.Int64
 	fastest atomic.Int64
 	seeds   seedFinder
+	// doneBytes is the size of the files done; expected the bytes to fetch
+	// for the files under way, as their transfers learn it.
+	doneBytes int64
+	expected  atomic.Int64
+	started   time.Time
 }
 
 func pullOutput(cfg *BrokerPullConfig, log io.Writer) (BrokerPulled, error) {
 	return pullOutputWith(cfg, log, PullHooks{})
 }
 
-func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (BrokerPulled, error) {
+// pullOne pulls one output.
+func pullOne(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (_ BrokerPulled, err error) {
 	started := time.Now()
 	d.Digest = d.SHA256{}
 	if err := localPath(cfg.Destination); err != nil {
@@ -344,6 +366,7 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 	if err := client.getJSON("/broker/v1/outputs/"+cfg.Output+"/generations", &list); err != nil {
 		return p.result, err
 	}
+	var held *BrokerGeneration
 	for _, g := range list.Generations {
 		if cfg.Generation != "" {
 			if g.ID == cfg.Generation {
@@ -352,10 +375,19 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 			}
 			continue
 		}
-		if g.State == "ready" && (cfg.Branch == "" || branchOf(g) == cfg.Branch) {
+		if cfg.Branch != "" && branchOf(g) != cfg.Branch {
+			continue
+		}
+		if g.State == "held" && held == nil {
+			held = &g
+		}
+		if g.State == "ready" {
 			p.gen = g
 			break
 		}
+	}
+	if p.gen.State == "held" {
+		return p.result, fmt.Errorf("generation %s is held until the broker's admin runs broker-confirm: %s", p.gen.ID, p.gen.Held)
 	}
 	if p.gen.ID == "" {
 		// A client waiting in a loop learns whether a publication is on its
@@ -363,6 +395,9 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 		waiting := "; no publication of it is running"
 		if list.Publishing != nil {
 			waiting = fmt.Sprintf("; a publication of it has been running since %s", list.Publishing.Started)
+		}
+		if held != nil {
+			waiting = fmt.Sprintf("; generation %s is held until the broker's admin runs broker-confirm: %s", held.ID, held.Held)
 		}
 		if cfg.Branch != "" {
 			return p.result, fmt.Errorf("the broker has no ready generation of this output from branch %q%s", cfg.Branch, waiting)
@@ -380,13 +415,23 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 		}
 	}
 	p.report()
-	p.progress("%s pulling %s generation %s (published %s): %d files, %s", utcNow(), cfg.Output, p.gen.ID, p.gen.Created, p.total, human(p.gen.Bytes))
+	if held != nil {
+		p.note(fmt.Sprintf("the newer generation %s is held until broker-confirm (%s); pulling %s", held.ID, held.Held, p.gen.ID))
+	}
+	newData := ""
+	if p.gen.Parent != "" && p.gen.NewBytes != nil {
+		newData = fmt.Sprintf("; %s of it is new against generation %s", human(*p.gen.NewBytes), p.gen.Parent)
+	}
+	p.progress("%s pulling %s generation %s (published %s): %d files, %s%s", utcNow(), cfg.Output, p.gen.ID, p.gen.Created, p.total, human(p.gen.Bytes), newData)
 	stopReports := make(chan struct{})
 	go p.reportProgress(stopReports)
 	defer close(stopReports)
 	if err := os.MkdirAll(cfg.State, 0700); err != nil {
 		return p.result, err
 	}
+	p.started = time.Now()
+	p.writeStatus(nil, false)
+	defer func() { p.writeStatus(err, true) }()
 	if err := os.MkdirAll(cfg.Destination, 0700); err != nil {
 		return p.result, err
 	}
@@ -605,6 +650,7 @@ func (p *puller) remember(e BrokerEntry, path string) error {
 	p.mu.Lock()
 	p.state.Files[e.Path] = localRecord{Size: info.Size(), Written: info.ModTime().UnixNano(), SHA256: e.SHA256}
 	p.done++
+	p.doneBytes += e.Size
 	p.mu.Unlock()
 	p.report()
 	return nil
@@ -630,8 +676,10 @@ func (p *puller) full(e BrokerEntry, why string) error {
 		}
 		p.bundle = append(p.bundle, e)
 		p.bundleN += e.Size
+		p.expected.Add(e.Size)
 		return nil
 	}
+	p.expected.Add(e.Size)
 	p.announce(e, "%s: %s; downloading %s whole", e.Path, why, human(e.Size))
 	p.submit(e, func() error { return p.content(e) })
 	return nil
@@ -936,6 +984,7 @@ func (p *puller) delta(e BrokerEntry, seedPath, path string, moved *int64) error
 		from = "seed " + seedPath
 	}
 	if head.Mode == "full" {
+		p.expected.Add(e.Size)
 		p.announce(e, "%s: too little of %s matches; downloading %s whole", e.Path, from, human(e.Size))
 		tmp := partName(path)
 		os.Remove(partFor(tmp))
@@ -963,6 +1012,7 @@ func (p *puller) delta(e BrokerEntry, seedPath, path string, moved *int64) error
 	if err != nil || target.Length() != e.Size || len(target.Chunks) != e.Chunks {
 		return errors.New("the broker sent an index that does not match the catalog")
 	}
+	p.expected.Add(head.Bytes + head.IndexBytes)
 	p.announce(e, "%s: reusing %s from %s, fetching %s", e.Path, human(e.Size-head.Bytes), from, human(head.Bytes))
 	spoolPath := filepath.Join(p.cfg.State, "delta-"+e.Key[:16]+".spool")
 	spool, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)

@@ -197,6 +197,10 @@ func (s *brokerServer) status(w http.ResponseWriter, r *http.Request) {
 
 func (s *brokerServer) generation(w http.ResponseWriter, r *http.Request, g *brokerGen, rest []string) {
 	if fresh, err := s.store.generation(g.meta.Output, g.meta.ID); err != nil || fresh.State != "ready" {
+		if fresh.State == "held" {
+			brokerFail(w, 409, "generation is held until the broker's admin runs broker-confirm: "+fresh.Held)
+			return
+		}
 		brokerFail(w, 410, "generation is no longer available: "+fresh.StaleReason)
 		return
 	}

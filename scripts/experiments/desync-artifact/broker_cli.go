@@ -25,6 +25,7 @@ import (
 const brokerUsage = `hgs-executor broker commands (see services/artifact-executor/README.md):
   broker-serve CONFIG                         serve admitted clients until stopped
   broker-publish CONFIG OUTPUT [LABEL=VALUE]  publish the output folder as a new generation
+  broker-confirm CONFIG OUTPUT GENERATION     let clients pull a generation held for its little reuse
   broker-access CONFIG add NAME FINGERPRINT [admin]
                                               admit a client key (admin: may also delete published builds)
   broker-access CONFIG revoke NAME            remove a client
@@ -42,7 +43,8 @@ const brokerUsage = `hgs-executor broker commands (see services/artifact-executo
   broker-ue CONFIG detect ROOT                module ue: suggest outputs for projects below ROOT
   broker-ue CONFIG follow ID LOG [idle=MIN] [publish=OUTPUT]
                                               module ue: follow a cook or automation log into a job
-  broker-pull PULLCONFIG                      fetch an output into a local folder
+  broker-pull PULLCONFIG [status]             fetch an output into a local folder (status: how a
+                                              running or the last pull of it goes)
   broker-request PULLCONFIG NAME              ask the broker for access; an admin admits it on the page
   broker-reserve PULLCONFIG DEVICE purpose=TEXT [minutes=N] [allowed_by=PERSON]
                                               hold a broker's device for this client (an agent needs
@@ -133,6 +135,12 @@ func brokerCommand(args []string) error {
 		cfg, err := loadPullConfig(config)
 		if err != nil {
 			return err
+		}
+		if len(rest) == 1 && rest[0] == "status" {
+			return printPullStatus(cfg)
+		}
+		if len(rest) != 0 {
+			return errors.New(brokerUsage)
 		}
 		result, err := pullOutput(cfg, os.Stderr)
 		if err != nil {
@@ -277,6 +285,26 @@ func brokerCommand(args []string) error {
 			return err
 		}
 		printJSON(result)
+		return nil
+	case "broker-confirm":
+		if len(rest) != 2 || !brokerName.MatchString(rest[0]) || !validGenerationID(rest[1]) {
+			return errors.New(brokerUsage)
+		}
+		store, err := newBrokerStore(cfg)
+		if err != nil {
+			return err
+		}
+		g, err := store.generation(rest[0], rest[1])
+		if err != nil {
+			return err
+		}
+		if g.State != "held" {
+			return fmt.Errorf("generation %s is %s, not held", g.ID, g.State)
+		}
+		if err := os.Remove(filepath.Join(store.generationDir(rest[0], rest[1]), "held.json")); err != nil {
+			return err
+		}
+		printJSON(map[string]string{"output": rest[0], "generation": rest[1], "state": "ready", "was_held": g.Held})
 		return nil
 	case "broker-drop", "broker-clean":
 		if (command == "broker-drop") != (len(rest) == 1) || (len(rest) == 1 && !brokerName.MatchString(rest[0])) {

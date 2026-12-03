@@ -67,6 +67,7 @@ type meter struct {
 	bytes   int64
 }
 
+// meter wraps a response body.
 func (p *puller) meter(r io.Reader, moved *int64) io.Reader {
 	return &meter{r: r, p: p, moved: moved, started: time.Now()}
 }
@@ -106,14 +107,99 @@ func (p *puller) reportProgress(stop <-chan struct{}) {
 			wire := p.wire.Load()
 			rate := float64(wire-last) / now.Sub(at).Seconds()
 			last, at = wire, now
-			p.mu.Lock()
-			done, total, reused := p.done, p.total, p.result.ReusedBytes
-			p.mu.Unlock()
-			p.progress("%s progress: %d of %d files, %s received (%.1f MB/s now), %s reused from local files",
-				utcNow(), done, total, human(wire), rate/1e6, human(reused))
+			s := p.status(rate)
+			fetch := ""
+			if s.ExpectedBytes > 0 {
+				fetch = fmt.Sprintf(" of %s to fetch for the files under way", human(s.ExpectedBytes))
+			}
+			left := ""
+			if s.Left != "" {
+				left = ", about " + s.Left + " left for them"
+			}
+			p.progress("%s progress: %d of %d files (%s of %s), %s received%s (%.1f MB/s now%s), %s reused from local files",
+				utcNow(), s.FilesDone, s.Files, human(s.DoneBytes), human(s.Bytes), human(wire), fetch, rate/1e6, left, human(s.ReusedBytes))
+			p.writeStatusOf(s)
 			p.report()
 		}
 	}
+}
+
+// pullStatus is what a pull writes to its state folder while it runs, for
+// broker-pull PULLCONFIG status: a large file's size on disk lags far behind
+// what was written into it.
+type pullStatus struct {
+	Output        string `json:"output"`
+	Generation    string `json:"generation"`
+	State         string `json:"state"` // running, done, failed
+	Error         string `json:"error,omitempty"`
+	PID           int    `json:"pid"`
+	Started       string `json:"started"`
+	Updated       string `json:"updated"`
+	Files         int    `json:"files"`
+	FilesDone     int    `json:"files_done"`
+	Bytes         int64  `json:"bytes"`
+	DoneBytes     int64  `json:"done_bytes"`
+	ReceivedBytes int64  `json:"received_bytes"`
+	ExpectedBytes int64  `json:"expected_bytes"`
+	ReusedBytes   int64  `json:"reused_bytes"`
+	Rate          string `json:"rate,omitempty"`
+	Left          string `json:"left,omitempty"`
+}
+
+func pullStatusPath(cfg *BrokerPullConfig) string {
+	return filepath.Join(cfg.State, "pull-"+cfg.Output+".status.json")
+}
+
+// status sums up the pull; rate is the current rate in bytes a second.
+func (p *puller) status(rate float64) pullStatus {
+	p.mu.Lock()
+	s := pullStatus{Output: p.cfg.Output, Generation: p.gen.ID, State: "running", PID: os.Getpid(),
+		Started: p.started.UTC().Format(time.RFC3339), Updated: utcNow(), Files: p.total, FilesDone: p.done,
+		DoneBytes: p.doneBytes, ReusedBytes: p.result.ReusedBytes}
+	p.mu.Unlock()
+	s.Bytes = p.gen.Bytes
+	if len(p.cfg.Parts) > 0 {
+		s.Bytes = 0
+		for _, part := range p.cfg.Parts {
+			s.Bytes += p.gen.Parts[part].Bytes
+		}
+	}
+	s.ReceivedBytes, s.ExpectedBytes = p.wire.Load(), p.expected.Load()
+	if rate > 0 {
+		s.Rate = fmt.Sprintf("%.1f MB/s", rate/1e6)
+		if s.ExpectedBytes > s.ReceivedBytes {
+			s.Left = (time.Duration(float64(s.ExpectedBytes-s.ReceivedBytes)/rate) * time.Second).Round(time.Minute).String()
+		}
+	}
+	return s
+}
+
+// writeStatus records the pull's state; ended with the pull's outcome.
+func (p *puller) writeStatus(err error, ended bool) {
+	s := p.status(0)
+	if ended {
+		s.State = "done"
+		if err != nil {
+			s.State, s.Error = "failed", err.Error()
+		}
+	}
+	p.writeStatusOf(s)
+}
+
+func (p *puller) writeStatusOf(s pullStatus) { _ = writeJSONFile(pullStatusPath(p.cfg), s) }
+
+// readPullStatus reads a pull's status; a running pull whose process is gone
+// says so.
+func readPullStatus(cfg *BrokerPullConfig) (pullStatus, error) {
+	var s pullStatus
+	if err := readJSONFile(pullStatusPath(cfg), MiB, &s); err != nil {
+		return s, fmt.Errorf("no pull of %s has recorded its state in %s yet", cfg.Output, cfg.State)
+	}
+	if s.State == "running" && !processAlive(s.PID) {
+		s.State = "stopped"
+		s.Error = "the pulling process ended without finishing"
+	}
+	return s, nil
 }
 
 // seedFinder looks for a local file to build a missing file from: the same

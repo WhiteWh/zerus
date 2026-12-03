@@ -378,10 +378,10 @@ function renderOutputRows(b, o, withTests) {
       ${iconBtn("copyconfig", "Copy pull.json", `data-output="${esc(o.name)}" data-branch="${esc(branch)}"`)}
       ${o.manage ? iconBtn("delete", "Delete", `data-output="${esc(o.name)}" data-gen="${esc(g.id)}" data-branch="${esc(branch)}"`, "danger") : ""}</div>`;
     html += `<tr class="${first ? "first" : "more"}"><td class="name">${first ? `${esc(o.name)}${parts.length ? `<div class="dim small">parts: ${parts.map(esc).join(", ")}</div>` : ""}` : ""}</td>
-      <td class="br" title="${esc(branch)}">${esc(branch)}${ready ? "" : `<div class="state-stale small">${esc(g.stale_reason || "no longer available")}</div>`}</td>
+      <td class="br" title="${esc(branch)}">${esc(branch)}${ready ? "" : `<div class="state-stale small">${esc(g.held ? "held: " + g.held : g.stale_reason || "no longer available")}</div>`}</td>
       <td>${srcs[0].commit ? `<span class="commit">${esc(short(srcs[0].commit))}</span>` : `<span class="dim">none</span>`}${srcs[0].dirty ? ` <span class="changed">local changes</span>` : ""}${others}</td>
       <td title="${esc(when(g.id))}, ${esc(ago(g.id))}">${esc(builtAt(g.id))}</td>
-      <td>${bytes(g.bytes)}<div class="dim small">${g.files} files</div></td>
+      <td>${bytes(g.bytes)}<div class="dim small">${g.files} files${g.parent && g.new_bytes != null ? `, ${bytes(g.new_bytes)} new` : ""}</div></td>
       ${withTests ? `<td>${test ? testBadge(test) : `<span class="dim">none</span>`}</td>` : ""}
       <td>${actions}</td></tr>`;
     if (prev) html += `<tr class="older"><td></td><td class="dim">previous</td><td>${prev.source && prev.source.commit ? `<span class="commit">${esc(short(prev.source.commit))}</span>` : ""}</td>

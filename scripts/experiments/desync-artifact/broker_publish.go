@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,6 +40,14 @@ type BrokerPublished struct {
 	Branch     string `json:"branch"`
 	Commit     string `json:"commit,omitempty"`
 	Dirty      bool   `json:"dirty,omitempty"`
+	// Against the previous generation (Parent): the bytes a client holding
+	// it reuses and the new data it downloads.
+	Parent      string   `json:"parent,omitempty"`
+	ReusedBytes int64    `json:"reused_bytes"`
+	NewBytes    int64    `json:"new_bytes"`
+	Reuse       string   `json:"reuse,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
+	Held        string   `json:"held,omitempty"`
 }
 
 // listOutput returns the output's file paths, sorted, below its root.
@@ -364,6 +373,7 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 		root = filepath.Join(store.generationDir(o.Name, id), "snapshot")
 	}
 	var prev *previousSources
+	parent := ""
 	if list, _ := store.generations(o.Name); len(list) > 0 {
 		// The same branch's newest generation first: its files are the most
 		// likely to be unchanged.
@@ -375,6 +385,7 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 				if open, err := store.open(o.Name, g.ID); err == nil {
 					defer open.Close()
 					prev = &previousSources{gen: open}
+					parent = g.ID
 				}
 				break
 			}
@@ -470,6 +481,11 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 			default:
 				result.Indexed++
 			}
+			result.ReusedBytes += out.reused
+			result.NewBytes += out.fresh
+			if out.warning != "" {
+				result.Warnings = append(result.Warnings, out.warning)
+			}
 			e := out.entry
 			meta.Files++
 			meta.Bytes += e.Size
@@ -511,6 +527,15 @@ func publishOutputLog(cfg *BrokerConfig, name string, labels map[string]string, 
 	}
 	meta.Pages = len(bounds)
 	meta.Carried = result.Carried
+	meta.Parent, meta.NewBytes = parent, &result.NewBytes
+	result.Parent = parent
+	held := judgeReuse(o, &result, log)
+	if held != "" {
+		if err := writeJSONFile(filepath.Join(tmp, "held.json"), map[string]string{"reason": held, "at": time.Now().UTC().Format(time.RFC3339)}); err != nil {
+			return result, err
+		}
+		result.Held = held
+	}
 	if err := writeJSONFile(filepath.Join(tmp, "bounds.json"), bounds); err != nil {
 		return result, err
 	}
@@ -549,6 +574,121 @@ type fileOutcome struct {
 	entry   BrokerEntry
 	private brokerPrivate
 	err     error
+	// reused and fresh split the file's bytes into those its previous
+	// version holds and new data; warning flags a file that changed whole.
+	reused, fresh int64
+	warning       string
+}
+
+// A publication or file reusing less than this share of the previous one
+// (when it had one) is reported: nearly always packaging, not a real change.
+const lowReuse = 0.05
+
+// lowReuseBytes: smaller files and generations are not worth a warning.
+var lowReuseBytes = int64(256 * MiB)
+
+// judgeReuse logs how much of the previous generation a publication reuses,
+// warns when it is next to nothing and returns why it is held, if it is.
+func judgeReuse(o *BrokerOutput, r *BrokerPublished, log io.Writer) string {
+	total := r.ReusedBytes + r.NewBytes
+	share := 0.0
+	if total > 0 {
+		share = float64(r.ReusedBytes) / float64(total)
+	}
+	if r.Parent == "" {
+		say(log, "%s %s: no earlier generation to compare with; a client downloads all %s", utcNow(), o.Name, human(total))
+	} else {
+		r.Reuse = fmt.Sprintf("%.1f%%", share*100)
+		say(log, "%s %s against generation %s: %s reused (%s), %s new data for a client holding it", utcNow(), o.Name, r.Parent, human(r.ReusedBytes), r.Reuse, human(r.NewBytes))
+		if share < lowReuse && r.NewBytes >= lowReuseBytes {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("only %s of this generation matches generation %s, so a client downloads %s: when the change behind it was small, "+
+				"files are encrypted or compressed as a whole (publish what goes into them instead), or the build rewrote everything", r.Reuse, r.Parent, human(r.NewBytes)))
+		}
+	}
+	for _, w := range r.Warnings {
+		say(log, "warning: %s", w)
+	}
+	var held []string
+	if o.HoldNewGB > 0 && float64(r.NewBytes) > o.HoldNewGB*1e9 {
+		held = append(held, fmt.Sprintf("%s of new data is over hold_new_gb %g", human(r.NewBytes), o.HoldNewGB))
+	}
+	if r.Parent != "" && o.HoldReuseBelow > 0 && share*100 < o.HoldReuseBelow && total > 0 {
+		held = append(held, fmt.Sprintf("it reuses %s of generation %s, under hold_reuse_below %g%%", r.Reuse, r.Parent, o.HoldReuseBelow))
+	}
+	if len(held) == 0 {
+		return ""
+	}
+	reason := strings.Join(held, "; ")
+	say(log, "held: %s; clients get it after broker-confirm", reason)
+	return reason
+}
+
+func say(log io.Writer, format string, args ...any) {
+	if log != nil {
+		fmt.Fprintf(log, format+"\n", args...)
+	}
+}
+
+// compareWithPrevious splits a newly indexed file into the bytes its
+// previous version holds and new data, as a client holding that version
+// would, and flags a large file that kept next to nothing of it.
+func compareWithPrevious(f *os.File, idx d.Index, path string, prev previousFile, hasPrev bool) (reused, fresh int64, warning string) {
+	size := idx.Length()
+	if !hasPrev {
+		return 0, size, ""
+	}
+	old, err := readIndex(prev.index)
+	if err != nil {
+		return 0, size, ""
+	}
+	have := make(map[d.ChunkID]struct{}, len(old.Chunks))
+	for _, c := range old.Chunks {
+		have[c.ID] = struct{}{}
+	}
+	for _, c := range idx.Chunks {
+		if _, ok := have[c.ID]; ok {
+			reused += int64(c.Size)
+		} else {
+			fresh += int64(c.Size)
+		}
+	}
+	if size < lowReuseBytes || float64(reused) >= lowReuse*float64(size) {
+		return reused, fresh, ""
+	}
+	share := fmt.Sprintf("%.1f%%", 100*float64(reused)/float64(size))
+	if h := sampledEntropy(f, size); h >= randomEntropy {
+		return reused, fresh, fmt.Sprintf("%s: %s, %s of it matches its previous version, and its bytes look encrypted or compressed as a whole (%.3f bits a byte): "+
+			"a small change inside rewrites all of it; publish what goes into it and build it where it is used", path, human(size), share, h)
+	}
+	return reused, fresh, fmt.Sprintf("%s: %s, only %s of it matches its previous version", path, human(size), share)
+}
+
+// randomEntropy: encrypted or compressed bytes come this close to 8 bits a
+// byte; ordinary files, even binaries, stay well below.
+const randomEntropy = 7.99
+
+// sampledEntropy estimates a file's entropy in bits a byte from 16 blocks
+// of 64 KiB spread over it.
+func sampledEntropy(f *os.File, size int64) float64 {
+	const blocks, block = 16, 64 * 1024
+	var counts [256]int64
+	var total int64
+	buf := make([]byte, block)
+	for i := int64(0); i < blocks; i++ {
+		n, _ := f.ReadAt(buf, size*i/blocks)
+		for _, b := range buf[:n] {
+			counts[b]++
+		}
+		total += int64(n)
+	}
+	h := 0.0
+	for _, c := range counts {
+		if c > 0 {
+			p := float64(c) / float64(total)
+			h -= p * math.Log2(p)
+		}
+	}
+	return h
 }
 
 type publisher2 struct {
@@ -623,7 +763,7 @@ func (p *publisher2) file(path string, prev previousFile, hasPrev bool) fileOutc
 		if hasPrev && prev.stored && prev.entry.SHA256 != "" {
 			idx := filepath.Join(p.tmp, "indexes", entryKey(path)+".caibx")
 			if os.Link(prev.index, idx) == nil {
-				return fileOutcome{kind: "carried", entry: prev.entry, private: prev.private}
+				return fileOutcome{kind: "carried", entry: prev.entry, private: prev.private, reused: prev.entry.Size}
 			}
 		}
 		return fileOutcome{kind: "skipped"}
@@ -680,7 +820,7 @@ func (p *publisher2) fileOnce(path string, prev previousFile, hasPrev bool) file
 		if os.Link(prev.index, indexPath) == nil {
 			priv.SHA256, priv.Chunks = prev.private.SHA256, prev.private.Chunks
 			e.SHA256, e.Chunks = prev.private.SHA256, prev.private.Chunks
-			return fileOutcome{kind: "reused", entry: e, private: priv}
+			return fileOutcome{kind: "reused", entry: e, private: priv, reused: e.Size}
 		}
 	}
 	var keep func(d.ChunkID, []byte) error
@@ -703,7 +843,9 @@ func (p *publisher2) fileOnce(path string, prev previousFile, hasPrev bool) file
 	}
 	priv.SHA256, priv.Chunks = sum, len(idx.Chunks)
 	e.SHA256, e.Chunks = sum, len(idx.Chunks)
-	return fileOutcome{kind: "indexed", entry: e, private: priv}
+	out := fileOutcome{kind: "indexed", entry: e, private: priv}
+	out.reused, out.fresh, out.warning = compareWithPrevious(f, idx, path, prev, hasPrev)
+	return out
 }
 
 // pruneGenerations keeps the newest `retain` generations of each branch and
@@ -727,7 +869,8 @@ func pruneGenerations(store brokerStore, output string, retain int) int {
 	kept := map[string]int{}
 	pruned := 0
 	for _, g := range list {
-		branch := branchOf(g)
+		// A held generation never pushes out the ready ones clients use.
+		branch := branchOf(g) + "\x00" + g.Held
 		if kept[branch] < retain {
 			kept[branch]++
 			continue
@@ -818,8 +961,9 @@ func cleanStore(cfg *BrokerConfig, store brokerStore) (int, int64, error) {
 			list, _ := store.generations(o.Name)
 			newest := map[string]bool{}
 			for _, g := range list {
-				if !newest[branchOf(g)] {
-					newest[branchOf(g)] = true
+				key := branchOf(g) + "\x00" + g.Held
+				if !newest[key] {
+					newest[key] = true
 					continue
 				}
 				if oldestID == "" || g.ID < oldestID {

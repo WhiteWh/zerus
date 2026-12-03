@@ -397,10 +397,12 @@ minutes of failures in a row, logging each retry; it breaks off and resumes a
 connection that carries nothing for two minutes or slowed to a crawl. A
 partial file continues only for the content it was started for. Every chunk is
 verified by its hash on the broker and on the client, and every file by its
-SHA-256. A pull logs, with UTC times, what will travel for each large file
-(its delta, or why it is downloaded whole) and a progress line every 30
-seconds; while no generation is ready it says whether a publication of the
-output is running and since when.
+SHA-256. A pull logs, with UTC times, how much of the generation is new
+against its parent, what will travel for each large file (its delta, or why it
+is downloaded whole) and a progress line every 30 seconds (files and bytes
+done, received of what the files under way need, the rate and the time left);
+while no generation is ready it says whether a publication of the output is
+running and since when.
 
 The broker listens only on configured literal private addresses (RFC 1918,
 100.64.0.0/10, loopback, IPv6 unique-local), so it works over any overlay
@@ -437,6 +439,25 @@ hgs-executor broker-serve D:\Broker\broker.json
 `broker-publish` indexes the folder into a new generation; files whose object,
 size and last write are unchanged reuse the previous index, so a republish of a
 mostly unchanged 400 GB output reads only what changed.
+
+Each publication compares its files with the same files of the previous
+generation (the newest of the same branch and `average`), as a client holding
+that generation would: the log line `against generation P: ... reused (N%),
+... new data for a client holding it` and the result's `parent`,
+`reused_bytes`, `new_bytes` and `reuse` say how much a client will download,
+and the generation records `parent` and `new_bytes` for clients and the page.
+`stored_new` is something else: how much the chunk store grew, after
+compression and sharing with every output. A large file that kept less than 5%
+of its previous version gets a warning, which says when its bytes look
+encrypted or compressed as a whole (a sampled entropy near 8 bits a byte): a
+small change inside such a file rewrites all of it, so publish what goes into
+it and build it on the receiving side (`after_pull`). A generation reusing
+less than 5% of its parent gets a warning too. `hold_new_gb` and
+`hold_reuse_below` (a percentage) on an output hold a publication that brings
+more new data, or reuses less: its state is `held`, clients keep getting the
+previous generation (the pull says so) and a pull pinned to it is refused,
+until `broker-confirm CONFIG OUTPUT GENERATION`. A held generation never
+pushes the ready ones out of `retain` or the store limit.
 
 An output has a `kind`, which the status faces group by:
 
@@ -637,6 +658,38 @@ path there, or else the same name, so only its changed chunks travel; the seeds
 are only read. The state folder must be
 outside the destination; it keeps file digests so an unchanged file is not
 hashed again.
+
+`set` pulls other outputs with this one, for outputs that must match, such as
+code and the data built with it:
+
+```json
+"set": {"label": "build", "outputs": [{"output": "game-data", "destination": "D:\\Builds\\data",
+                                       "parts": [], "remove_extra": false, "seed_from": []}]}
+```
+
+Publish each output of the set with the same `build=VALUE` label. The pull
+takes the newest generation of its own output whose value every other output
+has in a ready generation, so a client never gets code of one build with data
+of another; while the newest value is missing somewhere, it pulls the previous
+complete set, and with none it says which output lacks the value.
+Destinations must not overlap. `after_pull` is a command (program and
+arguments) run in the destination once the whole pull, set included,
+succeeded, for example a packager that builds a local package from the pulled
+inputs: `"after_pull": ["D:\\Tools\\pack.cmd", "D:\\Builds\\game.pkg"]`. It gets
+`HGS_PULL_OUTPUT`, `HGS_PULL_GENERATION`, `HGS_PULL_DESTINATION`,
+`HGS_PULL_BRANCH`, `HGS_PULL_COMMIT` and `HGS_PULL_RESULT` (a JSON file with
+the pull's result, the set included), and its output goes to the pull's log.
+It runs again only when a later pull changed something or it failed before;
+`after_pull_minutes` (120 by default) stops it when it runs longer (the command
+itself: one that starts other programs ends them). A failure fails the pull;
+the pulled files stay.
+
+`broker-pull PULLCONFIG status` prints how a running or the last pull of that
+configuration goes, from its state folder: files and bytes done, bytes
+received, what the files under way still need, the rate and an estimate of
+the time left; a pull whose process ended without finishing shows `stopped`.
+A large file's size on disk lags far behind what was written into it, so tell
+a pull's progress by this, by the log's progress lines or by the page.
 
 ## Teams and test broker
 

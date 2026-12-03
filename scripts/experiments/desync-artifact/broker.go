@@ -77,6 +77,12 @@ type BrokerOutput struct {
 	Kind    string            `json:"kind,omitempty"`
 	Include []string          `json:"include,omitempty"`
 	Sources []BrokerSourceRef `json:"sources,omitempty"`
+	// A publication that brings far more new data than its change should is
+	// held: clients do not get it until broker-confirm. HoldNewGB holds one
+	// with more new data than this against the previous generation;
+	// HoldReuseBelow one reusing less than this percentage of its bytes.
+	HoldNewGB      float64 `json:"hold_new_gb,omitempty"`
+	HoldReuseBelow float64 `json:"hold_reuse_below,omitempty"`
 }
 
 // BrokerZen names the zen tool, the server and the oplog a cook wrote.
@@ -159,6 +165,13 @@ type BrokerGeneration struct {
 	Parts       map[string]BrokerPartStat `json:"parts,omitempty"`
 	State       string                    `json:"state"`
 	StaleReason string                    `json:"stale_reason,omitempty"`
+	// Parent is the previous generation this one was compared with;
+	// NewBytes is the data a client holding the parent downloads (its
+	// files' chunks the parent's same files lack).
+	Parent   string `json:"parent,omitempty"`
+	NewBytes *int64 `json:"new_bytes,omitempty"`
+	// Held says why a publication waits for broker-confirm (state "held").
+	Held string `json:"held,omitempty"`
 }
 
 type brokerPage struct {
@@ -260,6 +273,9 @@ func (c *BrokerConfig) normalize() error {
 		}
 		if o.SettleSeconds == 0 {
 			o.SettleSeconds = 10
+		}
+		if o.HoldNewGB < 0 || o.HoldReuseBelow < 0 || o.HoldReuseBelow > 100 {
+			return fmt.Errorf("output %s: hold_new_gb must be positive and hold_reuse_below 0..100", o.Name)
 		}
 		if o.SettleSeconds < -1 || o.SettleSeconds > 3600 {
 			return fmt.Errorf("output %s: settle_seconds is -1..3600", o.Name)
@@ -563,6 +579,9 @@ func (s brokerStore) generation(output, id string) (BrokerGeneration, error) {
 	if readJSONFile(filepath.Join(dir, "stale.json"), 64*1024, &stale) == nil {
 		g.State = "stale"
 		g.StaleReason = stale.Reason
+	} else if readJSONFile(filepath.Join(dir, "held.json"), 64*1024, &stale) == nil {
+		g.State = "held"
+		g.Held = stale.Reason
 	}
 	return g, nil
 }
