@@ -897,6 +897,39 @@ pub(super) fn start_environment(vars: Vec<(String, String)>) -> Vec<(String, Str
         .collect()
 }
 
+/// How long a service start waits for each model server's model list.
+const MODEL_SERVER_READ: Duration = Duration::from_secs(5);
+
+/// The inline configuration of a service start: the context-hint plugin's
+/// overlay and the model servers' providers, either alone or both in one
+/// document. None when there is neither.
+pub(super) fn launch_configuration(
+    overlay: Option<&str>,
+    servers: Option<&crate::state::model_servers::OpenCodeProviders>,
+) -> Option<String> {
+    let mut document = overlay.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    if let Some(servers) = servers.filter(|servers| !servers.providers.is_empty()) {
+        let document = document.get_or_insert_with(|| serde_json::json!({}));
+        document["provider"] = Value::Object(servers.providers.clone());
+        // A running model server model is the default only where the person
+        // named none: their own choice in OpenCode's files always stands.
+        if let Some(model) = servers.default_model.as_ref().filter(|_| !person_names_a_model()) {
+            document["model"] = Value::String(model.clone());
+        }
+    }
+    document.map(|document| document.to_string())
+}
+
+/// Whether the person's global OpenCode configuration mentions a `model`
+/// (the default model); an unreadable file counts as naming one.
+fn person_names_a_model() -> bool {
+    let home = super::config_home();
+    ["opencode.json", "opencode.jsonc", "config.json"].iter().any(|name| match fs::read_to_string(home.join(name)) {
+        Ok(text) => text.contains("\"model\""),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
 /// Collect the child's exit without blocking, so it never stays a zombie.
 fn reap(mut child: std::process::Child) {
     if !matches!(child.try_wait(), Ok(Some(_))) {
@@ -945,7 +978,12 @@ pub(super) fn ensure_started() -> Result<Service> {
     }
     // Optional launch-only overlay: never edit the user's config or add a
     // plugin to a service already running. Inline caller overrides stay dropped.
-    let overlay = super::context_hint::overlay().filter(super::context_hint::starting);
+    let mut overlay = super::context_hint::overlay().filter(super::context_hint::starting);
+    // The model servers as this service's providers (owner, 2026-12-04).
+    let model_servers = crate::config::Config::load()
+        .ok()
+        .map(|config| crate::state::model_servers::opencode_providers(&config, MODEL_SERVER_READ))
+        .filter(|servers| !servers.providers.is_empty());
     let mut command = super::opencode_command()
         .map_err(|_| "OpenCode could not be started; install OpenCode 2".to_owned())?;
     #[cfg(target_os = "linux")]
@@ -977,8 +1015,16 @@ pub(super) fn ensure_started() -> Result<Service> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(overlay) = &overlay {
-        command.env("OPENCODE_CONFIG_CONTENT", &overlay.content);
+    if let Some(content) = launch_configuration(overlay.as_ref().map(|overlay| overlay.content.as_str()), model_servers.as_ref()) {
+        // The plugin's owner pins the service by its exact inline
+        // configuration, which now carries the providers as well.
+        if let Some(overlay) = overlay.as_mut() {
+            overlay.content = content.clone();
+        }
+        command.env("OPENCODE_CONFIG_CONTENT", content);
+    }
+    if let Some(servers) = &model_servers {
+        command.envs(servers.env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
     }
     #[cfg(target_os = "linux")]
     if let Some(runtime) = runtime_dir {
@@ -1021,6 +1067,85 @@ pub(super) fn ensure_started() -> Result<Service> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model_servers(
+        default_model: Option<&str>,
+    ) -> crate::state::model_servers::OpenCodeProviders {
+        let mut providers = serde_json::Map::new();
+        providers.insert(
+            "hgs-gb10".into(),
+            json!({"npm": "@ai-sdk/openai-compatible", "name": "gb10 (model server)",
+                "options": {"baseURL": "http://192.0.2.79:4000/v1", "apiKey": "{env:HGS_MODEL_SERVER_KEY_GB10}"},
+                "models": {"qwen3.8-flash-next": {"name": "Qwen", "tool_call": true, "limit": {"context": 262144, "output": 32768}}}}),
+        );
+        crate::state::model_servers::OpenCodeProviders {
+            providers,
+            env: vec![("HGS_MODEL_SERVER_KEY_GB10".into(), "secret-token".into())],
+            default_model: default_model.map(str::to_owned),
+        }
+    }
+
+    /// Owner, 2026-12-04: the context-hint overlay and the model servers'
+    /// providers go into one inline configuration; the key stays out of it.
+    #[test]
+    fn launch_configuration_merges_the_overlay_with_the_model_server_providers() {
+        let overlay = json!({"plugins": [{"package": "/state/hint", "options": {"nonce": "n1"}}]})
+            .to_string();
+        // Neither: no inline configuration at all.
+        assert_eq!(launch_configuration(None, None), None);
+        // An overlay alone stays exactly as it is (the context hint compares it).
+        assert_eq!(
+            launch_configuration(Some(&overlay), None).as_deref(),
+            Some(overlay.as_str())
+        );
+        // Servers without any provider add nothing.
+        let empty = crate::state::model_servers::OpenCodeProviders {
+            providers: serde_json::Map::new(),
+            env: Vec::new(),
+            default_model: Some("hgs-gb10/qwen3.8-flash-next".into()),
+        };
+        assert_eq!(launch_configuration(None, Some(&empty)), None);
+        let kept: Value =
+            serde_json::from_str(&launch_configuration(Some(&overlay), Some(&empty)).unwrap())
+                .unwrap();
+        assert_eq!(kept, serde_json::from_str::<Value>(&overlay).unwrap());
+        // The default model is given only where the person's own OpenCode
+        // configuration names none.
+        let expected_model = if person_names_a_model() {
+            Value::Null
+        } else {
+            json!("hgs-gb10/qwen3.8-flash-next")
+        };
+        // Servers alone: a document with their providers.
+        let servers = model_servers(Some("hgs-gb10/qwen3.8-flash-next"));
+        let text = launch_configuration(None, Some(&servers)).unwrap();
+        assert!(!text.contains("secret-token"), "{text}");
+        let only: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(only["provider"], Value::Object(servers.providers.clone()));
+        assert_eq!(only["model"], expected_model);
+        assert!(only.get("plugins").is_none());
+        // Both: the overlay's plugins and the servers' providers in one document.
+        let both: Value =
+            serde_json::from_str(&launch_configuration(Some(&overlay), Some(&servers)).unwrap())
+                .unwrap();
+        assert_eq!(
+            both["plugins"],
+            json!([{"package": "/state/hint", "options": {"nonce": "n1"}}])
+        );
+        assert_eq!(both["provider"], Value::Object(servers.providers.clone()));
+        assert_eq!(both["model"], expected_model);
+        // Without a running model nothing is named.
+        let idle: Value =
+            serde_json::from_str(&launch_configuration(None, Some(&model_servers(None))).unwrap())
+                .unwrap();
+        assert!(idle.get("model").is_none());
+        // An overlay that is not JSON is dropped; the servers still go.
+        let bad: Value =
+            serde_json::from_str(&launch_configuration(Some("{not json"), Some(&servers)).unwrap())
+                .unwrap();
+        assert_eq!(bad["provider"], Value::Object(servers.providers.clone()));
+        assert_eq!(launch_configuration(Some("{not json"), None), None);
+    }
 
     #[test]
     fn compact_queue_capability_checks_the_operations_actual_request_fields() {

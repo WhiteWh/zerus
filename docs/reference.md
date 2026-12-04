@@ -10836,6 +10836,12 @@ computer, local and never committed: `model-servers.json` in the private config
 folder (`~/.config/hgs/` by default), written owner-only. A missing file means
 no server and no extra tab.
 
+A server row is one machine or gateway (owner, 2026-12-04); Claude Code, Codex
+and OpenCode are harnesses that use it. A model-catalog/2 row serves every
+harness: Claude Code takes a service's Anthropic API name, Codex its OpenAI API
+name and OpenCode either ([OpenCode on model servers](#opencode-on-model-servers)).
+One row per server is enough; older setups with one row per agent still work.
+
 Each server row has a `name`; the API `base_url`
 (`http://` or `https://HOST[:PORT][/path]`, no credentials or query) and its
 `kind` (`openai` or `anthropic`); an optional `key` (stored only in this private
@@ -10968,10 +10974,10 @@ the installed Codex (`chat` before 0.100, `responses` from then on, where
 key from `HGS_MODEL_SERVER_KEY`, so neither the built-in OpenAI provider nor a
 ChatGPT login is used.
 Claude Code gets `ANTHROPIC_BASE_URL` (the root) and its model variables, with
-the token in `ANTHROPIC_AUTH_TOKEN`. OpenCode is not offered for a model server
-until it has a per-session provider contract; a global provider entry would
-break the session scope. The user's global agent configuration is never
-changed.
+the token in `ANTHROPIC_AUTH_TOKEN`. OpenCode takes the server as a provider of
+the service Zerus starts instead
+([OpenCode on model servers](#opencode-on-model-servers)). The user's global
+agent configuration is never changed.
 
 The key never travels on a command line: the launch leaves the session's secret
 environment in a private file and passes only its path to `hgs --run`, which
@@ -11037,8 +11043,8 @@ A session on a catalog server names a service (or one of its API names) with
 service's first `api_models` entry with `"wire": "anthropic"` and
 `ANTHROPIC_BASE_URL` from `gateway.anthropic_base_url`; Codex takes the
 `"wire": "openai"` entry and `gateway.openai_base_url`. A service without a
-name for the agent's wire is refused with that reason, so one row serves both
-agents and `kind` only matters for a server without a catalog. The window comes
+name for the agent's wire is refused with that reason, so one row serves every
+agent and `kind` only matters for a server without a catalog. The window comes
 from the catalog at launch: Claude Code gets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`
 and Codex `model_context_window` from the service's `context`, so switching a
 variant needs no edit of `contexts`. A launch waits at most 5 s for a fresh
@@ -11047,6 +11053,14 @@ offers only anthropic-wire API names, each with its window. The session
 records the server, the requested model and the resolved `service`,
 `api_model`, `variant` and `context`; a resume resolves them again and warns
 when the window changed since the launch.
+
+A catalog names its gateway by the host's own name (for example an mDNS
+`.local` name), which another computer may not resolve. When that host differs
+from the host of the row's `base_url`, Zerus keeps the gateway URL's scheme,
+port and path and uses the row's host, for Claude Code, Codex and OpenCode
+alike: a row `http://192.0.2.79:4000` with a gateway
+`http://gb10.local:4001/v1` gives `http://192.0.2.79:4001/v1`. Without a usable
+gateway URL the row's own base serves.
 
 ```text
 hgs model-server variant SERVER MODEL VARIANT [--restart] [--yes] [--detach]
@@ -11080,8 +11094,8 @@ it at once; a running one asks first, naming its sessions, and restarts. A
 `managed: false` service is greyed, without actions, as running outside the
 server's control. A stale read shows its cached rows under the failure and the
 time of that read. New session on a service offers each agent only when the
-service has an API name of its wire, and shows the API name and window the
-session will get.
+service has an API name of its wire (OpenCode: any API name), and shows the API
+name and window the session will get.
 
 Claude Code's Auto permission mode asks its safety classifier the same model,
 which a local server answers too slowly (`auto mode cannot determine the safety
@@ -11089,6 +11103,60 @@ of Bash`). A Claude session on a model server, or on an account whose settings
 point at a gateway, whose default mode would be Auto starts in acceptEdits
 instead and says so; an explicit `--permissions` or native permission flag is
 kept.
+
+### OpenCode on model servers
+
+OpenCode runs one shared service per user, so a model server reaches it as a
+provider of that service, not per session (owner, 2026-12-04). When Zerus
+starts the service (a launch or Start OpenCode), it passes every configured
+model server as an OpenCode provider in that start's inline configuration,
+`OPENCODE_CONFIG_CONTENT`; the person's OpenCode files are not edited. The
+provider ID is `hgs-<server>`: the server name lowercased, with every character
+other than a letter or digit turned into `-`.
+
+- A catalog server's provider uses `@ai-sdk/openai-compatible` on the
+  gateway's OpenAI base. Each service appears once, by its OpenAI API name, or
+  else by its Anthropic API name, with that model switched to
+  `@ai-sdk/anthropic` on the gateway's Anthropic base (`/v1` appended). The
+  cached catalog is used first; otherwise the start reads it for at most 5 s.
+- A server without a catalog serves the models of its `root/v1/models` list on
+  its `kind`, at `root/v1`: `@ai-sdk/openai-compatible` for `openai`,
+  `@ai-sdk/anthropic` for `anthropic`.
+- Context windows come from the catalog, where a manual `contexts` value wins;
+  a window no one reports is told as 32768.
+- The key never enters the configuration: the provider's `apiKey` is
+  `{env:HGS_MODEL_SERVER_KEY_<ID>}` (the ID after `hgs-`, uppercased, `-` as
+  `_`), and that variable is set only on the service process.
+
+At each start Zerus also probes the usual local addresses for `GET /v1/models`
+(0.8 s each): Ollama (`127.0.0.1:11434`), llama.cpp server (`127.0.0.1:8080`),
+LM Studio (`127.0.0.1:1234`) and vLLM (`127.0.0.1:8000`). One that answers
+becomes `hgs-local-ollama`, `hgs-local-llamacpp`, `hgs-local-lmstudio` or
+`hgs-local-vllm`, OpenAI-compatible, without embedding models, unless a
+configured model server already uses that local port. Any other server is added
+in Settings > Model servers.
+
+When the person's global OpenCode configuration (`opencode.json`,
+`opencode.jsonc` or `config.json` in the OpenCode configuration folder) names
+no `model`, the first running service of a configured catalog server becomes
+the service's default model; an unreadable file counts as naming one.
+
+Launch with `hgs opencode DIR --new -n TAG --model-server SERVER --model MODEL`,
+where MODEL is one of the server's models (a catalog service or API name) that
+Zerus turns into `hgs-<server>/<name>`, or with `--model hgs-<server>/<name>`
+directly. New
+session's OpenCode model picker lists these models too, and Model servers > New
+session offers OpenCode beside Claude Code and Codex. Before the launch, when
+the catalog says the model is not running, Zerus starts it with the server's up
+command as a detached `hgs run` and says so; OpenCode answers once it is ready.
+Such a session records its OpenCode model, not a model server binding, so
+`sessions SERVER` and Down's confirmation do not name it.
+
+The service knows only the providers it was started with. Zerus never restarts
+a running service: a model server added later appears after the service is
+stopped (`opencode service stop`) and Zerus starts it again, and a launch on an
+`hgs-` model the running service does not offer says exactly that. See
+[OpenCode](opencode.md#model-servers).
 
 <a id="deepseek"></a>
 

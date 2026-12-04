@@ -131,7 +131,7 @@ function SessionDialog(props: { server: ModelServer; model: string; onClose(): v
     // A service without the chosen agent's wire picks the other agent.
     if (!agents().find((a) => a.id === agent())?.ok) setAgent(agents().find((a) => a.ok)?.id ?? "");
   };
-  const name = () => (agent() === "codex" ? tr("Codex") : tr("Claude Code"));
+  const name = () => (agent() === "codex" ? tr("Codex") : agent() === "opencode" ? tr("OpenCode") : tr("Claude Code"));
   const start = () => {
     if (!canStart(agent(), model(), state(), folder(), tag())) return;
     props.onClose();

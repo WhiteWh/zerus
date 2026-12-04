@@ -1331,12 +1331,189 @@ pub(crate) fn session_settings(config: &Config, server_name: &str, agent: &str, 
             settings.secrets.push(format!("HGS_MODEL_SERVER_KEY={key}"));
         }
         "opencode" => {
-            return Err(Error::new(1, "OpenCode is not offered for a model server; start Codex or Claude Code"));
+            return Err(Error::new(1, "OpenCode takes a model server's models as its own providers; launch it with --model-server"));
         }
         other => return Err(Error::new(1, format!("A model server session starts claude or codex, not {other}"))),
     }
     settings.resolved = resolved;
     Ok(settings)
+}
+
+/// OpenCode (owner, 2026-12-04): the model servers as providers of the
+/// OpenCode service Zerus starts, given in that launch's inline configuration
+/// so the person's OpenCode files stay as they are. A server is one provider,
+/// `hgs-<server>`, whichever agents use it. A model-catalog/2 server's
+/// provider speaks OpenAI (`@ai-sdk/openai-compatible` on the gateway's
+/// OpenAI base) and lists every service once: under its OpenAI API name, else
+/// under its Anthropic API name with that model switched to
+/// `@ai-sdk/anthropic` on the gateway's Anthropic base (the catalog cached
+/// first). Without a catalog the server's model list is served on its `kind`. A server found running on
+/// this computer at a well-known port (Ollama, llama.cpp, LM Studio, vLLM) is
+/// added as `hgs-local-<name>` without any configuration, unless a configured
+/// server already names that address. The key never enters the
+/// configuration: it is `{env:...}` of a variable set only on the service.
+pub(crate) struct OpenCodeProviders {
+    pub providers: serde_json::Map<String, Value>,
+    pub env: Vec<(String, String)>,
+    /// A model a configured catalog server is running now, for a person whose
+    /// OpenCode configuration names no default model.
+    pub default_model: Option<String>,
+}
+
+/// The context OpenCode is told when a server reports none.
+const OPENCODE_DEFAULT_CONTEXT: u64 = 32_768;
+
+/// Model servers a person runs on this computer at their usual addresses,
+/// all OpenAI-compatible: (provider suffix, name, root).
+const LOCAL_SERVERS: &[(&str, &str, &str)] = &[
+    ("ollama", "Ollama", "http://127.0.0.1:11434"),
+    ("llamacpp", "llama.cpp", "http://127.0.0.1:8080"),
+    ("lmstudio", "LM Studio", "http://127.0.0.1:1234"),
+    ("vllm", "vLLM", "http://127.0.0.1:8000"),
+];
+
+/// How long a service start waits for a well-known local address.
+const LOCAL_PROBE: Duration = Duration::from_millis(800);
+
+/// The port of a root URL on this computer (localhost or 127.0.0.1); None
+/// for another host.
+fn local_port(root_url: &str) -> Option<String> {
+    let rest = root_url.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "80"));
+    matches!(host, "127.0.0.1" | "localhost").then(|| port.to_owned())
+}
+
+pub(crate) fn opencode_providers(config: &Config, timeout: Duration) -> OpenCodeProviders {
+    let mut out = OpenCodeProviders { providers: serde_json::Map::new(), env: Vec::new(), default_model: None };
+    let configured = load(config).unwrap_or_default();
+    for server in &configured {
+        let wire = match server.kind.as_str() {
+            "openai" | "anthropic" => server.kind.clone(),
+            _ => continue,
+        };
+        let name = format!("{} (model server)", server.name);
+        if super::model_catalog::is_catalog(server) {
+            let catalog = super::model_catalog::fetch(config, server, timeout)
+                .ok()
+                .or_else(|| super::model_catalog::cached(config, server).map(|(_, catalog)| catalog));
+            let Some(catalog) = catalog else { continue };
+            if out.default_model.is_none() {
+                out.default_model = super::model_catalog::ready_opencode_model(&catalog)
+                    .map(|api| format!("{}/{api}", provider_id(server)));
+            }
+            let anthropic = format!("{}/v1", super::model_catalog::gateway_base(server, &catalog, "anthropic").trim_end_matches('/'));
+            let models = super::model_catalog::opencode_models(server, &catalog)
+                .into_iter()
+                .map(|model| {
+                    let wire = (model.wire == "anthropic").then(|| anthropic.clone());
+                    (model.id, model.name, model.context, wire)
+                })
+                .collect();
+            add_opencode_provider(&mut out, &provider_id(server), &name, "openai", &super::model_catalog::gateway_base(server, &catalog, "openai"), models, &server.key);
+        } else {
+            let base = if wire == "anthropic" { anthropic_base(server) } else { openai_base(server) };
+            let models = model_names(config, server, timeout)
+                .into_iter()
+                .map(|model| { let context = server.contexts.get(&model).copied(); (model.clone(), model, context, None) })
+                .collect();
+            add_opencode_provider(&mut out, &provider_id(server), &name, &wire, &base, models, &server.key);
+        }
+    }
+    let taken: Vec<String> = configured.iter().filter_map(|server| local_port(&root(server))).collect();
+    for (id, label, url) in LOCAL_SERVERS {
+        if local_port(url).is_some_and(|port| taken.contains(&port)) {
+            continue;
+        }
+        let server = Server { name: format!("local-{id}"), base_url: (*url).to_owned(), kind: "openai".into(), ..Default::default() };
+        // Embedding models answer no chat; they stay out of the agent's list.
+        let models: Vec<(String, String, Option<u64>, Option<String>)> = model_names(config, &server, LOCAL_PROBE)
+            .into_iter()
+            .filter(|name| !name.to_ascii_lowercase().contains("embed") && checked_model(name).is_ok())
+            .map(|name| (name.clone(), name, None, None))
+            .collect();
+        add_opencode_provider(&mut out, &format!("hgs-local-{id}"), &format!("{label} on this computer"), "openai", &openai_base(&server), models, "");
+    }
+    out
+}
+
+/// One provider: (model, display name, context, the Anthropic base of a model
+/// that speaks Anthropic in an OpenAI provider) for each model.
+fn add_opencode_provider(
+    out: &mut OpenCodeProviders,
+    provider: &str,
+    name: &str,
+    wire: &str,
+    base: &str,
+    models: Vec<(String, String, Option<u64>, Option<String>)>,
+    key: &str,
+) {
+    if models.is_empty() || out.providers.contains_key(provider) {
+        return;
+    }
+    // @ai-sdk/anthropic appends /messages to its base, so it takes `/v1`.
+    let (npm, base) = if wire == "anthropic" {
+        ("@ai-sdk/anthropic", format!("{}/v1", base.trim_end_matches('/')))
+    } else {
+        ("@ai-sdk/openai-compatible", base.to_owned())
+    };
+    let variable = format!("HGS_MODEL_SERVER_KEY_{}", provider.trim_start_matches("hgs-").to_ascii_uppercase().replace('-', "_"));
+    let mut entries = serde_json::Map::new();
+    for (id, display, context, anthropic) in models.into_iter().take(256) {
+        let context = context.unwrap_or(OPENCODE_DEFAULT_CONTEXT);
+        let output = (context / 4).clamp(1024, 32_768);
+        let mut entry = json!({"name": display, "tool_call": true, "limit": {"context": context, "output": output}});
+        // OpenCode takes a model's own npm and API base over its provider's.
+        if let Some(api) = anthropic {
+            entry["provider"] = json!({"npm": "@ai-sdk/anthropic", "api": api});
+        }
+        entries.insert(id, entry);
+    }
+    out.providers.insert(provider.to_owned(), json!({
+        "npm": npm,
+        "name": name,
+        "options": {"baseURL": base, "apiKey": format!("{{env:{variable}}}")},
+        "models": entries,
+    }));
+    out.env.push((variable, if key.is_empty() { "local".to_owned() } else { key.to_owned() }));
+}
+
+/// Before an OpenCode launch on `hgs-<server>/<model>`: when the server's
+/// catalog says the model is not running, its up command starts it as a
+/// detached `hgs run` (the Model servers tab's Up). A note for the person, or
+/// None when nothing had to start.
+pub(crate) fn opencode_up(config: &Config, model_value: &str) -> Option<String> {
+    let (provider, api) = model_value.split_once('/')?;
+    let server = load(config).ok()?.into_iter().find(|server| provider_id(server) == provider)?;
+    if !super::model_catalog::is_catalog(&server) {
+        return None;
+    }
+    let catalog = super::model_catalog::fetch(config, &server, Duration::from_secs(5))
+        .ok()
+        .or_else(|| super::model_catalog::cached(config, &server).map(|(_, catalog)| catalog))?;
+    let (service, state) = super::model_catalog::service_state(&catalog, api)?;
+    if matches!(state.as_str(), "ready" | "starting") {
+        return None;
+    }
+    Some(match up(config, &server, &service, true) {
+        Ok(_) => format!("Starting {service} on {}; OpenCode answers once it is ready (Model servers shows its progress)", server.name),
+        Err(failure) => format!("{service} on {} is {state} and did not start: {}", server.name, failure.detail()),
+    })
+}
+
+/// The OpenCode model of `model` on `server_name`: `hgs-<server>/<API name>`.
+pub(crate) fn opencode_model(config: &Config, server_name: &str, model: &str) -> Result<String> {
+    let server = load(config)?.into_iter().find(|server| server.name == server_name)
+        .ok_or_else(|| Error::new(1, format!("Unknown model server {server_name}")))?;
+    let model = checked_model(model)?;
+    let api = if super::model_catalog::is_catalog(&server) {
+        super::model_catalog::opencode_name(config, &server, &model)?
+    } else if matches!(server.kind.as_str(), "openai" | "anthropic") {
+        model
+    } else {
+        return Err(Error::new(1, format!("{server_name} serves {}, which OpenCode cannot use", server.kind)));
+    };
+    Ok(format!("{}/{api}", provider_id(&server)))
 }
 
 /// The settings file a Claude launch on `server` passes with `--settings`: its
@@ -2528,9 +2705,10 @@ mod tests {
         assert!(codex.args[1].contains("env_key=\"HGS_MODEL_SERVER_KEY\""));
         assert!(codex.args[1].contains(&format!("wire_api=\"{}\"", wire_api_for(installed_codex_version()))));
         assert_eq!(&codex.args[2..], ["-c", "model_provider=hgs-lab", "--model", "small"]);
-        // N1: OpenCode has no per-session provider; it is not offered.
+        // OpenCode takes the server as a provider of its service, never as
+        // per-session settings (owner, 2026-12-04).
         let error = session_settings(&config, "lab", "opencode", "small").unwrap_err().to_string();
-        assert!(error.contains("OpenCode is not offered"), "{error}");
+        assert!(error.contains("launch it with --model-server"), "{error}");
         // Anthropic-compatible settings for Claude Code: the root, and the
         // token only in the secret set.
         let mut anthropic = server.clone();

@@ -4486,15 +4486,26 @@ fn launch(
         if options.account.as_deref().is_some_and(|id|id!="native-opencode") {return Err(Error::new(1,"Choose native-opencode; separate OpenCode profiles are not supported"));}
         if options.resume || !options.extra.is_empty() || options.fresh || options.remote_control {return Err(Error::new(1,"Use saved HGS session names to resume OpenCode; select a model with --model provider/model"));}
         if options.effort.is_some() && options.model.is_none() {return Err(Error::new(1,"--effort needs --model"));}
-        // U60 (#658 N1): OpenCode has no per-session provider contract; a model
-        // server session on it would need a global provider entry, so it is not
-        // offered. Codex and Claude Code get session-scoped settings instead.
-        if options.model_server.is_some() {
-            return Err(Error::new(1, "OpenCode is not offered for a model server; start Codex or Claude Code"));
+        // Owner, 2026-12-04: OpenCode takes the model servers as providers of
+        // the service Zerus starts (U60 #658 N1 refused it while that needed a
+        // global provider entry); --model-server names the server's model.
+        let server_model = match options.model_server.as_deref() {
+            Some(server) => {
+                let model = options.model.as_deref().ok_or_else(|| Error::new(1, "--model-server needs --model MODEL"))?;
+                Some(crate::state::model_servers::opencode_model(config, server, model)?)
+            }
+            None => None,
+        };
+        let model = server_model.as_deref().or(options.model.as_deref());
+        // A model server's model that is not running starts first.
+        if !options.dry {
+            if let Some(note) = model.and_then(|model| crate::state::model_servers::opencode_up(config, model)) {
+                eprintln!("hgs: {note}");
+            }
         }
         let project=if project=="/" {"root".into()}else{sanitize(&project)};
         let tag=if options.tag.is_empty(){"main"}else{&options.tag};let name=format!("opencode/{project}/{tag}");
-        state::opencode::launch(&name,&directory,options.launch_id.as_deref(),options.model.as_deref(),options.effort.as_deref(),options.dry,options.new_only).map_err(|e|Error::new(1,e))?;
+        state::opencode::launch(&name,&directory,options.launch_id.as_deref(),model,options.effort.as_deref(),options.dry,options.new_only).map_err(|e|Error::new(1,e))?;
         if !options.dry { record_native_launch(options.launch_id.as_deref(), &name); }
         if !options.dry {println!("OpenCode session ready: {name}\nOpen this session in Zerus.");}return Ok(0);
     }

@@ -8,7 +8,12 @@ from Ollama's list (`GET /api/tags` on `http://127.0.0.1:11434`), the address Cl
 Code calls, an optional context window and an optional start command. The desktop
 no longer offers Ollama as an agent of its own (owner, 2026-12-04): such an account
 is a Claude account and New session lists it under Claude. To use a local model in
-the desktop, configure it as an OpenCode provider ([OpenCode](opencode.md#configure-a-local-model)).
+the desktop, choose OpenCode: a service Zerus starts finds Ollama, llama.cpp
+server, LM Studio and vLLM at their usual local addresses and offers their
+models as `hgs-local-*` providers, and a server elsewhere is added in Settings >
+Model servers ([OpenCode](opencode.md#model-servers)). A model server is one
+machine or gateway; Claude Code, Codex and OpenCode each use it, and a
+model-catalog/2 row serves all three (Model servers in `docs/reference.md`).
 The CLI is
 
 ```sh

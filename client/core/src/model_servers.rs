@@ -1190,7 +1190,7 @@ pub fn session_launch(
     model: &str,
     launch_id: &str,
 ) -> Result<Invocation, String> {
-    if !matches!(agent, "codex" | "claude")
+    if !matches!(agent, "codex" | "claude" | "opencode")
         || folder.trim().is_empty()
         || folder.starts_with('-')
         || folder.chars().any(char::is_control)

@@ -8233,6 +8233,10 @@
   "Harnesses": "Харнесы",
   "Harnesses: %1": "Харнесы: %1",
   "The build brokers page did not open": "Страница брокеров сборок не открылась",
-  "Opening the build brokers page": "Открывается страница брокеров сборок",
-  "native configuration": "собственная конфигурация"
+  "Opening the build brokers page": "Открывается страница брокеров сборок"
+,
+  "native configuration": "собственная конфигурация",
+  "OpenCode model %1": "Модель OpenCode %1",
+  "%1 has no API name on %2": "У %1 нет имени API на %2",
+  "OpenCode": "OpenCode"
 }

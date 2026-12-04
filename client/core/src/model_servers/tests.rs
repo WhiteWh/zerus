@@ -439,10 +439,55 @@ fn a_session_starts_through_hgs_with_the_server_and_model() {
             "small"
         ]
     );
-    assert!(session_launch("opencode", "/w", "t", "lab", "m", id).is_err());
+    assert!(session_launch("gemini", "/w", "t", "lab", "m", id).is_err());
+    assert!(session_launch("", "/w", "t", "lab", "m", id).is_err());
     assert!(session_launch("codex", "", "t", "lab", "m", id).is_err());
     assert!(session_launch("codex", "/w", "-t", "lab", "m", id).is_err());
     assert!(session_launch("codex", "/w", "t", "lab", "m", "x").is_err());
+}
+
+/// Owner, 2026-12-04: OpenCode starts on a model server through the same
+/// `hgs` launch as Codex and Claude Code; another agent is still refused.
+#[test]
+fn an_opencode_session_starts_through_hgs_with_the_server_and_model() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let call = session_launch(
+        "opencode",
+        "/work/app",
+        "local",
+        "gb10",
+        "qwen3.8-flash-next",
+        id,
+    )
+    .unwrap();
+    assert_eq!(
+        call.args,
+        [
+            "opencode",
+            "/work/app",
+            "--new",
+            "-n",
+            "local",
+            "--launch-id",
+            id,
+            "-d",
+            "--model-server",
+            "gb10",
+            "--model",
+            "qwen3.8-flash-next"
+        ]
+    );
+    assert!(call.stdin.is_none());
+    for agent in ["gemini", "OpenCode", "opencode ", "--opencode", "hgs"] {
+        assert!(
+            session_launch(agent, "/work/app", "local", "gb10", "m", id).is_err(),
+            "{agent}"
+        );
+    }
+    // The other fields are checked for OpenCode as for the other agents.
+    assert!(session_launch("opencode", "", "t", "gb10", "m", id).is_err());
+    assert!(session_launch("opencode", "/w", "-t", "gb10", "m", id).is_err());
+    assert!(session_launch("opencode", "/w", "t", "gb10", "m", "x").is_err());
 }
 
 /// Owner spec 2026-11-14: a model-catalog/2 status carries each service's

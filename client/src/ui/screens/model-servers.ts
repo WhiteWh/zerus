@@ -101,23 +101,31 @@ export function tagFor(model: string): string {
   return (model.split("/").pop() ?? "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 40).replace(/^-+|-+$/g, "");
 }
 
-export interface AgentChoice { id: "codex" | "claude"; name: string; ok: boolean; how: string }
-/** Codex needs an OpenAI-compatible API, Claude Code an Anthropic one. */
+export interface AgentChoice { id: "codex" | "claude" | "opencode"; name: string; ok: boolean; how: string }
+/** The OpenCode provider of a model server, as the OpenCode service Zerus starts names it. */
+export const openCodeProvider = (server: ModelServer) => `hgs-${server.name.toLowerCase().replace(/[^a-z0-9]/g, "-")}`;
+/**
+ * Codex needs an OpenAI-compatible API, Claude Code an Anthropic one. OpenCode
+ * (owner, 2026-12-04) takes the server as one provider, `hgs-<server>`: a
+ * catalog model goes by its OpenAI API name, else by its Anthropic one.
+ */
 export function agentChoices(server: ModelServer, model?: ModelServerModel): AgentChoice[] {
   // model-catalog/2: the service's API names decide, one row for both agents.
   const apis = model?.catalog?.api_models;
   if (server.protocol === "model-catalog/2" && apis) {
     const name = (wire: string) => apis.find((api) => api.wire === wire)?.id;
-    const openaiName = name("openai"), anthropicName = name("anthropic");
+    const openaiName = name("openai"), anthropicName = name("anthropic"), ownName = openaiName ?? anthropicName;
     return [
       { id: "codex", name: tr("Codex"), ok: !!openaiName, how: openaiName ? tr("OpenAI API name %1 for this session", openaiName) : tr("%1 has no OpenAI API name on %2", model!.name, server.name) },
       { id: "claude", name: tr("Claude Code"), ok: !!anthropicName, how: anthropicName ? tr("Anthropic API name %1 for this session", anthropicName) : tr("%1 has no Anthropic API name on %2", model!.name, server.name) },
+      { id: "opencode", name: tr("OpenCode"), ok: !!ownName, how: ownName ? tr("OpenCode model %1", `${openCodeProvider(server)}/${ownName}`) : tr("%1 has no API name on %2", model!.name, server.name) },
     ];
   }
   const openai = server.kind === "openai";
   return [
     { id: "codex", name: tr("Codex"), ok: openai, how: openai ? tr("OpenAI-compatible provider for this session") : tr("needs an OpenAI-compatible API; %1 serves Anthropic", server.name) },
     { id: "claude", name: tr("Claude Code"), ok: !openai, how: !openai ? tr("Anthropic base URL for this session") : tr("needs an Anthropic-compatible API; %1 serves OpenAI", server.name) },
+    { id: "opencode", name: tr("OpenCode"), ok: true, how: tr("OpenCode model %1", `${openCodeProvider(server)}/${model?.name ?? ""}`) },
   ];
 }
 
@@ -125,8 +133,8 @@ export function agentChoices(server: ModelServer, model?: ModelServerModel): Age
 export function sessionSummary(agent: string, server: ModelServer, model: string, row?: ModelServerModel): string {
   const facts = row?.catalog;
   if (server.protocol === "model-catalog/2" && facts) {
-    const wire = agent === "codex" ? "openai" : "anthropic";
-    const api = facts.api_models.find((entry) => entry.wire === wire)?.id ?? model;
+    const named = (wire: string) => facts.api_models.find((entry) => entry.wire === wire)?.id;
+    const api = (agent === "codex" ? named("openai") : agent === "opencode" ? named("openai") ?? named("anthropic") : named("anthropic")) ?? model;
     const window = facts.context_manual || facts.context;
     return `agent     ${agent}, ${tr("on this computer")}\nprovider  ${server.name}\nservice   ${model}  ${facts.variant}\nmodel     ${api}\ncontext   ${window ? contextText(window) : tr("not reported")}${facts.context_manual ? `  ${tr("manual")}` : ""}\nkey       ${server.has_key ? tr("from the private store") : tr("none")}`;
   }

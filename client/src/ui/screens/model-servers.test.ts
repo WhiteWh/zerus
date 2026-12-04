@@ -46,7 +46,10 @@ describe("model servers tab", () => {
   });
 
   it("New session offers the agent the API speaks and names the session as hgs does", () => {
-    expect(agentChoices(server()).map((a) => [a.id, a.ok])).toEqual([["codex", true], ["claude", false]]);
+    expect(agentChoices(server()).map((a) => [a.id, a.ok])).toEqual([["codex", true], ["claude", false], ["opencode", true]]);
+    // OpenCode takes the server as its provider hgs-<server> (owner, 2026-12-04).
+    expect(agentChoices(server(), { name: "small", state: "running", label: { source: "" }, since: 0, usable: true, can_down: false, can_up: false })[2].how)
+      .toBe("OpenCode model hgs-lab/small");
     expect(agentChoices(server({ kind: "anthropic" }))[0].how).toBe("needs an OpenAI-compatible API; lab serves Anthropic");
     expect(projectOf("C:\\work\\my.app\\")).toBe("my_app");
     expect(projectOf("")).toBe("root");
@@ -98,6 +101,16 @@ describe("a model-catalog/2 server (owner spec 2026-11-14)", () => {
     const [, noClaude] = agentChoices(server({ protocol: "model-catalog/2" }), openaiOnly);
     expect(noClaude.ok).toBe(false);
     expect(noClaude.how).toContain("no Anthropic API name");
+    // OpenCode: one provider per server, a model by its OpenAI name, else its
+    // Anthropic name, whatever the row's kind.
+    const opencode = (kind: string, row: typeof model) => agentChoices(server({ protocol: "model-catalog/2", kind }), row)[2];
+    expect(opencode("anthropic", model).how).toBe("OpenCode model hgs-lab/qwen");
+    expect(opencode("openai", openaiOnly).how).toBe("OpenCode model hgs-lab/qwen");
+    const anthropicOnly = { ...model, catalog: { ...facts, api_models: [{ id: "qwen-coder", wire: "anthropic" }] } };
+    expect(opencode("openai", anthropicOnly).how).toBe("OpenCode model hgs-lab/qwen-coder");
+    const nameless = { ...model, catalog: { ...facts, api_models: [] } };
+    expect(opencode("openai", nameless).ok).toBe(false);
+    expect(sessionSummary("opencode", server({ protocol: "model-catalog/2", kind: "anthropic" }), "qwen", model)).toContain("model     qwen\n");
   });
   it("says the window, memory and speed, and marks a manual window", () => {
     expect(contextText(1_000_000)).toBe("1M");

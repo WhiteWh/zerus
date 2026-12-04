@@ -264,12 +264,7 @@ pub(crate) fn resolve_in(server: &Server, catalog: &Value, agent: &str, model: &
             ))
         })?;
     servers::checked_model(&api_model)?;
-    let gateway = &catalog["gateway"];
-    let base_url = gateway[if wire == "anthropic" { "anthropic_base_url" } else { "openai_base_url" }]
-        .as_str()
-        .filter(|url| servers::checked_base_url(url))
-        .map(|url| url.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| if wire == "anthropic" { servers::anthropic_base(server) } else { servers::openai_base(server) });
+    let base_url = gateway_base(server, catalog, wire);
     let manual = manual_context(server, service);
     let live = service["context"].as_u64().filter(|tokens| (4096..=10_000_000).contains(tokens));
     Ok(Resolved {
@@ -281,6 +276,105 @@ pub(crate) fn resolve_in(server: &Server, catalog: &Value, agent: &str, model: &
         variant: service["variant"].as_str().or_else(|| service["variant_selected"].as_str()).unwrap_or_default().to_owned(),
         stale_at,
     })
+}
+
+/// The base URL of `wire` on the gateway, reached through the host the
+/// server row names. A catalog names its gateway by the host's own name (an
+/// mDNS `.local` name, say), which another computer may not resolve, so a
+/// different host is replaced by the row's while the gateway's scheme, port
+/// and path stay (owner, 2026-12-04). Without a usable gateway URL the row's
+/// own base serves.
+pub(crate) fn gateway_base(server: &Server, catalog: &Value, wire: &str) -> String {
+    let own = if wire == "anthropic" { servers::anthropic_base(server) } else { servers::openai_base(server) };
+    let Some(url) = catalog["gateway"][if wire == "anthropic" { "anthropic_base_url" } else { "openai_base_url" }]
+        .as_str()
+        .filter(|url| servers::checked_base_url(url))
+        .map(|url| url.trim_end_matches('/'))
+    else {
+        return own;
+    };
+    match (host_of(url), host_of(&servers::root(server))) {
+        (Some((scheme, host, rest)), Some((_, row_host, _))) if host != row_host => {
+            // `rest` keeps the gateway's port and path.
+            let port_and_path = rest.strip_prefix(host).unwrap_or(rest);
+            format!("{scheme}://{row_host}{port_and_path}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// `scheme://host[:port]/path` as (scheme, host, `host[:port]/path`); None for
+/// a bracketed IPv6 host or anything else this split cannot keep exact.
+fn host_of(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if rest.starts_with('[') {
+        return None;
+    }
+    let end = rest.find([':', '/']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    (!host.is_empty()).then_some((scheme, host, rest))
+}
+
+/// OpenCode's name of a service: its OpenAI API name when it has one (the
+/// provider's own wire), else its Anthropic API name, with that wire.
+fn opencode_api(service: &Value) -> Option<(&str, &str)> {
+    api_ids(service)
+        .find(|(id, kind)| *kind == "openai" && servers::checked_model(id).is_ok())
+        .or_else(|| api_ids(service).find(|(id, kind)| *kind == "anthropic" && servers::checked_model(id).is_ok()))
+}
+
+/// OpenCode (owner, 2026-12-04): one provider per server row, every service
+/// once under its OpenCode name (`opencode_api`), with its wire, display name
+/// and context window (a manual window first).
+pub(crate) struct OpenCodeModel {
+    pub id: String,
+    pub wire: &'static str,
+    pub name: String,
+    pub context: Option<u64>,
+}
+
+pub(crate) fn opencode_models(server: &Server, catalog: &Value) -> Vec<OpenCodeModel> {
+    let mut out: Vec<OpenCodeModel> = Vec::new();
+    for service in services(catalog) {
+        let Some((id, kind)) = opencode_api(service) else { continue };
+        if out.iter().any(|seen| seen.id == id) {
+            continue;
+        }
+        out.push(OpenCodeModel {
+            id: id.to_owned(),
+            wire: if kind == "anthropic" { "anthropic" } else { "openai" },
+            name: service["display_name"].as_str().or_else(|| service["name"].as_str()).unwrap_or_default().to_owned(),
+            context: manual_context(server, service)
+                .or_else(|| service["context"].as_u64().filter(|tokens| (4096..=10_000_000).contains(tokens))),
+        });
+    }
+    out
+}
+
+/// OpenCode: the name of the first running service in the catalog's order;
+/// None when none runs.
+pub(crate) fn ready_opencode_model(catalog: &Value) -> Option<String> {
+    services(catalog)
+        .filter(|service| state_word(service["state"].as_str().unwrap_or_default()) == "ready")
+        .find_map(|service| opencode_api(service).map(|(id, _)| id.to_owned()))
+}
+
+/// The service `model` names in `catalog` (its name or an API name), with its
+/// state word.
+pub(crate) fn service_state(catalog: &Value, model: &str) -> Option<(String, String)> {
+    let service = service_of(catalog, model)?;
+    Some((service["name"].as_str()?.to_owned(), state_word(service["state"].as_str().unwrap_or_default())))
+}
+
+/// OpenCode: the name OpenCode knows `model` (a service or an API name) by.
+pub(crate) fn opencode_name(config: &Config, server: &Server, model: &str) -> Result<String> {
+    let Some((catalog, _)) = for_launch(config, server) else { return Ok(model.to_owned()) };
+    let service = service_of(&catalog, model)
+        .ok_or_else(|| Error::new(1, format!("{model} is not in the catalog of model server {}", server.name)))?;
+    let name = opencode_api(service).map(|(id, _)| id.to_owned()).ok_or_else(|| {
+        Error::new(1, format!("{} on {} has no API name an agent can use", service["name"].as_str().unwrap_or(model), server.name))
+    });
+    name
 }
 
 /// The API names a Claude Code `/model` picker may offer: anthropic wire only

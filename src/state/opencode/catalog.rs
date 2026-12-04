@@ -315,6 +315,11 @@ pub(super) fn offered_launch_model(
             LAUNCH_MODEL_POLL.min(deadline.saturating_duration_since(Instant::now())),
         );
     }
+    // A model server's provider exists only in a service Zerus started after
+    // the server was configured; Zerus never restarts a running service.
+    if value.starts_with("hgs-") {
+        return Err(format!("{MODEL_NOT_OFFERED}. Model servers reach OpenCode when Zerus starts its service: stop the running service (opencode service stop) and start the session again"));
+    }
     Err(MODEL_NOT_OFFERED.into())
 }
 
