@@ -1624,6 +1624,40 @@ fn wait_for_host(record: &Value, deadline: Instant, still: &mut dyn FnMut() -> R
     Err("DeepSeek host is still starting; retry opening the session".into())
 }
 
+/// WhiteWh fork: starts the session's host only when none is running (its
+/// endpoint refuses the connection); a running host, answering or not, is
+/// left as it is.
+fn start_absent_host(name: &str) -> Result<()> {
+    let record = binding(name)?;
+    match rpc_within(&record, "ping", json!({}), Duration::from_secs(5)) {
+        Err(error) if error == HOST_UNAVAILABLE => ensure_host(&record).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+/// WhiteWh fork: `hgs inspect` of a session whose host is not running, from
+/// its binding alone, as the listing shows it: stopped, without history.
+/// Forget, Archive, Terminate and Rename start the host (`start_absent_host`).
+fn hostless_view(record: &Value) -> Value {
+    let mut view = snapshot_with(record, &Value::Null, &mut |_, _| Err(HOST_UNAVAILABLE.into()));
+    waits::decorate(std::slice::from_mut(&mut view));
+    session_state::decorate(std::slice::from_mut(&mut view));
+    view["cursor"] = json!(0);
+    view["events"] = json!([]);
+    view["replace_events"] = json!(true);
+    view["history_truncated"] = json!(false);
+    view["history_unavailable"] = json!(HOST_UNAVAILABLE);
+    view["terminal_supported"] = json!(false);
+    view["terminal_reason"] = json!(backend::DEEPSEEK_TERMINAL.text());
+    view["fork_supported"] = json!(false);
+    view["fork_reason"] = json!(HOST_UNAVAILABLE);
+    // Resume starts the host as a launch does; the others through
+    // `start_absent_host`.
+    view["allowed_actions"] = json!(["resume", "forget", "archive", "terminate", "rename"]);
+    view["action_reasons"] = json!({"fork": HOST_UNAVAILABLE});
+    view
+}
+
 fn ensure_host(record: &Value) -> Result<bool> {
     let dir = host_dir(record);
     private_dir(&dir)?;
@@ -4088,14 +4122,21 @@ fn checked_request(record: &Value) -> Result<Value> {
     }
     Ok(request)
 }
-/// Lifecycle remains confined to a supported resident host. Never start,
-/// dispose, reload or replace a host to implement a mobile scoped action.
+/// Lifecycle remains confined to a supported resident host. Never dispose,
+/// reload or replace a host to implement a mobile scoped action. WhiteWh
+/// fork, owner 2026-12-04: a host that is not running at all is started for
+/// Forget, Archive, Terminate and Rename, as opening the native UI or setting
+/// a session aside starts it; otherwise a stopped session whose host is down
+/// could never be forgotten.
 pub(super) fn session_action(
     name: &str,
     action: &str,
     new_name: Option<&str>,
     scope: &session_action::Scope,
 ) -> Result<()> {
+    if matches!(action, "forget" | "archive" | "terminate" | "rename") {
+        start_absent_host(name)?;
+    }
     if matches!(action, "archive" | "terminate") {
         return retirement::dispatch(action, &[name.to_owned()], Some(scope)).map(|_| ());
     }
@@ -4395,7 +4436,14 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
     match command {
         "inspect" => {
             let (agent, include_processes, current_read) = inspect_options(args)?;
-            println!("{}", inspect_with_processes(name, agent, include_processes, current_read)?);
+            let view = match inspect_with_processes(name, agent, include_processes, current_read) {
+                // WhiteWh fork: a session whose host is not running is
+                // described from its binding, as `hgs ls` lists it, so a
+                // client can still check it before Forget.
+                Err(error) if error == HOST_UNAVAILABLE && agent.is_none() => hostless_view(&record),
+                view => view?,
+            };
+            println!("{view}");
         }
         "compact-context" => {
             let request = checked_request(&record)?;
@@ -6664,3 +6712,39 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod host_exchange_tests;
+
+/// WhiteWh fork: a stopped session whose host is not running is still
+/// described, so a client can check it before Forget.
+#[cfg(test)]
+mod hostless_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_without_a_running_host_is_described_as_stopped() {
+        let _guard = crate::state::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::env::var("HGS_STATE_DIR").ok();
+        std::env::set_var("HGS_STATE_DIR", dir.path());
+        let record = json!({"backend":"dsh","name":"dsh/project/a","agent":"dsh",
+            "agent_home":dir.path().join("native-home"),"cwd":dir.path(),
+            "conversation_id":"session-hostless","run_id":"run-hostless","created":1.0,"paused":false});
+        // What the inspection's own read and `start_absent_host` see without a host.
+        let ping = rpc_within(&record, "ping", json!({}), Duration::from_secs(5));
+        let view = hostless_view(&record);
+        match old {
+            Some(old) => std::env::set_var("HGS_STATE_DIR", old),
+            None => std::env::remove_var("HGS_STATE_DIR"),
+        }
+        assert_eq!(ping.unwrap_err(), HOST_UNAVAILABLE, "no host is running for the fixture");
+        assert_eq!(view["name"], "dsh/project/a");
+        assert_eq!(view["run_id"], "run-hostless");
+        assert_eq!(view["conversation_id"], "session-hostless");
+        assert_eq!(view["state"], "stopped", "{view}");
+        assert_eq!(view["runtime_state"], "stopped", "{view}");
+        assert_eq!(view["events"], json!([]));
+        assert_eq!(view["history_unavailable"], HOST_UNAVAILABLE);
+        for action in ["forget", "archive", "terminate", "rename", "resume"] {
+            assert!(view["allowed_actions"].as_array().unwrap().iter().any(|a| a == action), "{action}");
+        }
+    }
+}
