@@ -1,5 +1,4 @@
-FROM rust:1.100.0-bookworm AS build
-RUN rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /build/relay
 COPY relay/Cargo.toml relay/Cargo.lock ./
 COPY relay/.cargo ./.cargo
