@@ -154,7 +154,9 @@ describe("OpenCode (NewSessionDialog.cpp 1145-1313)", () => {
     t.act.openModelPicker();
     await settle();
     expect(t.values()).toContain("folderonly/proj");
-    expect(t.world.count("openCodeModels")).toBe(before);
+    // Refresh asks the folder again (a ready answer can be stale after the
+    // service restarted, owner 2026-12-05); the choice survives it.
+    expect(t.world.count("openCodeModels")).toBe(before + 1);
     // An All models choice is kept the same way, with its efforts.
     t.act.pickerToggleAll();
     t.act.pickerSelect("solo/solo-model");

@@ -128,6 +128,8 @@ function createOpenCodeOnly(h: OpenCodeHost) {
   const favoriteRequests = new Map<number, { key: string; value: string; favorite: boolean; machine: string }>();
   let serviceStart = 0;
   let serviceHost = "";
+  /** The computer's OpenCode row as last seen (default model and providers): a change means another service. */
+  let rowSignature = "";
 
   const modelKey = () => `${h.host()}\n${h.path()}`;
   const currentOption = () => models.find((m) => m.value === modelValue);
@@ -141,6 +143,14 @@ function createOpenCodeOnly(h: OpenCodeHost) {
   function updateModels() {
     const enabled = opencode();
     const row = h.openCodeProfile();
+    // Owner, 2026-12-05: a service started again (another default model or
+    // other providers, a model server added, say) makes every folder answer of
+    // this computer stale; they are asked again.
+    const signature = enabled && row ? `${h.host()}\n${string(row.settings_model)}\n${array(row.providers).map((p) => string((p as Json).id)).join(",")}` : "";
+    if (signature && signature !== rowSignature) {
+      if (rowSignature) for (const stale of [...folderOrder]) if (stale.startsWith(`${h.host()}\n`)) drop(stale);
+      rowSignature = signature;
+    }
     const key = modelKey();
     const contextKey = enabled ? key : "";
     const changed = contextKey !== modelContext;
@@ -411,9 +421,9 @@ function createOpenCodeOnly(h: OpenCodeHost) {
     /** The model to start with: only for OpenCode, "" for the native default. */
     model: () => (opencode() ? modelValue : ""),
     effort: () => effortValue,
-    /** Refresh asks again for this computer's folders whose last answer was not a ready catalog (317-322). */
+    /** Refresh asks again for every folder of this computer (owner, 2026-12-05: a ready answer can be stale too). */
     dropUnready() {
-      for (const key of [...folderOrder]) if (key.startsWith(`${h.host()}\n`) && !ready(folderCatalogs.get(key))) drop(key);
+      for (const key of [...folderOrder]) if (key.startsWith(`${h.host()}\n`)) drop(key);
     },
     /** Edit choices…: the recipe's model with its effort (801-806). */
     restore(model: string, effort: string) {
