@@ -1,18 +1,13 @@
 //! OpenCode 2's shared background service, authenticated on loopback.
 //! Bindings hold Zerus and session identities, never provider keys.
 use super::*;
-#[cfg_attr(not(unix), allow(dead_code))]
 mod catalog;
-#[cfg_attr(not(unix), allow(dead_code))]
 mod favorites;
-#[cfg_attr(not(unix), allow(dead_code))]
 mod existing;
-#[cfg(unix)]
 pub(crate) use existing::bind_existing;
 mod forms;
 mod answers;
 mod history;
-#[cfg_attr(not(unix), allow(dead_code))]
 mod providers;
 mod service;
 mod compact;
@@ -31,22 +26,24 @@ pub(super) fn outbox_status(name: &str) -> Result<i32> {
     outbox::status(name)
 }
 pub(crate) use terminal::attach;
-#[cfg_attr(not(unix), allow(dead_code))]
 mod shortlist;
-#[cfg(unix)]
 pub(crate) use favorites::set_favorite;
 // Every platform validates a favorite change, so --dry-run answers alike.
 pub(crate) use favorites::validate as validate_favorite;
-// Accounts reads the catalog, the install state and starts the service only on Unix.
-#[cfg(unix)]
+// Accounts reads the catalog and the install state and starts the service.
 pub(crate) use catalog::{catalog, install_state, models, start_from_accounts};
-// Accounts fits the OpenCode row only on Unix.
-#[cfg(unix)]
+// Accounts fits the OpenCode row to its budget.
 pub(crate) use shortlist::{fit_row, ROW_BUDGET};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::time::{Duration, Instant};
+
+/// `opencode` as a person's shell would start it. On Windows its npm or bun
+/// shim resolves to the program itself, never through cmd.exe.
+pub(super) fn opencode_command() -> std::io::Result<std::process::Command> {
+    crate::platform::agent_command(&["opencode".to_owned()])
+}
 
 fn binding_path(name: &str) -> PathBuf {
     PROVIDER.label_path(name)

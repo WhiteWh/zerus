@@ -6,7 +6,6 @@
 //! [`super::schedule`].
 use super::usage::{self, Identity, Usage};
 use super::{flag, items, number, text, FleetEntry};
-use crate::paths::{self, Style};
 use crate::text::Text;
 use crate::ComputerId;
 use serde::Serialize;
@@ -311,23 +310,13 @@ pub fn hosts(fleet: &[FleetEntry]) -> Vec<Host> {
         .collect()
 }
 
-/// The local Windows computer does not run OpenCode (AccountCatalog::launchable).
-/// WhiteWh fork (owner, 2026-11-13): it runs DeepSeek through the host's
-/// named pipe (task #34), so New session offers its DeepSeek account. Its
-/// folder style is the computer's (`paths::of`, MachinePlatform::of): this
-/// computer before it reports a platform is the build's, a peer POSIX.
+/// Every computer runs every agent but Antigravity (AccountCatalog::launchable).
+/// WhiteWh fork: a Windows computer runs DeepSeek through the host's named
+/// pipe (owner, 2026-11-13, task #34) and OpenCode 2's shared service (owner,
+/// 2026-12-04), like a POSIX one.
 pub fn launchable(entry: &FleetEntry, provider: &str) -> bool {
-    launchable_for(entry, provider, paths::build())
-}
-
-/// [`launchable`] with the build platform given, so both are tested anywhere.
-fn launchable_for(entry: &FleetEntry, provider: &str, build: Style) -> bool {
-    let local = entry.computer.is_local();
-    let style = match entry.platform.as_deref() {
-        None | Some("") if local => build,
-        platform => paths::of(platform, local),
-    };
-    provider != "agy" && (style == Style::Posix || provider != "opencode")
+    let _ = entry;
+    provider != "agy"
 }
 
 fn usage_ref(host: &ComputerId, raw: &Value) -> UsageRef {
@@ -2043,16 +2032,16 @@ mod tests {
         // Each comes with its raw row, for the OpenCode fields.
         assert_eq!(profiles[5].1["id"], "native-opencode");
         assert_eq!(profiles[0].0.key, "\u{1f}native-codex");
-        // The local Windows computer does not start OpenCode; a peer does. The
-        // fork starts DeepSeek there (owner, 2026-11-13).
+        // The fork starts DeepSeek (owner, 2026-11-13) and OpenCode (owner,
+        // 2026-12-04) on the local Windows computer too.
         let mut windows = entry("", "live", 0);
         windows.platform = Some("windows".into());
-        assert!(launchable(&windows, "dsh") && !launchable(&windows, "opencode"));
-        assert!(launchable(&windows, "codex"));
+        assert!(launchable(&windows, "dsh") && launchable(&windows, "opencode"));
+        assert!(launchable(&windows, "codex") && !launchable(&windows, "agy"));
         let shown = ids(&host_profiles(&windows, &catalog, &state, &agents));
         assert!(
             shown.contains(&"native-dsh".to_owned())
-                && !shown.contains(&"native-opencode".to_owned())
+                && shown.contains(&"native-opencode".to_owned())
         );
         let mut peer = entry("studio", "live", 0);
         peer.platform = Some("windows".into());
@@ -2068,40 +2057,29 @@ mod tests {
         assert!(host_profiles(&local, &json!({}), &state, &agents).is_empty());
     }
 
-    // AccountCatalog::launchable with NewSessionDialog's folderStyle (108-110)
-    // and MachinePlatform::of (33-39): this computer without a platform takes
-    // the build's; a peer is POSIX.
+    // AccountCatalog::launchable: every computer, whatever its platform, runs
+    // every agent but Antigravity.
     #[test]
-    fn this_computer_without_a_platform_follows_the_build() {
-        let mut bare = entry("", "live", 0);
-        bare.platform = None;
-        assert!(!launchable_for(&bare, "opencode", Style::Windows));
-        for provider in ["dsh", "opencode"] {
-            assert!(launchable_for(&bare, provider, Style::Posix), "{provider}");
+    fn every_computer_runs_every_agent_but_antigravity() {
+        for (name, platform) in [
+            ("", None),
+            ("", Some("windows")),
+            ("", Some("linux")),
+            ("studio", None),
+            ("studio", Some("windows")),
+        ] {
+            let mut computer = entry(name, "live", 0);
+            computer.platform = platform.map(str::to_owned);
+            for provider in [
+                "codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode",
+            ] {
+                assert!(
+                    launchable(&computer, provider),
+                    "{name} {platform:?} {provider}"
+                );
+            }
+            assert!(!launchable(&computer, "agy"), "{name} {platform:?}");
         }
-        assert!(launchable_for(&bare, "dsh", Style::Windows));
-        assert!(launchable_for(&bare, "codex", Style::Windows));
-        let mut linux = entry("", "live", 0);
-        linux.platform = Some("linux".into());
-        assert!(
-            launchable_for(&linux, "dsh", Style::Windows),
-            "a reported platform wins"
-        );
-        let mut windows = entry("", "live", 0);
-        windows.platform = Some("windows".into());
-        assert!(!launchable_for(&windows, "opencode", Style::Posix));
-        let mut peer = entry("studio", "live", 0);
-        peer.platform = None;
-        assert!(
-            launchable_for(&peer, "dsh", Style::Windows),
-            "a peer is POSIX"
-        );
-        peer.platform = Some("windows".into());
-        assert!(launchable_for(&peer, "opencode", Style::Windows));
-        assert_eq!(
-            launchable(&bare, "dsh"),
-            launchable_for(&bare, "dsh", crate::paths::build())
-        );
     }
 
     // NewSessionDialog::m_agents (221-222): a requested agent the list lacks

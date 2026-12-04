@@ -10,8 +10,12 @@ credentials.
 
 ## Supported versions
 
-Zerus supports OpenCode **2.0.32** or newer 2.x. Check `opencode --version` on
-the agent computer. Before using a running service, Zerus reads its
+Zerus supports OpenCode **2.0.32** or newer 2.x on Linux, macOS and Windows
+(`npm install -g @opencode/cli`; the older `opencode-ai` 1.x package is not
+OpenCode 2). Check `opencode --version` on the agent computer. On Windows Zerus
+starts the `opencode` that PATH names (its npm or bun shim resolves to the
+program itself, never through cmd.exe), and Terminal runs OpenCode's TUI in the
+console that opened it. Before using a running service, Zerus reads its
 `/openapi.json` and requires every operation it uses. An incompatibility is
 reported as one of:
 
@@ -142,8 +146,10 @@ exact-resume evidence.
 
 ## Start a conversation
 
-In New session, select the computer, **OpenCode**, its native account and an
-offered model, and an effort where the model has variants. A blank model uses
+In New session, select the computer, the **Harnesses** tile and **OpenCode** in
+the list under the agents (the tile holds the harnesses that run a model of your
+choosing: Hermes Agent and OpenCode, each listed where its account is), its
+native account and an offered model, and an effort where the model has variants. A blank model uses
 the service default. Inspecting the form creates neither a worktree nor a native
 session; only Start session does. Phones use the same form and the same Zerus
 run and native conversation identity.

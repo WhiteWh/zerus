@@ -15,6 +15,9 @@ export default {
               XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
               XDG_STATE_HOME: process.env.XDG_STATE_HOME,
               OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
+              // Windows: the home folder and the system folder hgs needs there.
+              USERPROFILE: process.env.USERPROFILE, APPDATA: process.env.APPDATA,
+              LOCALAPPDATA: process.env.LOCALAPPDATA, SystemRoot: process.env.SystemRoot,
               HGS_STATE_DIR: ctx.options.state },
           }, (error, stdout) => error ? reject(error) : resolve(stdout));
         });

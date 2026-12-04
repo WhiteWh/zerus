@@ -1,10 +1,8 @@
 //! The native TUI is an attach client of the existing shared service. It is
 //! deliberately separate from `hgs terminal`'s pane-snapshot protocol.
 use super::*;
-#[cfg(unix)]
 use std::process::Command;
 
-#[cfg(unix)]
 fn command(
     record: &Value,
     reg: &service::Registration,
@@ -24,7 +22,8 @@ fn command(
     {
         return Err("Refresh the native OpenCode session before opening Terminal".into());
     }
-    let mut result = Command::new("opencode");
+    let mut result = super::opencode_command()
+        .map_err(|error| format!("Could not open native OpenCode Terminal: {error}"))?;
     result
         .args([
             "--server",
@@ -46,14 +45,7 @@ fn command(
 }
 
 pub(crate) fn attach(name: &str, expected_run: Option<&str>, dry: bool) -> Result<i32> {
-    #[cfg(not(unix))]
     {
-        let _ = (name, expected_run, dry);
-        Err("Native OpenCode Terminal is not supported on this computer".into())
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
         let _guard = try_bindings(Duration::from_secs(2))
             .ok_or("OpenCode session is changing; try opening Terminal again")?;
         let record = binding(name)?;
@@ -84,10 +76,24 @@ pub(crate) fn attach(name: &str, expected_run: Option<&str>, dry: bool) -> Resul
         {
             return Err(backend::RUN_CHANGED.into());
         }
-        Err(format!(
-            "Could not open native OpenCode Terminal: {}",
-            command.exec()
-        ))
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            Err(format!(
+                "Could not open native OpenCode Terminal: {}",
+                command.exec()
+            ))
+        }
+        // Windows has no exec: the attach client runs in this console and its
+        // exit status is this command's.
+        #[cfg(not(unix))]
+        {
+            drop(_guard);
+            let status = command
+                .status()
+                .map_err(|error| format!("Could not open native OpenCode Terminal: {error}"))?;
+            Ok(status.code().unwrap_or(1))
+        }
     }
 }
 

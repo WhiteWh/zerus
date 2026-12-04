@@ -51,7 +51,7 @@ export type NewSessionChild =
   | { kind: "claude-app"; target: string; computer: string; project: string; path: string };
 export const [newSessionChild, setNewSessionChild] = createSignal<NewSessionChild>();
 
-const AGENTS = new Set(["codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode", "ollama"]);
+const AGENTS = new Set(["codex", "claude", "kimi", "qwen", "hermes", "dsh", "opencode"]);
 const sameKeys = (a: string[], b: string[]) => a.length === b.length && a.every((key, i) => key === b[i]);
 
 /** The row whose key is `key`, keeping the last one found while a removed row is disposed. */
@@ -65,8 +65,8 @@ function rowOf<T>(find: () => T | undefined): () => T {
 // shows; the dialog renders it instead of that list when the skin's
 // views.newSession is dense (the default).
 export type DenseKind = "subscription" | "balance" | "local" | "terminal";
-/** One account of a subscription agent: the chip's row. */
-export interface DenseAccount { index: number; label: string; connected: boolean; fiveHour: number; week: number; reset: string }
+/** One account of a subscription agent, or one harness of the harness tile: the chip's row. */
+export interface DenseAccount { index: number; label: string; connected: boolean; fiveHour: number; week: number; reset: string; agent: string }
 /** One tile of the rail and what it shows over the next 12x2 meters (Agent in NewSessionDense.h). */
 export interface DenseAgent {
   key: string;
@@ -82,18 +82,27 @@ export interface DenseAgent {
   balance: string;
   balanceValue: number;
   accounts: DenseAccount[];
+  /** The harness tile: its rows are harnesses, each with its own agent. */
+  group: boolean;
   /** The chosen one in `accounts`, -1 for none. */
   chosen: number;
   /** The rail's chosen tile. */
   selected: boolean;
 }
-/** The rail's agents in Qt's order: the six agents and the terminal (refreshDense). */
-export const DENSE_AGENTS = ["codex", "claude", "kimi", "qwen", "hermes", "dsh", "ollama", "opencode", "sh"] as const;
+/**
+ * WhiteWh fork: open harnesses that run a model of the person's choosing share
+ * one tile; the list under the rail picks the harness (and its account).
+ */
+export const HARNESSES: readonly string[] = ["hermes", "opencode"];
+/** The harness tile's key in the rail. */
+export const HARNESS_TILE = "harness";
+/** The rail's agents in Qt's order: the agents, the harnesses' tile and the terminal (refreshDense). */
+export const DENSE_AGENTS = ["codex", "claude", "kimi", "qwen", "dsh", HARNESS_TILE, "sh"] as const;
 const SIGNED_OUT = new Set(["signed_out", "expired", "credentials_locked", "credentials_unavailable", "desktop_session_unavailable"]);
 
-/** A tile's kind: DeepSeek is a balance, Ollama and OpenCode are local, the shell is a terminal, the rest subscriptions. */
+/** A tile's kind: DeepSeek is a balance, the harnesses are local, the shell is a terminal, the rest subscriptions. */
 export const denseKind = (key: string): DenseKind =>
-  key === "dsh" ? "balance" : key === "ollama" || key === "opencode" ? "local" : key === "sh" ? "terminal" : "subscription";
+  key === "dsh" ? "balance" : key === HARNESS_TILE || HARNESSES.includes(key) ? "local" : key === "sh" ? "terminal" : "subscription";
 
 /** A window's reset as the tiles print it: hours:minutes left ("01:40"), "—" when unknown. */
 export function denseReset(resetsIn: number | null | undefined): string {
@@ -125,11 +134,16 @@ const balanceText = (usage: { balances: { balance: string; currency: string }[] 
 export function denseAgentsOf(rows: readonly AccountRow[], agent: string, account: number, minute: number): DenseAgent[] {
   if (!rows.length) return [];
   const hasShell = rows.some((row) => row.provider === "sh");
-  // OpenCode and Qwen Code show where an account of theirs is listed.
-  const keys = DENSE_AGENTS.filter((key) => !["opencode", "qwen", "hermes"].includes(key) || rows.some((row) => row.provider === key))
+  // Qwen Code and the harnesses show where an account of theirs is listed.
+  const member = (key: string, provider: string) => (key === HARNESS_TILE ? HARNESSES.includes(provider) : provider === key);
+  const keys = DENSE_AGENTS.filter((key) => !["qwen", HARNESS_TILE].includes(key) || rows.some((row) => member(key, row.provider)))
     .filter((key) => key !== "sh" || hasShell);
   return keys.map((key) => {
-    const found = rows.map((row, index) => ({ row, index })).filter((entry) => entry.row.provider === key);
+    const group = key === HARNESS_TILE;
+    const found = rows.map((row, index) => ({ row, index })).filter((entry) => member(key, entry.row.provider));
+    // A harness row names its harness, and its account only when that harness has several.
+    const harnessLabel = (row: AccountRow) => (found.filter((entry) => entry.row.provider === row.provider).length > 1
+      ? `${providerName(row.provider)} — ${row.name}` : providerName(row.provider));
     const chosenEntry = found.find((entry) => entry.index === account) ?? found[0];
     const usage = chosenEntry?.row.usage;
     const windows = launchWindows(usage, minute);
@@ -143,7 +157,8 @@ export function denseAgentsOf(rows: readonly AccountRow[], agent: string, accoun
       const accountWeek = accountWindows.find((window) => window.minutes === 10080);
       return {
         index: entry.index,
-        label: entry.row.name,
+        label: group ? harnessLabel(entry.row) : entry.row.name,
+        agent: entry.row.provider,
         connected: !SIGNED_OUT.has(accountUsage?.status ?? ""),
         fiveHour: accountFive?.used ?? -1,
         week: accountWeek?.used ?? -1,
@@ -153,10 +168,10 @@ export function denseAgentsOf(rows: readonly AccountRow[], agent: string, accoun
     const kind = denseKind(key);
     return {
       key,
-      name: key === "sh" ? tr("Shell") : key === "dsh" ? tr("DeepSeek") : providerName(key),
+      name: key === "sh" ? tr("Shell") : key === "dsh" ? tr("DeepSeek") : group ? (chosenEntry ? providerName(chosenEntry.row.provider) : tr("Harnesses")) : providerName(key),
       kind,
       row: chosenEntry?.index ?? -1,
-      absent: found.length === 0 && key !== "sh" && key !== "ollama",
+      absent: found.length === 0 && key !== "sh",
       connected: key === "sh" || !SIGNED_OUT.has(usage?.status ?? ""),
       fiveHour: five?.used ?? -1,
       week: week?.used ?? -1,
@@ -164,8 +179,9 @@ export function denseAgentsOf(rows: readonly AccountRow[], agent: string, accoun
       balance: balance.text,
       balanceValue: balance.value,
       accounts,
+      group,
       chosen: chosenEntry ? found.findIndex((entry) => entry.index === chosenEntry.index) : -1,
-      selected: key === agent,
+      selected: group ? HARNESSES.includes(agent) : key === agent,
     };
   });
 }
@@ -376,12 +392,14 @@ export const denseUsageText = (used: number) => (used >= 65 ? denseUsageColor(us
 /** One tile of the dense agent rail (NewSessionDense.h AgentButton): the logo and what the agent can start with. */
 function DenseTile(props: { agent: DenseAgent; machine: string; disabled: boolean; onPick(): void }) {
   const a = () => props.agent;
-  const narrow = () => a().kind === "local" || a().kind === "terminal";
+  const narrow = () => (a().kind === "local" && !a().group) || a().kind === "terminal";
   const multi = () => a().kind === "subscription" && a().accounts.length > 1;
+  const glyph = () => (a().group ? a().accounts[a().chosen]?.agent ?? "opencode" : a().key);
   const meters = () => a().kind === "subscription" && a().connected && !a().absent && !multi();
   const dimmed = () => a().absent || (!a().connected && !multi() && a().kind !== "terminal");
   // Two monospace lines: a balance, or why the agent cannot start yet.
   const lines = () => {
+    if (a().group) return a().accounts.length > 1 ? [{ text: tr("%1 harn", a().accounts.length), warn: false }] : [];
     if (narrow() || meters() || multi()) return [];
     if (a().absent) return [{ text: tr("no acct"), warn: false }, { text: tr("+ add"), warn: true }];
     if (a().kind === "balance" && a().connected)
@@ -395,6 +413,7 @@ function DenseTile(props: { agent: DenseAgent; machine: string; disabled: boolea
   const tip = () => {
     if (a().absent) return tr("%1 — no account on %2. Add one in Agent accounts.", a().name, props.machine);
     if (a().kind === "terminal") return tr("%1 (interactive terminal)", a().name);
+    if (a().group) return tr("Harnesses: %1", a().accounts.map((account) => account.label).join(", "));
     return a().name;
   };
   return (
@@ -402,7 +421,7 @@ function DenseTile(props: { agent: DenseAgent; machine: string; disabled: boolea
       aria-pressed={a().selected} aria-label={tip()} title={tip()} disabled={props.disabled} onClick={() => props.onPick()}>
       <span class="nsd-logo" aria-hidden="true">
         <Show when={a().key !== "sh"} fallback={<Icon name="terminal" size={20} />}>
-          <AgentGlyph agent={agentKind(a().key)} size={20} />
+          <AgentGlyph agent={agentKind(glyph())} size={20} />
         </Show>
       </span>
       <Show when={multi()}>
@@ -432,6 +451,15 @@ function DenseTile(props: { agent: DenseAgent; machine: string; disabled: boolea
 function DenseChip(props: { agent: DenseAgent; open: boolean; onOpen(open: boolean): void }) {
   const chosen = () => props.agent.accounts[props.agent.chosen];
   return (
+    <Show when={!props.agent.group} fallback={
+      <button type="button" class="nsd-chip" classList={{ on: props.open }} aria-haspopup="listbox" aria-expanded={props.open}
+        aria-label={tr("Harness: %1", chosen()?.label ?? "")} title={props.agent.accounts.map((account) => account.label).join("\n")}
+        onClick={() => props.onOpen(!props.open)}>
+        <AgentGlyph agent={agentKind(chosen()?.agent ?? "")} size={12} />
+        <span class="nsd-chip-email ell">{chosen()?.label}</span>
+        <Icon name={props.open ? "chevron-up" : "chevron-down"} size={11} class="nsd-chip-chevron" />
+      </button>
+    }>
     <button type="button" class="nsd-chip" classList={{ on: props.open }} aria-haspopup="listbox" aria-expanded={props.open}
       aria-label={tr("Account: %1", chosen()?.label ?? "")}
       title={props.agent.accounts.map((account) => (account.connected
@@ -447,6 +475,7 @@ function DenseChip(props: { agent: DenseAgent; open: boolean; onOpen(open: boole
       <span class="nsd-reset">{chosen()?.reset}</span>
       <Icon name={props.open ? "chevron-up" : "chevron-down"} size={11} class="nsd-chip-chevron" />
     </button>
+    </Show>
   );
 }
 
@@ -523,7 +552,6 @@ function NewSessionForm(props: { s: () => NewSessionState; popup: () => string |
     const current = denseCurrent();
     if (!current) return { title: s().accountStatus || tr("Loading accounts…"), details: "", tone: "" };
     if (current.absent) return { title: tr("%1 — no account on %2", current.name, machine), details: tr("add one in Agent accounts"), tone: "warn" };
-    if (current.key === "ollama" && current.row < 0) return { title: tr("Ollama — not set up on %1", machine), details: tr("add a local model account to start"), tone: "warn" };
     if (!current.connected) {
       if (current.kind === "balance") return { title: tr("%1 — no API key", current.name), details: tr("add an API key to start"), tone: "warn" };
       return { title: tr("%1 — not connected", current.name), details: tr("sign in to use this account"), tone: "warn" };
@@ -537,8 +565,7 @@ function NewSessionForm(props: { s: () => NewSessionState; popup: () => string |
       return { title: accountLabel ? `${current.name} — ${accountLabel}` : current.name, details: parts.join(", "), tone: "" };
     }
     if (current.kind === "balance") return { title: current.name, details: current.balance ? tr("balance %1, pay-as-you-go", current.balance) : tr("API key configured"), tone: "" };
-    if (current.key === "ollama") return { title: tr("Ollama"), details: tr("local on %1", s().host || machineCards[""]?.host || machine), tone: "" };
-    if (current.key === "opencode") return { title: current.name, details: tr("native provider configuration"), tone: "" };
+    if (current.group) return { title: current.name, details: s().agent === "opencode" ? tr("native provider configuration") : tr("native configuration"), tone: "" };
     return { title: current.name, details: tr("interactive terminal session"), tone: "" };
   });
   // The refresh icon says how old the chosen account's limits are (Qt's age()).
@@ -768,16 +795,19 @@ function NewSessionForm(props: { s: () => NewSessionState; popup: () => string |
             </button>
           </div>
           <Show when={denseMulti() && denseListOpen()}>
-            <ul class="nsd-acc-list" role="listbox" aria-label={tr("Account and agent")}>
+            <ul class="nsd-acc-list" role="listbox" aria-label={denseCurrent()!.group ? tr("Harness") : tr("Account and agent")}>
               <For each={denseCurrent()!.accounts}>{(account) => (
                 <li role="option" aria-selected={account.index === denseCurrent()!.row} classList={{ on: account.index === denseCurrent()!.row }}
                   onClick={() => { act.chooseAccount(account.index); setDenseListOpen(false); }}>
                   <Show when={account.index === denseCurrent()!.row}><Icon name="check" size={12} class="nsd-check" /></Show>
+                  <Show when={denseCurrent()!.group}><AgentGlyph agent={agentKind(account.agent)} size={14} /></Show>
                   <span class="ell nsd-acc-email">{account.label}</span>
+                  <Show when={!denseCurrent()!.group}>
                   <Show when={account.connected} fallback={<span class="nsd-chip-absent">{tr("not signed in")}</span>}>
                     <span class="nsd-meter"><i class="nsd-bar"><b style={{ width: `${Math.max(1, Math.min(100, account.fiveHour))}%`, "background-color": denseUsageColor(Math.max(0, account.fiveHour)) }} /></i><span>{Math.round(Math.max(0, account.fiveHour))}%</span></span>
                     <span class="nsd-meter"><i class="nsd-bar"><b style={{ width: `${Math.max(1, Math.min(100, account.week))}%`, "background-color": denseUsageColor(Math.max(0, account.week)) }} /></i><span>{Math.round(Math.max(0, account.week))}%</span></span>
                     <span class="nsd-reset">{account.reset}</span>
+                  </Show>
                   </Show>
                 </li>
               )}</For>

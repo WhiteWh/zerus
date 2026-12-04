@@ -2974,9 +2974,10 @@ mod tests {
         }
     }
 
-    // localWindowsHidesDeepSeekAndOpenCode.
+    // WhiteWh fork: the local Windows computer offers DeepSeek (owner,
+    // 2026-11-13) and OpenCode (owner, 2026-12-04) like any other computer.
     #[test]
-    fn the_local_windows_computer_offers_neither_deepseek_nor_opencode() {
+    fn the_local_windows_computer_offers_deepseek_and_opencode() {
         let h = build(launch_replies(false), true, true);
         let mut windows = local();
         windows.platform = Some("windows".into());
@@ -2985,24 +2986,27 @@ mod tests {
             .screens
             .launch_accounts(&ComputerId::local(), false, None)
             .unwrap();
-        let providers: Vec<&str> = here.groups.iter().map(|g| g.provider.as_str()).collect();
-        assert_eq!(providers, ["codex", "claude"]);
         assert_eq!(
-            here.profiles.len(),
-            4,
-            "the raw rows stay for the OpenCode fields"
+            members(&here),
+            [
+                vec!["work"],
+                vec!["claude"],
+                vec!["native-dsh"],
+                vec!["native-opencode"]
+            ]
         );
+        assert_eq!(here.profiles.len(), 4, "the raw rows");
         let studio = h
             .screens
             .launch_accounts(&ComputerId::from("studio"), false, None)
             .unwrap();
         assert!(studio.groups.iter().any(|g| g.provider == "dsh"));
+        // OpenCode has no limits to read.
         assert!(h
             .fake
             .calls()
             .iter()
-            .all(|call| !call.contains("inspect native-opencode")
-                && !call.starts_with("account inspect native-dsh")));
+            .all(|call| !call.contains("inspect native-opencode")));
     }
 
     // emptyComputerCatalogOffersOnlyShell.

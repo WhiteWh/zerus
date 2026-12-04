@@ -155,7 +155,7 @@ describe("the dense New session view (task #368)", () => {
     for (const caption of ["Name", "Target", "Folder", "Agent", "Model"]) expect(html).toContain(`>${caption}<`);
     // The agent rail: one tile per agent in Qt's order, the chosen one on.
     const tiles = [...html.matchAll(/data-agent="([a-z]+)"/g)].map((match) => match[1]);
-    expect(tiles).toEqual(["codex", "claude", "kimi", "dsh", "ollama", "sh"]);
+    expect(tiles).toEqual(["codex", "claude", "kimi", "dsh", "sh"]);
     const claude = html.match(/<button[^>]*data-agent="claude"[^>]*>/)?.[0] ?? "";
     expect(claude).toMatch(/\bon\b/);
     expect(claude).toContain('aria-pressed="true"');
@@ -174,6 +174,24 @@ describe("the dense New session view (task #368)", () => {
     expect(html).toContain('id="ns-model"');
     expect(html).toContain("nsd-start");
     expect(html).toContain(">Start session<");
+  });
+
+  it("puts the harnesses in one tile whose chip picks the harness", () => {
+    const value = prepare("dense");
+    value.accounts = [...accounts.slice(0, 4), account("hermes", "native-hermes", "Default account", -1, -1),
+      account("opencode", "native-opencode", "Native OpenCode configuration", -1, -1), accounts[4]];
+    value.account = 5;
+    value.agent = "opencode";
+    const html = plain(renderDialog());
+    const tiles = [...html.matchAll(/data-agent="([a-z]+)"/g)].map((match) => match[1]);
+    expect(tiles).toEqual(["codex", "claude", "kimi", "dsh", "harness", "sh"]);
+    const harness = html.match(/<button[^>]*data-agent="harness"[^>]*>/)?.[0] ?? "";
+    expect(harness).toContain('aria-pressed="true"');
+    expect(harness).toContain("Harnesses: Hermes Agent, OpenCode");
+    expect(html).toMatch(/data-agent="harness"[\s\S]*?\[opencode\][\s\S]*?2 harn/);
+    // The chip names the chosen harness and opens the list of harnesses.
+    expect(html).toContain('aria-label="Harness: OpenCode"');
+    expect(html).not.toMatch(/data-agent="(hermes|opencode|ollama)"/);
   });
 
   it("keeps the classic layout when the skin names it", () => {

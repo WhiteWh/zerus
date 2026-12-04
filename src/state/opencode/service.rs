@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub(super) const RESPONSE_TOO_LARGE: &str = "Native response exceeds bounds; delivery uncertain";
@@ -944,7 +946,8 @@ pub(super) fn ensure_started() -> Result<Service> {
     // Optional launch-only overlay: never edit the user's config or add a
     // plugin to a service already running. Inline caller overrides stay dropped.
     let overlay = super::context_hint::overlay().filter(super::context_hint::starting);
-    let mut command = Command::new("opencode");
+    let mut command = super::opencode_command()
+        .map_err(|_| "OpenCode could not be started; install OpenCode 2".to_owned())?;
     #[cfg(target_os = "linux")]
     let mut runtime_dir = None;
     #[cfg(target_os = "linux")]

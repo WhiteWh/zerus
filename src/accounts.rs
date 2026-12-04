@@ -599,7 +599,6 @@ fn listing(config: &Config, only: Option<&str>) -> Result<Value> {
         && (platform::available("opencode") || catalog.hidden_profiles.contains("native-opencode"))
     {
         let row=json!({"id":"native-opencode","provider":"opencode","label":catalog.native_labels.get("native-opencode").map(String::as_str).unwrap_or(default_label("opencode")),"home":native_home(config,"opencode"),"native":true,"credential_file":false,"auth_status":"native_configuration","portable":false,"installed":false,"permission_mode_supported":false});
-        #[cfg(unix)]
         let row = {
             let mut row = row;
             let (installed, reason) = crate::state::opencode::install_state();
@@ -639,7 +638,6 @@ fn listing(config: &Config, only: Option<&str>) -> Result<Value> {
     permission_scope::describe(config, &mut rows);
     marks::describe(config, &mut rows);
     // The connector forwards at most 128 KiB of accounts; this row keeps within 32 KiB.
-    #[cfg(unix)]
     for row in rows.iter_mut().filter(|r| r["id"] == "native-opencode" && r["model_options"].is_array()) {
         crate::state::opencode::fit_row(row, crate::state::opencode::ROW_BUDGET);
     }
@@ -1147,25 +1145,16 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
         "install"=>return install::run(id,dry),
         "bind-existing"=>{
             if id!="native-opencode" || args.len()!=3 || args[2]!="--json" {return Err(Error::new(2,"usage: hgs [@host] account bind-existing native-opencode --json (JSON stdin)"));}
-            #[cfg(unix)]
-            {println!("{}",crate::state::opencode::bind_existing(config,dry).map_err(|e|Error::new(1,e))?);}
-            #[cfg(not(unix))]
-            return Err(Error::new(2,"Bind OpenCode on its Linux or macOS environment; select its WSL or SSH machine"));
+            println!("{}",crate::state::opencode::bind_existing(config,dry).map_err(|e|Error::new(1,e))?);
         },
         "start"=>{
             if id!="native-opencode" {return Err(Error::new(1,"Only the native OpenCode account has a service to start"));}
-            #[cfg(unix)]
-            {if dry {println!("Start the shared OpenCode service");return Ok(0);}println!("{}",crate::state::opencode::start_from_accounts().map_err(|e|Error::new(1,e))?);}
-            #[cfg(not(unix))]
-            return Err(Error::new(2,platform::LOCAL_SESSIONS_UNSUPPORTED));
+            if dry {println!("Start the shared OpenCode service");return Ok(0);}println!("{}",crate::state::opencode::start_from_accounts().map_err(|e|Error::new(1,e))?);
         },
         "models"=>{
             if id!="native-opencode" {return Err(Error::new(1,"Only the native OpenCode account lists OpenCode models"));}
             // A dangling --location is an empty folder, refused like any other relative one.
-            #[cfg(unix)]
-            {let location=args.iter().position(|x|x=="--location").map(|i|PathBuf::from(args.get(i+1).map(String::as_str).unwrap_or("")));println!("{}",crate::state::opencode::models(location.as_deref()).map_err(|e|Error::new(1,e))?);}
-            #[cfg(not(unix))]
-            return Err(Error::new(2,platform::LOCAL_SESSIONS_UNSUPPORTED));
+            let location=args.iter().position(|x|x=="--location").map(|i|PathBuf::from(args.get(i+1).map(String::as_str).unwrap_or("")));println!("{}",crate::state::opencode::models(location.as_deref()).map_err(|e|Error::new(1,e))?);
         },
         "favorite"=>{
             if id!="native-opencode" {return Err(Error::new(1,"Only the native OpenCode account has favorite models"));}
@@ -1174,10 +1163,7 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
             let request=arg(args,"--request-id").ok_or_else(||Error::new(1,"A favorite change needs --request-id UUID"))?;
             crate::state::opencode::validate_favorite(model,request).map_err(|e|Error::new(1,e))?;
             if dry {println!("{}",json!({"dry_run":true,"model":model,"favorite":favorite}));return Ok(0);}
-            #[cfg(unix)]
             {let _lock=locked(config)?;println!("{}",crate::state::opencode::set_favorite(&config.dir,model,favorite,request).map_err(|e|Error::new(1,e))?);}
-            #[cfg(not(unix))]
-            {return Err(Error::new(2,platform::LOCAL_SESSIONS_UNSUPPORTED));}
         },
         "default"=>{
             if id.is_empty() {println!("{}",list(config)?);return Ok(0);}

@@ -548,7 +548,8 @@ stops an idle session host without disabling anything.
 - Until local sessions are enabled, the computer has no local sessions, agent
   accounts or hooks, and `hgs.exe` exits with code 2 for local session commands.
   Commands for another machine (`hgs.exe '@build-01' …`) work as on Linux.
-- No OpenCode sessions on the Windows computer. Its own DeepSeek Native UI opens
+- OpenCode sessions run on the Windows computer once OpenCode 2 is installed
+  there (`npm install -g @opencode/cli`); see [OpenCode](opencode.md). Its own DeepSeek Native UI opens
   in the default browser; another machine's needs SSH connection sharing, which
   Windows OpenSSH lacks, so a remote DeepSeek session cannot be opened externally
   from Windows. Its Activity still works; DeepSeek sessions have no Terminal tab

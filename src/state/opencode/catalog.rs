@@ -7,7 +7,6 @@ use super::service::{connect, ensure_started, version_at_least, Service, Unavail
 use super::shortlist;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_FULL: usize = 10_000;
@@ -805,7 +804,7 @@ pub(crate) fn start_from_accounts() -> Result<Value> {
 /// `opencode --version`, the only subcommand this adapter may run, bounded
 /// to five seconds. A hang, failure or odd output means "version unknown".
 pub(crate) fn installed_version() -> Option<String> {
-    let mut command = Command::new("opencode");
+    let mut command = super::opencode_command().ok()?;
     command.arg("--version");
     let (status, stdout, _) = crate::platform::run_bounded(
         &mut command,
