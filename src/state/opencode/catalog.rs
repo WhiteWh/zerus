@@ -234,7 +234,10 @@ fn read_snapshot_with_limits(
 }
 
 /// How long one catalog read waits for a folder OpenCode is still loading.
-const SETTLE: Duration = Duration::from_secs(3);
+const SETTLE: Duration = Duration::from_secs(5);
+/// How long a folder's providers stay the same before it counts as loaded
+/// without every home provider.
+const STILL: Duration = Duration::from_millis(2500);
 /// The pause between reads of a folder that is still loading.
 const SETTLE_STEP: Duration = Duration::from_millis(150);
 
@@ -249,8 +252,8 @@ fn model_providers(models: &Value) -> HashSet<String> {
 }
 
 /// Whether a folder's model providers show it loaded: every provider the
-/// home folder lists, or the same providers for a second (a project that
-/// turns a provider off). The home folder itself (no `home` set): the same
+/// home folder lists, or the same providers for `STILL` (a project that
+/// turns a provider off; a loaded machine fills a folder in more slowly). The home folder itself (no `home` set): the same
 /// providers in two reads.
 pub(super) fn providers_settled(
     found: &HashSet<String>,
@@ -262,7 +265,7 @@ pub(super) fn providers_settled(
     }
     match home {
         Some(home) if !home.is_empty() => {
-            home.is_subset(found) || unchanged_for.is_some_and(|d| d >= Duration::from_secs(1))
+            home.is_subset(found) || unchanged_for.is_some_and(|d| d >= STILL)
         }
         _ => unchanged_for.is_some(),
     }
@@ -989,8 +992,10 @@ mod tests {
         // Every home provider, and a folder's own besides: loaded.
         assert!(providers_settled(&home, Some(&home), None));
         assert!(providers_settled(&set(&["hgs-gb10", "ollama", "opencode", "project"]), Some(&home), None));
-        // A project that turns a provider off: loaded once it stayed a second.
-        assert!(providers_settled(&set(&["ollama", "opencode"]), Some(&home), Some(Duration::from_secs(1))));
+        // A project that turns a provider off: loaded once it stayed `STILL`,
+        // not after a second, which a loaded machine can take between kinds.
+        assert!(!providers_settled(&set(&["ollama", "opencode"]), Some(&home), Some(Duration::from_secs(1))));
+        assert!(providers_settled(&set(&["ollama", "opencode"]), Some(&home), Some(STILL)));
         // The home folder itself: two reads that agree.
         assert!(!providers_settled(&home, None, None));
         assert!(providers_settled(&home, None, Some(Duration::from_millis(150))));
