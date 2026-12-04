@@ -325,6 +325,12 @@ func brokerCommand(args []string) error {
 		if err != nil {
 			return err
 		}
+		if result.Held != "" {
+			result.Confirm = fmt.Sprintf("broker-confirm %q %s %s", config, result.Output, result.Generation)
+			fmt.Fprintf(os.Stderr, "%s held %s %s; once it is right: %s\n", utcNow(), result.Output, result.Generation, result.Confirm)
+			// The other outputs of its set are published as usual: clients
+			// keep the previous complete set until this one is confirmed.
+		}
 		printJSON(result)
 		return nil
 	case "broker-confirm":
@@ -345,7 +351,11 @@ func brokerCommand(args []string) error {
 		if err := os.Remove(filepath.Join(store.generationDir(rest[0], rest[1]), "held.json")); err != nil {
 			return err
 		}
-		printJSON(map[string]string{"output": rest[0], "generation": rest[1], "state": "ready", "was_held": g.Held})
+		sets := labelPeers(store, cfg, rest[0], g)
+		for _, line := range sets {
+			fmt.Fprintf(os.Stderr, "%s set %s\n", utcNow(), line)
+		}
+		printJSON(map[string]any{"output": rest[0], "generation": rest[1], "state": "ready", "was_held": g.Held, "sets": sets})
 		return nil
 	case "broker-drop", "broker-clean":
 		if (command == "broker-drop") != (len(rest) == 1) || (len(rest) == 1 && !brokerName.MatchString(rest[0])) {

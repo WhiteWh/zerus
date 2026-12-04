@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -21,6 +22,9 @@ import (
 type BrokerPullSet struct {
 	Label   string             `json:"label"`
 	Outputs []BrokerPullMember `json:"outputs"`
+	// RequireNewest fails the pull while the newest label value is not ready
+	// in every output, instead of pulling the previous complete set.
+	RequireNewest bool `json:"require_newest,omitempty"`
 }
 
 // BrokerPullMember is another output of a set and where it goes.
@@ -107,10 +111,17 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 	own := *cfg
 	own.Set, own.AfterPull = nil, nil
 	var members []BrokerPullConfig
+	note := ""
 	if cfg.Set != nil {
-		ids, value, err := chooseSet(cfg)
+		ids, value, newer, err := chooseSet(cfg)
 		if err != nil {
 			return BrokerPulled{Output: cfg.Output}, err
+		}
+		if note = newer; note != "" {
+			if cfg.Set.RequireNewest {
+				return BrokerPulled{Output: cfg.Output, SetNote: note}, errors.New(note + "; require_newest refuses the previous set")
+			}
+			say(log, "%s %s", utcNow(), note)
 		}
 		own.Generation = ids[0]
 		names := []string{cfg.Output + " " + ids[0]}
@@ -124,6 +135,7 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 		say(log, "%s pulling the set with %s=%s: %s", utcNow(), cfg.Set.Label, value, strings.Join(names, ", "))
 	}
 	result, err := pullOne(&own, log, hooks)
+	result.SetNote = note
 	if err != nil {
 		return result, err
 	}
@@ -144,11 +156,13 @@ func pullOutputWith(cfg *BrokerPullConfig, log io.Writer, hooks PullHooks) (Brok
 
 // chooseSet picks the newest ready generation of the configuration's output
 // whose label value every other output of the set has in a ready
-// generation; it returns the generation IDs in the set's order and the value.
-func chooseSet(cfg *BrokerPullConfig) ([]string, string, error) {
+// generation; it returns the generation IDs in the set's order, the value,
+// and, when a newer value exists in some output but not ready in all of
+// them, a note saying which output lacks it.
+func chooseSet(cfg *BrokerPullConfig) ([]string, string, string, error) {
 	client, err := newBrokerClient(cfg)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	outputs := []string{cfg.Output}
 	for _, m := range cfg.Set.Outputs {
@@ -160,7 +174,7 @@ func chooseSet(cfg *BrokerPullConfig) ([]string, string, error) {
 			Generations []BrokerGeneration `json:"generations"`
 		}
 		if err := client.getJSON("/broker/v1/outputs/"+o+"/generations", &list); err != nil {
-			return nil, "", fmt.Errorf("%s: %w", o, err)
+			return nil, "", "", fmt.Errorf("%s: %w", o, err)
 		}
 		lists[i] = list.Generations
 	}
@@ -192,17 +206,110 @@ func chooseSet(cfg *BrokerPullConfig) ([]string, string, error) {
 			ids = append(ids, id)
 		}
 		if missing == nil {
-			return ids, value, nil
+			return ids, value, newestIncomplete(cfg, outputs, lists, value), nil
 		}
 		if newest == "" {
 			newest, lacking = value, missing
 		}
 	}
 	if newest == "" {
-		return nil, "", fmt.Errorf("no ready generation of %s carries the label %s; publish each output of the set with the same %s=VALUE", cfg.Output, label, label)
+		return nil, "", "", fmt.Errorf("no ready generation of %s carries the label %s; publish each output of the set with the same %s=VALUE", cfg.Output, label, label)
 	}
-	return nil, "", fmt.Errorf("the newest %s=%s of %s is not ready in %s yet, and no older value is ready in every output of the set",
+	return nil, "", "", fmt.Errorf("the newest %s=%s of %s is not ready in %s yet, and no older value is ready in every output of the set",
 		label, newest, cfg.Output, strings.Join(lacking, ", "))
+}
+
+// newestIncomplete says so when the newest value of the set's label, in any
+// of its outputs (ready or held), is newer than the chosen one: which
+// outputs have it ready, held or not at all.
+func newestIncomplete(cfg *BrokerPullConfig, outputs []string, lists [][]BrokerGeneration, chosen string) string {
+	label, newestID, newest := cfg.Set.Label, "", ""
+	for i, list := range lists {
+		for _, g := range list {
+			value := g.Labels[label]
+			if value == "" || (g.State != "ready" && g.State != "held") || (i == 0 && cfg.Branch != "" && branchOf(g) != cfg.Branch) {
+				continue
+			}
+			if g.ID > newestID {
+				newestID, newest = g.ID, value
+			}
+			break
+		}
+	}
+	if newest == "" || newest == chosen {
+		return ""
+	}
+	var states []string
+	for i, list := range lists {
+		state := "missing"
+		for _, g := range list {
+			if g.Labels[label] != newest {
+				continue
+			}
+			if g.State == "ready" {
+				state = "ready"
+				break
+			}
+			if g.State == "held" {
+				state = "held until broker-confirm"
+			}
+		}
+		states = append(states, outputs[i]+" "+state)
+	}
+	return fmt.Sprintf("the newest set %s=%s is incomplete (%s); pulling %s=%s", label, newest, strings.Join(states, ", "), label, chosen)
+}
+
+// labelPeers describes, for each label of a generation just confirmed, the
+// other outputs that use the label: whether each has the same value ready,
+// held or not at all. A set pull takes a value only once it is ready in
+// every output of the set.
+func labelPeers(store brokerStore, cfg *BrokerConfig, output string, g BrokerGeneration) []string {
+	keys := make([]string, 0, len(g.Labels))
+	for k := range g.Labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	lines := []string{}
+	for _, k := range keys {
+		v := g.Labels[k]
+		states, complete := []string{output + " ready"}, true
+		for _, o := range cfg.Outputs {
+			if o.Name == output {
+				continue
+			}
+			list, err := store.generations(o.Name)
+			if err != nil {
+				continue
+			}
+			uses, state := false, "missing"
+			for _, other := range list {
+				if _, ok := other.Labels[k]; ok {
+					uses = true
+				}
+				if other.Labels[k] != v {
+					continue
+				}
+				if other.State == "ready" {
+					state = "ready"
+				} else if other.State == "held" && state != "ready" {
+					state = "held"
+				}
+			}
+			if uses {
+				states = append(states, o.Name+" "+state)
+				complete = complete && state == "ready"
+			}
+		}
+		if len(states) < 2 {
+			continue
+		}
+		verdict := "complete"
+		if !complete {
+			verdict = "incomplete: set pulls keep the previous complete set"
+		}
+		lines = append(lines, fmt.Sprintf("%s=%s: %s (%s)", k, v, strings.Join(states, ", "), verdict))
+	}
+	return lines
 }
 
 func (r *BrokerPulled) changed() bool {

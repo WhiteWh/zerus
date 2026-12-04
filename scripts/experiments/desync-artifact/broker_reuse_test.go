@@ -119,6 +119,15 @@ func TestSetPullsMatchingGenerationsAndRunsAfterPull(t *testing.T) {
 	if got.Generation != code1 || len(got.Set) != 1 || got.Set[0].Generation != data1 || !strings.HasPrefix(got.AfterPull, "ran in") {
 		t.Fatalf("set pull %+v", got)
 	}
+	// The newer build=2 exists in one output only: the pull says so.
+	if !strings.Contains(got.SetNote, "the newest set build=2 is incomplete (game ready, data missing); pulling build=1") {
+		t.Fatalf("no note on the incomplete newer set: %q", got.SetNote)
+	}
+	strict := *cfg
+	strict.Set = &BrokerPullSet{Label: "build", Outputs: cfg.Set.Outputs, RequireNewest: true}
+	if _, err := pullOutput(&strict, nil); err == nil || !strings.Contains(err.Error(), "require_newest") {
+		t.Fatalf("require_newest pulled an older set: %v", err)
+	}
 	if b, _ := os.ReadFile(filepath.Join(root, "code", "assembled.txt")); strings.TrimSpace(string(b)) != code1 {
 		t.Fatalf("after_pull wrote %q", b)
 	}
@@ -145,8 +154,29 @@ func TestSetPullsMatchingGenerationsAndRunsAfterPull(t *testing.T) {
 		t.Fatalf("an output named twice: %v", err)
 	}
 
+	// A held build=2 of data: the set stays at build=1, and confirming it
+	// says the set is complete.
+	f.cfg.Outputs[1].HoldNewGB = 1e-9
 	writeFile(t, filepath.Join(data, "data.bin"), []byte("data 2"))
 	data2 := publish("data", "2")
+	f.cfg.Outputs[1].HoldNewGB = 0
+	store := brokerStore{root: f.cfg.State}
+	if g, _ := store.generation("data", data2); g.State != "held" {
+		t.Fatalf("data 2 is %s", g.State)
+	}
+	if got, err = pullOutput(cfg, nil); err != nil || got.Set[0].Generation != data1 || !strings.Contains(got.SetNote, "data held until broker-confirm") {
+		t.Fatalf("a held member: %+v %v", got, err)
+	}
+	code2, _ := store.generations("game")
+	if lines := labelPeers(store, f.cfg, "game", code2[0]); len(lines) != 1 || lines[0] != "build=2: game ready, data held (incomplete: set pulls keep the previous complete set)" {
+		t.Fatalf("set lines before the confirmation %q", lines)
+	}
+	if err := brokerCommand([]string{"broker-confirm", f.configPath(), "data", data2}); err != nil {
+		t.Fatal(err)
+	}
+	if lines := labelPeers(store, f.cfg, "game", code2[0]); len(lines) != 1 || !strings.HasSuffix(lines[0], "data ready (complete)") {
+		t.Fatalf("set lines after the confirmation %q", lines)
+	}
 	failing := *cfg
 	failing.AfterPull = []string{"cmd", "/c", "exit", "3"}
 	if _, err := pullOutput(&failing, nil); err == nil || !strings.Contains(err.Error(), "after_pull failed") {

@@ -682,8 +682,14 @@ taking the place of the configuration's own. An output named twice is refused.
 Publish each output of the set with the same `build=VALUE` label. The pull
 takes the newest generation of its own output whose value every other output
 has in a ready generation, so a client never gets code of one build with data
-of another; while the newest value is missing somewhere, it pulls the previous
-complete set, and with none it says which output lacks the value.
+of another; while the newest value is missing somewhere (not published, or
+held), it pulls the previous complete set and says so in its log and in
+`set_note` (`the newest set build=B2 is incomplete (data ready, code missing);
+pulling build=B1`), and with none it says which output lacks the value.
+`"require_newest": true` in the set fails such a pull instead. A held output
+keeps a set at its previous value until `broker-confirm`, which then says
+whether the set is complete: publish every output of the build anyway, and
+the new set reaches clients whole once it is confirmed.
 Destinations must not overlap. `after_pull` is a command (program and
 arguments) run in the destination once the whole pull, set included,
 succeeded, for example a packager that builds a local package from the pulled

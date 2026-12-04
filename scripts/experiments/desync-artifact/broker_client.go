@@ -258,8 +258,11 @@ type BrokerPulled struct {
 	Seconds       int64  `json:"seconds"`
 	// Set holds the other outputs of a set pull; AfterPull says how the
 	// after_pull command went.
-	Set       []BrokerPulled `json:"set,omitempty"`
-	AfterPull string         `json:"after_pull,omitempty"`
+	Set []BrokerPulled `json:"set,omitempty"`
+	// SetNote says that a newer label value exists but is not ready in
+	// every output of the set, so the previous complete set was pulled.
+	SetNote   string `json:"set_note,omitempty"`
+	AfterPull string `json:"after_pull,omitempty"`
 }
 
 type localRecord struct {

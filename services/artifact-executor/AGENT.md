@@ -133,9 +133,15 @@ share their chunks too, but not all of them (item 17).
     usually changes little, set `hold_new_gb` (more new data than this) or
     `hold_reuse_below` (a percentage of reuse): a publication beyond it is
     `held`. Clients keep getting the previous generation, and the pull says
-    `the newer generation ... is held until broker-confirm`. When the change
-    really was that large, the broker's operator runs `broker-confirm CONFIG
-    OUTPUT GENERATION`; otherwise fix the packaging and publish again.
+    `the newer generation ... is held until broker-confirm`. The publication
+    prints the exact command (`confirm` in its result). When the change
+    really was that large, the broker's operator runs it; otherwise fix the
+    packaging and publish again. A held publication is not a failed one: a
+    publishing script goes on with the other outputs of the same build, and
+    reports the hold at its end. For a set (item 22) that is what keeps it
+    whole: clients keep the previous complete set until the held output is
+    confirmed, and then get the whole new set at once. `broker-confirm` says
+    whether the set is now complete (`build=B2: DATA ready, CODE missing`).
 19. **Give the client a local base.** The client sends only what it lacks from
     a local file, the seed:
     - Publish the new build as a new generation of the same output, with the
@@ -178,9 +184,13 @@ share their chunks too, but not all of them (item 17).
     the configuration's own `output` and `destination` are the set's first
     output and `outputs` lists the others, or the configuration names no
     output and `outputs` lists them all. The pull takes
-    the newest value every output has ready; while one output still lacks it,
-    the pull takes the previous complete set, or says which output it waits
-    for. `after_pull` runs once, after the whole set.
+    the newest value every output has ready; while one output still lacks it
+    (not published, or held), the pull takes the previous complete set and
+    says so: `the newest set build=B2 is incomplete (DATA ready, CODE
+    missing); pulling build=B1`, also in `set_note` of its result. Automation
+    that must not run on an older build sets `"require_newest": true` in the
+    set: such a pull then fails instead. Check `set_note` or the pulled build
+    before a long run. `after_pull` runs once, after the whole set.
 23. **Plan the bandwidth of whole downloads.** Between sites a link can carry
     as little as 8-30 MB/s: one to two hours for 60 GB.
 

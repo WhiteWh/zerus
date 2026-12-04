@@ -48,6 +48,8 @@ type BrokerPublished struct {
 	Reuse       string   `json:"reuse,omitempty"`
 	Warnings    []string `json:"warnings,omitempty"`
 	Held        string   `json:"held,omitempty"`
+	// Confirm is the command that lets clients pull a held generation.
+	Confirm string `json:"confirm,omitempty"`
 }
 
 // listOutput returns the output's file paths, sorted, below its root.
