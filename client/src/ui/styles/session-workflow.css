@@ -105,8 +105,8 @@
   .wfn.sel { border-color: var(--z-color-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--z-color-accent) 22%, transparent); }
   .wfn.drop { border-color: var(--z-color-accent); border-style: dashed; }
   .wfn-h { display: flex; align-items: center; gap: 7px; min-width: 0; }
-  .wfn-h b { font-size: 13px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .wfn-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--z-color-muted); white-space: nowrap; overflow: hidden; }
+  .wfn-h b { font-size: 13px; font-weight: 600; line-height: 1.25; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wfn-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; line-height: 1.25; color: var(--z-color-muted); white-space: nowrap; overflow: hidden; }
   .wfn-sub .kico { flex: none; color: var(--k); display: grid; place-items: center; }
   .wfn-sub .mono, .wfn-sub span { overflow: hidden; text-overflow: ellipsis; }
   .wfn.k-start, .wfn.k-finish { border-radius: 30px; padding-left: 14px; }

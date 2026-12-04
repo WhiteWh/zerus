@@ -82,6 +82,28 @@ it("draws the attached workflow with the run waiting for the person's review", a
   expect(host.querySelector(".wf-tr.current")?.textContent).toContain("Person reviews");
 });
 
+it("keeps a designer proposal on the canvas with the Inspector open and opens a proposed step on a double click", async () => {
+  const draft = (replies["draft-get"] as { definition: Definition }).definition;
+  const added = { id: "card", label: "Commit card on the dashboard, with every field the team asked for", kind: { type: "agent", role: "engineer", instructions: "Write the card.", outcomes: ["done", "blocked"] } };
+  const proposal = { ...draft, nodes: [...draft.nodes, added] } as unknown as Definition;
+  replies["design-get"] = { items: [{ id: "p1", who: "agent", text: "A card step", proposal: { status: "open", definition: proposal, base: draft } }], heads: ["t"] };
+  const host = document.createElement("div");
+  document.body.append(host);
+  // A session of its own: the tab remembers each session's view (canvas or list).
+  dispose = render(() => createComponent(WorkflowTab, { session: { ...session, key: "\nrun:proposal" } as Session }), host);
+  await settle(); await settle();
+  // The side panel shows the Inspector, yet the proposed step is drawn.
+  const node = host.querySelector<HTMLElement>('[data-node="card"]');
+  expect(node).not.toBeNull();
+  expect(node!.title).toBe(added.label);
+  node!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  await settle();
+  // The Inspector reads the proposed step whole, read-only while the proposal waits.
+  const fields = [...host.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>(".wf-rbody textarea, .wf-rbody input")];
+  expect(fields.some((f) => f.value === "Write the card.")).toBe(true);
+  expect(fields.every((f) => f.disabled || f.readOnly)).toBe(true);
+});
+
 it("shows the run in the chat and reports the person's verdict with its reason", async () => {
   rememberShow(session.key, replies.show as never);
   const host = document.createElement("div");

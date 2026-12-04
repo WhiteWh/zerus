@@ -22,6 +22,8 @@ export interface CanvasProps {
   /** A step to bring into view (changes when asked again). */
   reveal?: { id: string; at: number };
   onSelect(ids: string[]): void;
+  /** A double click on a step: open it in the Inspector. */
+  onOpen?(id: string): void;
   onLayout(layout: Layout): void;
   onParent(id: string, parent: string | undefined, layout: Layout): void;
   onConnect(from: string, outcome: string, to: string): void;
@@ -363,7 +365,8 @@ export function Canvas(props: CanvasProps) {
           const removed = () => props.marks.removedNodes.includes(n);
           return <Show when={box()}><div class={`wfn k-${n.kind.type} ${(props.marks.node[n.id] ?? []).join(" ")}`}
             classList={{ sel: props.selection.includes(n.id), drop: dropTarget() === n.id && drag()?.kind === "port", "d-rem": removed() }}
-            data-node={removed() ? undefined : n.id} style={{ left: `${box().x}px`, top: `${box().y}px`, width: `${box().w}px`, height: `${box().h}px` }}>
+            data-node={removed() ? undefined : n.id} style={{ left: `${box().x}px`, top: `${box().y}px`, width: `${box().w}px`, height: `${box().h}px` }}
+            title={n.label || n.id} onDblClick={() => { if (!removed()) props.onOpen?.(n.id); }}>
             <Show when={n.kind.type !== "start"}><i class="wfn-in" /></Show>
             <div class="wfn-h"><b>{n.label || n.id}</b></div>
             <div class="wfn-sub">{nodeSub(n)}</div>

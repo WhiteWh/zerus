@@ -44,7 +44,9 @@ function WorkflowView(props: { session: Session }) {
   const [dragWidth, setDragWidth] = createSignal<number | undefined>();
   const rw = () => dragWidth() ?? Math.max(280, Math.min(900, num(SIDE_KEY) || 360));
   let body: HTMLDivElement | undefined;
-  const diffShown = () => w.ui().right === "designer" && !!w.proposalView() && w.showDiff();
+  // Owner, 2026-12-04: a proposal stays on the canvas whatever the side panel
+  // shows, so the Inspector reads its steps; Show on the canvas hides it.
+  const diffShown = () => !!w.proposalView() && w.showDiff();
   const shownDef = createMemo(() => {
     const view = diffShown() ? w.proposalView() : null;
     return view ? applyItems(w.def(), view.proposal, view.items, view.chosen) : w.def();
@@ -125,7 +127,8 @@ function WorkflowView(props: { session: Session }) {
                 <Canvas def={shownDef()} layout={canvasLayout()} marks={marks()} selection={w.selection()} readOnly={readOnly()} reveal={w.reveal()}
                   legend={{ diff: diffShown(), run: !!w.run() && !diffShown() && !previewing() }}
                   note={<CanvasNote w={w} diff={diffShown()} previewing={previewing()} />}
-                  onSelect={w.setSelection} onLayout={(layout) => w.change({ layout })} onParent={w.reparent} onConnect={w.connect}
+                  onSelect={w.setSelection} onOpen={(id) => { w.setSelection([id]); w.setView({ right: "inspector" }); }}
+                  onLayout={(layout) => w.change({ layout })} onParent={w.reparent} onConnect={w.connect}
                   onAdd={(kind, at, parent) => w.add(kind, at, parent)} onDelete={() => w.remove(w.selection())} />
               </Match>
             </Switch>
