@@ -1141,10 +1141,29 @@ pub(crate) fn server_sessions(config: &Config, server: &Server) -> std::result::
     // an account whose own gateway is this catalog's counts too.
     if super::model_catalog::is_catalog(server) {
         if let Some((_, catalog)) = super::model_catalog::cached(config, server) {
-            return Ok(json!({"server":server.name,"sessions":super::model_catalog::sessions_using(server, &catalog, records.into_iter())}));
+            let mut sessions = super::model_catalog::sessions_using(server, &catalog, records.into_iter());
+            sessions.extend(super::model_catalog::opencode_sessions_using(server, &catalog));
+            return Ok(json!({"server":server.name,"sessions":sessions}));
         }
     }
-    Ok(json!({"server":server.name,"sessions":sessions_using(&server.name, records.into_iter())}))
+    let mut sessions = sessions_using(&server.name, records.into_iter());
+    sessions.extend(opencode_sessions(server).into_iter().map(|(name, model)| json!({"name": name, "model": model, "via": "opencode"})));
+    Ok(json!({"server":server.name,"sessions":sessions}))
+}
+
+/// The OpenCode sessions on `server`'s provider, (name, model), by each
+/// session's own model as OpenCode reports it now (owner, 2026-12-05): an
+/// OpenCode session names its model in OpenCode, not in a model-server binding.
+pub(crate) fn opencode_sessions(server: &Server) -> Vec<(String, String)> {
+    let prefix = format!("{}/", provider_id(server));
+    super::opencode::snapshots()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|session| {
+            let model = session["settings_model"].as_str()?.strip_prefix(&prefix)?.to_owned();
+            Some((session["name"].as_str()?.to_owned(), model))
+        })
+        .collect()
 }
 
 /// This computer's live session records (name, binding), bounded.

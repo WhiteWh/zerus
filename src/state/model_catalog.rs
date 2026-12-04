@@ -443,12 +443,26 @@ pub(crate) fn sessions_using(server: &Server, catalog: &Value, records: impl Ite
         .collect()
 }
 
+/// The OpenCode sessions on one of `server`'s services, as `sessions_using`
+/// lists the others.
+pub(crate) fn opencode_sessions_using(server: &Server, catalog: &Value) -> Vec<Value> {
+    servers::opencode_sessions(server)
+        .into_iter()
+        .filter_map(|(name, model)| {
+            let service = service_of(catalog, &model)?["name"].as_str()?.to_owned();
+            Some(json!({"name": name, "model": model, "service": service, "via": "opencode"}))
+        })
+        .collect()
+}
+
 /// The sessions of `service`, for a Down or variant confirmation.
 fn service_sessions(config: &Config, server: &Server, catalog: &Value, service: &str) -> Vec<Value> {
     let _ = config;
-    servers::live_records()
+    let mut sessions = servers::live_records()
         .map(|records| sessions_using(server, catalog, records.into_iter()))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    sessions.extend(opencode_sessions_using(server, catalog));
+    sessions
         .into_iter()
         .filter(|session| session["service"].as_str() == Some(service))
         .collect()

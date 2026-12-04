@@ -2566,6 +2566,13 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
                 );
             }
             atomic(&path, &json!({"status":"pending"}).to_string())?;
+            // A model server's model that is not running starts first, as at a
+            // launch (owner, 2026-12-05).
+            if let Ok(config) = crate::config::Config::load() {
+                if let Some(note) = crate::state::model_servers::opencode_up(&config, string(&request, "model")) {
+                    eprintln!("hgs: {note}");
+                }
+            }
             change_model(&service, &record, &model)?;
             println!(
                 "{}",

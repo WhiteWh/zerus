@@ -195,13 +195,14 @@ pub(super) fn read_snapshot(
     location: &Path,
     with_providers: bool,
 ) -> Result<Snapshot> {
-    read_snapshot_with_limits(service, location, with_providers, None, None)
+    read_snapshot_with_limits(service, location, &home(), with_providers, None, None)
         .map(|(snapshot, _)| snapshot)
 }
 
 fn read_snapshot_with_limits(
     service: &Service,
     location: &Path,
+    home_dir: &Path,
     with_providers: bool,
     selected: Option<&str>,
     deadline: Option<Instant>,
@@ -214,7 +215,7 @@ fn read_snapshot_with_limits(
     };
     // OpenCode lists a folder's own providers only after that folder's models
     // were read, so the models and the default come first.
-    let models = get("/api/model", limit)?;
+    let (models, settled) = settled_models(service, location, home_dir, limit, deadline)?;
     let default = get("/api/model/default", limit)?;
     let providers = get("/api/provider", limit)?;
     // Integrations only name connection kinds; a failure or a slow answer leaves
@@ -223,12 +224,95 @@ fn read_snapshot_with_limits(
         .then(|| get("/api/integration", Duration::from_secs(1)).ok())
         .flatten();
     let mut snapshot = snapshot_from(&providers, &models, &default, integrations.as_ref());
+    snapshot.loaded &= settled;
     if !with_providers {
         snapshot.providers.clear();
         snapshot.providers_truncated = false;
     }
     let limits = selected.map_or(Value::Null, |model| super::context::model_limits(&models, model));
     Ok((snapshot, limits))
+}
+
+/// How long one catalog read waits for a folder OpenCode is still loading.
+const SETTLE: Duration = Duration::from_secs(3);
+/// The pause between reads of a folder that is still loading.
+const SETTLE_STEP: Duration = Duration::from_millis(150);
+
+/// The providers of a `/api/model` answer.
+fn model_providers(models: &Value) -> HashSet<String> {
+    models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| model["providerID"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Whether a folder's model providers show it loaded: every provider the
+/// home folder lists, or the same providers for a second (a project that
+/// turns a provider off). The home folder itself (no `home` set): the same
+/// providers in two reads.
+pub(super) fn providers_settled(
+    found: &HashSet<String>,
+    home: Option<&HashSet<String>>,
+    unchanged_for: Option<Duration>,
+) -> bool {
+    if found.is_empty() {
+        return false;
+    }
+    match home {
+        Some(home) if !home.is_empty() => {
+            home.is_subset(found) || unchanged_for.is_some_and(|d| d >= Duration::from_secs(1))
+        }
+        _ => unchanged_for.is_some(),
+    }
+}
+
+/// `/api/model` of `location` once OpenCode has loaded it, with whether it
+/// had. OpenCode answers a folder it opens for the first time at once and
+/// fills it in over the next second, one provider kind after another
+/// (keyed providers, then free ones, then configured ones, the model servers
+/// among them), and its default model follows what is loaded so far: an early
+/// answer names a fallback model (owner, 2026-12-05). See `providers_settled`.
+/// Waits at most `SETTLE` and never past `deadline`.
+fn settled_models(
+    service: &Service,
+    location: &Path,
+    home_dir: &Path,
+    limit: Duration,
+    deadline: Option<Instant>,
+) -> Result<(Value, bool)> {
+    let started = Instant::now();
+    let until = deadline.map_or(started + SETTLE, |d| d.min(started + SETTLE));
+    let read = |at: &Path| {
+        let read_deadline = Instant::now() + limit;
+        let deadline = deadline.map_or(read_deadline, |deadline| deadline.min(read_deadline));
+        service.call_until("GET", &query("/api/model", at), None, deadline)
+    };
+    let mut expected: Option<HashSet<String>> = None;
+    let mut previous: Option<(HashSet<String>, Instant)> = None;
+    loop {
+        let models = read(location)?;
+        let found = model_providers(&models);
+        if location != home_dir && expected.is_none() && !found.is_empty() {
+            // The home folder loaded long ago; it names what a folder offers.
+            expected = Some(read(home_dir).map(|home| model_providers(&home)).unwrap_or_default());
+        }
+        let unchanged_for = previous
+            .as_ref()
+            .filter(|(seen, _)| *seen == found)
+            .map(|(_, since)| since.elapsed());
+        if providers_settled(&found, expected.as_ref(), unchanged_for) {
+            return Ok((models, true));
+        }
+        if Instant::now() + SETTLE_STEP >= until {
+            return Ok((models, false));
+        }
+        if unchanged_for.is_none() {
+            previous = Some((found, Instant::now()));
+        }
+        std::thread::sleep(SETTLE_STEP);
+    }
 }
 
 /// Percent-encodes every byte outside the RFC 3986 unreserved set.
@@ -292,7 +376,7 @@ pub(super) fn offered_model(
 /// offered default within the launch wait; the launch then names no model.
 pub(super) fn default_launch_model(service: &Service, location: &Path) -> Option<Value> {
     let deadline = Instant::now() + LAUNCH_MODEL_WAIT;
-    let (snapshot, _) = read_snapshot_with_limits(service, location, false, None, Some(deadline)).ok()?;
+    let (snapshot, _) = read_snapshot_with_limits(service, location, &home(), false, None, Some(deadline)).ok()?;
     if snapshot.default.is_empty() {
         return None;
     }
@@ -311,7 +395,7 @@ pub(super) fn offered_launch_model(
     let deadline = Instant::now() + LAUNCH_MODEL_WAIT;
     while Instant::now() < deadline {
         let (snapshot, _) =
-            read_snapshot_with_limits(service, location, false, None, Some(deadline)).map_err(
+            read_snapshot_with_limits(service, location, &home(), false, None, Some(deadline)).map_err(
                 |reason| {
                     if Instant::now() >= deadline {
                         "OpenCode model catalog did not finish loading; refresh it and try again"
@@ -641,7 +725,7 @@ fn catalog_with(location: Option<&Path>, providers: bool, pinned: &[&str], selec
         Ok(service) => service,
         Err(why) => return unavailable(&why, is_home, &favorites, pinned),
     };
-    match read_snapshot_with_limits(&service, location, providers && is_home, selected, None) {
+    match read_snapshot_with_limits(&service, location, &home_dir, providers && is_home, selected, None) {
         Ok((snapshot, limits)) => {
             let at = json!(now());
             let mut row = row_from(&snapshot, &favorites, pinned);
@@ -780,7 +864,7 @@ fn read_models(
     location: &Path,
     home_dir: &Path,
 ) -> Result<(Snapshot, Option<HashSet<String>>)> {
-    let snapshot = read_snapshot(service, location, true)?;
+    let (snapshot, _) = read_snapshot_with_limits(service, location, home_dir, true, None, None)?;
     if location == home_dir {
         return Ok((snapshot, None));
     }
@@ -891,6 +975,29 @@ pub(crate) fn install_state() -> (bool, String) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    // A folder OpenCode opens for the first time lists its providers one kind
+    // after another; only a loaded one names the real default model.
+    #[test]
+    fn a_folder_counts_as_loaded_once_it_lists_the_home_providers() {
+        let set = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<String>>();
+        let home = set(&["hgs-gb10", "ollama", "opencode"]);
+        // Nothing yet, or only the keyed providers: still loading.
+        assert!(!providers_settled(&set(&[]), Some(&home), None));
+        assert!(!providers_settled(&set(&["ollama"]), Some(&home), None));
+        assert!(!providers_settled(&set(&["ollama", "opencode"]), Some(&home), Some(Duration::from_millis(300))));
+        // Every home provider, and a folder's own besides: loaded.
+        assert!(providers_settled(&home, Some(&home), None));
+        assert!(providers_settled(&set(&["hgs-gb10", "ollama", "opencode", "project"]), Some(&home), None));
+        // A project that turns a provider off: loaded once it stayed a second.
+        assert!(providers_settled(&set(&["ollama", "opencode"]), Some(&home), Some(Duration::from_secs(1))));
+        // The home folder itself: two reads that agree.
+        assert!(!providers_settled(&home, None, None));
+        assert!(providers_settled(&home, None, Some(Duration::from_millis(150))));
+        // An empty home list counts as unknown: two agreeing reads decide.
+        assert!(providers_settled(&set(&["ollama"]), Some(&set(&[])), Some(Duration::ZERO)));
+    }
+
     fn fixture() -> Value {
         serde_json::from_slice(include_bytes!(
             "../../../tests/fixtures/opencode2/models.json"
@@ -1752,9 +1859,11 @@ mod tests {
         assert!(home_providers.is_none());
         let lines = seen.lock().unwrap().clone();
         let paths: Vec<&str> = lines.iter().map(|l| path_of(l)).collect();
+        // Two agreeing model reads show home loaded before its default is read.
         assert_eq!(
             paths,
             [
+                "/api/model",
                 "/api/model",
                 "/api/model/default",
                 "/api/provider",
