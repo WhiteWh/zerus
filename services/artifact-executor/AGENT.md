@@ -59,7 +59,11 @@ avoid it; numbers in it are examples from real runs.
     with `broker-device reserve` as well makes the broker refuse your own test
     job (`device is busy: held by ...`). Use the test job alone, finish it in a
     cleanup step that also runs when the test fails or hangs, then check that
-    the device is `free`.
+    the device is `free`. A device a job holds is refused to every other job,
+    also one with the same `by=`: two scripts of one agent never share it.
+    Wait for the device by retrying `start` (item 15), not by reading the
+    device's state: `expected_end` and `overdue` are estimates, and a device
+    past its expected end is still held.
 11. **A restarted script loses the id of the job it started.** Find the job in
     the broker's state (read only: `<state>\jobs\*.json` with
     `"state":"running"`) and finish it, or the page shows it running.

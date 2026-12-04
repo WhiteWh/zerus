@@ -209,8 +209,14 @@ func changeDevice(cfg *BrokerConfig, name string, c deviceChange) (DeviceState, 
 		if s.Restricted && !c.Person && c.Allowed == "" {
 			return s, fmt.Errorf("%s is marked ask first: an agent uses it only with a person's permission; name who allowed it with allowed_by=NAME", d.Name)
 		}
-		if s.State == "busy" && s.Holder != c.Holder {
+		// A device a job holds belongs to that job alone: another job, or a
+		// reservation, of the same holder (one agent account running two
+		// scripts) must not take it over, or both runs share the device.
+		if s.State == "busy" && (s.Holder != c.Holder || (s.Job != "" && s.Job != c.Job)) {
 			msg := fmt.Sprintf("%s: held by %s", errDeviceBusy, s.Holder)
+			if s.Job != "" {
+				msg += " in job " + s.Job
+			}
 			if s.Purpose != "" {
 				msg += " for " + s.Purpose
 			}
@@ -222,10 +228,10 @@ func changeDevice(cfg *BrokerConfig, name string, c deviceChange) (DeviceState, 
 		if s.State == "maintenance" || s.State == "offline" {
 			return s, fmt.Errorf("device is %s", s.State)
 		}
-		s.State, s.Holder, s.Purpose, s.Job = "busy", c.Holder, c.Purpose, c.Job
-		if s.Since == "" || s.Holder != c.Holder {
+		if s.State != "busy" || s.Holder != c.Holder || s.Since == "" {
 			s.Since = now.Format(time.RFC3339)
 		}
+		s.State, s.Holder, s.Purpose, s.Job = "busy", c.Holder, c.Purpose, c.Job
 		s.Expected = ""
 		if !c.Expected.IsZero() {
 			s.Expected = c.Expected.UTC().Format(time.RFC3339)

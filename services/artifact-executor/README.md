@@ -644,7 +644,8 @@ the configuration names groups the page shows even while they are empty. A devic
 in maintenance or offline. A person reserves one from the page or with
 `broker-device CONFIG reserve NAME holder= purpose= minutes=`; only the holder
 or an admin releases it. A job started with `device=NAME` holds the device
-until it finishes and is refused while someone else holds it; its expected end
+until it finishes and is refused while someone else holds it, or another job
+of the same holder; its expected end
 is the median of the same job's earlier runs, or `expected_minutes=`. A job
 that holds a device longer than its limit (`limit_minutes=` at start or in an
 update, else the device's `job_limit_minutes`, else 240 minutes, counted from

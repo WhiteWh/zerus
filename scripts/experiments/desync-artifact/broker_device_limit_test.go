@@ -81,6 +81,25 @@ func TestDeviceJobPastItsLimitIsEndedAndTheDeviceReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A job of the same holder (one agent account, two scripts) does not
+	// take a device another of its jobs holds, nor does a reservation.
+	if err := quiet("start", "first", "kind=test", "device=console-a", "by=agent"); err != nil {
+		t.Fatal(err)
+	}
+	holding := running("console-a")
+	if err := quiet("start", "second", "kind=test", "device=console-a", "by=agent"); err == nil || !strings.Contains(err.Error(), "in job "+holding.ID) {
+		t.Fatalf("a second job of the same holder took the device: %v", err)
+	}
+	if _, err := changeDevice(f.cfg, "console-a", deviceChange{Action: "reserve", Holder: "agent", Minutes: 10}); err == nil {
+		t.Fatal("a reservation of the same holder took over a job's device")
+	}
+	if j := running("console-a"); j.ID != holding.ID {
+		t.Fatalf("the device moved to %s", j.ID)
+	}
+	if err := quiet("finish", holding.ID, "succeeded"); err != nil {
+		t.Fatal(err)
+	}
+
 	// A job's own limit wins over the device's default of 240 minutes, and a
 	// running job may move it.
 	if err := quiet("start", "soak", "kind=test", "device=phone-b", "limit_minutes=10"); err != nil {
