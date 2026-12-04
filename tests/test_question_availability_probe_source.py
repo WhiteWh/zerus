@@ -358,8 +358,7 @@ def reverse_reviewed_updates(name, source, chain=REVIEWED_CHAIN):
 def source_before_reviewed(name, fixture):
     """The exact historical source state just before one named reversal."""
     at = [entry[0] for entry in REVIEWED_CHAIN].index(fixture)
-    current = reverse_host_state_presentation(name, reverse_fork_presentation(name, (MAIN / name).read_text()))
-    return reverse_reviewed_updates(name, current, REVIEWED_CHAIN[:at])
+    return reverse_reviewed_updates(name, (MAIN / name).read_text(), REVIEWED_CHAIN[:at])
 
 
 def chain_after_reviewed(fixture):
