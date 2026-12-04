@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import effortIds from "../../../tests/fixtures/opencode-effort-ids.json";
 import { settle, setup, type World } from "./newSessionFake";
 
+/** The button of the native default: its name, or the model it is and where. */
+const NATIVE = /^(Native default model|Default: .+ on .+)$/;
+
 // New session's OpenCode part (newSessionOpencode.ts), through the store:
 // tray/tests/test_newsessiondialog.cpp's OpenCode cases over the recorded
 // bridge of newSessionFake.ts.
@@ -99,7 +102,8 @@ describe("OpenCode (NewSessionDialog.cpp 1145-1313)", () => {
   it("openCodePickerUsesTheSelectedFolderCatalog", async () => {
     const t = setup(opencode);
     await t.open({ agent: "opencode", computer: "mac", path: "/workspace/example" });
-    expect(t.state()).toMatchObject({ modelEnabled: true, modelButton: "Native default model" });
+    // The native default names the model it is and its provider (owner, 2026-12-04).
+    expect(t.state()).toMatchObject({ modelEnabled: true, modelButton: "Default: Local fixture on fixture" });
     t.act.openModelPicker();
     await settle();
     expect(t.state().pickerOpen).toBe(true);
@@ -235,7 +239,7 @@ describe("OpenCode (NewSessionDialog.cpp 1145-1313)", () => {
     expect(t.values()).toContain("fixture/local");
     expect(t.values()).not.toContain("folderonly/proj");
     expect(t.state().picker.selected).toBeUndefined();
-    expect(t.state().modelButton).toBe("Native default model");
+    expect(t.state().modelButton).toMatch(NATIVE);
     t.world.release("models");
     await settle();
     expect(t.values()).not.toContain("folderonly/proj");
@@ -265,7 +269,7 @@ describe("OpenCode (NewSessionDialog.cpp 1145-1313)", () => {
     expect(t.star("fixture/plain")?.pending).toBe(true);
     await settle();
     t.act.chooseComputer(t.state().computers.findIndex((c) => c.target === "mac"));
-    expect(t.state()).toMatchObject({ pickerOpen: false, modelButton: "Native default model" });
+    expect(t.state()).toMatchObject({ pickerOpen: false, modelButton: expect.stringMatching(NATIVE) });
     expect(t.state().picker.selected).toBeUndefined();
     expect(t.values()).not.toContain("folderonly/proj");
     await settle();
@@ -359,14 +363,14 @@ describe("OpenCode (NewSessionDialog.cpp 1145-1313)", () => {
     t.act.pickerSelect("fixture/local");
     expect(t.state().modelButton).toBe("Local fixture");
     t.act.selectPath("/workspace/fresh", false);
-    expect(t.state()).toMatchObject({ modelButton: "Native default model", model: "" });
+    expect(t.state()).toMatchObject({ modelButton: expect.stringMatching(NATIVE), model: "" });
     t.act.selectPath("/workspace/example", false);
-    expect(t.state().modelButton).toBe("Native default model");
+    expect(t.state().modelButton).toMatch(NATIVE);
     // Not offering: a ready catalog without the model does not take it either.
     t.act.openModelPicker();
     t.act.pickerSelect("fixture/local");
     t.act.selectPath("/workspace/nolocal", false);
-    expect(t.state()).toMatchObject({ modelButton: "Native default model", model: "" });
+    expect(t.state()).toMatchObject({ modelButton: expect.stringMatching(NATIVE), model: "" });
     // Offering: a ready catalog that lists it keeps the choice, and the session starts with it.
     t.act.selectPath("/workspace/example", false);
     t.act.openModelPicker();

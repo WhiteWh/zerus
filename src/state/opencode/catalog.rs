@@ -286,6 +286,19 @@ pub(super) fn offered_model(
 
 /// Opening a location warms its catalog asynchronously, even after the
 /// service answers its readiness probe. All reads share the launch deadline.
+/// The service's default model for a launch that names none (owner,
+/// 2026-12-04): pinned at creation, so the new conversation shows its model
+/// at once instead of after its first reply. None when the catalog has no
+/// offered default within the launch wait; the launch then names no model.
+pub(super) fn default_launch_model(service: &Service, location: &Path) -> Option<Value> {
+    let deadline = Instant::now() + LAUNCH_MODEL_WAIT;
+    let (snapshot, _) = read_snapshot_with_limits(service, location, false, None, Some(deadline)).ok()?;
+    if snapshot.default.is_empty() {
+        return None;
+    }
+    model_ref(&snapshot.models, &snapshot.default, "").ok()
+}
+
 pub(super) fn offered_launch_model(
     service: &Service,
     location: &Path,
