@@ -83,6 +83,15 @@ pub struct LocalHost {
     pub error: Option<String>,
 }
 
+/// Telemetry for one physical GPU.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GpuMetrics {
+    pub name: String,
+    pub utilization_percent: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+}
+
 /// The latest metrics sample.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
@@ -98,6 +107,8 @@ pub struct Metrics {
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
     pub memory_available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuMetrics>,
     pub uptime_seconds: Option<f64>,
     /// When the sample was taken, in Unix seconds.
     pub sampled_at: Option<f64>,
@@ -131,6 +142,33 @@ fn count(value: &Value, key: &str) -> Option<u64> {
             .filter(|number| number.is_finite() && *number >= 0.0 && number.fract() == 0.0)
             .map(|number| number as u64)
     })
+}
+
+fn gpu_metrics(metrics: &Value) -> Vec<GpuMetrics> {
+    metrics
+        .get("gpus")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(16)
+        .filter_map(|gpu| {
+            let name = text(gpu, "name")?;
+            if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                return None;
+            }
+            let utilization_percent =
+                number(gpu, "utilization_percent").filter(|p| (0.0..=100.0).contains(p));
+            let memory = count(gpu, "memory_used_bytes")
+                .zip(count(gpu, "memory_total_bytes"))
+                .filter(|(used, total)| *total > 0 && used <= total);
+            (utilization_percent.is_some() || memory.is_some()).then_some(GpuMetrics {
+                name,
+                utilization_percent,
+                memory_used_bytes: memory.map(|(used, _)| used),
+                memory_total_bytes: memory.map(|(_, total)| total),
+            })
+        })
+        .collect()
 }
 
 fn flag(value: &Value, key: &str) -> Option<bool> {
@@ -178,6 +216,7 @@ impl MachineMeta {
                 memory_used_bytes: count(metrics, "memory_used_bytes"),
                 memory_total_bytes: count(metrics, "memory_total_bytes"),
                 memory_available_bytes: count(metrics, "memory_available_bytes"),
+                gpus: gpu_metrics(metrics),
                 uptime_seconds: number(metrics, "uptime_seconds"),
                 sampled_at: number(metrics, "sampled_at"),
             },
@@ -192,6 +231,27 @@ impl MachineMeta {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_metrics_preserve_idle_and_partial_samples() {
+        let older = super::MachineMeta::project(&serde_json::json!({"metrics": {"cpu_percent": 20}}));
+        assert!(older.metrics.gpus.is_empty());
+
+        let data = serde_json::json!({"metrics": {"gpus": [
+            {"name": "NVIDIA", "utilization_percent": 0, "memory_used_bytes": 6_000_000_000_u64,
+             "memory_total_bytes": 8_000_000_000_u64},
+            {"name": "Partial", "utilization_percent": 37, "memory_total_bytes": 0},
+            {"name": "Invalid", "utilization_percent": 101}
+        ]}});
+        let meta = super::MachineMeta::project(&data);
+        assert_eq!(meta.metrics.gpus.len(), 2);
+        let gpu = &meta.metrics.gpus[0];
+        assert_eq!(gpu.name, "NVIDIA");
+        assert_eq!(gpu.utilization_percent, Some(0.0));
+        assert_eq!(gpu.memory_used_bytes, Some(6_000_000_000));
+        assert_eq!(gpu.memory_total_bytes, Some(8_000_000_000));
+        assert_eq!(meta.metrics.gpus[1].utilization_percent, Some(37.0));
+        assert_eq!(meta.metrics.gpus[1].memory_total_bytes, None);
+    }
     use super::*;
     use serde_json::json;
 

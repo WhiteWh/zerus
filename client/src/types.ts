@@ -576,6 +576,13 @@ export interface ReadMark {
   session_id?: string | null;
 }
 
+export interface GpuMetrics {
+  name: string;
+  utilization_percent: number | null;
+  memory_used_bytes: number | null;
+  memory_total_bytes: number | null;
+}
+
 /** A computer's machine card from its `catalog.meta` (client/core `machine.rs`); an older host leaves fields null. */
 export interface MachineMetrics {
   cpu_percent: number | null;
@@ -589,6 +596,7 @@ export interface MachineMetrics {
   memory_used_bytes: number | null;
   memory_total_bytes: number | null;
   memory_available_bytes: number | null;
+  gpus?: GpuMetrics[];
   uptime_seconds: number | null;
   /** Unix seconds. */
   sampled_at: number | null;

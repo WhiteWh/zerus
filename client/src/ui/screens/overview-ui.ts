@@ -1,4 +1,4 @@
-import type { Account, AccountsView, MachineMeta } from "../../types";
+import type { Account, AccountsView, GpuMetrics, MachineMeta } from "../../types";
 import type { Connection } from "../../store/overview";
 import { dayTime, severest, windowsAt, type Tone } from "../lib/usage";
 import { tr } from "../../i18n";
@@ -25,6 +25,21 @@ const MIB = 1024 ** 2;
 export const bytes = (value: number) => (value >= GIB ? `${(value / GIB).toFixed(1)} GiB` : `${(value / MIB).toFixed(0)} MiB`);
 
 export interface Figure { value: string; percent?: number; detail: string; tip: string }
+
+export function gpuFigure(gpu: GpuMetrics): Figure {
+  const percent = gpu.utilization_percent ?? undefined;
+  return { value: percent === undefined ? "—" : `${Math.round(percent)}%`, percent, detail: gpu.name, tip: gpu.name };
+}
+
+export function vramFigure(gpu: GpuMetrics): Figure {
+  const used = gpu.memory_used_bytes;
+  const total = gpu.memory_total_bytes;
+  if (used == null || total == null || total <= 0) {
+    return { value: "—", detail: tr("Memory unavailable"), tip: gpu.name };
+  }
+  const percent = (100 * used) / total;
+  return { value: `${Math.round(percent)}%`, percent, detail: tr("%1 of %2", bytes(used), bytes(total)), tip: gpu.name };
+}
 
 /** No metrics at all: an older hgs, or no card. */
 const noMetrics = (meta?: MachineMeta) =>
