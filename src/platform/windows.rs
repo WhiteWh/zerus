@@ -682,6 +682,34 @@ fn resume(pid: u32) -> io::Result<()> {
 pub fn spawn(command: &mut Command) -> io::Result<Spawned> {
     spawn_contained(command, 0)
 }
+/// Keep the Git for Windows selection from PATH. Its cmd/git.exe is a
+/// console wrapper which starts another console application. Calling the
+/// native binary by absolute path preserves Git's installation discovery.
+pub(crate) fn git_command() -> Command {
+    let direct = super::which("git.exe").and_then(|wrapper| {
+        let cmd = wrapper.parent()?;
+        let root = cmd.parent()?;
+        if !cmd.file_name()?.eq_ignore_ascii_case("cmd")
+            || !root.join("usr/bin/sh.exe").is_file()
+        {
+            return None;
+        }
+        ["ucrt64", "mingw64", "mingw32"]
+            .iter()
+            .map(|prefix| root.join(prefix).join("bin/git.exe"))
+            .find(|binary| binary.is_file())
+    });
+    let mut command = Command::new(direct.unwrap_or_else(|| PathBuf::from("git")));
+    command.creation_flags(DETACHED_PROCESS);
+    command
+}
+
+/// Background Git uses redirected streams and does not need a console.
+/// CREATE_NO_WINDOW can still allocate a console host; avoid that allocation.
+pub(crate) fn spawn_git(command: &mut Command) -> io::Result<Spawned> {
+    spawn_contained(command, DETACHED_PROCESS)
+}
+
 /// A service helper has the same suspended/job admission as other children,
 /// without opening a console on the interactive desktop.
 pub(crate) fn spawn_hidden(command: &mut Command) -> io::Result<Spawned> {
@@ -3007,11 +3035,39 @@ mod process {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
+        run_bounded_with_flags(command, input, limits, deadline, cancelled, CREATE_NEW_PROCESS_GROUP)
+    }
+
+    /// Keep bounded Git operations detached, with the same job and pipe limits.
+    pub(crate) fn run_bounded_git(
+        command: &mut Command,
+        limits: [usize; 2],
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
+        run_bounded_with_flags(
+            command,
+            Stdio::null(),
+            limits,
+            deadline,
+            cancelled,
+            CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+        )
+    }
+
+    fn run_bounded_with_flags(
+        command: &mut Command,
+        input: Stdio,
+        limits: [usize; 2],
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+        flags: u32,
+    ) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), RunError> {
         command
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = spawn_group(command).map_err(RunError::Spawn)?;
+        let mut child = spawn_contained(command, flags).map_err(RunError::Spawn)?;
         let mut readers = [
             read_limited(child.stdout.take(), limits[0]),
             read_limited(child.stderr.take(), limits[1]),

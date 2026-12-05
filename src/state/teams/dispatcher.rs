@@ -1978,8 +1978,20 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
     }
     // Task 164: one team-level digest for every member due, at most once an
     // hour; a member that becomes due meanwhile waits for the next one.
-    if !starved_due.is_empty() && team.starved_digest_at.is_none_or(|at| now - at >= STARVED_DIGEST_EVERY) {
-        steps.push(Step::PlanStarved { members: starved_due });
+    if let Some(delivery) = &team.starved_delivery {
+        if delivery.receipt.is_some() && now >= delivery.check_at {
+            steps.push(Step::PlanStarved { members: Vec::new() });
+        }
+    } else if !starved_due.is_empty() && team.starved_digest_at.is_none_or(|at| now - at >= STARVED_DIGEST_EVERY) {
+        let recipient = team.member(&team.lead).and_then(|member| member.session.as_ref());
+        let ready = lead_ready && lead.zip(recipient).is_some_and(|(listed, recipient)| {
+            listed.live && (recipient.run_id.is_empty() || listed.run_id == recipient.run_id)
+                && (recipient.conversation_id.is_empty() || listed.conversation_id == recipient.conversation_id)
+                && starved_delivery::retry_due(team, recipient, now)
+        });
+        if ready || starved_text(team, &starved_due, now).is_none() {
+            steps.push(Step::PlanStarved { members: starved_due });
+        }
     }
     // Task 173: a member building, or working past the grace, with nothing
     // handed to it is unassigned work for the lead at once, never idle.
@@ -4966,9 +4978,13 @@ fn spec_decisions(store: &mut Store, team: &Team) -> anyhow::Result<()> {
 }
 
 pub(crate) fn send(session: &SessionRef, request_id: &str, text: &str) -> Sent {
-    let input = json!({"request_id":request_id,"expected_run_id":session.run_id,
-        "expected_conversation_id":session.conversation_id,"text":text});
+    let input = send_input(session, request_id, text);
     classify(&hgs(&session.host, &["send", &session.name, "--json"], Some(&input), Duration::from_secs(120)))
+}
+
+fn send_input(session: &SessionRef, request_id: &str, text: &str) -> Value {
+    json!({"request_id":request_id,"expected_run_id":session.run_id,
+        "expected_conversation_id":session.conversation_id,"text":text})
 }
 
 pub(crate) fn tag(text: &str) -> String {
@@ -5094,7 +5110,7 @@ pub(crate) fn git_command(folder: &str) -> std::process::Command {
     // Task 287: a git started while this thread holds the store's write lock
     // is a warning in the lock log.
     super::store::note_process("git", &[folder.to_owned()]);
-    let mut command = std::process::Command::new("git");
+    let mut command = crate::platform::git_command();
     // A member's folder may carry its own config: no fsmonitor, hooks or
     // optional locks run for these reads.
     command.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath="]);
@@ -5479,6 +5495,17 @@ pub(crate) fn folder_facts(folder: &str) -> (String, String) {
     #[cfg(test)]
     FOLDER_FACTS_READS.with(|reads| reads.set(reads.get() + 1));
     if folder.is_empty() {
+        return (String::new(), String::new());
+    }
+    // Git cannot enter an absent path or a file. These paths have no HEAD
+    // cache key, so sending them to Git repeats the same failed lookups on
+    // every refresh. Check the path again on the next read so a restored
+    // checkout is recognized as soon as it appears.
+    let unavailable = match std::fs::metadata(folder) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+    };
+    if unavailable {
         return (String::new(), String::new());
     }
     // Task #5 (team ede724c4): the repository's own files answer without a
@@ -10604,37 +10631,9 @@ fn wake_landing(store: &mut Store, team: &Team, member: &str, tasks: &[u32]) -> 
     })
 }
 
-/// Tells the lead once an hour at most which members starve on the plan and
-/// what it can do (C7, task 164). Nothing is sent when there is no action;
-/// the members are still marked told for this episode.
-fn tell_lead_starved(store: &mut Store, team: &Team, members: &[String]) -> anyhow::Result<()> {
-    let at = now();
-    let text = starved_text(team, members, at);
-    if let Some(text) = &text {
-        let lead = team.member(&team.lead).and_then(|m| m.session.clone()).context("the lead has no session")?;
-        let outcome = super::doorbell::post_and_ring(store, &team.id, &team.lead, &lead, &uuid::Uuid::new_v4().to_string(), "starved", "zerus",
-            Urgency::Normal, text);
-        if matches!(outcome, Sent::Refused(_)) {
-            return Ok(());
-        }
-    }
-    let actions = starved_actions(team, members).len();
-    change(store, &team.id, |team, events| {
-        let mut named = Vec::new();
-        for id in members {
-            if let Some(found) = team.members.iter_mut().find(|found| found.id == *id) {
-                found.starved_told = true;
-                named.push(json!({"member":id,"minutes":(((at - found.starved_since.unwrap_or(at)).max(0.0)) / 60.0).round() as u64}));
-            }
-        }
-        if text.is_some() {
-            team.starved_digest_at = Some(at);
-            let roles: Vec<String> = members.iter().map(|id| team.role_of(id)).collect();
-            events.push(Event::new("plan_starved", json!({"members":roles,"idle":named,"actions":actions})));
-        }
-        Ok(())
-    })
-}
+#[path = "starved_delivery.rs"]
+mod starved_delivery;
+use starved_delivery::tell_lead_starved;
 
 /// U52: the crashed member's session is launched again into the same
 /// conversation, folder and name, and its open attempt is returned as

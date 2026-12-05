@@ -26,6 +26,12 @@ pub(crate) mod worktree_membership;
 mod unix;
 #[cfg(unix)]
 pub use unix::*;
+#[cfg(unix)]
+pub(crate) use unix::{run_bounded as run_bounded_git, spawn as spawn_git};
+#[cfg(unix)]
+pub(crate) fn git_command() -> Command {
+    Command::new("git")
+}
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

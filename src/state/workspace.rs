@@ -2,7 +2,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub(super) fn pane_cwds() -> BTreeMap<String, String> {
@@ -79,7 +79,7 @@ fn git(cwd: &str, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
     if Instant::now() >= until {
         return None;
     }
-    let mut command = Command::new("git");
+    let mut command = crate::platform::git_command();
     command
         .args([
             "--no-optional-locks",
@@ -105,7 +105,7 @@ fn git(cwd: &str, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
     ] {
         command.env_remove(key);
     }
-    let mut child = crate::platform::spawn(&mut command).ok()?;
+    let mut child = crate::platform::spawn_git(&mut command).ok()?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,

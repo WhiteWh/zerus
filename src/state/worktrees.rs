@@ -3,6 +3,7 @@ use super::*;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
+#[cfg(test)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -127,7 +128,7 @@ pub(super) fn git_holding_cancellable(
     let subcommand = command.first().copied().unwrap_or("command");
     let timeout = || error("timeout", format!("git {subcommand} timed out or was cancelled"));
     if mobile_stopped() || cancelled() || Instant::now() >= deadline { return Err(timeout()); }
-    let mut command = Command::new("git");
+    let mut command = crate::platform::git_command();
     #[cfg(unix)]
     if let Some(lock) = lock {
         use std::os::fd::AsRawFd;
@@ -172,7 +173,7 @@ pub(super) fn git_holding_cancellable(
     // checkout hook or filter can outlive Git: on timeout the whole operation
     // stops instead of writing on after an error was reported.
     let (status, out, err) =
-        crate::platform::run_bounded(&mut command, [MAX_OUTPUT, 8192], deadline, &|| mobile_stopped() || cancelled())
+        crate::platform::run_bounded_git(&mut command, [MAX_OUTPUT, 8192], deadline, &|| mobile_stopped() || cancelled())
             .map_err(|failure| match failure {
                 crate::platform::RunError::Spawn(e) => error(
                     if e.kind() == io::ErrorKind::NotFound {

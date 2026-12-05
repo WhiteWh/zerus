@@ -52,6 +52,17 @@ pub(crate) fn post_and_ring(
     urgency: Urgency,
     text: &str,
 ) -> Sent {
+    post_with_reservation(store, team_id, member_id, session, request_id, kind, by, urgency, text, None)
+}
+
+type Reservation<'a> = &'a dyn Fn(&mut Team, &str) -> anyhow::Result<()>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_with_reservation(
+    store: &mut Store, team_id: &str, member_id: &str, session: &SessionRef,
+    request_id: &str, kind: &str, by: &str, urgency: Urgency, text: &str,
+    reserve: Option<Reservation<'_>>,
+) -> Sent {
     let at = super::super::now();
     // Task 184: the message is working-tier text (docs/lore.md 11.9); the
     // stored text, its header and the paste are the redacted one.
@@ -64,22 +75,26 @@ pub(crate) fn post_and_ring(
         // Zerus's own delivery journals as it always has (handed_out,
         // delivered, inbox_told...); the message adds no event of its own.
         working::post(tx, team_id, &new, at)?;
-        working::refresh(tx, team, member_id, at)?;
         let agent = team.member(member_id).map(|member| member.agent.clone()).unwrap_or_default();
-        Ok((working::unread(tx, team_id, member_id, at)?, agent, working::urgent_bound(team)))
+        let list: Vec<_> = working::unread(tx, team_id, member_id, at)?
+            .into_iter().filter(|message| message.safe_point != working::STARVED_DELIVERY).collect();
+        let rung = ringing(&list, request_id, working::urgent_bound(team), at);
+        let prompt = paste(&agent, working::header_of(&text), &list, rung.iter().any(Message::urgent));
+        if let Some(reserve) = reserve {
+            reserve(team, &prompt)?;
+            working::hold_starved_delivery(tx, request_id)?;
+        }
+        working::refresh(tx, team, member_id, at)?;
+        Ok((rung, agent, prompt))
     });
-    let (list, agent, bound) = match posted {
+    let (rung, agent, prompt) = match posted {
         Ok(found) => found,
         Err(error) => return Sent::Refused(format!("the team message was not stored, so nothing was sent: {error:#}")),
     };
-    // Task #24 (team ede724c4): the doorbell rings for this message and the
-    // unread ones due; only those count a ring and only they make it URGENT.
-    // Every unread message used to count one per post (a lead's message 11
-    // rings in an hour, a member 'does not read' after two quick posts).
-    let rung = ringing(&list, request_id, bound, at);
-    let urgent = rung.iter().any(Message::urgent);
-    let outcome = send(session, request_id, &paste(&agent, working::header_of(&text), &list, urgent));
-    settle(store, team_id, member_id, &agent, request_id, &rung, &outcome, "idle", false);
+    let outcome = send(session, request_id, &prompt);
+    if reserve.is_none() || !matches!(outcome, Sent::Uncertain(_)) {
+        settle(store, team_id, member_id, &agent, request_id, &rung, &outcome, "idle", false);
+    }
     outcome
 }
 
@@ -170,7 +185,8 @@ pub(crate) fn ring(store: &mut Store, team: &Team, member_id: &str) -> anyhow::R
     let member = team.member(member_id).context("unknown member")?;
     let session = member.session.clone().context("the member has no session")?;
     let now = super::super::now();
-    let list = working::unread(store.connection(), &team.id, member_id, now)?;
+    let list: Vec<_> = working::unread(store.connection(), &team.id, member_id, now)?
+        .into_iter().filter(|message| message.safe_point != working::STARVED_DELIVERY).collect();
     anyhow::ensure!(!list.is_empty(), "nothing unread");
     let bound = working::urgent_bound(team);
     let last = working::last_ring(&list);

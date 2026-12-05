@@ -3729,6 +3729,10 @@ work of the team could start; the lead hears of it only when it can act (task
   while a ready task of its role or kind sits with another member;
 - after 20 minutes the lead gets one team-level digest (`plan_starved`, with
   `members`, `idle` and `actions`), at most once an hour (`starved_digest_at`).
+  The dispatcher waits for an available lead. A confirmed refusal defers the
+  next attempt by one minute, then five minutes per further refusal, across
+  worker restarts. An uncertain offer keeps its original request. Only a bound
+  delivery receipt can settle it.
   It names who is idle and the concrete actions: a ready task to reassign, a
   draft that can run alongside once approved (an owner card; with Auto-accept
   drafts on, only what keeps Auto from taking it), a phase held by its barrier
