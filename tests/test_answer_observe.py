@@ -272,6 +272,17 @@ class DirectSource(test_questions.Questions):
     or of a session that cannot answer: `hgs inspect` may show it, the
     observation never finds it."""
 
+    # A failed tree comparison then names the changed paths instead of
+    # counting the characters unittest left out.
+    maxDiff = None
+
+    def setUp(self):
+        # `Questions.setUp` ends with an inspection, which may start the receipt
+        # locator's background worker; it writes after `setUp` returns. No test
+        # here goes through `check()`, so build the locator first, as `check` does.
+        super().setUp()
+        receipt_locator.settle(HGS, self.env)
+
     def test_a_direct_source_is_never_observed(self):
         self.wire.unlink()
         self.hook(dict(hook_event_name='PreToolUse', tool_name='AskUserQuestion', tool_call_id='tool_test',

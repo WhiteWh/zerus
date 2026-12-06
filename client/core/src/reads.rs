@@ -1011,6 +1011,66 @@ pub fn codex_receipt_page(
     Ok(page)
 }
 
+/// One inherited page for the exact conversation advertised by Watch.
+pub fn codex_inherited_history(
+    hgs: &Path,
+    computer: &ComputerId,
+    name: &str,
+    run: &str,
+    conversation: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<Value, ReadError> {
+    if computer.alias().is_some_and(|alias| !valid_alias(alias))
+        || !valid_id(name)
+        || !valid_id(run)
+        || !valid_id(conversation)
+        || (before.is_some() && after.is_some())
+        || before
+            .or(after)
+            .is_some_and(|cursor| cursor.is_empty() || cursor.len() > 2048)
+    {
+        return Err(bad("Invalid inherited activity target"));
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let invocation = Invocation {
+        args: arguments(computer, &["history", name, "--json"]),
+        stdin: Some(json!({
+            "request_id":request_id, "expected_run_id":run, "expected_conversation_id":conversation,
+            "limit":100, "before":before, "after":after, "inherited_only":true,
+        }).to_string().into_bytes()),
+        timeout: timeout(10, 20, computer),
+        request_id: None,
+    };
+    let bytes = output(limited(hgs, &invocation, 1 << 20)?)?;
+    let page: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid inherited activity page"))?;
+    if page["request_id"] != request_id
+        || page["name"] != name
+        || page["run_id"] != run
+        || page["conversation_id"] != conversation
+        || !page["events"].as_array().is_some_and(|rows| {
+            rows.len() <= 100
+                && rows.iter().all(|row| {
+                    row["type"] == "Inherited"
+                        && row["history_cursor"]
+                            .as_str()
+                            .is_some_and(|cursor| !cursor.is_empty() && cursor.len() <= 2048)
+                })
+        })
+        || !page["source_status"].is_object()
+        || !page["has_more_before"].is_boolean()
+        || !page["has_more_after"].is_boolean()
+        || (page["has_more_before"] == true
+            && !page["next_before"]
+                .as_str()
+                .is_some_and(|cursor| !cursor.is_empty() && cursor.len() <= 2048))
+    {
+        return Err(invalid("unexpected inherited activity target or page"));
+    }
+    Ok(page)
+}
+
 /// The largest attachment reply: 10 MiB as base64 plus its metadata.
 pub const ATTACHMENT_LIMIT: usize = crate::attachments::MAX_ATTACHMENT_BYTES * 4 / 3 + 8192;
 

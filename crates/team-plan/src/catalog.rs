@@ -86,6 +86,16 @@ pub enum StageKind {
     Test,
     /// Opening a pull request or merging, in a team where landing is allowed.
     Land,
+    /// Versioned source qualification. Older strict readers must refuse this
+    /// tag rather than treating a plain pass as qualified evidence.
+    #[serde(rename = "land_v1")]
+    LandV1,
+}
+
+impl StageKind {
+    pub fn is_land(self) -> bool {
+        matches!(self, Self::Land | Self::LandV1)
+    }
 }
 
 /// What a member is for.

@@ -399,6 +399,8 @@ pub struct ComposerView {
     pub waiting_in_zerus: Vec<outbox::EntryView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_waiting: Option<outbox::SkipWaiting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_waiting: Option<outbox::ClearedWaiting>,
     /// Exact transport acknowledgements without an identifiable native message.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub terminal_only_outbox: Vec<outbox::TerminalReceiptView>,
@@ -2000,6 +2002,9 @@ impl Composers {
     /// `continueAfterCompact` and `continueAfterStart`, 3607), and the
     /// question cards follow (`renderQuestion`).
     fn after_observe(&self, accepted_details: bool) {
+        if accepted_details {
+            self.settle_fresh_clear();
+        }
         self.restore_interrupted();
         self.reconcile();
         self.continue_open();
@@ -2223,6 +2228,8 @@ impl Composers {
             waiting_in_zerus: outbox::view(&composer.outbox, key, context.as_ref()),
             skip_waiting: (hub.open_key.as_deref() == Some(key))
                 .then(|| self.skip_waiting_binding(hub)).flatten(),
+            cleared_waiting: (hub.open_key.as_deref() == Some(key))
+                .then(|| self.cleared_waiting(hub)).flatten(),
             terminal_only_outbox: context.as_ref().map_or_else(Vec::new, |ctx| {
                 composer.terminal_only_outbox.iter().filter(|(target, _)| {
                     target.computer == ctx.session.computer && target.name == ctx.session.name

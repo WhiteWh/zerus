@@ -83,3 +83,24 @@ refusal. This command is local evidence, with no hosted workflow or release gate
 The entry-point unit controls skip explicitly when their pinned Git objects are
 unavailable in a shallow/source-archive checkout. A skip is no real-image
 evidence; the actual command refuses missing sources without a fallback.
+
+
+## Qualified Land capability fence
+
+For opt-in `land_v1` stages, run the real predecessor/current check with the
+pinned toolchain and private scratch (no installed CLI or live native agents):
+
+```sh
+python3 scripts/ci/check-teams-land-engines.py \
+  --target-dir /tmp/zerus-land-engines-target \
+  --evidence /tmp/zerus-land-engines-evidence
+```
+
+The runner builds predecessor `21987132f` with a test-only driver and the current
+engine into separate Cargo targets. Each actual image must list its private
+control. The current engine retains a private versioned stage and immutable
+receipt while the predecessor attempts both the Team read and an old plain
+passing verdict. Both must refuse `land_v1` before any rows change. The current
+image then confirms its plan, receipt and Git refs are unchanged. Logs and the
+image paths/hashes stay in the selected evidence directory. A source-only enum
+assertion or a shared Cargo target is not this compatibility proof.

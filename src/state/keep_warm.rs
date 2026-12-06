@@ -1088,7 +1088,10 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let request = parse(super::without_bom(&bytes))?;
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    if !expect_label(name, &request.expected_run_id, &request.expected_conversation_id)? {
+        println!("{}", json!({"ok":false,"error":"stale_identity"}));
+        return Ok(1);
+    }
     let Some(record) = notifications::current(name)? else {
         println!("{}", json!({"ok":false,"error":"not_found"}));
         return Ok(1);

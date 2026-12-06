@@ -43,6 +43,7 @@ pub struct StageEvidence {
     pub round: u32,
     pub state: NodeState,
     pub verdict: Option<VerdictEvidence>,
+    pub land_receipt: Option<zerus_team_plan::land::Receipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,7 @@ struct NodeMeta {
     stage_index: u32,
     round: u32,
     state: NodeState,
+    generation: u32,
 }
 
 /// One node's metadata from `nodes` or `node_archive`, as `rows::node` reads
@@ -69,7 +71,7 @@ struct NodeMeta {
 /// from the payload at their defaults (task, empty, 0, 1).
 fn node_meta(tx: &rusqlite::Transaction<'_>, team: &str, id: NodeId) -> Result<Option<NodeMeta>> {
     let columns = |table: &str| {
-        format!("json_extract({table}.data,'$.kind'),json_extract({table}.data,'$.pipeline'),json_extract({table}.data,'$.stage_index'),json_extract({table}.data,'$.round'),{table}.node_state")
+        format!("json_extract({table}.data,'$.kind'),json_extract({table}.data,'$.pipeline'),json_extract({table}.data,'$.stage_index'),json_extract({table}.data,'$.round'),{table}.node_state,{table}.generation")
     };
     let sql = format!(
         "SELECT {} FROM nodes WHERE team=?1 AND id=?2 UNION ALL SELECT {} FROM node_archive WHERE team=?1 AND id=?2 LIMIT 1",
@@ -84,11 +86,12 @@ fn node_meta(tx: &rusqlite::Transaction<'_>, team: &str, id: NodeId) -> Result<O
                 r.get::<_, Option<u32>>(2)?,
                 r.get::<_, Option<u32>>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, u32>(5)?,
             ))
         })
         .optional()
         .map_err(storage)?;
-    let Some((kind, pipeline, stage_index, round, state)) = row else {
+    let Some((kind, pipeline, stage_index, round, state, generation)) = row else {
         return Ok(None);
     };
     fn word<T: serde::de::DeserializeOwned>(value: String) -> Result<T> {
@@ -100,6 +103,7 @@ fn node_meta(tx: &rusqlite::Transaction<'_>, team: &str, id: NodeId) -> Result<O
         stage_index: stage_index.unwrap_or(0),
         round: round.unwrap_or(1),
         state: word(state)?,
+        generation,
     }))
 }
 
@@ -168,6 +172,7 @@ impl Store {
         drop(statement);
         let more_stages = ids.len() > MAX_STAGES;
         let mut stages = Vec::with_capacity(ids.len().min(MAX_STAGES));
+        let mut land_bytes = 65_536usize;
         for stage in ids.into_iter().take(MAX_STAGES) {
             // A wanted stage task has no node yet: only created stages show.
             let Some(meta) = node_meta(&tx, team, stage)? else {
@@ -195,12 +200,25 @@ impl Store {
                 )
                 .optional()
                 .map_err(storage)?;
+            let land_receipt = if kind == Some(zerus_team_plan::catalog::StageKind::LandV1) {
+                land::for_stage(
+                    &tx,
+                    team,
+                    stage,
+                    verdict.as_ref().map_or(meta.generation, |v| v.generation),
+                    verdict.as_ref().is_some_and(|v| v.pass),
+                    &mut land_bytes,
+                )?
+            } else {
+                None
+            };
             stages.push(StageEvidence {
                 node: stage,
                 kind,
                 round: meta.round,
                 state: meta.state,
                 verdict,
+                land_receipt,
             });
         }
         tx.commit().map_err(storage)?;

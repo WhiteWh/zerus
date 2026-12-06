@@ -2707,12 +2707,23 @@ fn classify_settings_check(exit: Exit) -> Outcome {
     }
 }
 
-/// A switch that was stopped or ended abnormally may already have archived
-/// the session or started its successor: never a definite failure.
-/// A switch's receipt says whether the conversation itself continues with
-/// the other account (`moved`) or a new agent studies it (`studied`).
+/// Switch may have started its exact target without verifying readiness or exit.
+pub const SWITCH_STARTUP_UNKNOWN: i32 = 75;
+
+/// A switch that stopped abnormally may already have archived the session or
+/// started its successor. A completed switch reports whether the conversation
+/// continues with the other account (`moved`) or a new agent studies it (`studied`).
 fn classify_switch(exit: Exit) -> Outcome {
     match exit {
+        Exit::Code {
+            code: SWITCH_STARTUP_UNKNOWN,
+            stderr,
+            ..
+        } => Outcome::Uncertain {
+            detail: trimmed_stderr(&stderr).unwrap_or_else(|| {
+                "The switch target is unconfirmed. Check its sessions before trying again.".into()
+            }),
+        },
         Exit::TimedOut | Exit::Abnormal { .. } => Outcome::Uncertain {
             detail: "The switch did not report back. Check its sessions before trying again."
                 .into(),
@@ -4466,6 +4477,24 @@ mod tests {
                 Outcome::Uncertain { .. }
             ));
         }
+        let unconfirmed = Exit::Code {
+            code: SWITCH_STARTUP_UNKNOWN,
+            stdout: Vec::new(),
+            stderr: "hgs: codex/p/target startup unconfirmed for run exact-run".into(),
+        };
+        assert!(matches!(
+            classify(&target(""), &switch(None, false), &inv, unconfirmed),
+            Outcome::Uncertain { detail } if detail.contains("exact-run")
+        ));
+        let exited = Exit::Code {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: "hgs: codex/p/target exited before Codex was ready (exit code 7)".into(),
+        };
+        assert!(matches!(
+            classify(&target(""), &switch(None, false), &inv, exited),
+            Outcome::Failed { detail } if detail.contains("exit code 7")
+        ));
         // The receipt says whether the conversation itself moved to the other account.
         let ok = |stdout: &str| Exit::Code {
             code: 0,

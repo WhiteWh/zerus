@@ -433,7 +433,11 @@ class Contract(unittest.TestCase):
         # and agent stand-ins that the backend puts here win over any real tmux or claude.
         self.bin = self.root / ".local" / "bin"
         self.project = self.root / "project"
-        for folder in (self.bin, self.project, self.root / "config"):
+        # The fake agent uses ordinary renames for readiness and control.
+        # Their destination directory must not be an ancestor of HGS_STATE_DIR,
+        # which Windows canonical record publication holds without write sharing.
+        self.agent_io = self.root / "agent-io"
+        for folder in (self.bin, self.project, self.root / "config", self.agent_io):
             folder.mkdir(parents=True)
         self.record = self.root / "agents.jsonl"
         # Nothing from a surrounding session, agent account or fake agent configuration.
@@ -442,8 +446,8 @@ class Contract(unittest.TestCase):
         self.env.update(HOME=str(self.root), HGS_CONFIG_DIR=str(self.root / "config"),
                         HGS_STATE_DIR=str(self.root / "state"), HGS_SELF="test", HGS_PEERS="", HGS_TAB="0",
                         TERM="xterm-256color", PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        FAKE_AGENT_RECORD=str(self.record), FAKE_AGENT_READY=str(self.root / "ready.json"),
-                        FAKE_AGENT_CONTROL=str(self.root / "control"),
+                        FAKE_AGENT_RECORD=str(self.record), FAKE_AGENT_READY=str(self.agent_io / "ready.json"),
+                        FAKE_AGENT_CONTROL=str(self.agent_io / "control"),
                         FAKE_AGENT_TRANSCRIPT_DIR=str(self.root / "history"), FAKE_AGENT_PROMPT=PROMPT)
         if sys.platform == "darwin":
             # Fake agents need no login: never read or unlock the real keychain.
@@ -602,9 +606,9 @@ class Contract(unittest.TestCase):
         def commands():
             return [event for event in self.events(pid, "control") if "command" in event]
         done = len(commands()) + len(text.strip().splitlines())
-        temporary = self.root / "control.tmp"
+        temporary = self.agent_io / "control.tmp"
         temporary.write_text(text, encoding="utf-8")
-        os.replace(temporary, self.root / "control")
+        os.replace(temporary, self.agent_io / "control")
         self.wait_for(lambda: len(commands()) >= done, "the agent's control lines")
         self.assertFalse([event for event in commands() if "error" in event])
 
@@ -786,9 +790,9 @@ class Sessions(Contract):
         # Running, it is no ended launch.
         self.assertEqual(self.sessions()[name]["launch_id"], launch_id)
         self.assertNotIn(launch_id, self.ended_launches())
-        staged = self.root / "control.new"
+        staged = self.agent_io / "control.new"
         staged.write_text("write \\r\\ncannot start: example failure\\r\\n\nexit 3\n", encoding="utf-8")
-        os.replace(staged, self.root / "control")
+        os.replace(staged, self.agent_io / "control")
         ended = self.wait_for(lambda: self.ended_launches().get(launch_id), "the ended launch")
         self.assertEqual((ended["name"], ended["code"]), (name, 3))
         self.assertEqual(ended["output"].splitlines()[-1], "cannot start: example failure")

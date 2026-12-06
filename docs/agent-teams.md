@@ -149,12 +149,12 @@ exactly what the dialog showed you:
   **Check** asks again with the same request, so it can never create a second
   team.
 
-Create team requires native confirmation in the Zerus window. A Person call
-to `hgs team create`, including through `@host`, returns
-`person_gesture_required` before creating anything. The hosted real-agent
-contracts confirm the person's create, stop and task intake through a test-only
-model of the window's action that no shipped `hgs` contains
-([CI](ci-and-aur.md#agent-teams-real-agents)).
+Use the native confirmation in the Zerus window, or run `hgs team create`
+from a verified local person terminal. A local session can create at the
+person's direct request while Zerus can still prove that request. A forwarded create
+or an unproved session is refused. Hosted real-agent contracts still
+exercise the window's create, stop and task intake through the test-only
+window model ([CI](ci-and-aur.md#agent-teams-real-agents)).
 
 Team and template names may use ordinary Unicode letters. Creating a team,
 saving a catalog or importing a template refuses control characters, line
@@ -388,8 +388,8 @@ invented outcome.
 In **New team**, choose **Plan a goal first**, enter a goal and review the
 template and permissions. **Start planning** starts only the lead, in its own
 worktree. Other members and the integration branch wait for your approval of
-the initial plan. A Person call to `hgs team start-planning` is refused with
-`person_gesture_required`; start planning in the window.
+the initial plan. The same local authority rules apply to
+`hgs team start-planning` and the other person-only commands.
 
 The lead receives a durable inbox notice and can read the original goal with
 `hgs team current`. It submits drafts that you can inspect in **Layers**.
@@ -639,6 +639,40 @@ requalification to a member and a review-PR handoff to a separately authorized
 coordinator. Its template is guidance, not an engine-attested Land receipt.
 It changes no default template, holder authority or service push behavior.
 
+Custom pipelines can instead opt into **Qualified landing** (`land_v1`). This
+versioned stage requires a source-bound receipt; a plain passing verdict cannot
+satisfy it. Older engines refuse the unknown stage kind. Existing `land` stages
+remain legacy landing history and are never upgraded by an audit backfill.
+
+The original Land holder runs requalification in its own owned worktree. With
+`hgs team record-land`, it reports bounded gate names, results and evidence
+digests against the original target and Land task UUIDs, their delivered attempt
+UUIDs and stage generations, the original reported commit, the qualified HEAD,
+and an admitted local main ref and OID. Zerus checks those identities and
+ancestry under native task custody and records an immutable receipt. It does
+not run the reported gates. Every receipt and evidence view identifies the
+claims as **reported by the member session**. Recording advances no stage,
+creates no commit and writes no Git ref.
+
+Freshness is a timestamped observation of `refs/heads/main` or
+`refs/remotes/origin/main` on the recording computer. It is not a GitHub claim;
+Zerus does not fetch. `hgs team land-ready --team ID --receipt UUID` performs a
+new bounded read. Changed main, HEAD, repository ownership, task or attempt
+evidence refuses readiness. A later `hgs team land-verdict` rechecks again
+before the existing pipeline verdict. A duplicate original recording request
+returns its historical receipt, without renewing freshness or repeating work.
+The coordinator still decides PR review and merging; this stage grants neither
+the lead nor the service Git or push authority and never auto-lands a branch.
+
+The optional native proof reads exactly two task documents, at most 32 MiB
+total and 16 MiB per file, and at most 4,096 history entries / 1 MiB
+of copied history metadata per task, plus the existing bounded attempt/event
+collections. It refuses larger or unknown evidence rather than
+claiming a partial proof; ordinary task reads remain available. One original
+ten-second deadline bounds task and source admission. Evidence pages expose
+only the public receipt, with a shared 64 KiB receipt budget; private ownership
+and task-copy witnesses never enter the desktop projection.
+
 ## Doorbells and timers
 
 After its launch and after a delegated resume, a Claude, Codex or Kimi lead gets
@@ -878,28 +912,24 @@ tool approvals.
   A private process namespace also prevents the caller proof from seeing
   the host outside it: the refusal names that limit and the remedy. Run team
   commands outside that sandbox or turn its private process namespace off.
-- Person team decisions and mutations require explicit native confirmation in
-  the Zerus window on the computer that owns the team. This includes owner-card
-  **Decide**, Create, Start planning, team settings and membership, dependencies,
-  advance-base, queue and phase decisions (including Send back and correction
-  approval/rejection), and sending or creating a task for a team. A person's CLI command for these actions returns
-  `person_gesture_required`, including remote commands. Independently proved
-  lead/member commands and service facts retain their existing scope.
-- A CLI Person claim or renderer `confirmed` flag grants no permission. The
-  native confirmation binds the exact payload, computer, configuration, store,
-  team, revision and original UUID. After an uncertain result, Check reads only
-  that original receipt; missing, corrupt or foreign evidence never replays the
-  action. An unknown task intake preserves its original and cannot be resumed
-  or replaced with a new UUID. A new confirmation is allowed only for a known
-  closed refusal or a later explicit new action.
-- Two Person writer groups remain interim until the following slices: ordinary
-  task rename/edit/stage/target/send/cancel commands on a live team-owned task
-  (S2b), and preview, computer configuration, catalog/template and legacy
-  import/save/remove writers (S3). These still rely on process ancestry as
-  defense in depth. That rule guards against accidents and a session merely
-  dropping markers; it cannot stop same-user arbitrary code, detach/re-exec,
-  replacement of trusted software or state redirection. The full Person
-  authority migration is incomplete until both groups move to native admission.
+- Person team decisions require the native window confirmation, a verified
+  local person terminal, or a session carrying a live request the person made
+  directly in that conversation. The session path checks the request again at
+  the writer, binds the audit to the original request and session, and keeps
+  the check serialized with the commit. Forwarded commands and agents
+  without proof are refused. Lead/member commands and service facts keep
+  their existing authority. Preview, catalog and template changes also
+  require a local caller.
+- A renderer `confirmed` flag grants no permission. The native window
+  confirmation binds the exact payload, computer, configuration, store,
+  team, revision and original UUID. After an uncertain result, Check reads
+  only that original receipt. An unknown task intake preserves its original
+  and cannot be resumed or replaced with a new UUID.
+- The local terminal caller proof uses the process ancestry rules above.
+  A session command needs the exact [person request](person-requests.md),
+  available on the platforms and native routes described there. This proof
+  guards against accidental delegation and does not defend against
+  same-user arbitrary changes to the application's state.
 - An accepted or cancelled queue entry is already decided and takes no
   Cancel. A task's later run must be observed as its own current attempt;
   the team's cancellation never takes authority over an unrelated run.

@@ -1,22 +1,32 @@
 //! A provider-native branch creates a different conversation and a different
 //! tmux binding. No input, resume, termination, or rename touches the source.
 use super::*;
+
+pub(super) const SOURCE_CHANGED: &str = "source session changed; refresh before forking";
 use std::process::Command;
 use std::time::Duration;
 
 mod source;
 
+pub(super) fn confirmed_conversation(record: &Value, live_pane: bool) -> bool {
+    let conversation = string(record, "conversation_id");
+    let expected = string(record, "expected_id");
+    !conversation.is_empty() && (expected.is_empty()
+        // A stopped resume can retain the ID it was trying to reopen. Its
+        // saved history still belongs to the already confirmed conversation.
+        || (!live_pane && expected == conversation
+            && matches!(string(record, "agent"), "claude" | "codex")
+            && !process_alive(record) && recipes::conversation_persisted(record)))
+}
+
 fn unavailable(record: &Value, live_pane: bool) -> Option<&'static str> {
     if !AGENTS.contains(&string(record, "agent")) || matches!(string(record, "agent"), "qwen" | "hermes") {
         return Some("This provider does not support session forks");
     }
-    if string(record, "conversation_id").is_empty()
-        || !string(record, "expected_id").is_empty()
-        || !string(record, "error").is_empty()
-    {
+    if !confirmed_conversation(record, live_pane) || !string(record, "error").is_empty() {
         return Some("Wait for a confirmed conversation before forking");
     }
-    if live_pane && (!telemetry::settled(record) || pause_active(record)) {
+    if live_pane && (!telemetry::fork_settled(record) || pause_active(record)) {
         return Some("Wait for Ready before forking the saved context");
     }
     // Kimi's external fork utility requires the source instance lock closed;
@@ -24,10 +34,112 @@ fn unavailable(record: &Value, live_pane: bool) -> Option<&'static str> {
     if live_pane && string(record, "agent") == "kimi" {
         return Some("Pause or close this Kimi session before forking its saved context");
     }
+    if record.get("claude_gateway").is_some() {
+        return Some("Start a new OmniRoute test session from Settings");
+    }
     if record["base"].as_array().is_none() {
         return Some("Saved launch arguments are unavailable");
     }
     None
+}
+
+fn check_source(
+    record: &Value,
+    snapshot: &Snapshot,
+    live_pane: bool,
+    observe: bool,
+) -> Result<Option<Value>> {
+    if live_pane && (!matches(record, panes_of(snapshot, record)) || !process_alive(record)) {
+        return Err("source process no longer matches its tracked session".into());
+    }
+    if let Some(reason) = unavailable(record, live_pane) {
+        return Err(reason.into());
+    }
+    if !live_pane {
+        return Ok(None);
+    }
+    if observe {
+        return input::observe_fork(record).map(Some);
+    }
+    input::checked_fork(string(record, "name"), string(record, "run_id"),
+                        string(record, "conversation_id")).map(Some)
+}
+
+fn check_background_work(live_source: Option<&Value>) -> Result<()> {
+    if live_source.is_some_and(|current| processes::any_live(current, None)) {
+        return Err("Wait for background work to finish before forking the saved context".into());
+    }
+    Ok(())
+}
+
+/// A live, native Codex restore may wait for its first turn before emitting
+/// SessionStart. Only a continued Keep Switch can use this proof.
+pub(super) struct RestoredSource {
+    archive: Value,
+}
+
+impl RestoredSource {
+    pub(super) fn capture(record: &Value, selected: &Value) -> Result<Self> {
+        if record["restore_archive_id"] != selected["restore_archive_id"]
+            || record["transcript"] != selected["transcript"]
+        {
+            return Err("archive restore source changed; refresh before switching".into());
+        }
+        Ok(Self { archive: Self::archive(record)? })
+    }
+
+    fn archive(record: &Value) -> Result<Value> {
+        if !resume_input::pending(record) {
+            return Err("wait for a confirmed conversation before switching".into());
+        }
+        // Clear can release Root after Enter and keep the original archive
+        // binding until its successor is confirmed. An empty prompt in that
+        // interval cannot identify the original conversation for Switch.
+        if record.get("clear_context_request").is_some()
+            || clear_context::awaiting_start(record)
+            || clear_context::cleanup_pending(record)
+        {
+            return Err("Wait for the outstanding Clear to settle before switching".into());
+        }
+        let archive = archive::restore_source(record)
+            .map_err(|_| "archive restore source is unavailable or changed; refresh before switching")?;
+        if archive["transcript"] != record["transcript"]
+            || archive["session_id"] != record["session_id"]
+            || archive["run_id"] == record["run_id"]
+        {
+            return Err("archive restore source changed; refresh before switching".into());
+        }
+        Ok(archive)
+    }
+
+    fn check(&self, record: &Value, live_pane: bool) -> Result<Value> {
+        terminating::check_mutation(record)?;
+        if !live_pane || Self::archive(record)? != self.archive {
+            return Err("archive restore source changed; refresh before switching".into());
+        }
+        if telemetry::work_remains(record) {
+            return Err("Wait for Ready before switching the saved context".into());
+        }
+        input::observe_restored_switch(record)
+    }
+}
+
+/// A continuing Switch uses the same source admission before it changes the binding.
+pub(super) fn switch_preflight(
+    record: &Value,
+    snapshot: &Snapshot,
+    live_pane: bool,
+    restored: Option<&RestoredSource>,
+) -> Result<()> {
+    terminating::check_mutation(record)?;
+    let live_source = match restored {
+        Some(proof) => Some(proof.check(record, live_pane)?),
+        None => check_source(record, snapshot, live_pane, true)?,
+    };
+    check_background_work(live_source.as_ref())?;
+    recipes::verify_history(record, false)?;
+    fork_argv(record, None)?;
+    Ok(())
 }
 
 pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
@@ -39,7 +151,7 @@ pub(super) fn summary(record: &Value, live_pane: bool) -> Value {
 
 /// A live session's summary while a chooser that only the terminal shows
 /// waits for an answer. Its saved record stays idle, but the fork's
-/// `input::checked_ready` refuses the chooser, so the fork and the listed fork
+/// `input::checked_fork` refuses the chooser, so the fork and the listed fork
 /// action wait for it. An earlier reason keeps its precedence.
 pub(super) fn wait_for_chooser(output: &mut Value, reason: &str) {
     if output["fork_supported"] != true {
@@ -215,6 +327,7 @@ pub(super) fn start_scoped(
     scope: Option<&session_action::Scope>,
 ) -> Result<String> {
     start_in(name, tag, archive_id, expected_run, expected_conversation, dry, scope, None)
+        .map(|started| started.name)
 }
 
 /// Another account of the session's agent a switch continues the
@@ -225,6 +338,23 @@ pub(super) struct Account {
     pub recorded_home: String,
 }
 
+pub(super) struct Switch<'a> {
+    pub account: &'a Account,
+    pub project: &'a crate::swarm::SwitchProject,
+    pub transfer: &'a switch::transfer::Prepared,
+    pub restored: Option<&'a RestoredSource>,
+    pub creation: bool,
+    pub archive_stage: Option<(&'a str, &'a session_action::Scope)>,
+    #[cfg(target_os = "linux")]
+    pub handoff: Option<(&'a mut switch::handoff::Handoff, &'a Value, &'a str)>,
+}
+
+pub(super) struct Started {
+    pub name: String,
+    #[cfg(target_os = "linux")]
+    pub target: Option<switch::startup::Target>,
+}
+
 /// A switch's native fork of `name`'s conversation `conversation`, started
 /// with `account` instead of the source's own; it prints nothing.
 pub(super) fn start_in_account(
@@ -233,9 +363,10 @@ pub(super) fn start_in_account(
     archive_id: Option<&str>,
     run: &str,
     conversation: &str,
-    account: &Account,
-) -> Result<String> {
-    start_in(name, Some(tag), archive_id, Some(run), Some(conversation), false, None, Some(account))
+    switch: Switch<'_>,
+) -> Result<Started> {
+    let scope = switch.archive_stage.map(|(_, scope)| scope);
+    start_in(name, Some(tag), archive_id, Some(run), Some(conversation), false, scope, Some(switch))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,23 +378,41 @@ fn start_in(
     expected_conversation: Option<&str>,
     dry: bool,
     scope: Option<&session_action::Scope>,
-    account: Option<&Account>,
-) -> Result<String> {
+    switch: Option<Switch<'_>>,
+) -> Result<Started> {
+    #[cfg(target_os = "linux")]
+    let mut switch = switch;
+    let account = switch.as_ref().map(|switch| switch.account);
     if archive_id.is_none() && dsh::exists(name) {
         if account.is_some() {
             return Err("this agent cannot continue its conversation with another account".into());
         }
-        return dsh::fork(name, tag, expected_run, expected_conversation, dry, scope);
+        return dsh::fork(name, tag, expected_run, expected_conversation, dry, scope).map(|name| Started {
+            name,
+            #[cfg(target_os = "linux")]
+            target: None,
+        });
     }
     // Read-only capability I/O stays outside the shared state writer. The
     // resulting mode is frozen for the original operation below.
     let executable = runner_executable()?;
-    let helper = if dry {
+    let creation = switch
+        .as_ref()
+        .map_or_else(launch_identity::writer_enabled_here, |switch| {
+            switch.creation
+        });
+    if creation && !dry {
+        launch_identity::helper::require_creation(&executable)?;
+    }
+    let helper = if dry || creation {
         None
     } else {
         Some(launch_identity::helper::Observed::probe(&executable))
     };
     let _guard = lock(None)?;
+    if creation && !launch_identity::writer_enabled_here() {
+        return Err(launch_identity::WRITER_CLOSED.into());
+    }
     let source = if archive_id.is_none() { Some(source::Selected::capture(name)?) } else { None };
     let record = if let Some(id) = archive_id {
         archive::read_archive(name, id)?
@@ -271,27 +420,23 @@ fn start_in(
         read(name)?
     };
     terminating::check_mutation(&record)?;
+    #[cfg(unix)]
+    if creation {
+        storage::owner_transfer::refuse_pending(&record)?;
+    }
     if let Some(scope)=scope {scope.check(&record)?;}
     if expected_run.is_some_and(|id| id != string(&record, "run_id"))
         || expected_conversation.is_some_and(|id| id != string(&record, "conversation_id"))
     {
-        return Err("source session changed; refresh before forking".into());
+        return Err(SOURCE_CHANGED.into());
     }
     let snapshot = live()?;
     let live_pane = archive_id.is_none() && terminal_live(&snapshot, &record)?;
-    if live_pane && (!matches(&record, panes_of(&snapshot, &record)) || !process_alive(&record)) {
-        return Err("source process no longer matches its tracked session".into());
-    }
-    if let Some(reason) = unavailable(&record, live_pane) {
-        return Err(reason.into());
-    }
-    if live_pane {
-        input::checked_ready(
-            name,
-            string(&record, "run_id"),
-            string(&record, "conversation_id"),
-        )?;
-    }
+    let restored = switch.as_ref().and_then(|switch| switch.restored);
+    let live_source = match restored {
+        Some(proof) => Some(proof.check(&record, live_pane)?),
+        None => check_source(&record, &snapshot, live_pane, dry || switch.is_some())?,
+    };
     // Availability keeps its ordinary current projections. Prepare only from
     // the original raw frame; never fingerprint those derived observations.
     let archived = if source.is_none() { Some(record) } else { drop(record); None };
@@ -316,19 +461,45 @@ fn start_in(
         }
         None => record,
     };
-    // Live and saved sessions keep unique names; an archived session's name
-    // is free for a new one (names are labels, archives are found by ID).
-    let mut occupied: std::collections::BTreeSet<String> = snapshot.keys().cloned().collect();
-    for record in records()? {
-        occupied.insert(string(&record, "name").into());
+    // Keep the requested label when its new identity can be published.
+    // Otherwise the legacy fork chooses a free suffix among live and saved rows.
+    let target = if creation {
+        choose_name(name, tag, &Default::default())?
+    } else {
+        let mut occupied: std::collections::BTreeSet<String> = snapshot.keys().cloned().collect();
+        for record in records()? {
+            occupied.insert(string(&record, "name").into());
+        }
+        choose_name(name, tag, &occupied)?
+    };
+    if switch.as_ref().and_then(|switch| switch.archive_stage)
+        .is_some_and(|(expected, _)| target != expected)
+    {
+        return Err("The Switch staging name is occupied; the original was kept".into());
     }
-    let target = choose_name(name, tag, &occupied)?;
     // Allocate before either the native Kimi fork or terminal spawn. The
     // launch environment carries this exact identity into its own bootstrap.
     let allocation=launch_identity::Allocation::fresh();
-    let count = match &helper {
-        Some(helper) => helper.count(allocation.session(), allocation.run(), 0)?,
-        None => "0".into(),
+    let observe_startup = cfg!(target_os = "linux") && account.is_some()
+        && archive_id.is_none() && record["agent"] == "codex";
+    let (terminal, count) = if creation {
+        let layout =
+            launch_identity::Layout::for_creation(&target, snapshot.contains_key(&target))?;
+        let terminal = if layout == launch_identity::Layout::Id {
+            launch_identity::terminal_for_id(&target, &allocation, &snapshot)?
+        } else {
+            target.clone()
+        };
+        (terminal, layout.count(&allocation))
+    } else {
+        let count = match &helper {
+            Some(helper) if observe_startup => {
+                helper.saved_count(allocation.session(), allocation.run())?
+            }
+            Some(helper) => helper.count(allocation.session(), allocation.run(), 0)?,
+            None => "0".into(),
+        };
+        (target.clone(), count)
     };
     let agent = string(record, "agent").to_owned();
     // Check the saved recipe before the only operation that can create history.
@@ -354,8 +525,7 @@ fn start_in(
     let lineage = journal::fork_lineage(record);
     let mut environment = BTreeMap::from([
         ("HGS_SESSION", target.clone()),
-        // A fork's terminal is its own new label (zerus-ucck P3b).
-        ("HGS_TERMINAL_NAME", target.clone()),
+        ("HGS_TERMINAL_NAME", terminal.clone()),
         ("HGS_AGENT", agent.clone()),
         (
             "HGS_STATE_DIR",
@@ -374,6 +544,7 @@ fn start_in(
             string(record, "conversation_id").into(),
         ),
         ("HGS_FORK_SOURCE_NAME", name.into()),
+        ("HGS_FORK_SOURCE_SESSION_ID", string(record, "session_id").into()),
         // The archived source's own identity, so the fork can inherit its project.
         ("HGS_FORK_SOURCE_ARCHIVE", archive_id.unwrap_or_default().into()),
         // The source history the fork's Activity shows (zerus-b4qk).
@@ -392,10 +563,17 @@ fn start_in(
             nonempty_env("HGS_CLIENT").unwrap_or_else(|| "local".into()),
         ),
     ]);
-    environment.extend(helper.as_ref().map_or_else(
-        || allocation.environment(),
-        |helper| helper.environment(&allocation),
-    ));
+    if let Some(switch) = &switch {
+        environment.insert(crate::swarm::SWITCH_PROJECT_ENV, switch.project.encode());
+    }
+    environment.extend(if creation {
+        allocation.environment()
+    } else {
+        helper.as_ref().map_or_else(
+            || allocation.environment(),
+            |helper| helper.environment(&allocation),
+        )
+    });
     for key in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "KIMI_CODE_HOME", "QWEN_HOME"] {
         environment.insert(key, String::new());
     }
@@ -406,7 +584,7 @@ fn start_in(
     }
     environment.insert(home_var(&agent).map_err(kept)?, string(record, "agent_home").into());
     let spec = backend::LaunchSpec {
-        name: target.clone(),
+        name: terminal,
         cwd: string(record, "launch_dir").into(),
         env: environment
             .into_iter()
@@ -418,10 +596,27 @@ fn start_in(
         detached: true,
     };
     let parent_conversation = string(record, "conversation_id").to_owned();
+    #[cfg(target_os = "linux")]
+    let startup_target = account.filter(|_| observe_startup).map(|account| {
+        switch::startup::Target {
+            name: target.clone(),
+            session: allocation.session().to_owned(),
+            run: new_run.clone(),
+            parent: parent_conversation.clone(),
+            account: account.id.clone(),
+            home: account.recorded_home.clone(),
+        }
+    });
+    #[cfg(target_os = "linux")]
+    if let Some((handoff, intent, final_name)) = switch.as_mut().and_then(|s| s.handoff.as_mut()) {
+        let target = startup_target.as_ref().ok_or("Target readiness is unavailable")?;
+        handoff.reserve(record, intent, final_name, target)?;
+    }
     let source = source.map(source::Selected::into_fence);
     if let Some(source) = &source {
         source.check(name).map_err(kept)?;
     }
+    check_background_work(live_source.as_ref())?;
     if dry {
         if agent == "kimi" {
             println!(
@@ -436,13 +631,47 @@ fn start_in(
         }
         println!("{}", backend::current().describe(&backend::DryRun::Start(&spec)));
     } else {
+        // A live agent can start a job while history is being staged, even
+        // under Root. Refuse while only the private staging file exists.
+        let copied = switch.as_ref().map(|switch| {
+            switch::transfer::copy(switch.transfer, || {
+                if let Some(proof) = restored {
+                    if let Some(source) = &source {
+                        source.check(name)?;
+                    }
+                    let current = read(name)?;
+                    let live_pane = terminal_live(&live()?, &current)?;
+                    let current = proof.check(&current, live_pane)?;
+                    return check_background_work(Some(&current));
+                }
+                check_background_work(live_source.as_ref())
+            })
+        }).transpose()?;
+        #[cfg(target_os = "linux")]
+        if let Some((handoff, _, _)) = switch.as_mut().and_then(|s| s.handoff.as_mut()) {
+            handoff.admit(copied.as_ref().ok_or("Switch copy proof is unavailable")?)?;
+        }
         if let Some(scope)=scope {scope.changing();}
-        if let Err(error) = backend::current().start(&spec) {
-        return Err(kept(error));
+        let launched = backend::current().start(&spec);
+        #[cfg(target_os = "linux")]
+        if let Some(target) = startup_target {
+            // Terminal admission can be indeterminate. Retain the copy and
+            // observe this one allocation once the supervisor can take Root.
+            return Ok(Started { name: target.name.clone(), target: Some(target) });
+        }
+        if let Err(error) = launched {
+            if let Some(copied) = copied {
+                copied.remove_own();
+            }
+            return Err(kept(error));
         } else if scope.is_none() && account.is_none() {println!("hgs: forked {name} as {target}");}
         if let (Some(scope),Some(id))=(scope,new_id.as_deref()) {scope.result(&target,&new_run,id,None);}
     }
-    Ok(target)
+    Ok(Started {
+        name: target,
+        #[cfg(target_os = "linux")]
+        target: None,
+    })
 }
 
 #[cfg(test)]
@@ -601,5 +830,33 @@ mod tests {
         );
         assert!(parse_kimi_id("Forked to session_parent in 1ms", "session_parent").is_err());
         assert!(parse_kimi_id("random output", "session_parent").is_err());
+    }
+
+    #[test]
+    fn a_completed_codex_failure_forks_and_a_busy_turn_does_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let path = temp.path().join(format!("rollout-{conversation}.jsonl"));
+        let header = json!({"type":"session_meta","payload":{"id":conversation}});
+        let failure = json!({"type":"event_msg","timestamp":"1970-01-01T00:01:40Z",
+            "payload":{"type":"task_complete","turn_id":"failed-turn","message":"You've hit your usage limit",
+                "error":{"message":"You've hit your usage limit"}}});
+        std::fs::write(&path, format!("{header}\n{failure}\n")).unwrap();
+        let record = json!({"agent":"codex","conversation_id":conversation,"transcript":path,
+            "turn_started":90.0,"last_main_progress_at":90.0,"phase":"error","activity":"attention",
+            "main_done":true,"active_tools":{},"subagents":{},"base":["codex"],"expected_id":"","error":""});
+        // The usage-limit turn forks: neither the confirmed-conversation nor
+        // the Ready check refuses.
+        assert_eq!(unavailable(&record, true), None);
+        // A genuinely busy turn still refuses.
+        let mut busy = record.clone();
+        busy["phase"] = json!("working");
+        busy["activity"] = json!("busy");
+        busy["active_tools"] = json!({"a":{"name":"Bash","started":1.0}});
+        busy["last_main_progress_at"] = json!(101.0);
+        assert_eq!(
+            unavailable(&busy, true),
+            Some("Wait for Ready before forking the saved context")
+        );
     }
 }

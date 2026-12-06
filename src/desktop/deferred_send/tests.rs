@@ -2330,6 +2330,31 @@ os._exit(0)"#;
         }
     }
 
+    #[test]
+    fn a_clear_after_deferred_reservation_refuses_in_the_spawn_turn() {
+        let mut f = Fixture::new(|_, _, _, _, _, _| panic!("the predecessor must not start a child"));
+        let mut intent = f.original().intent;
+        intent.session = "codex/private/deferred-clear".into();
+        let original = intent.verify().unwrap();
+        let plan = &original.plan;
+        session_record(&f.config.state, &plan.session, "codex", &plan.run_id, &plan.conversation_id);
+        let record = f.config.state.join(hashed(&plan.session));
+        f.runtime.fixture_spawn_hook(Arc::new(move || {
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+            value["clear_context_request"] = json!({
+                "run_id": value["run_id"], "conversation_id": value["conversation_id"],
+            });
+            let stage = record.with_extension("clear");
+            std::fs::write(&stage, value.to_string()).unwrap();
+            mode(&stage, 0o600);
+            std::fs::rename(stage, &record).unwrap();
+        }));
+        assert!(f.admit(&original).accepted);
+        f.until("clear refused before child", |f| f.row(&original).receipt.drained);
+        let receipt = f.row(&original).receipt;
+        assert_eq!((receipt.phase, receipt.code.as_str()), (Phase::Failed, wire::NOT_STARTED));
+    }
+
     /// desktop-u P2: a drain worker blocked in its receipt read keeps the
     /// serve-owner loan and the charge until it physically ends, through a
     /// stop and the runtime's teardown, and its late result never records.

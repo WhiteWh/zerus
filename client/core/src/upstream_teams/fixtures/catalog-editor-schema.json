@@ -28,7 +28,8 @@
           "options": [
             "review",
             "test",
-            "land"
+            "land",
+            "land_v1"
           ],
           "type": "choice"
         },

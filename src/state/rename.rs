@@ -114,6 +114,12 @@ fn current_session_name(id: &str) -> Result<Option<String>> {
 pub(super) fn dispatch(args: &[String], dry: bool) -> Result<i32> { dispatch_scoped(args,dry,None) }
 
 pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session_action::Scope>) -> Result<i32> {
+    dispatch_with_terminal(args, dry, scope, None)
+}
+
+pub(super) fn dispatch_with_terminal(
+    args: &[String], dry: bool, scope: Option<&session_action::Scope>, expected_terminal: Option<&str>,
+) -> Result<i32> {
     let archive_id = match args {
         [_, _] => None,
         [_, _, flag, id] if flag == "--archive" => Some(id.as_str()),
@@ -122,12 +128,28 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
     let old = &args[0];
     let new = &args[1];
     validate_new(old, new)?;
+    #[cfg(target_os = "linux")]
+    let switch_guard = if archive_id.is_none() && !dry && old != new {
+        storage::read_metadata(old).ok()
+            .filter(switch::handoff::RenameGuard::eligible)
+            .map(|record| switch::handoff::RenameGuard::prepare(&record, new))
+            .transpose()?
+    } else {
+        None
+    };
     let _guard = lock(None)?;
     let snapshot = live()?;
-    if archive_id.is_none()
-        && old != new
-        && (snapshot.contains_key(new) || storage::label_taken(new))
-    {
+    let active_rename = archive_id.is_none() && old != new;
+    let creation =
+        active_rename && expected_terminal.is_none() && launch_identity::writer_enabled_here();
+    let occupied = active_rename
+        && (snapshot.contains_key(new)
+            || if creation {
+                labels::terminal_taken(new)?
+            } else {
+                storage::label_taken(new)
+            });
+    if occupied && !creation {
         return Err(format!(
             "{new}: a live or saved session already uses this name"
         ));
@@ -170,8 +192,17 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
         if record.is_none() && live_panes.is_none() {
             return Err(format!("{old}: session not found"));
         }
+        if occupied && record.is_none() {
+            return Err(format!(
+                "{new}: a live or saved session already uses this name"
+            ));
+        }
         if let Some(record) = &record {
             terminating::check_mutation(record)?;
+            #[cfg(unix)]
+            if creation && dry {
+                storage::owner_transfer::refuse_pending(record)?;
+            }
             if live_panes.is_some() && !matches(record, live_panes) {
                 return Err(format!("{old}: live pane does not match its saved binding"));
             }
@@ -182,11 +213,71 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
             }
         }
         if old != new && !dry {
+            let mut record = record;
             let id = if live_panes.is_some() {
                 Some(session_id(&terminal)?)
             } else {
                 None
             };
+            if expected_terminal.is_some() && id.as_deref() != expected_terminal {
+                return Err("The tracked terminal identity changed before rename".into());
+            }
+            if creation && id.is_some() && snapshot.contains_key(new) {
+                return Err(format!("{new}: pause the original session before renaming it onto an occupied terminal"));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(source) = record.as_ref().filter(|source| switch::handoff::RenameGuard::eligible(source)) {
+                switch_guard.as_ref().ok_or("The Switch source changed before rename; retry rename")?
+                    .publish(source)?;
+            }
+            if let Some(source) = record.as_ref().filter(|_| creation) {
+                let needs_layout = !storage::in_id_layout(source)
+                    && launch_identity::Layout::for_terminal_label(new, occupied)
+                        == launch_identity::Layout::Id;
+                #[cfg(unix)]
+                let transfer_pending = storage::owner_transfer::blocked(source);
+                #[cfg(not(unix))]
+                let transfer_pending = false;
+                if transfer_pending || needs_layout {
+                    #[cfg(unix)]
+                    {
+                        if supervisor::owned_pending(source)
+                            || source.get("clear_context_request").is_some()
+                            || clear_context::awaiting_start(source)
+                            || clear_context::cleanup_pending(source)
+                        {
+                            return Err("The original native operation must settle before moving its layout".into());
+                        }
+                        let raw = storage::read_selected_metadata(old)?;
+                        if ["session_id", "run_id", "name", "conversation_id"]
+                            .iter()
+                            .any(|key| raw.get(*key) != source.get(*key))
+                        {
+                            return Err(
+                                "The original record changed before its layout could move".into()
+                            );
+                        }
+                        let selected =
+                            session_id::selected().filter(|selection| selection.name == *old);
+                        if let Some(scope) = scope {
+                            scope.changing();
+                        }
+                        record = Some(storage::owner_transfer::for_rename(
+                            &_guard,
+                            &raw,
+                            &snapshot,
+                            selected
+                                .as_ref()
+                                .map(|selection| selection.session_id.as_str()),
+                            std::time::Instant::now() + std::time::Duration::from_secs(5),
+                        )?);
+                    }
+                    #[cfg(not(unix))]
+                    return Err(
+                        "The original native layout cannot be moved on this computer".into(),
+                    );
+                }
+            }
             // A session in the ID layout is renamed in place (P3a): no route
             // and no shadow at a label's path.
             let in_place = record.as_ref().is_some_and(storage::in_id_layout);
@@ -196,13 +287,13 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
                     && record["supervisor"].is_object()
                     && !attempts::identities_gone(record)
             });
-            let mut record = record;
             if let Some(record) = &mut record { processes::compact(record); }
             // The terminal moves to the new label by its `$N`, under the
             // writer lock (P3b); recovery compares its name with `terminal`.
             let mut transaction = json!({"version":1,"old":old,"new":new,"record":record,
                 "session_id":id,"terminal":terminal,"legacy":legacy,
                 "source_routed":!in_place && route_path(old).exists()});
+            if expected_terminal.is_some() { transaction["switch_handoff"] = json!(true); }
             if in_place {
                 transaction["layout"] = json!("id");
             }
@@ -215,12 +306,15 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
             atomic(&path, &format!("{transaction}\n"))?;
             if let Some(id) = id {
                 if let Err(error) = backend::current().rename(&id, new) {
-                    remove(&path)?;
+                    if expected_terminal.is_none() { remove(&path)?; }
                     return Err(error);
                 }
             }
             commit(&transaction)?;
             remove(&path)?;
+            if creation && in_place {
+                session_id::select(new, string(&transaction["record"], "session_id"));
+            }
         }
     }
     if let Some(scope)=scope {
@@ -400,7 +494,12 @@ pub(super) fn recover_locked() -> Result<()> {
                 "" => old,
                 terminal => terminal,
             };
-            if let Some(current) = current_session_name(id)? {
+            let current = current_session_name(id)?;
+            if transaction["switch_handoff"] == true {
+                let Some(label) = &current else { continue; };
+                if !matches(&transaction["record"], live()?.get(label)) { continue; }
+            }
+            if let Some(current) = current {
                 if current == from {
                     // tmux rename never happened. All durable bindings still
                     // use the old name, so aborting is lossless.

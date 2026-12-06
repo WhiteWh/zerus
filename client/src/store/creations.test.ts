@@ -30,7 +30,7 @@ type MenuEntryLike = { label: string; action?: () => void };
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 
 /** The commands a card may send; anything else (a composer, a draft) fails the test. */
-const CREATION_COMMANDS = ["onCreations", "creationsView", "creationDetails", "creationAction", "creationPlan"];
+const CREATION_COMMANDS = ["onCreations", "creationsView", "creationDetails", "creationAction", "creationPlan", "creationRecoverReceipts"];
 
 function setup(view: CreationCard[] = [], options: { bus?: NoticeBus; grouping?: GroupingOut; plans?: Record<string, Record<string, unknown> | null>; details?: Record<string, string>; refuse?: string } = {}) {
   return createRoot((dispose) => {
@@ -42,6 +42,7 @@ function setup(view: CreationCard[] = [], options: { bus?: NoticeBus; grouping?:
       creationDetails: (id: string) => Promise.resolve(options.details?.[id] ?? null),
       creationAction: () => (options.refuse ? Promise.reject(options.refuse) : Promise.resolve()),
       creationPlan: (id: string) => Promise.resolve(options.plans?.[id] ?? null),
+      creationRecoverReceipts: () => Promise.resolve(),
     };
     // Every command the store sends is recorded, whatever its name.
     const bridge = new Proxy({}, {
@@ -101,7 +102,7 @@ describe("the cards", () => {
     const t = setup([initial], { refuse: WORKTREE_STORE_REFUSED });
     await t.started;
     const refusal: CreationCard = { ...initial, state: "failed", caption: "Creation failed", error: WORKTREE_STORE_REFUSED,
-      worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", can_resume: true };
+      worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", can_resume: false };
     if (replyFirst) await t.store.act(refusal.id, "show");
     t.emit(refusal);
     t.emit({ ...refusal, updated: Math.floor(Date.now() / 1000) });
@@ -110,6 +111,22 @@ describe("the cards", () => {
     t.emit({ ...refusal, worktree_refusal_id: "ec423e21-d07b-4649-b972-689822dbb5b6" });
     t.emit(refusal);
     expect(t.notices.map((notice) => notice.text)).toEqual([WORKTREE_STORE_REFUSED, WORKTREE_STORE_REFUSED]);
+    t.dispose();
+  });
+
+  it("requests receipt recovery only for the eligible refused card", async () => {
+    const refused = card("refused", { state: "failed", error: WORKTREE_STORE_REFUSED,
+      worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", worktree_recovery: true });
+    const t = setup([refused, card("ordinary")]);
+    await t.started;
+    await t.store.recoverCreation("ordinary");
+    await t.store.recoverCreation("refused");
+    await t.store.recoverCreation("refused");
+    expect(t.calls.filter(call => call.name === "creationRecoverReceipts"))
+      .toEqual([{ name: "creationRecoverReceipts", args: ["refused"] }, { name: "creationRecoverReceipts", args: ["refused"] }]);
+    t.emit({ ...refused, state: "store_ready", worktree_store_ready: true, worktree_recovery: false });
+    await t.store.recoverCreation("refused");
+    expect(t.calls.filter(call => call.name === "creationRecoverReceipts")).toHaveLength(2);
     t.dispose();
   });
 
@@ -443,6 +460,18 @@ describe("Edit choices… (1525-1528)", () => {
     await t.started;
     await t.store.editChoices("a");
     expect(t.opened).toEqual([{ agent: "codex", project: "alpha", computer: "studio", account: "work", recipe: plan }]);
+    t.dispose();
+  });
+
+  it("reselects a recovered storage error and opens Recreate with its original recipe", async () => {
+    const recovered = card("a", { state: "storage_error", can_edit: true, can_resume: false,
+      worktree_refusal_id: "d3384dcc-df91-440a-816e-e649aa7ba4ea", worktree_store_ready: true });
+    const t = setup([recovered], { plans: { a: plan } });
+    await t.started;
+    t.store.selectCreation("a");
+    await t.store.editChoices("a");
+    expect(t.opened).toEqual([{ agent: "codex", project: "alpha", computer: "studio", account: "work", recipe: plan }]);
+    expect(t.calls.filter(call => call.name === "creationAction")).toEqual([]);
     t.dispose();
   });
 

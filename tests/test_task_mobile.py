@@ -214,16 +214,18 @@ class Mobile(test_tasks.DeliveryFixture):
             self.assertIn("session_id", refusal["error"])
 
     def test_mobile_answers_stay_small(self):
-        # A long prompt and 4 MiB of comments: the answer carries neither.
-        prompt = "Add rate limiting " + hashlib.sha256(b"prompt").hexdigest() * 900
+        # Either field alone exceeds the reply limit. Keep the task history
+        # small enough to exercise the successful managed admission path.
+        prompt = "Add rate limiting " + hashlib.sha256(b"prompt").hexdigest() * 128
+        comment = hashlib.sha256(b"comment").hexdigest() * 128
         task = self.add(prompt)
-        for n in range(64):
-            self.hgs("comment", task["ref"], text=hashlib.sha256(str(n).encode()).hexdigest() * 1000)
+        self.hgs("comment", task["ref"], text=comment)
         result = subprocess.run([str(HGS), "task", "mobile-send", "--json"], input=json.dumps(self.send_request(task)),
                                 env=self.env, text=True, capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertLess(len(result.stdout), 4096)
         self.assertNotIn(prompt[20:80], result.stdout)
+        self.assertNotIn(comment[:60], result.stdout)
         self.assertNotIn("submitted_text", result.stdout)
 
     def test_a_busy_project_refuses_a_send_before_anything_happens(self):

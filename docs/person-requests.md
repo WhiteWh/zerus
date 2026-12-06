@@ -172,6 +172,23 @@ Platforms:
 | macOS | No mark yet: the deferred-send runtime refuses every original before any row until its child seam is qualified, and the window's direct route writes none. The person turn never starts; agents keep today's refusals. A window-admitted mark for the direct route is the follow-up. |
 | Windows | No mark: the deferred-send runtime is not built for Windows. The person turn never starts; agents keep today's refusals. |
 
+## S3 as built (Teams)
+
+Teams accepts the window permit, a verified local person terminal, or a local
+session with a live `PersonRequest`. Request-bound writes keep their normal
+operation, revision and request UUID checks. The writer waits for the state
+lock only after taking its Teams or catalog writer custody, then checks the
+original person request again before recording a receipt or making a change.
+It keeps the state lock through commit. First-time creation stages the data
+privately and publishes the store only under that lock. If an existing store
+needs a migration, open Teams in the Zerus window first.
+
+Teams operation receipts and journal entries record `agent_request` with
+the exact request and session identity. Catalog edits record the same actor in
+their receipts. Preview records the latest request before changing the marker.
+Only session commands with their own live proof can use this path. Other inputs
+revoke that authority and forwarded commands carry none.
+
 ## After each slice
 
 | # | After |

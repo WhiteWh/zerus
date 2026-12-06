@@ -240,7 +240,9 @@ struct Owner {
     root: Arc<Directory>,
     index: Arc<Directory>,
     _gate: File,
-    file: File,
+    object: (u64, u64),
+    #[cfg(windows)]
+    _file: File,
     filename: String,
     scope: Scope,
     store: Store,
@@ -310,14 +312,44 @@ impl Owner {
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow::anyhow!("Missing cache filename"))?
             .to_owned();
-        let (file, new) = match checked(index.read_private_optional(&filename))? {
-            Some(file) => (file, false),
-            None => (checked(index.write_new_file(&filename, &[]))?, true),
+        #[cfg(unix)]
+        let ((object, _), new) = match checked(index.private_file_metadata(&filename))? {
+            Some(found) => (found, false),
+            None => {
+                let file = checked(index.write_new_file(&filename, &[]))?;
+                let found = (
+                    crate::platform::FileIdentity::of(&file)?,
+                    file.metadata()?.len(),
+                );
+                drop(file);
+                (found, true)
+            }
+        };
+        #[cfg(windows)]
+        let (file, object, new) = match checked(index.read_private_optional(&filename))? {
+            Some(file) => {
+                let object = crate::platform::FileIdentity::of(&file)?;
+                (file, object, false)
+            }
+            None => {
+                let file = checked(index.write_new_file(&filename, &[]))?;
+                let object = crate::platform::FileIdentity::of(&file)?;
+                (file, object, true)
+            }
         };
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let db = Connection::open_with_flags(index.path.join(&filename), flags)?;
+        #[cfg(unix)]
+        crate::sqlite_file::bind_private(
+            &db,
+            &index.path.join(&filename),
+            crate::sqlite_file::Identity {
+                device: object.device,
+                inode: object.inode,
+            },
+        )?;
         let mut store = if new {
             Store::create(db, scope.clone())?
         } else {
@@ -328,6 +360,15 @@ impl Owner {
             index.path.join(&filename),
             flags,
         )?);
+        #[cfg(unix)]
+        crate::sqlite_file::bind_private(
+            &auxiliary,
+            &index.path.join(&filename),
+            crate::sqlite_file::Identity {
+                device: object.device,
+                inode: object.inode,
+            },
+        )?;
         auxiliary.busy_timeout(std::time::Duration::ZERO)?;
         auxiliary.execute_batch("PRAGMA max_page_count=131072;")?;
         auxiliary.execute_batch("CREATE TABLE IF NOT EXISTS process_native_locations(source TEXT PRIMARY KEY,location TEXT NOT NULL);")?;
@@ -335,7 +376,9 @@ impl Owner {
             root: original,
             index,
             _gate: gate,
-            file,
+            object: (object.device, object.inode),
+            #[cfg(windows)]
+            _file: file,
             filename,
             scope,
             store,
@@ -356,13 +399,7 @@ impl Owner {
     fn verify(&self) -> anyhow::Result<()> {
         checked(self.root.verify())?;
         checked(self.index.verify())?;
-        let current = checked(self.index.read_private(&self.filename))?;
-        anyhow::ensure!(
-            crate::platform::FileIdentity::of(&current)?
-                == crate::platform::FileIdentity::of(&self.file)?,
-            "Process-index file changed"
-        );
-        Ok(())
+        verify_file(&self.index, &self.filename, self.object)
     }
     fn locate(&self, source: &Source, location: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -377,19 +414,20 @@ impl Owner {
         Ok(())
     }
 }
-// Compare held and current handles after the source operation. SQLite may have
-// changed mtime while reserving the intent; a historical content stamp is not
-// the namespace identity.
-fn verify_file(
-    directory: &Directory,
-    filename: &str,
-    original: Option<&File>,
-) -> anyhow::Result<()> {
-    let original = original.ok_or_else(|| anyhow::anyhow!("Index handle unavailable"))?;
-    let current = checked(directory.read_private(filename))?;
+// Compare the current namespace identity after the source operation. SQLite
+// may have changed mtime while reserving the intent; that is not a replacement.
+fn verify_file(directory: &Directory, filename: &str, expected: (u64, u64)) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let current = checked(directory.private_file_metadata(filename))?
+        .map(|(identity, _)| (identity.device, identity.inode));
+    #[cfg(windows)]
+    let current = {
+        let current = checked(directory.read_private(filename))?;
+        let identity = crate::platform::FileIdentity::of(&current)?;
+        Some((identity.device, identity.inode))
+    };
     anyhow::ensure!(
-        crate::platform::FileIdentity::of(&current)?
-            == crate::platform::FileIdentity::of(original)?,
+        current == Some(expected),
         "Index namespace changed after source publication"
     );
     Ok(())
@@ -499,7 +537,7 @@ pub(super) fn write_at<T>(
     let directory = owner.index.clone();
     let original = owner.root.clone();
     let filename = owner.filename.clone();
-    let file = owner.file.try_clone().ok();
+    let object = owner.object;
     let after = directory.clone();
     index::publishing::publish_checked(
         Some(&mut owner.store),
@@ -511,7 +549,7 @@ pub(super) fn write_at<T>(
         || {
             checked(original.verify())?;
             checked(after.verify())?;
-            verify_file(&after, &filename, file.as_ref())
+            verify_file(&after, &filename, object)
         },
         |reason| lost(&directory, epoch.as_deref(), Some(&key), reason),
     )
@@ -590,7 +628,7 @@ pub(super) fn remove_at<T>(
     let directory = owner.index.clone();
     let original = owner.root.clone();
     let filename = owner.filename.clone();
-    let file = owner.file.try_clone().ok();
+    let object = owner.object;
     let after = directory.clone();
     index::publishing::publish_checked(
         Some(&mut owner.store),
@@ -599,7 +637,7 @@ pub(super) fn remove_at<T>(
         || {
             checked(original.verify())?;
             checked(after.verify())?;
-            verify_file(&after, &filename, file.as_ref())
+            verify_file(&after, &filename, object)
         },
         |reason| lost(&directory, epoch.as_deref(), Some(&key), reason),
     )

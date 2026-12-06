@@ -1,6 +1,6 @@
 // Switch (`hgs switch`): which sessions can switch and the account choices of
 // its window. Pure; no store reads.
-import type { Account } from "../../types";
+import type { Account, Usage } from "../../types";
 import type { ActionRow } from "./actions-ui";
 import { tr } from "../../i18n";
 
@@ -15,7 +15,15 @@ export function switchAvailable(row: Pick<ActionRow, "cmd" | "tracked" | "state"
     && (SWITCH_AGENTS as readonly string[]).includes(row.cmd ?? "");
 }
 
-export interface SwitchAccount { id: string; label: string; signedOut: boolean; isDefault: boolean; current: boolean }
+export interface SwitchAccount {
+  id: string;
+  label: string;
+  signedOut: boolean;
+  isDefault: boolean;
+  current: boolean;
+  usage?: Usage;
+  useLabel?: boolean;
+}
 
 /** Every account of `agent` among one computer's launch accounts (New
  * session's groups), each profile its own choice, its default first. The
@@ -27,7 +35,10 @@ export function switchAccounts(groups: readonly Account[], agent: string, curren
   for (const group of groups) for (const member of group.members) {
     if (member.provider !== agent || found.has(member.id)) continue;
     found.set(member.id, { id: member.id, label: member.label || group.label || member.id, signedOut: member.state === "signed-out",
-      isDefault: member.is_default, current: agent === current.agent && member.id === own });
+      isDefault: member.is_default, current: agent === current.agent && member.id === own,
+      usage: member.usage ?? group.usage,
+      // Profiles for one login still switch to different local accounts.
+      useLabel: group.members.length > 1 });
   }
   return [...found.values()].sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.label.localeCompare(b.label));
 }

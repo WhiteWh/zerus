@@ -1344,7 +1344,17 @@ pub(super) fn install_hooks(agent: &str, program: &str) -> Result<()> {
     if agent == hermes::AGENT {
         return hermes::prepare(&runner_executable()?);
     }
-    install_hooks_at(hook_config(agent)?, agent, program)
+    install_hooks_at(hook_config(agent)?, agent, program, None)
+}
+
+/// Install only after probing the same native image that will receive the
+/// gateway credential. Use that result for versioned registrations.
+pub(super) fn install_gateway_claude_hooks(command: std::process::Command) -> Result<()> {
+    let version = version::read_version(command, "verified native image", "Claude Code")?;
+    if version < (2, 1, 332) {
+        return Err("Update Claude Code before starting an OmniRoute test session".into());
+    }
+    install_hooks_at(hook_config("claude")?, "claude", "", Some(version))
 }
 
 /// Brings this installation's hook entries in a Codex account at `home` up to
@@ -1353,10 +1363,20 @@ pub(super) fn install_hooks(agent: &str, program: &str) -> Result<()> {
 /// agent executable whose version decides versioned events.
 #[cfg(unix)]
 pub(crate) fn install_codex_hooks(home: &Path, program: &str) -> Result<()> {
-    install_hooks_at(resolved_target(&home.join("hooks.json"))?, "codex", program)
+    install_hooks_at(
+        resolved_target(&home.join("hooks.json"))?,
+        "codex",
+        program,
+        None,
+    )
 }
 
-fn install_hooks_at(path: PathBuf, agent: &str, program: &str) -> Result<()> {
+fn install_hooks_at(
+    path: PathBuf,
+    agent: &str,
+    program: &str,
+    known_version: Option<Version>,
+) -> Result<()> {
     let lock_path = path.with_file_name(format!(
         "{}.hgs.lock",
         path.file_name().unwrap().to_string_lossy()
@@ -1393,7 +1413,7 @@ fn install_hooks_at(path: PathBuf, agent: &str, program: &str) -> Result<()> {
         // An older version run with this configuration later would stop at
         // hgs's entry for an event it lacks: the entry goes before it starts.
         let pruned = prune_json(source, agent, cfg!(windows), &mut || {
-            installed.registered_version(agent)
+            known_version.or_else(|| installed.registered_version(agent))
         });
         merge_json(
             pruned.as_deref().unwrap_or(source),
@@ -1401,7 +1421,7 @@ fn install_hooks_at(path: PathBuf, agent: &str, program: &str) -> Result<()> {
             agent,
             cfg!(windows),
             &mut || fresh_entry(agent, &executable, &installed),
-            &mut || installed.native_version(agent),
+            &mut || known_version.or_else(|| installed.native_version(agent)),
         )?
         .or(pruned)
     }
@@ -1659,7 +1679,7 @@ fn repair_owned(
 
 /// The command line a hook runs `executable __state hook` with.
 #[cfg(unix)]
-fn fresh_command(executable: &str) -> Result<String> {
+pub(super) fn fresh_command(executable: &str) -> Result<String> {
     Ok(join_command(&[
         executable.to_owned(),
         HOOK_ARGS[0].into(),
@@ -1722,15 +1742,25 @@ mod version {
     /// identity. A version that cannot be read is an error: a form chosen
     /// without it would be kept for ever.
     pub(super) fn agent_version(program: &str, agent: &str) -> Result<Version> {
-        let fail = |why: String| {
-            format!(
-                "cannot read the {agent} version ({program} --version: {why}), which decides \
-                 its tracking hook form; set HGS_TRACKING=0 to run it untracked"
-            )
-        };
+        let command = crate::platform::agent_command(&[program.to_owned(), "--version".into()])
+            .map_err(|e| version_error(program, agent, e.to_string()))?;
+        read_version(command, program, agent)
+    }
+
+    fn version_error(program: &str, agent: &str, why: String) -> String {
+        format!(
+            "cannot read the {agent} version ({program} --version: {why}), which decides \
+             its tracking hook form; set HGS_TRACKING=0 to run it untracked"
+        )
+    }
+
+    pub(super) fn read_version(
+        mut command: std::process::Command,
+        program: &str,
+        agent: &str,
+    ) -> Result<Version> {
+        let fail = |why| version_error(program, agent, why);
         let mut output = tempfile::tempfile().map_err(|e| fail(e.to_string()))?;
-        let mut command = crate::platform::agent_command(&[program.to_owned(), "--version".into()])
-            .map_err(|e| fail(e.to_string()))?;
         command
             .env_remove("HGS_RUN_ID")
             .env_remove("HGS_SESSION")
@@ -2414,6 +2444,9 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
             write(&mut record)?;
             return Ok(0);
         }
+        if !background {
+            clear_context::send::accept_start(&mut record, &event);
+        }
         if sid != string(&record, "conversation_id") {
             // The agent's own id wins: a resume or compaction may continue in a
             // new transcript, and the record follows it (H7).
@@ -2621,6 +2654,10 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     // record update; hook() performs no later proof-only binding write.
     write(&mut record)?;
     if own_start {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !background && event["source"] == "clear" {
+            let _ = clear_context::send::settle_fresh_receipt(&record);
+        }
         archive::confirm_restore(&mut record)?;
     }
     // CodeLore's pre-edit hook: what lore knows in force about the file about

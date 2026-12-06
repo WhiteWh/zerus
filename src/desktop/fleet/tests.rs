@@ -580,13 +580,14 @@ fn rejected_apply_suppresses_queued_frames_until_a_new_generation() {
 }
 
 #[test]
-fn upstream_gap_or_sequence_hole_retires_projection_and_resnapshots_once() {
-    for gap in [
+fn upstream_gap_sequence_hole_or_fatal_error_retires_projection_and_resnapshots_once() {
+    for invalidation in [
         json!({"t":"gap","topic":"catalog","reason":"overflow"}),
         json!({"t":"heartbeat","seq":50,"at":1.0}),
+        json!({"t":"error","topic":"catalog","code":"listing_failed","fatal":true,"message":"Invalid catalog"}),
     ] {
         let fake = Fake::new(json!({"":{"runs":[
-            [{"lines":[hello(),snapshot(0,true,vec![row(1)]),gap,snapshot(0,true,vec![row(99)])]},{"serve":true}],
+            [{"lines":[hello(),snapshot(0,true,vec![row(1)]),invalidation,snapshot(0,true,vec![row(99)])]},{"serve":true}],
             [{"lines":[hello(),snapshot(0,true,vec![row(2)])]},{"serve":true}]
         ]}}));
         let epoch = "11111111-1111-4111-8111-111111111111";

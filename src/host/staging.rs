@@ -922,9 +922,9 @@ fn create_private_dirs(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
-
-/// A folder of the chain, held like `private_directory`. `private` asks for an
-/// owner-only folder; otherwise (WhiteWh fork, an ancestor of the images
+/// A folder of the chain, opened without following links or junctions and held
+/// without delete sharing on Windows. `private` asks for an
+/// owner-only folder; otherwise (an ancestor of the images
 /// folder) another principal may only read it: Codex grants its sandbox group
 /// read access on `~/.local`, and nobody but this user can change any folder.
 fn chain_directory(path: &Path, private: bool) -> io::Result<fs::File> {
@@ -1034,7 +1034,14 @@ pub fn install_bound(
     // much access (Codex's read grant on `~/.local`) is made private in place,
     // under the install lock, before a binding is published in it. Another
     // owner, a link or a reparse point stays as it is and the binding is refused.
-    let _ = platform::repair_private(&layout.images, platform::Private::Directory);
+    let repair = platform::repair_private(&layout.images, platform::Private::Directory);
+    #[cfg(windows)]
+    if let Ok(platform::PrivateRepair::Unverified(reason)) = repair {
+        // A private-looking folder alone cannot settle an uncertain ACL write.
+        return Err(at(&layout.images)(io::Error::other(reason)));
+    }
+    #[cfg(not(windows))]
+    drop(repair);
     let frontend = bind(layout, &mut |binding, commit| {
         publish_frontend(layout, binding, commit)
     })?;
@@ -1288,6 +1295,63 @@ mod guarded_chain_tests {
         // BUILTIN\Users may change a folder above the images folder.
         icacls(&home.join(".local"), &["/grant", "*S-1-5-32-545:(OI)(CI)M"]);
         assert_eq!(frontend_binding(&layout.images).err(), Some(FOLDERS_NOT_PRIVATE));
+    }
+
+    /// A folder on a second drive inherits Authenticated Users Modify on the
+    /// repair target itself, under an independently guarded parent; the repair
+    /// removes it in place and publishes the binding below.
+    #[test]
+    fn the_install_repairs_an_images_folder_that_inherited_a_second_drive_modify_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let local = home.join(".local");
+        std::fs::create_dir_all(&local).unwrap();
+        let user = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        icacls(
+            &home,
+            &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],
+        );
+        icacls(&local, &["/grant", "*S-1-5-11:(OI)(CI)RX"]);
+        let layout = Layout::new(&home.to_string_lossy(), &home.join("config"));
+        std::fs::create_dir_all(&layout.images).unwrap();
+        icacls(&layout.images, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+        assert!(
+            private_chain(&layout.images).is_err(),
+            "the images folder carries the modify grant"
+        );
+        let _ = platform::repair_private(&layout.images, platform::Private::Directory);
+        assert!(private_chain(&layout.images).is_ok());
+    }
+
+    /// A writable ancestor is refused before the leaf is touched: repairing the
+    /// images folder alone cannot make the binding safe while another account
+    /// can still change a folder above it.
+    #[test]
+    fn the_install_refuses_repair_when_the_ancestor_is_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let local = home.join(".local");
+        std::fs::create_dir_all(&local).unwrap();
+        let user = format!(
+            "{}\\{}",
+            std::env::var("USERDOMAIN").unwrap(),
+            std::env::var("USERNAME").unwrap()
+        );
+        icacls(
+            &home,
+            &["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")],
+        );
+        icacls(&local, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+        let layout = Layout::new(&home.to_string_lossy(), &home.join("config"));
+        std::fs::create_dir_all(&layout.images).unwrap();
+        assert!(matches!(
+            platform::repair_private(&layout.images, platform::Private::Directory),
+            Ok(platform::PrivateRepair::Refused(_))
+        ));
     }
 }
 

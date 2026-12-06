@@ -7,7 +7,9 @@ use anyhow::{ensure, Context};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::{fs, time::Duration};
+#[cfg(not(unix))]
+use std::fs;
+use std::time::Duration;
 
 mod provider;
 
@@ -27,6 +29,11 @@ fn open_at(path: &Path, write: bool) -> anyhow::Result<Connection> {
     if write {
         private_dir(path.parent().context("Missing journal parent")?)
             .map_err(anyhow::Error::msg)?;
+        #[cfg(unix)]
+        if !path.exists() {
+            crate::sqlite_file::create(path)?;
+        }
+        #[cfg(not(unix))]
         if !path.exists() {
             crate::platform::private_open(fs::OpenOptions::new().write(true).create_new(true))
                 .open(path)?;

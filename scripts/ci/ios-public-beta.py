@@ -35,21 +35,29 @@ class Refusal(ValueError):
     pass
 
 
+class ResourceTypeRefusal(Refusal):
+    """Keep only the check name and expected kind supplied by the source."""
+    def __init__(self, check, expected):
+        super().__init__('Unexpected ASC resource type')
+        self.check, self.expected = check, expected
+
+
 def require(value, message):
     if not value:
         raise Refusal(message)
 
 
-def identity(row, kind):
-    require(isinstance(row, dict) and row.get('type') == kind, 'Unexpected ASC resource type')
+def identity(row, kind, check):
+    if not isinstance(row, dict) or row.get('type') != kind:
+        raise ResourceTypeRefusal(check, kind)
     value = row.get('id', '')
     require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9-]{1,128}', value), 'Invalid ASC resource identity')
     return value
 
 
-def related(row, name, kind):
+def related(row, name, kind, check):
     value = row.get('relationships', {}).get(name, {}).get('data')
-    return identity(value, kind)
+    return identity(value, kind, check)
 
 
 class Request(NamedTuple):
@@ -130,10 +138,10 @@ class Monitor:
         groups, _ = self.client.collection('/v1/betaGroups', {'filter[app]': self.app,
             'filter[name]': 'Public beta', 'include': 'app', 'limit': '2'})
         require(len(groups) == 1, 'Exact Public beta group is missing or ambiguous')
-        group = groups[0]; self.group = identity(group, 'betaGroups')
+        group = groups[0]; self.group = identity(group, 'betaGroups', 'group.resource')
         require(group.get('attributes', {}).get('name') == 'Public beta' and
                 group.get('attributes', {}).get('isInternalGroup') is False and
-                related(group, 'app', 'apps') == self.app, 'Public beta is not the exact external app group')
+                related(group, 'app', 'apps', 'group.app') == self.app, 'Public beta is not the exact external app group')
         query = {'filter[app]': self.app, 'filter[preReleaseVersion.version]': self.version,
                  'filter[preReleaseVersion.platform]': 'IOS', 'include': 'app,preReleaseVersion', 'limit': '2'}
         if self.number:
@@ -146,13 +154,13 @@ class Monitor:
             require(len(builds) <= 1, 'Exact iOS build is ambiguous')
             if builds:
                 row = builds[0]; attrs = row.get('attributes', {})
-                self.build = identity(row, 'builds')
+                self.build = identity(row, 'builds', 'build.resource')
                 number = attrs.get('version', '')
                 require(isinstance(number, str) and re.fullmatch('[1-9][0-9]{0,8}', number) and
                         (self.number is None or number == self.number), 'Wrong iOS build number')
-                release = related(row, 'preReleaseVersion', 'preReleaseVersions')
+                release = related(row, 'preReleaseVersion', 'preReleaseVersions', 'build.preReleaseVersion')
                 releases = [r for r in included if r.get('type') == 'preReleaseVersions' and r.get('id') == release]
-                require(related(row, 'app', 'apps') == self.app and len(releases) == 1 and
+                require(related(row, 'app', 'apps', 'build.app') == self.app and len(releases) == 1 and
                         releases[0].get('attributes', {}).get('version') == self.version and
                         releases[0].get('attributes', {}).get('platform') == 'IOS', 'Wrong iOS build app/version/platform')
                 require(attrs.get('expired') is False, 'Exact iOS build is expired')
@@ -169,19 +177,19 @@ class Monitor:
         self.notes, self.localization = False, None
         if localizations:
             localization = localizations[0]
-            self.localization = identity(localization, 'betaBuildLocalizations')
-            require(related(localization, 'build', 'builds') == self.build and
+            self.localization = identity(localization, 'betaBuildLocalizations', 'localization.resource')
+            require(related(localization, 'build', 'builds', 'localization.build') == self.build and
                     localization.get('attributes', {}).get('locale') == 'en-US', 'Localization belongs to another build/locale')
             text = localization.get('attributes', {}).get('whatsNew')
             require(text is None or isinstance(text, str) and len(text) <= 10000, 'Malformed What to Test text')
             self.notes = isinstance(text, str) and bool(text.strip())
         self.members, _ = self.client.collection(f'/v1/betaGroups/{self.group}/builds', {'limit': '200'})
-        member_ids = [identity(row, 'builds') for row in self.members]
+        member_ids = [identity(row, 'builds', 'group.member') for row in self.members]
         require(len(member_ids) == len(set(member_ids)), 'Duplicate group build identity')
         self.member = self.build in member_ids
         detail = self.client.request('GET', f'/v1/builds/{self.build}/buildBetaDetail', {'include': 'build'}).get('data')
-        identity(detail, 'buildBetaDetails')
-        require(related(detail, 'build', 'builds') == self.build, 'Beta detail belongs to another build')
+        identity(detail, 'buildBetaDetails', 'detail.resource')
+        require(related(detail, 'build', 'builds', 'detail.build') == self.build, 'Beta detail belongs to another build')
         self.external = detail.get('attributes', {}).get('externalBuildState')
         require(self.external in EXTERNAL_STATES, 'Unknown external build state')
         reviews, _ = self.client.collection('/v1/betaAppReviewSubmissions',
@@ -189,8 +197,8 @@ class Monitor:
         require(len(reviews) <= 1, 'Ambiguous beta review submission')
         self.review, self.submitted = 'NOT_SUBMITTED', None
         if reviews:
-            identity(reviews[0], 'betaAppReviewSubmissions')
-            require(related(reviews[0], 'build', 'builds') == self.build, 'Review belongs to another build')
+            identity(reviews[0], 'betaAppReviewSubmissions', 'review.resource')
+            require(related(reviews[0], 'build', 'builds', 'review.build') == self.build, 'Review belongs to another build')
             self.review = reviews[0].get('attributes', {}).get('betaReviewState')
             self.submitted = reviews[0].get('attributes', {}).get('submittedDate')
             require(self.review in REVIEW_STATES, 'Unknown beta review state')
@@ -371,6 +379,8 @@ def main():
         message = str(error) if isinstance(error, Refusal) else 'Public beta operation unavailable; no private details logged'
         if monitor:
             summary(monitor, message)
+        if args.mode == 'status' and isinstance(error, ResourceTypeRefusal):
+            message += f' [check={error.check} expected={error.expected}]'
         print('::error::iOS Public beta: ' + message)
         return 1
 

@@ -9,7 +9,7 @@ fn record(root: &Path, provider: &str) -> Value {
 
 fn compare(index: &mut Index, record: &Value, boundary: u64) {
     index.prepare_snapshot(record, Some(boundary)).unwrap();
-    let expected = provider_messages::read_snapshot(record, Some(boundary)).unwrap();
+    let expected = provider_messages::read_snapshot(record, Some(boundary)).unwrap().0;
     if let Some(actual) = index.views.messages(record) {
         same("public messages", boundary, &actual, &expected);
     }

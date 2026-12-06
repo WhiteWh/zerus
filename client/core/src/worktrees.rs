@@ -512,6 +512,29 @@ pub fn receipt_invocation(
     invocation(args, 15)
 }
 
+/// The unchanged person-guarded recovery on this desktop's own computer.
+pub fn recover_invocation(expected_machine: &str) -> Invocation {
+    let mut args = hgs_args(
+        &ComputerId::local(),
+        &["worktrees", "recover-receipts", "--start-fresh", "--json"],
+    );
+    guard(&mut args, expected_machine);
+    invocation(args, 30)
+}
+
+/// The separate store is ready only on the command's exact complete reply.
+pub fn recovered(exit: Exit) -> Result<Value, String> {
+    let result = object(exit)?;
+    if result.get("schema") == Some(&Value::from(1))
+        && result.get("status").and_then(Value::as_str) == Some("fresh_ready")
+        && result.get("past_outcome").and_then(Value::as_str) == Some("unknown")
+    {
+        Ok(Value::Object(result))
+    } else {
+        Err("The computer did not open a separate worktree receipt store.".into())
+    }
+}
+
 /// Issue a new worktree ID on the actual computer after explicit store recovery.
 pub(crate) fn issue_invocation(computer: &ComputerId, expected_machine: &str) -> Invocation {
     let mut args = hgs_args(computer, &["worktrees", "issue-request", "--json"]);
@@ -876,6 +899,49 @@ mod tests {
         }
         assert!(live.snapshot("", "/srv/old-1").is_none());
         assert!(live.snapshot("", "/srv/old-2").is_some());
+    }
+
+    #[test]
+    fn receipt_recovery_is_fixed_to_this_computer_and_its_exact_ready_reply() {
+        let invocation = recover_invocation("machine-1");
+        assert_eq!(
+            invocation.args,
+            [
+                "--expect-machine",
+                "machine-1",
+                "worktrees",
+                "recover-receipts",
+                "--start-fresh",
+                "--json",
+            ]
+        );
+        assert!(guarded(&invocation));
+        let answer = |value: Value| Exit::Code {
+            code: 0,
+            stdout: serde_json::to_vec(&value).unwrap(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            recovered(answer(
+                json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"})
+            ))
+            .unwrap()["status"],
+            "fresh_ready"
+        );
+        for value in [
+            json!({"schema":2,"status":"fresh_ready","past_outcome":"unknown"}),
+            json!({"schema":1,"status":"issued","past_outcome":"unknown"}),
+            json!({"schema":1,"status":"fresh_ready","past_outcome":"created"}),
+        ] {
+            assert!(recovered(answer(value)).is_err());
+        }
+        assert!(recovered(Exit::Code {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: "Synthetic guard refusal".into(),
+        })
+        .unwrap_err()
+        .contains("Synthetic guard refusal"));
     }
 
     #[test]

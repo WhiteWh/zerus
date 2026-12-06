@@ -11,6 +11,7 @@
 use crate::cli::Result;
 use crate::config::Config;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use zerus_team_plan::problem::code;
 use zerus_team_plan::Problem;
@@ -29,6 +30,7 @@ pub(crate) mod hosted;
 pub(crate) const OLDER_DEEPSEEK_HOST: &str = "older_deepseek_host";
 pub(crate) mod integrate;
 pub(crate) mod ops;
+mod person;
 pub(crate) mod providers;
 pub(crate) mod store;
 pub(crate) mod tasks;
@@ -52,19 +54,29 @@ pub(crate) fn enabled(state: &Path) -> bool {
     preview_file(state).is_file()
 }
 
-pub(crate) fn dispatch(config: &Config, args: &[String], _dry: bool) -> Result<i32> {
-    let words: Vec<&str> = args
-        .iter()
+fn command_words(args: &[String]) -> Vec<&str> {
+    args.iter()
         .map(String::as_str)
         .filter(|word| *word != "--json")
-        .collect();
+        .collect()
+}
+
+/// The writer classifier shared by local dispatch and both forwarding checks.
+pub(crate) fn mutation(args: &[String]) -> bool {
+    cli::mutation(&command_words(args))
+}
+
+pub(crate) fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
+    let words = command_words(args);
     let (reply, exit) = match words.first().copied() {
-        Some("preview") => preview(
+        Some("preview") if !dry || !cli::mutation(&words) => preview(
             &config.state,
             words.get(1).copied().unwrap_or("status"),
             || caller::caller(config),
         ),
+        Some("preview") if dry => dry_refusal(),
         _ if !enabled(&config.state) => inactive(),
+        _ if dry && cli::mutation(&words) => dry_refusal(),
         _ => cli::dispatch(config, args),
     };
     println!("{reply}");
@@ -74,6 +86,13 @@ pub(crate) fn dispatch(config: &Config, args: &[String], _dry: bool) -> Result<i
 /// The answer of every command but `preview` while the preview is off.
 pub(crate) fn inactive() -> (Value, i32) {
     refusal(Problem::new(INACTIVE, INACTIVE_MESSAGE))
+}
+
+fn dry_refusal() -> (Value, i32) {
+    refusal(Problem::new(
+        code::NOT_ALLOWED,
+        "A dry run cannot change Agent Teams.",
+    ))
 }
 
 fn refusal(problem: Problem) -> (Value, i32) {
@@ -121,12 +140,28 @@ fn preview(state: &Path, action: &str, proof: impl FnOnce() -> caller::Caller) -
     };
     // Status is public and does not read caller state. Mutating either way
     // uses the same caller proof as every person-only Teams operation.
-    if matches!(action, "on" | "off") {
-        match proof() {
-            caller::Caller::Person => (),
-            caller::Caller::Refused(problem) => return refusal(problem),
-            caller::Caller::Session(_) => return refusal(Problem::new(code::NOT_ALLOWED,
-                "Only a person turns the Teams preview on or off, from a terminal outside any session.")),
+    let person = if matches!(action, "on" | "off") {
+        match person::CliPerson::prove(&proof()) {
+            Ok(proof) => Some(proof),
+            Err(problem) => return refusal(problem),
+        }
+    } else {
+        None
+    };
+    let _authority = match person
+        .as_ref()
+        .filter(|proof| proof.delegated())
+        .map(|proof| proof.hold_preview())
+        .transpose()
+    {
+        Ok(guard) => guard,
+        Err(problem) => return refusal(problem),
+    };
+    if let Some(ops::PersonOrigin::AgentRequest(request)) =
+        person.as_ref().map(person::CliPerson::origin)
+    {
+        if let Err(problem) = preview_intent(state, action, &request) {
+            return refusal(problem);
         }
     }
     match action {
@@ -150,6 +185,23 @@ fn preview(state: &Path, action: &str, proof: impl FnOnce() -> caller::Caller) -
                 .with_refs([other]),
         ),
     }
+}
+
+/// The marker has a presence-only format used by older Zerus builds. Retain
+/// the exact audited request separately before changing that marker.
+fn preview_intent(
+    state: &Path,
+    action: &str,
+    request: &zerus_replica::PersonRequestRef,
+) -> store::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(state).map_err(store::storage)?;
+    let record = json!({"schema":1,"action":action,"outcome":"intent","origin":"agent_request","person_request":request});
+    writeln!(temporary, "{record}").map_err(store::storage)?;
+    temporary.as_file().sync_all().map_err(store::storage)?;
+    crate::platform::persist(temporary, state.join("teams-preview-request.json"))
+        .map_err(|error| store::storage(error.error))?;
+    crate::platform::sync_dir(state).map_err(store::storage)?;
+    Ok(())
 }
 
 fn turn_on(state: &Path) -> std::io::Result<()> {

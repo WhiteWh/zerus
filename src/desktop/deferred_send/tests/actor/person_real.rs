@@ -82,6 +82,16 @@ fn fake_agent(cli: &Path) -> PathBuf {
 #[test]
 #[ignore = "Explicit exact-source HGS_TEST_BIN and examples/fake_agent after cargo build; real sends, hooks and agent commands under a private tmux"]
 fn real_cli_person_turn_starts_only_at_the_persons_marked_message() {
+    run_case("all");
+}
+
+#[test]
+#[ignore = "Explicit HGS_TEST_BIN and examples/fake_agent; exercises real desktop admission and Teams CLI"]
+fn real_cli_teams_writers_recheck_the_person_request_at_commit() {
+    run_case("teams");
+}
+
+fn run_case(case: &str) {
     let cli = cli();
     assert_ne!(
         crate::platform::file_identity(&cli),
@@ -124,7 +134,7 @@ fn real_cli_person_turn_starts_only_at_the_persons_marked_message() {
         }
     }
     let output = command
-        .env(CASE, "all")
+        .env(CASE, case)
         .env("TMPDIR", &tmp)
         .env("HGS_TEST_BIN", &cli)
         .env(PINNED, &pinned)
@@ -261,14 +271,20 @@ impl World {
     }
     /// Starts a real session through the real CLI and waits until idle.
     fn launch(&self, short: &str) -> String {
-        hgs(&[
+        self.launch_with(short, &[])
+    }
+
+    fn launch_with(&self, short: &str, options: &[&str]) -> String {
+        let mut args = vec![
             "claude",
             self.project.to_str().unwrap(),
             "--new",
             "-n",
             short,
             "-d",
-        ]);
+        ];
+        args.extend_from_slice(options);
+        hgs(&args);
         let name = format!("claude/{PROJECT}/{short}");
         self.idle(&name);
         name
@@ -593,6 +609,17 @@ impl World {
     /// held the turn stays bound; the command commits under its request, and
     /// only then does the input end the turn. Returns the command's result.
     fn race(&self, name: &str, other: &str, command: &str, step: &str) -> Ran {
+        self.race_at(name, other, command, step, true)
+    }
+
+    fn race_at(
+        &self,
+        name: &str,
+        other: &str,
+        command: &str,
+        step: &str,
+        commit_first: bool,
+    ) -> Ran {
         let pause = self.root.join(format!("pause-{step}"));
         std::fs::create_dir_all(&pause).unwrap();
         // The other agent's input is ready first and waits for `go`, so it
@@ -614,8 +641,13 @@ impl World {
         wait_for(&format!("{step}'s other input to be ready"), || {
             running.exists()
         });
+        let phase = if commit_first {
+            "person_commit"
+        } else {
+            "person_before_commit"
+        };
         let held = format!(
-            "HGS_TEST_ATTEMPT_PAUSE='{}' HGS_TEST_ATTEMPT_PAUSE_AT=person_commit sh -c \"{}\"",
+            "HGS_TEST_ATTEMPT_PAUSE='{}' HGS_TEST_ATTEMPT_PAUSE_AT={phase} sh -c \"{}\"",
             pause.display(),
             command.replace('"', "\\\"")
         );
@@ -630,14 +662,31 @@ impl World {
         }
         // The other input cannot end the turn while the commit is held.
         std::fs::write(&go, "").unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
-        let seen = self.record(name);
-        assert!(
-            !self.turn(name).is_null(),
-            "{step}: the other input ended the turn during the held commit: spent={} pending={}",
-            seen["person_turn_spent"],
-            seen["input_pending_request"]
-        );
+        if commit_first {
+            let root = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.f.config.state.join(".lock"))
+                .unwrap();
+            assert!(
+                fs2::FileExt::try_lock_exclusive(&root)
+                    .is_err_and(|error| crate::platform::lock_contended(&error)),
+                "{step}: the paused writer must hold the actual state lock",
+            );
+            std::thread::sleep(Duration::from_millis(1500));
+            let seen = self.record(name);
+            assert!(
+                !self.turn(name).is_null(),
+                "{step}: the other input ended the turn during the held commit: spent={} pending={}",
+                seen["person_turn_spent"],
+                seen["input_pending_request"]
+            );
+        } else {
+            wait_for(
+                &format!("{step}'s other input to revoke before the commit"),
+                || self.turn(name).is_null(),
+            );
+        }
         std::fs::write(pause.join("release"), "").unwrap();
         let ran = self.agent_end(name, &held);
         let sent = self.agent_end(other, &send);
@@ -763,7 +812,7 @@ impl World {
 #[test]
 #[ignore = "Run only by real_cli_person_turn_starts_only_at_the_persons_marked_message in its private environment"]
 fn private_case() {
-    std::env::var(CASE).expect("run only by its parent test");
+    let case = std::env::var(CASE).expect("run only by its parent test");
     let cli = cli();
     // A kept root (for evidence) or a temporary one.
     let kept = std::env::var_os("HGS_TEST_PERSON_REQUEST_ROOT").filter(|v| !v.is_empty());
@@ -898,9 +947,20 @@ fn private_case() {
             r##"{{"projects":[{{"id":"example-project","name":"{PROJECT}","color":"#123456","folders":[],"sessions":[]}},{{"id":"other-project","name":"other","color":"#654321","folders":[],"sessions":[]}}]}}"##
         ),
     );
-    let asked = w.launch("asked");
+    let asked = if case == "teams" {
+        let launch = uuid::Uuid::new_v4().to_string();
+        w.launch_with("asked", &["--launch-id", &launch])
+    } else {
+        w.launch("asked")
+    };
     let peer = w.launch("peer");
     tmux(&["set-option", "-g", "exit-empty", "off"]);
+    if case == "teams" {
+        person_teams(&mut w, &asked, &peer);
+        drop(server);
+        println!("PERSON_REQUEST_REAL_EXECUTED");
+        return;
+    }
 
     // The person's own message starts the person turn of exactly that
     // session, bound to the request the window marked.
@@ -1213,6 +1273,190 @@ fn private_case() {
     println!("marks: {marks}, first: {first}");
     drop(server);
     println!("PERSON_REQUEST_REAL_EXECUTED");
+}
+
+/// S3: use the real desktop producer and CLI on both sides of the state lock.
+fn person_teams(w: &mut World, asked: &str, peer: &str) {
+    use crate::teams::{ops::tests as fixtures, store::Store};
+
+    let state = w.f.config.state.clone();
+    let database = state.join("teams/teams-v1.sqlite3");
+    let machine = crate::swarm::local_node_id(&w.f.config).unwrap();
+    let refused = |ran: &Ran| {
+        assert_ne!(ran.code, 0, "{}", ran.out);
+        let output: Value = serde_json::from_str(ran.out.trim()).unwrap();
+        assert_eq!(output["error"]["code"], "not_allowed", "{output}");
+    };
+    let write_input = |path: &Path, value: &Value| {
+        std::fs::write(path, value.to_string()).unwrap();
+    };
+
+    refused(&w.agent(peer, "hgs team preview on --json"));
+    assert!(!state.join("teams/preview").exists());
+    w.bound(asked, "Please turn the Teams preview on.");
+    let (ran, preview) = w.agent_json(asked, "hgs team preview on --json");
+    assert_eq!(ran.code, 0, "{} {}", ran.out, ran.err);
+    assert_eq!(preview["preview"], "on", "{preview}");
+    w.agent_sends(peer, asked, "Another sender ends the preview request.", "");
+    let create_path = w.root.join("tools/create-team.json");
+    let create_request = uuid::Uuid::new_v4().to_string();
+    write_input(
+        &create_path,
+        &json!({
+            "request_id": create_request, "expected_revision": 0, "team": fixtures::TEAM,
+            "project": "example-project", "name": "Private team", "goal": "Initial goal",
+            "home": machine, "integration_branch": "zerus/team/private",
+            "base_commit": "a".repeat(40),
+            "delegations": zerus_team_plan::model::Delegations::default(),
+        }),
+    );
+    let create = format!(
+        "hgs team create --template bugfix --json < '{}'",
+        create_path.display()
+    );
+    refused(&w.agent(peer, &create));
+    assert!(!database.exists());
+
+    w.bound(asked, "Please create the private team.");
+    refused(&w.race_at(asked, peer, &create, "teams-first-revoke", false));
+    assert!(
+        !database.exists(),
+        "a revoked first create published a store"
+    );
+
+    let request = w.bound(asked, "Please create the private team now.");
+    let expected = w.record(asked);
+    let (ran, created) = w.agent_json(asked, &create);
+    assert_eq!(ran.code, 0, "{} {}", ran.out, ran.err);
+    assert_eq!(created["revision"], 1);
+    let proof = &created["actor"]["person_request"];
+    assert_eq!(created["actor"]["origin"], "agent_request");
+    assert_eq!(proof["request_id"], request);
+    assert_eq!(proof["machine"], machine);
+    assert_eq!(
+        proof["session_id"],
+        crate::teams::caller::identity(&expected)
+    );
+    assert_eq!(proof["run_id"], expected["run_id"]);
+    assert_eq!(proof["conversation_id"], expected["conversation_id"]);
+    assert!(proof["session_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("launch_id:"));
+    assert!(database.is_file());
+    let (ran, replayed) = w.agent_json(asked, &create);
+    assert_eq!(ran.code, 0, "{} {}", ran.out, ran.err);
+    assert_eq!(replayed, created);
+    refused(&w.agent(peer, &create));
+    let spoofed = format!(
+        "HGS_SESSION='{asked}' HGS_RUN_ID='{}' {create}",
+        expected["run_id"].as_str().unwrap()
+    );
+    let spoofed = w.agent(peer, &spoofed);
+    assert_ne!(spoofed.code, 0, "{}", spoofed.out);
+    let denial: Value = serde_json::from_str(spoofed.out.trim()).unwrap();
+    assert_eq!(denial["error"]["code"], "invalid_state", "{denial}");
+    assert!(denial["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ancestry"));
+    // Each writer group must refuse on both sides of the peer route.
+    // Dry-run makes an accidental forwarding path harmless in this fixture.
+    let refused_peer = |command: &str| {
+        let rejected = w.agent(asked, command);
+        assert_ne!(rejected.code, 0, "{command}: {}", rejected.out);
+        assert!(
+            rejected.err.contains("Run this Teams command locally"),
+            "{command}: {}",
+            rejected.err
+        );
+    };
+    for mutation in [
+        "create --template bugfix",
+        "set-goal",
+        "preview on",
+        "preview off",
+        "catalog import",
+        "template save",
+        "template import",
+        "template remove bugfix",
+    ] {
+        for route in ["@unconfigured-peer", "--client private-peer"] {
+            refused_peer(&format!("hgs --dry-run {route} team {mutation} --json"));
+        }
+    }
+    refused_peer("hgs --client local team catalog import --json");
+    refused_peer(&format!(
+        "hgs --expect-machine {machine} --client private-peer team catalog import --json"
+    ));
+
+    let catalog_path = w.root.join("tools/edit-catalog.json");
+    let (ran, snapshot) = w.agent_json(asked, "hgs team catalog snapshot --json");
+    assert_eq!(ran.code, 0, "{} {}", ran.out, ran.err);
+    write_input(
+        &catalog_path,
+        &json!({
+            "schema": 1, "request_id": uuid::Uuid::new_v4().to_string(),
+            "expected_revision": snapshot["revision"], "catalog": snapshot["person"],
+        }),
+    );
+    let catalog = format!(
+        "hgs team catalog import --json < '{}'",
+        catalog_path.display()
+    );
+    refused(&w.agent(peer, &catalog));
+    let (ran, edited) = w.agent_json(asked, &catalog);
+    assert_eq!(ran.code, 0, "{} {}", ran.out, ran.err);
+    assert_eq!(edited["outcome"], "done");
+    assert_eq!(edited["actor"]["person_request"], *proof);
+
+    let update_path = w.root.join("tools/set-goal.json");
+    let update_id = uuid::Uuid::new_v4().to_string();
+    write_input(
+        &update_path,
+        &json!({
+            "request_id": update_id, "team": fixtures::TEAM, "expected_revision": 1,
+            "goal": "Committed under the original request",
+        }),
+    );
+    let update = format!("hgs team set-goal --json < '{}'", update_path.display());
+    let committed = w.race(asked, peer, &update, "teams-commit-first");
+    assert_eq!(committed.code, 0, "{} {}", committed.out, committed.err);
+    let result: Value = serde_json::from_str(committed.out.trim()).unwrap();
+    assert_eq!(result["revision"], 2);
+    assert_eq!(result["actor"]["person_request"], *proof);
+    refused(&w.agent(asked, &update));
+
+    let store = Store::open(&state).unwrap();
+    let db = store.db.as_ref().unwrap();
+    for id in [&create_request, &update_id] {
+        let stored: String = db
+            .query_row("SELECT actor FROM requests WHERE id=?1", [id], |r| r.get(0))
+            .unwrap();
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored["origin"]["agent_request"], *proof, "{stored}");
+        let journal: String = db
+            .query_row(
+                "SELECT actor FROM journal WHERE request_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&journal).unwrap(), stored);
+    }
+    assert_eq!(store.team(fixtures::TEAM).unwrap().unwrap().revision, 2);
+    drop(store);
+
+    let consent = w.bound(asked, "Please switch off the private Teams preview.");
+    let (ran, preview) = w.agent_json(asked, "hgs team preview off --json");
+    assert_eq!(ran.code, 0, "{} {}", ran.out, ran.err);
+    assert_eq!(preview["preview"], "off", "{preview}");
+    let audited: Value =
+        serde_json::from_slice(&std::fs::read(state.join("teams-preview-request.json")).unwrap())
+            .unwrap();
+    assert_eq!(audited["person_request"]["request_id"], consent);
+    assert!(!state.join("teams/preview").exists());
+    println!("TEAMS_PERSON_REQUEST: first-create revoke, replay, catalog, commit-first and preview passed");
 }
 
 /// The task steps (S2), each refused for an agent without the person's

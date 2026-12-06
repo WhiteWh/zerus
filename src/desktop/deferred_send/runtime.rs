@@ -624,6 +624,10 @@ impl Runtime {
                                     let _ = done_send.send((Ended::NotStarted, None));
                                     return;
                                 };
+                                if crate::state::codex_clear_pending(&record) {
+                                    let _ = done_send.send((Ended::NotStarted, None));
+                                    return;
+                                }
                                 let target =
                                     if selected.original.binding.kind == wire::Kind::DeferredSend {
                                         target::Identity::from_record(
@@ -638,6 +642,7 @@ impl Runtime {
                                     &lock,
                                     &guard,
                                     target.is_some(),
+                                    &store_roots,
                                     #[cfg(target_os = "linux")]
                                     image,
                                     #[cfg(test)]
@@ -1025,7 +1030,7 @@ impl Runtime {
     }
     /// Runs `hook` in the final spawn turn, after the worker's own checks and
     /// before the admission veto and the spawn.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn fixture_spawn_hook(&mut self, hook: Hook) {
         self.spawn_hook = Some(hook);
     }
@@ -1043,11 +1048,14 @@ impl Runtime {
 }
 /// The one original child, with the frozen send stdin. When the durable
 /// terminal target was captured, ask the same pinned CLI for a closed refusal.
+#[allow(clippy::too_many_arguments)]
 fn send(
     live: &Admitted,
     lock: &Arc<InheritedLock>,
     resources: &Arc<dyn Send + Sync>,
     terminal_outcome: bool,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_variables))]
+    roots: &super::receipt::Roots,
     #[cfg(target_os = "linux")] image: Option<Arc<Pin>>,
     #[cfg(test)] executor: Option<Executor>,
     #[cfg(test)] hook: Option<Hook>,
@@ -1059,6 +1067,11 @@ fn send(
         args.insert(2, "--delivery-outcome-v2".into());
     }
     let input = live.original.intent.original.as_bytes();
+    #[cfg(any(target_os = "linux", test))]
+    let still_admissible = || {
+        !live.cancel.load(Ordering::Acquire)
+            && target::record(roots, plan).is_some_and(|record| !crate::state::codex_clear_pending(&record))
+    };
     // The test executor receives exactly what the child would; it stands in
     // for the spawn turn, so the veto runs before it as in `child::run`.
     #[cfg(test)]
@@ -1066,7 +1079,7 @@ fn send(
         if let Some(hook) = &hook {
             hook();
         }
-        if live.cancel.load(Ordering::Acquire) {
+        if !still_admissible() {
             return Ended::NotStarted;
         }
         return executor(plan, &args, input, lock, resources);
@@ -1088,7 +1101,7 @@ fn send(
                 }
                 // Last before the spawn: an admission stopped since the worker
                 // began (a revoke, a lost source, a stop) starts nothing.
-                if live.cancel.load(Ordering::Acquire) || !image.current() {
+                if !still_admissible() || !image.current() {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 crate::desktop::original_child::inherit_pinned(&image, command)

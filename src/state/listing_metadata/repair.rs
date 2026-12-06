@@ -1,25 +1,34 @@
 use super::*;
 use anyhow::Context;
-use std::{fs, io::Read};
+use std::{collections::BTreeSet, fs, io::Read};
 
 const STEP_BYTES: usize = 16 << 20;
 const STEP_ENTRIES: usize = 256;
 const STEP_ROWS: usize = 128;
+const MEMBERSHIP_ENTRIES: usize = 64 << 10;
+const READ_MEMBERSHIP_BUDGET: Duration = Duration::from_millis(250);
+const WORKER_MEMBERSHIP_BUDGET: Duration = Duration::from_secs(5);
 const CONTROL_DIRS: [&str; 3] = ["renames", "name_routes", "labels"];
+#[cfg(all(test, target_os = "linux"))]
+type PointCommitHook = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 pub(in crate::state) struct Background {
     root: PathBuf,
     storage: store::Index,
     index: Option<(String, (u64, u64))>,
     iterator: Option<(i64, i64, fs::ReadDir)>,
     changes: Option<changes::Changes>,
-    covered: bool,
+    covered_cut: Option<coverage::Cut>,
     deferred_rename: Option<PendingRename>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) before_point_commit: Option<PointCommitHook>,
 }
 #[derive(Default, Debug)]
 pub(in crate::state) struct Stats {
     pub entries: usize,
     pub bytes: usize,
     pub rows: usize,
+    pub cloned_rows: usize,
+    pub(super) published_cut: Option<coverage::Cut>,
     pub seed_bytes: usize,
     pub done: bool,
     pub complete: bool,
@@ -40,12 +49,125 @@ fn scan(db: &Connection) -> anyhow::Result<Option<Scan>> {
         generation:r.get(0)?,phase:r.get(1)?,folder:r.get(2)?,after:r.get(3)?,dirs:r.get(4)?,writes:r.get(5)?,gap:r.get(6)?,problems:r.get(7)?,base:r.get(8)?,
     })).optional()?)
 }
-// Fixed seven directory witnesses, never a full directory inventory here.
+// Directory identities and metadata surround each bounded census.
 pub(super) fn directories(store: &Store) -> anyhow::Result<String> {
     let stamps = directory_stamps(&store.root, store.index == store::Index::Certified)?;
     store.verify()?;
     Ok(stamps)
 }
+
+/// A certified generation has a recorded roster in `sources`, including rows
+/// hidden from `snapshots`. A timestamp change can come from publishing to an
+/// existing name. In that case confirm the roster of the affected namespaces.
+pub(super) fn directories_match(store: &Store, recorded: &str) -> anyhow::Result<bool> {
+    let current = directories(store)?;
+    recorded_membership_matches(store, recorded, &current, false, false, READ_MEMBERSHIP_BUDGET)
+}
+
+/// A new body proves the same roster before opening rows. Visible sources
+/// get their version or canonical identity proof when the pinned rows are read.
+pub(super) fn directories_match_for_new_cut(store: &Store, recorded: &str) -> anyhow::Result<bool> {
+    let current = directories(store)?;
+    recorded_membership_matches(store, recorded, &current, false, true, READ_MEMBERSHIP_BUDGET)
+}
+
+fn recorded_membership_matches(
+    store: &Store,
+    recorded: &str,
+    current: &str,
+    ignore_rename: bool,
+    defer_snapshot_versions: bool,
+    budget: Duration,
+) -> anyhow::Result<bool> {
+    if current == recorded || (!ignore_rename && store.index != store::Index::Certified) {
+        return Ok(current == recorded);
+    }
+    let before: Vec<Value> = serde_json::from_str(recorded)?;
+    let after: Vec<Value> = serde_json::from_str(current)?;
+    let folders = storage::BINDING_DIRS.len();
+    let count = folders + CONTROL_DIRS.len();
+    let controls = folders + usize::from(ignore_rename);
+    if before.len() != count || after.len() != count || before[controls..] != after[controls..] {
+        return Ok(false);
+    }
+    if before[..folders] == after[..folders] {
+        return Ok(true);
+    }
+    if store.index != store::Index::Certified {
+        return Ok(false);
+    }
+    let until = Instant::now() + budget;
+    let until = storage::listing_scope::deadline().map_or(until, |deadline| until.min(deadline));
+    let mut affected = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut entries = 0;
+    for (folder, (old, new)) in storage::BINDING_DIRS.into_iter().zip(before.iter().zip(&after)) {
+        if old == new {
+            continue;
+        }
+        let Some((old, new)) = old.as_array().zip(new.as_array()) else {
+            return Ok(false);
+        };
+        if old.len() != 6 || new.len() != 6 || old[..2] != new[..2] {
+            return Ok(false);
+        }
+        affected.insert(folder);
+        let directory = match fs::read_dir(store.root.path.join(folder)) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in directory {
+            if entries == MEMBERSHIP_ENTRIES || Instant::now() >= until {
+                return Ok(false);
+            }
+            entries += 1;
+            let entry = entry?;
+            if let Some(key) = Key::at(&store.root.path, &entry.path()) {
+                if !entry.file_type()?.is_file() {
+                    return Ok(false);
+                }
+                names.insert(key.0);
+            }
+        }
+    }
+    let mut statement = store.db.prepare_cached(
+        "SELECT substr(s.source,1,257),s.tombstone,substr(s.stamp,1,1025),
+                CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM snapshots AS p WHERE p.source=s.source AND
+                    p.generation=(SELECT generation FROM meta WHERE id=1)) ELSE 0 END
+         FROM sources AS s ORDER BY s.source LIMIT ?1",
+    )?;
+    let mut rows = statement.query(params![(MEMBERSHIP_ENTRIES + 1) as i64, defer_snapshot_versions])?;
+    let mut recorded_entries = 0;
+    while let Some(row) = rows.next()? {
+        if recorded_entries == MEMBERSHIP_ENTRIES || Instant::now() >= until {
+            return Ok(false);
+        }
+        recorded_entries += 1;
+        let source: String = row.get(0)?;
+        if row.get::<_, bool>(1)?
+            || !Path::new(&source).parent().and_then(Path::to_str).is_some_and(|p| affected.contains(p))
+        {
+            continue;
+        }
+        if !names.remove(&source) {
+            return Ok(false);
+        }
+        // A continuation and a worker refresh cannot defer any version.
+        // A hidden row does not get a later check in any read.
+        if row.get::<_, bool>(3)? {
+            continue;
+        }
+        let stamp: Option<String> = row.get(2)?;
+        if !stamp.as_deref().is_some_and(store::valid_version)
+            || store.source_stamp(&Key(source))? != stamp
+        {
+            return Ok(false);
+        }
+    }
+    Ok(names.is_empty() && directories(store)? == current && Instant::now() < until)
+}
+
 pub(super) fn directories_at(root: &Directory) -> anyhow::Result<String> {
     directory_stamps(root, false)
 }
@@ -132,19 +254,12 @@ pub(super) fn rename_writer_active(root: &Path) -> anyhow::Result<Option<Pending
 
 pub(super) fn directories_match_without_rename(
     pinned: &str,
-    current: &Store,
+    store: &Store,
 ) -> anyhow::Result<bool> {
-    let pinned: Vec<Value> = serde_json::from_str(pinned)?;
-    let current: Vec<Value> = serde_json::from_str(&directories(current)?)?;
-    let rename = storage::BINDING_DIRS.len();
-    let expected = rename + CONTROL_DIRS.len();
-    Ok(pinned.len() == expected
-        && current.len() == expected
-        && pinned
-            .iter()
-            .zip(&current)
-            .enumerate()
-            .all(|(index, (before, after))| index == rename || before == after))
+    // The caller has verified the active rename. Keep the same bounded roster
+    // check for every binding namespace against its pinned read transaction.
+    let current = directories(store)?;
+    recorded_membership_matches(store, pinned, &current, true, false, READ_MEMBERSHIP_BUDGET)
 }
 
 fn directory_stamps(root: &Directory, include_change_time: bool) -> anyhow::Result<String> {
@@ -497,11 +612,151 @@ fn collect(store: &Store, until: Instant) -> anyhow::Result<()> {
     store.db.execute("DELETE FROM sources WHERE source IN(SELECT source FROM sources WHERE tombstone=1 AND NOT EXISTS(SELECT 1 FROM intents WHERE intents.source=sources.source) ORDER BY source LIMIT 8)",[])?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+fn same_point_namespace(old: &str, new: &str, key: &Key) -> anyhow::Result<bool> {
+    let old: Vec<Value> = serde_json::from_str(old)?;
+    let new: Vec<Value> = serde_json::from_str(new)?;
+    let parent = Path::new(&key.0).parent().and_then(Path::to_str).unwrap_or_default();
+    let folders = storage::BINDING_DIRS.into_iter().chain(CONTROL_DIRS);
+    Ok(old.len() == storage::BINDING_DIRS.len() + CONTROL_DIRS.len() && old.len() == new.len()
+        && folders.zip(old.iter().zip(&new)).all(|(folder, (before, after))| {
+            before == after || (folder == parent && before.is_array() && after.is_array()
+                && before[0] == after[0] && before[1] == after[1])
+        }))
+}
+
+pub(super) fn saved_prompt_change(key: &Key, old: &str, new: &str) -> anyhow::Result<bool> {
+    let mut before = Seed::decode(key, old)?;
+    let mut after = Seed::decode(key, new)?;
+    let record = &before["record"];
+    if key.0.starts_with("dsh/") || key.0.starts_with("opencode/")
+        || !matches!(string(record, "backend"), "" | "tmux")
+        || !(matches!(string(record, "state"), "stopped" | "paused") || record["phase"] == "interrupted")
+        || string(record, "conversation_id").is_empty()
+        || !record["pid"].is_null() || !record["supervisor_pid"].is_null()
+        || record["_listing"]["requires_canonical"] != false
+        || record["_listing"]["live_public"] != false
+        || record["rename_shadow"] == true
+    {
+        return Ok(false);
+    }
+    let before = before["record"].as_object_mut().unwrap();
+    let after = after["record"].as_object_mut().unwrap();
+    for row in [&mut *before, &mut *after] {
+        row.remove("prompt");
+        row.remove("updated");
+    }
+    Ok(before == after)
+}
+
+#[cfg(target_os = "linux")]
+fn try_point(
+    store: &Store,
+    coverage: &Directory,
+    changes: &mut changes::Changes,
+    batch: &mut changes::Batch,
+    stats: &mut Stats,
+    #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
+) -> anyhow::Result<bool> {
+    if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.len() != 1 {
+        return Ok(false);
+    }
+    let Some(cut) = store.active_cut()? else { return Ok(false) };
+    let (ready, revision, old_dirs, old_gap): (bool, i64, String, String) = store.db.query_row(
+        "SELECT m.ready,m.revision,g.dirs,g.gap FROM meta m JOIN generations g ON g.generation=m.generation WHERE m.id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if !ready || revision != cut.high_water || !store.matches_certificate(&cut) {
+        return Ok(false);
+    }
+    let key = batch.keys[0].clone();
+    let dirs = directories(store)?;
+    let gap = gap_stamp(store)?;
+    if gap != old_gap || !same_point_namespace(&old_dirs, &dirs, &key)? {
+        return Ok(false);
+    }
+    let Some((old_seed, old_stamp, from_revision)): Option<(String, String, i64)> = store.db.query_row(
+        "SELECT p.seed,p.stamp,s.revision FROM snapshots p JOIN sources s ON s.source=p.source
+         WHERE p.generation=?1 AND p.source=?2 AND s.tombstone=0 AND s.issue IS NULL
+           AND s.seed=p.seed AND s.stamp=p.stamp AND s.revision BETWEEN 1 AND ?3
+           AND length(CAST(p.seed AS BLOB))<=262144 AND length(CAST(p.stamp AS BLOB))<=1024",
+        params![cut.generation, key.0, revision],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()? else { return Ok(false) };
+    let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp) }) = observe(store, &key, stats) else {
+        return Ok(false);
+    };
+    if stamp == old_stamp || !saved_prompt_change(&key, &old_seed, &seed).unwrap_or(false) {
+        return Ok(false);
+    }
+    let charge = (key.0.len() + old_seed.len() + old_stamp.len() + 64) as i64;
+    if !point::reserve(store, charge)? {
+        return Ok(false);
+    }
+    let Some(canonical) = store.point_fence(&cut, &key, &stamp)? else { return Ok(false) };
+    let next = revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("Display revision is exhausted"))?;
+    let tx = store.db.unchecked_transaction()?;
+    // Keep the base proof in the same SQLite view as the replacement.
+    let replacement_charge = (key.0.len() + seed.len() + stamp.len() + 64) as i64;
+    if !point::reserve_proof(store, &cut, replacement_charge)? {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO point_versions VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![next, cut.generation, key.0, from_revision, old_seed, old_stamp, charge],
+    )?;
+    tx.execute("UPDATE meta SET revision=?1 WHERE id=1", [next])?;
+    tx.execute(
+        "UPDATE sources SET seed=?2,stamp=?3,revision=?4 WHERE source=?1",
+        params![key.0, seed, stamp, next],
+    )?;
+    tx.execute(
+        "UPDATE snapshots SET seed=?3,stamp=?4 WHERE generation=?1 AND source=?2",
+        params![cut.generation, key.0, seed, stamp],
+    )?;
+    Store::record_change(&tx, &key, Some(&seed), Some(&stamp), false)?;
+    tx.execute(
+        "UPDATE generations SET high_water=?2,dirs=?3 WHERE generation=?1",
+        params![cut.generation, next, dirs],
+    )?;
+    let published = store.certify(coverage, Some(canonical), Some(&cut), Some(&key))?;
+    #[cfg(test)]
+    if let Some(hook) = before_commit.take() {
+        hook()?;
+    }
+    let extra = changes.drain(STEP_ENTRIES - batch.entries)?;
+    let stable = extra.caught_up && extra.entries == 0;
+    batch.entries += extra.entries;
+    batch.restart |= extra.restart;
+    batch.rename |= extra.rename;
+    batch.keys.extend(extra.keys);
+    // The certificate is staged, but neither cut metadata nor closed
+    // versions are visible until the source, fence and namespace recheck.
+    store.verify()?;
+    if !stable || watch::WatchIndexDisabled::observed(&store.root.path)
+        || store.source_stamp(&key)?.as_deref() != Some(stamp.as_str())
+        || directories(store)? != dirs || gap_stamp(store)? != gap
+        || !store.covers(&published)
+    {
+        return Ok(false);
+    }
+    tx.commit()?;
+    stats.entries = batch.entries;
+    stats.rows = 1;
+    stats.seed_bytes = seed.len() + old_seed.len();
+    stats.complete = true;
+    stats.done = true;
+    stats.published_cut = Some(published);
+    Ok(true)
+}
+
 impl Background {
     fn reset_feed(&mut self) {
         self.iterator = None;
         self.changes = None;
-        self.covered = false;
+        self.covered_cut = None;
         self.index = None;
         self.deferred_rename = None;
     }
@@ -559,16 +814,25 @@ impl Background {
         };
         store.verify()?;
         checked(store.root.ensure_listing_metadata_child("renames"))?;
-        if self.deferred_rename.is_some() {
+        let active = store.active_cut()?;
+        // A retained cut can still have a valid certificate after an in-place
+        // rollback. The feed has only covered the cut it actually published.
+        let coverage_mismatch = self
+            .covered_cut
+            .as_ref()
+            .is_some_and(|covered| active.as_ref() != Some(covered));
+        if self.deferred_rename.is_some() && !coverage_mismatch {
             return self.deferred_step(&store);
         }
         // Initialize the separate directory before capturing the root's
         // membership stamp. Subsequent certificates only change that child.
         let coverage = store.coverage_directory()?;
+        #[cfg(target_os = "linux")]
+        point::reclaim(&store)?;
         let mut epoch: String = store
             .db
             .query_row("SELECT epoch FROM meta WHERE id=1", [], |r| r.get(0))?;
-        if store.active_cut()?.is_some_and(|cut| !store.matches_certificate(&cut)) {
+        if coverage_mismatch || active.as_ref().is_some_and(|cut| !store.matches_certificate(cut)) {
             // An unverified base must never be cloned or re-certified using
             // events already consumed by a resident feed. Change the cursor
             // epoch before any generation number can be reused.
@@ -580,6 +844,7 @@ impl Background {
             )?;
             #[cfg(target_os = "linux")]
             {
+                point::unbind(&store)?;
                 reset.execute("DELETE FROM source_changes", [])?;
                 reset.execute(
                     "UPDATE source_change_state SET floor=(SELECT revision FROM meta WHERE id=1) WHERE id=1",
@@ -591,12 +856,22 @@ impl Background {
         }
         let index = (epoch, store.object()?);
         if self.index.as_ref() != Some(&index) {
+            #[cfg(target_os = "linux")]
+            store.discard_staged(&coverage)?;
             self.reset_feed();
             self.changes = match changes::Changes::new(&store.root.path) {
                 Ok(changes) => changes,
                 Err(error) => {
                     store.db.execute("UPDATE meta SET ready=0 WHERE id=1", [])?;
-                    gap_at(&store.root.path, self.storage);
+                    let gap = publisher_trace::Gap::mark(
+                        &store.root.path,
+                        self.storage,
+                        publisher_trace::Phase::Repair,
+                        Some(&error),
+                    );
+                    if self.storage == store::Index::Shared {
+                        gap.record(&store.root.path, None);
+                    }
                     return Err(error);
                 }
             };
@@ -607,11 +882,27 @@ impl Background {
             }
             self.index = Some(index);
         }
-        // A resident feed can remain idle without copying every snapshot on
-        // each pulse. No directory enumeration or canonical body read here.
+        // An idle feed does not copy snapshots. A pulse with unchanged
+        // directory stamps does not enumerate bindings either.
         let pending_scan = scan(&store.db)?.is_some();
-        let idle = if !pending_scan && self.covered {
-            let batch = self.changes.as_mut().unwrap().drain(STEP_ENTRIES)?;
+        #[allow(unused_mut)]
+        let mut point_stats = Stats::default();
+        let idle = if !pending_scan && self.covered_cut.is_some() {
+            let changes = self.changes.as_mut().unwrap();
+            #[allow(unused_mut)]
+            let mut batch = changes.drain(STEP_ENTRIES)?;
+            #[cfg(target_os = "linux")]
+            if try_point(
+                &store, &coverage, changes, &mut batch, &mut point_stats,
+                #[cfg(test)]
+                &mut self.before_point_commit,
+            )? {
+                self.covered_cut = point_stats.published_cut.clone();
+                return Ok(point_stats);
+            }
+            if store.index == store::Index::Certified && watch::WatchIndexDisabled::observed(&self.root) {
+                return Ok(point_stats);
+            }
             if batch.restart {
                 if batch.rename && batch.keys.is_empty() {
                     if let Some(pending) = rename_writer_active(&self.root)? {
@@ -633,22 +924,45 @@ impl Background {
             }
             // `complete` is our generation column, never a label manifest.
             let current:Option<(bool,String,String)>=store.db.query_row("SELECT m.ready,g.dirs,g.gap FROM meta m JOIN generations g ON g.generation=m.generation AND complete=1 WHERE m.id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            if batch.caught_up
+            let idle_cut = batch.caught_up
                 && batch.keys.is_empty()
                 && (self.storage == store::Index::Shared
-                    || store.active_cut()?.is_some_and(|cut| store.covers(&cut)))
-                && current.as_ref().is_some_and(|(ready, dirs, gap)| {
-                    *ready
-                        && directories(&store).ok().as_ref() == Some(dirs)
+                    || store.active_cut()?.is_some_and(|cut| store.covers(&cut)));
+            if let (true, Some((true, dirs, gap))) = (idle_cut, current.as_ref()) {
+                if let Some(observed) = directories(&store).ok().filter(|observed| {
+                    // The resident publisher can finish a bounded large roster
+                    // while foreground readers retain their shorter deadline.
+                    recorded_membership_matches(
+                        &store,
+                        dirs,
+                        observed,
+                        false,
+                        false,
+                        WORKER_MEMBERSHIP_BUDGET,
+                    )
+                    .unwrap_or(false)
                         && gap_stamp(&store).ok().as_ref() == Some(gap)
-                })
-            {
-                return Ok(Stats {
-                    entries: batch.entries,
-                    done: true,
-                    complete: true,
-                    ..Stats::default()
-                });
+                        && (observed == dirs
+                            || self
+                                .covered_cut
+                                .as_ref()
+                                .is_some_and(|cut| store.covers(cut)))
+                }) {
+                    // Retain the certified cut after metadata-only changes.
+                    // Updating its directory witness keeps the idle path cheap.
+                    if observed != *dirs {
+                        store.db.execute(
+                            "UPDATE generations SET dirs=?1 WHERE complete=1 AND generation=(SELECT generation FROM meta WHERE id=1)",
+                            [observed],
+                        )?;
+                    }
+                    return Ok(Stats {
+                        entries: batch.entries,
+                        done: true,
+                        complete: true,
+                        ..Stats::default()
+                    });
+                }
             }
             Some(batch)
         } else {
@@ -661,17 +975,11 @@ impl Background {
             let mut s = match scan(&store.db)? {
                 Some(s) => s,
                 None => {
-                    let base = if self.covered {
-                        store
-                            .db
-                            .query_row("SELECT generation FROM meta WHERE id=1", [], |r| r.get(0))?
-                    } else {
-                        0
-                    };
+                    let base = self.covered_cut.as_ref().map_or(0, |cut| cut.generation);
                     begin(&store, base)?
                 }
             };
-            let mut stats = Stats::default();
+            let mut stats = point_stats;
             if let Some(batch) = idle {
                 stats.entries += batch.entries;
                 for key in batch.keys {
@@ -860,6 +1168,7 @@ impl Background {
                             s.after = source;
                             stats.entries += 1;
                             stats.rows += 1;
+                            stats.cloned_rows += 1;
                         }
                         if !found && stats.rows < STEP_ROWS && Instant::now() < until {
                             s.phase = 5;
@@ -929,18 +1238,19 @@ impl Background {
                             params![s.generation, i64::from(stats.complete), dirs, gap],
                         )?;
                         if stats.complete {
+                            let previous = store.active_cut()?;
                             store.db.execute(
                                 "UPDATE meta SET generation=?1,ready=1 WHERE id=1",
                                 [s.generation],
                             )?;
                             // Under the publisher gate, certify before COMMIT.
-                            // A failed commit leaves a mismatch and forces a
-                            // new census before any reader can return a body.
-                            store.certify(&coverage, canonical)?;
+                            // Certified publication stages into a spare slot.
+                            stats.published_cut = Some(store.certify(
+                                &coverage, canonical, previous.as_ref(), None,
+                            )?);
                         }
                         store.db.execute("DELETE FROM scan WHERE id=1", [])?;
                         stats.done = true;
-                        self.covered = stats.complete && native;
                         break;
                     }
                     _ => anyhow::bail!("Unknown display repair phase"),
@@ -958,6 +1268,9 @@ impl Background {
                     .db
                     .execute_batch("COMMIT")
                     .context("Display repair COMMIT failed")?;
+                if stats.done {
+                    self.covered_cut = stats.published_cut.clone().filter(|_| self.changes.is_some());
+                }
                 Ok(stats)
             }
             Err(error) => {
@@ -991,8 +1304,10 @@ pub(super) fn background_for(
             index: None,
             iterator: None,
             changes: None,
-            covered: false,
+            covered_cut: None,
             deferred_rename: None,
+            #[cfg(all(test, target_os = "linux"))]
+            before_point_commit: None,
         });
     }
     let mut result = state.as_mut().unwrap().step();

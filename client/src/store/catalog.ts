@@ -14,6 +14,7 @@ import { settings } from "./settings";
 import { sessionNoticeMode } from "../ui/sessions/leadNotices";
 import { createGitProjection } from "./git";
 import { anchorRetry, type RetryState } from "./retry";
+import { desktopService } from "./desktopService";
 
 /** Task 244: a lead's reply to a turn only the team's pastes opened is not
  * unread unless the lead's mode for team notices is Full (no mark, count or
@@ -546,15 +547,20 @@ export function computerOffline(computer: ComputerId): boolean {
   return status === "reconnecting" || status === "ended";
 }
 
+export function localCatalogDelayed(computer: ComputerId): boolean {
+  return computer === "" && desktopService.localCatalogDelayed();
+}
+
+/** Whether the catalog reports a live or polled connection. */
+export function computerConnected(computer: ComputerId): boolean {
+  return connectionOf(catalog.computers[computer]?.status).fresh;
+}
+
 /**
- * The window's online state of a computer's rows, as the Overview's: its
- * stream is live or polled. Qt decides both alike: the Sessions list's
- * `entry.online` (SessionsWindow.cpp:3207-3213) is the Dashboard's
- * `machine.fresh` (DashboardPage.cpp:411-412), so a computer still
- * connecting, probing or unsupported is not online.
+ * Whether the window can treat this computer's catalog observations as current.
  */
 export function computerFresh(computer: ComputerId): boolean {
-  return connectionOf(catalog.computers[computer]?.status).fresh;
+  return computerConnected(computer) && !localCatalogDelayed(computer);
 }
 
 export type { RowOut };

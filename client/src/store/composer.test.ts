@@ -1221,6 +1221,16 @@ describe("the status line", () => {
     const stale = view({ status: TOO_LONG, status_error: true, unavailable_reason: "Session stopped. Send asks whether to resume it or start fresh." });
     expect(statusLine(stale, undefined, false)).toEqual({ text: "Session stopped. Send asks whether to resume it or start fresh.", error: false });
   });
+
+  it("keeps an earlier-input-pending draft short without the technical footnote", () => {
+    const pending = view({ text: "Unsent draft", previous_message_pending: true });
+    expect(statusLine(pending, undefined, false)).toEqual({ text: "Your draft is kept.", error: false, multiline: true });
+    expect(statusLine(pending, undefined, false).text).not.toContain("Wait for the agent to accept the earlier message");
+    const held = view({ text: "Unsent draft", earlier_input_held: true, previous_message_pending: true });
+    expect(statusLine(held, undefined, false)).toEqual({ text: "Your draft is kept.", error: true, multiline: true });
+    const unobserved = view({ text: "Unsent draft", earlier_input_held: true });
+    expect(statusLine(unobserved, undefined, false).text).toContain("Check Terminal. Send and Retry stay paused");
+  });
 });
 
 describe("the batch envelope", () => {

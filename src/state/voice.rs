@@ -517,16 +517,23 @@ fn record(name: &str) -> Result<Value> {
         read(name)
     }
 }
+const VOICE_TARGET_CHANGED: &str = "Voice target changed; refresh the exact conversation";
+
 fn checked(name: &str, request: &Value) -> Result<Value> {
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, string(request, "expected_run_id"), string(request, "expected_conversation_id"))?;
+    expect_or(
+        name,
+        string(request, "expected_run_id"),
+        string(request, "expected_conversation_id"),
+        VOICE_TARGET_CHANGED,
+    )?;
     let value = record(name)?;
     if value["run_id"] != request["expected_run_id"]
         || value["conversation_id"] != request["expected_conversation_id"]
         || value["state"] == "archived"
     {
-        return Err("Voice target changed; refresh the exact conversation".into());
+        return Err(VOICE_TARGET_CHANGED.into());
     }
     Ok(value)
 }

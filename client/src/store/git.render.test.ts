@@ -20,6 +20,36 @@ let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); });
 
 describe("visible Git watch projection", () => {
+  it("keeps the last verified count during a missing checkout observation and applies the next real count", () => {
+    const c = createCatalog();
+    const tracked = row("run:a");
+    const id = "\nrun:a";
+    c.applyBatch(batch({ upserts: [tracked], computers: [{ computer: "", status: "live", attempt: 0 }] }));
+    c.gitInterests([id]);
+    const host = document.createElement("div"); document.body.append(host);
+    dispose = render(() => createComponent(SessionCard, {
+      get session() { return c.catalog.rows[id]; }, selected: true, expandable: false, expanded: false, onToggleChildren() {},
+    }), host);
+    for (const [rev, git, expected] of [
+      [1, update(), "4"],
+      [2, { computer: "", key: "/fixture/project", kind: "state", payload: { rev: 2, value: { state: "timeout" } } }, "4"],
+      [3, { computer: "", key: "/fixture/project", kind: "unavailable", payload: { code: "git_catalog_pending" } }, "4"],
+      [4, undefined, "4"],
+      [5, update("", undefined, { changed_files: 2 }), "2"],
+      [6, { computer: "", key: "/fixture/project", kind: "unavailable", payload: { code: "git_interest_retired" } }, null],
+    ] as const) {
+      c.applyBatch(batch({ upserts: [{ ...tracked, row: { ...tracked.row, summary: `Catalog write ${rev}` } }],
+        git: git ? [git] : [] }));
+      setNow(Date.now() / 1000);
+      const count = host.querySelector(".gmark.counted")?.textContent ?? null;
+      expect.soft(count).toBe(expected);
+      if (rev >= 2 && rev <= 4) {
+        expect.soft(c.catalog.rows[id].git?.localFresh).toBe(false);
+        expect.soft(c.catalog.rows[id].git?.remoteVerified).toBe(false);
+      }
+    }
+  });
+
   it("renders changed files and commits on the real card and keeps them through catalog updates", () => {
     const c = createCatalog();
     c.applyBatch(batch({ upserts: [row("run:a")], computers: [{ computer: "", status: "live", attempt: 0 }] }));

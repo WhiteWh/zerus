@@ -149,6 +149,7 @@ fn fork_stdin_joined_finishes_while_an_unrelated_writer_alias_is_held() {
         &[],
         &AtomicBool::new(false),
         JoinedSpawn {
+            input_bound: writer_custody::INPUT_BYTES,
             spawn: move |command: &mut Command, input: InputSpawn| {
                 let child = held_spawn(original)(command, input)?;
                 Ok(GuardedChild::Ready(child))
@@ -227,6 +228,7 @@ fn joined_withheld_guard_never_releases_private_bytes() {
             &[],
             &AtomicBool::new(false),
             JoinedSpawn {
+                input_bound: writer_custody::INPUT_BYTES,
                 spawn: move |command: &mut Command, input: InputSpawn| {
                     *read.lock().unwrap() = Some(input.observe_input()?);
                     let mut child = input.spawn(command)?;
@@ -260,6 +262,7 @@ fn final_input_guard_refusal_never_releases_private_bytes() {
         &[],
         &AtomicBool::new(false),
         JoinedSpawn {
+            input_bound: writer_custody::INPUT_BYTES,
             spawn: move |command: &mut Command, input: InputSpawn| {
                 *read.lock().unwrap() = Some(input.observe_input()?);
                 input.spawn(command).map(GuardedChild::Ready)

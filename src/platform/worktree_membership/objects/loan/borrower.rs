@@ -260,6 +260,10 @@ impl Borrowed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    const TEST_CHURN: &str = "ZERUS_PROGRAM_LOAN_TEST_CHURN";
+
     #[test]
     fn local_connect_is_bounded_close_on_exec_and_never_accepts_a_non_socket_or_relative_name() {
         let temporary = tempfile::tempdir().unwrap();
@@ -284,14 +288,105 @@ mod tests {
     }
     #[test]
     fn the_actual_original_peer_and_transferred_scope_live_through_the_receivers_release() {
-        // The receiver's census examines this multi-threaded test process as
-        // the holder. Without kcmp every thread's descriptor table is read
-        // itself, and the holder's pin seen through a thread refuses, as the
-        // lo8o1 holder rule intends (zerus-igl4q, design-tima2's ruling).
+        // Even the isolated libtest lender has its coordinator thread. Keep
+        // the exact descriptor-table proof required by the original fixture.
         #[cfg(target_os = "linux")]
         if !crate::platform::worktree_membership::kcmp_available() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                with_churning_harness(|path| check_lender(Some(path), true)),
+                4,
+            );
+            assert_eq!(with_churning_harness(|path| isolated_lender(Some(path))), 1);
+        }
+        #[cfg(not(target_os = "linux"))]
+        isolated_lender(None);
+    }
+
+    fn isolated_lender(churn: Option<&Path>) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "platform::worktree_membership::objects::loan::borrower::tests::isolated_lender_fixture",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_remove(TEST_CHURN);
+        if let Some(path) = churn {
+            child.env(TEST_CHURN, path);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the private lender fixture wrapper"]
+    fn isolated_lender_fixture() {
+        let churn = std::env::var_os(TEST_CHURN).map(std::path::PathBuf::from);
+        check_lender(churn.as_deref(), false);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_churning_harness(run: impl FnOnce(&Path)) -> usize {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixListener,
+            sync::mpsc,
+        };
+
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("churn");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::scope(|scope| {
+            let churn = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("test churn connection: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut parked = Vec::new();
+                let mut byte = [0];
+                while stream.read(&mut byte).unwrap() == 1 {
+                    assert_eq!(byte, *b"P");
+                    assert!(parked.len() < 4);
+                    let (release, stay) = mpsc::channel::<()>();
+                    let (entered, started) = mpsc::sync_channel(0);
+                    scope.spawn(move || {
+                        entered.send(()).unwrap();
+                        let _ = stay.recv();
+                    });
+                    started.recv_timeout(Duration::from_secs(3)).unwrap();
+                    parked.push(release);
+                    stream.write_all(b"P").unwrap();
+                }
+                parked.len()
+            });
+            run(&path);
+            churn.join().unwrap()
+        })
+    }
+
+    fn check_lender(churn: Option<&Path>, expect_unsettled: bool) {
         // Native DATA mechanism only. The test harness peer supplies neither
         // canonical frontend registration nor a stop/Force confirmation.
         use super::super::{
@@ -349,7 +444,10 @@ mod tests {
         };
         let pipeline = uuid::Uuid::new_v4().to_string();
         let mut holder = Holder::new(scope, input.manifest.clone(), pipeline.clone(), now).unwrap();
-        let mut receiver = Fixture::start("original");
+        let mut receiver = match churn {
+            Some(path) => Fixture::with_churn(path),
+            None => Fixture::start("original"),
+        };
         let bound = Instant::now() + Duration::from_secs(3);
         holder.arm(&input, receiver.original(), now, bound).unwrap();
         let native = crate::platform::process_identity(std::process::id()).unwrap();
@@ -367,7 +465,8 @@ mod tests {
         assert!(intent.valid());
         let bytes = serde_json::to_vec(&intent).unwrap();
         let pipe = receiver.child.stdin.as_mut().unwrap();
-        pipe.write_all(b"B").unwrap();
+        pipe.write_all(if expect_unsettled { b"U" } else { b"B" })
+            .unwrap();
         pipe.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
         pipe.write_all(&bytes).unwrap();
         pipe.flush().unwrap();
@@ -384,7 +483,12 @@ mod tests {
         };
         holder.lend_next(&socket).unwrap();
         let (bytes, fds) = transport::receive(&receiver.socket, bound).unwrap();
-        assert_eq!(bytes, b"borrowed original native objects");
+        let expected: &[u8] = if expect_unsettled {
+            b"unsettled lender refused"
+        } else {
+            b"borrowed original native objects"
+        };
+        assert_eq!(bytes, expected);
         assert!(fds.is_empty());
         let binding = Binding::for_input(&intent.pipeline, &intent.input);
         assert!(

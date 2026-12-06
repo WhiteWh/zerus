@@ -48,8 +48,8 @@ use windows_sys::{
             GetAce, GetLengthSid, GetTokenInformation, IsWellKnownSid, TokenUser,
             SUB_CONTAINERS_AND_OBJECTS_INHERIT, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
             WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION,
-            INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
-            TOKEN_USER,
+            INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
+            TOKEN_QUERY, TOKEN_USER,
         },
         Storage::FileSystem::{
             CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
@@ -100,6 +100,144 @@ use windows_sys::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
+
+/// Open one native name under a retained directory handle. Callers choose the
+/// access and disposition, while this primitive always opens reparse points
+/// themselves and never reinterprets the name as a path or an alternate stream.
+pub(crate) fn open_relative(
+    parent: &fs::File,
+    name: &OsStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<fs::File> {
+    open_relative_with_descriptor(
+        parent,
+        name,
+        access,
+        disposition,
+        options,
+        std::ptr::null(),
+    )
+}
+
+/// Reserve a new private regular file for synchronous publication. The
+/// configured state tree may inherit grants that do not belong on its files.
+pub(crate) fn create_private_file_at(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+    use windows_sys::{
+        Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_WRITE_THROUGH},
+        Win32::{
+            Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            Storage::FileSystem::DELETE,
+        },
+    };
+
+    let user = crate::host::token::user_sid()?;
+    let sddl: Vec<u16> = format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the source is NUL-terminated. On success this call owns the result.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let created = open_relative_with_descriptor(
+        parent,
+        name,
+        GENERIC_READ | GENERIC_WRITE | DELETE,
+        FILE_CREATE,
+        FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
+        descriptor.cast(),
+    );
+    // SAFETY: the synchronous create has completed and no longer uses the SD.
+    unsafe { LocalFree(descriptor) };
+    created
+}
+
+fn open_relative_with_descriptor(
+    parent: &fs::File,
+    name: &OsStr,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    security_descriptor: *const SECURITY_DESCRIPTOR,
+) -> io::Result<fs::File> {
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                NtCreateFile, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+            },
+        },
+        Win32::{
+            Foundation::RtlNtStatusToDosError,
+            Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, SYNCHRONIZE},
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    if wide.is_empty()
+        || wide.len() > 255
+        || wide.iter().any(|unit| matches!(*unit, 0 | 47 | 58 | 92))
+        || wide.last().is_some_and(|unit| matches!(*unit, 0x20 | 0x2e))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid native file name",
+        ));
+    }
+    let name_bytes = (wide.len() * 2) as u16;
+    let string = UNICODE_STRING {
+        Length: name_bytes,
+        MaximumLength: name_bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &string,
+        Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+        SecurityDescriptor: security_descriptor,
+        SecurityQualityOfService: std::ptr::null_mut(),
+    };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // The parent, optional security descriptor and single-component name
+    // outlive the synchronous NT call.
+    let code = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ,
+            disposition,
+            options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if code < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(code) } as i32,
+        ));
+    }
+    // Successful NtCreateFile transfers a new handle to this call.
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
 
 /// The locale and the console code page stay as they are: Rust writes Unicode to
 /// the console itself, and a changed code page would outlive hgs in the user's
@@ -614,6 +752,15 @@ pub struct ChildJob(Job);
 impl ChildJob {
     fn terminate(&self) {
         let _ = self.0.terminate(1);
+    }
+
+    pub(crate) fn settle(&self, timeout: Duration) -> io::Result<()> {
+        self.0.terminate(1)?;
+        if self.0.wait_empty(timeout)? {
+            Ok(())
+        } else {
+            Err(io::Error::other("SSH job still has live processes"))
+        }
     }
 }
 /// Start `command` suspended with `flags`, put it in a job of its own
@@ -1745,6 +1892,9 @@ fn wait_interactive_from(command: &mut Command, input: Option<fs::File>) -> Resu
 }
 
 pub use self::process::*;
+#[path = "windows_repair.rs"]
+mod repair;
+pub use repair::repair_private;
 /// Process, file and control primitives for `state`.
 mod process {
     use super::*;
@@ -1861,7 +2011,9 @@ mod process {
     pub fn verify_guarded_directory(file: &fs::File) -> io::Result<bool> {
         let info = file_information(file.as_handle())?;
         let attributes = info.dwFileAttributes;
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        {
             return Ok(false);
         }
         guarded_security(file.as_raw_handle() as HANDLE)
@@ -2024,85 +2176,6 @@ mod process {
         }
         Ok(true)
     }
-    /// #569: makes the entry at `path` private when it is this user's and only
-    /// too open. A protected DACL that grants this user FullControl (inherited
-    /// by a folder's new entries) replaces the open one, through a handle that
-    /// never follows a link; the content and the owner stay. Another owner, a
-    /// reparse point, another kind of entry or a second link is refused and the
-    /// entry is left as it is.
-    pub fn repair_private(path: &Path, kind: Private) -> io::Result<PrivateRepair> {
-        use windows_sys::Win32::Security::{Authorization::SetSecurityInfo, PROTECTED_DACL_SECURITY_INFORMATION};
-        let open = |access: u32| {
-            fs::OpenOptions::new()
-                .access_mode(access)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-                .open(path)
-        };
-        // Looked at first through a handle that changes nothing.
-        let entry = open(READ_CONTROL | FILE_READ_ATTRIBUTES)?;
-        let info = file_information(entry.as_handle())?;
-        let attributes = info.dwFileAttributes;
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(PrivateRepair::Refused("it is a link or reparse point".into()));
-        }
-        let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        match kind {
-            Private::Directory if !directory => return Ok(PrivateRepair::Refused("it is not a folder".into())),
-            Private::File if directory => return Ok(PrivateRepair::Refused("it is a folder, not a file".into())),
-            Private::File if info.nNumberOfLinks != 1 => {
-                return Ok(PrivateRepair::Refused(format!("the file has {} links", info.nNumberOfLinks)));
-            }
-            _ => {}
-        }
-        let user = current_user().ok_or_else(|| io::Error::other("this user's identity is unavailable"))?;
-        let (owner, open_aces) = security(entry.as_raw_handle() as HANDLE, user)?;
-        match owner {
-            Some(owner) if owner == user => {}
-            Some(owner) => return Ok(PrivateRepair::Refused(format!("it is owned by {}", account_label(&owner)))),
-            None => return Ok(PrivateRepair::Refused("it has no owner".into())),
-        }
-        if open_aces.is_empty() {
-            return Ok(PrivateRepair::Private);
-        }
-        // Changed through a second handle that names the same file: never one
-        // renamed into its place meanwhile.
-        let writer = match open(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES) {
-            Ok(writer) => writer,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(PrivateRepair::Refused(format!("this user cannot change its permissions ({error})")));
-            }
-            Err(error) => return Err(error),
-        };
-        let same = file_information(writer.as_handle())?;
-        if (same.dwVolumeSerialNumber, same.nFileIndexHigh, same.nFileIndexLow)
-            != (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
-            || same.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return Ok(PrivateRepair::Refused("it changed while it was checked".into()));
-        }
-        let handle = writer.as_raw_handle() as HANDLE;
-        let acl = owner_only_acl(kind == Private::Directory)?;
-        let code = unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                acl.0,
-                std::ptr::null(),
-            )
-        };
-        if code != ERROR_SUCCESS {
-            let error = io::Error::from_raw_os_error(code as i32);
-            return Ok(PrivateRepair::Refused(format!("its permissions could not be changed ({error})")));
-        }
-        if !private_security(handle)? {
-            return Ok(PrivateRepair::Refused("it is still open after the repair".into()));
-        }
-        Ok(PrivateRepair::Repaired(open_aces))
-    }
     /// WhiteWh fork, task 176: why the entry at `path` is not private, in
     /// words a person can act on: the folder's owner, or each access entry
     /// that opens it, with its rights and whether it was inherited (Codex's
@@ -2211,68 +2284,6 @@ mod process {
             "read access (R)"
         };
         format!("{words}, mask 0x{mask:08X}")
-    }
-    /// The owner of the entry behind `handle` and the accesses its DACL grants
-    /// anyone but this user, SYSTEM, Administrators and OWNER RIGHTS.
-    fn security(handle: HANDLE, user: &[u8]) -> io::Result<(Option<Vec<u8>>, Vec<String>)> {
-        let mut owner: PSID = std::ptr::null_mut();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        let code = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                std::ptr::null_mut(),
-                &mut dacl,
-                std::ptr::null_mut(),
-                &mut descriptor,
-            )
-        };
-        if code != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(code as i32));
-        }
-        let _descriptor = Descriptor(descriptor);
-        let owner = if owner.is_null() { None } else { Some(unsafe { sid_bytes(owner) }.to_vec()) };
-        Ok((owner, unsafe { open_aces(dacl, user) }?))
-    }
-    /// The accesses a DACL grants anyone but this user, SYSTEM, Administrators
-    /// and OWNER RIGHTS, by account; a missing DACL grants everyone everything.
-    ///
-    /// # Safety
-    /// `dacl` is null or points to a valid ACL.
-    unsafe fn open_aces(dacl: *mut ACL, user: &[u8]) -> io::Result<Vec<String>> {
-        if dacl.is_null() {
-            return Ok(vec!["Everyone (no DACL)".into()]);
-        }
-        let mut open = Vec::new();
-        for index in 0..u32::from((*dacl).AceCount) {
-            let mut ace = std::ptr::null_mut();
-            if GetAce(dacl, index, &mut ace) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let header = &*(ace as *const ACE_HEADER);
-            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 || header.AceType == ACCESS_DENIED_ACE_TYPE {
-                continue;
-            }
-            if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
-                open.push(format!("an access entry of type {}", header.AceType));
-                continue;
-            }
-            let sid = std::ptr::addr_of!((*(ace as *const ACCESS_ALLOWED_ACE)).SidStart) as PSID;
-            let trusted = sid_bytes(sid) == user
-                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-                || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0;
-            if !trusted {
-                let label = account_label(sid_bytes(sid));
-                if !open.contains(&label) {
-                    open.push(label);
-                }
-            }
-        }
-        Ok(open)
     }
     /// `DOMAIN\name (S-1-...)`, or the SID alone when no account is found.
     fn account_label(sid: &[u8]) -> String {

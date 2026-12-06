@@ -351,16 +351,18 @@
   .scard.compact.archived { position: relative; inset: auto; height: 36px; margin: 2px 2px; gap: 8px; }
   .scard.compact.archived .hint { font-size: var(--fs-xs); }
 
-  /* Native child rows: 64 px, card indented 24 px, the prototype's tree lines. */
+  /* Native child rows use the same 26 px step and 2 px card inset as child sessions. */
   .child-row { position: absolute; inset: 0; }
   /* A native subagent is a compact row that never expands (zerus-sa9qn.16). */
-  .child-row .scard.child { left: 26px; top: 4px; bottom: 6px; }
+  .child-row .scard.child { left: 28px; top: 4px; bottom: 6px; }
   .child-row .tree { position: absolute; left: 14px; top: 0; bottom: 0; width: 10px; pointer-events: none; }
   .child-row .tree::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 1px; background: var(--z-list-tree-line); }
   .child-row.last .tree::before { bottom: auto; height: 13px; }
   .child-row .tree::after { content: ""; position: absolute; left: 0; top: 11px; width: 9px; height: 8px; border-left: 1px solid var(--z-list-tree-line); border-bottom: 1px solid var(--z-list-tree-line); border-bottom-left-radius: 6px; }
-  .rowhit.has-kids-open::after { content: ""; position: absolute; left: 14px; bottom: 0; height: 6px; width: 1px; background: var(--z-list-tree-line); }
-  :root[data-tree-lines="indent"] .child-row .tree, :root[data-tree-lines="indent"] .rowhit.has-kids-open::after { display: none; }
+  .vrow.has-kids-open::before { content: ""; position: absolute; left: calc(var(--child-branch-indent) + 14px); bottom: 0; height: 6px; width: 1px; border-left: 1px solid var(--z-list-tree-line); pointer-events: none; }
+  /* At the cap, turn the rail into the parent's left edge above its rounded corner. */
+  .vrow.child-branch-at-cap::before { height: 15px; width: 15px; border-top: 1px solid var(--z-list-tree-line); border-top-left-radius: 6px; }
+  :root[data-tree-lines="indent"] .child-row .tree, :root[data-tree-lines="indent"] .vrow.has-kids-open::before { display: none; }
 
   /* Skeleton cards while the first snapshot arrives. */
   .skel-card { height: 84px; margin: 4px 2px 6px; padding: 8px 12px; display: grid; gap: 9px; align-content: start; border-radius: 8px; border: 1px solid var(--z-color-divider); }

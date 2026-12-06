@@ -87,6 +87,7 @@ pub(in crate::state) fn run(case: &str, checkout: &Path, common: &Path) {
         bindings_complete: true,
         archives: vec![],
         archives_complete: true,
+        manual: false,
     };
     // Force real Git's subsequent list to fail, without replacing the listing
     // implementation or any authority decision with a synthetic return value.

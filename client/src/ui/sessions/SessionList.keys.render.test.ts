@@ -104,9 +104,10 @@ describe("the session list's keys", () => {
   });
 
   it("arrows, Home and End step over an ended parent's container: it is never a selection (zerus-sa9qn.17)", () => {
-    const box: Row = { type: "container", id: "container:ended:\nm\ns9", project: "alpha", depth: 0,
+    const box: Row = { type: "container", id: "container:alpha:s9", project: "alpha", collapseKey: "ended:\nm\ns9", depth: 0,
       container: { name: "codex/fixture/s9", title: "s9", agent: "codex", computer: "", machine: "workstation", state: "archived" } };
-    fixture.rows = () => [header("alpha"), box, card("a0"), card("a1"), header("beta"), box, card("b0")];
+    const betaBox = { ...box, id: "container:beta:s9", project: "beta" };
+    fixture.rows = () => [header("alpha"), box, card("a0"), card("a1"), header("beta"), betaBox, card("b0")];
     setSelectedKey(key("a1"));
     press("ArrowUp"); expect(selectedKey()).toBe(key("a0"));
     press("ArrowUp"); expect(selectedKey()).toBe(key("a0"));

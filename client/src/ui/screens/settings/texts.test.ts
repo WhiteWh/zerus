@@ -395,8 +395,9 @@ describe("Settings texts", () => {
     const labels = [...source("sections.ts").matchAll(/label: (?:trNoop\()?"([^"]+)"/g)].map((m) => m[1]);
     // Qt's SettingsPage order, with the fork's Worktrees, Teams, Memory, Model
     // servers and Build folders where the Qt build placed them, and upstream's
-    // Shared hosts (multi-person host access) after Memory.
-    const qtOrder = ["Appearance", "Sessions", "Automatic recovery", "Processes", "Updates", "Mobile connection", "Files", "Worktrees", "Automatic approvals", "Teams", "Memory", "Shared hosts", "Model servers", "Build folders", "Voice input", "Keyboard", "Private analytics", "Extensions", "About"];
+    // Shared hosts (multi-person host access) after Memory, and its Claude
+    // Code backend (an OmniRoute test gateway) after Sessions.
+    const qtOrder = ["Appearance", "Sessions", "Claude Code backend", "Automatic recovery", "Processes", "Updates", "Mobile connection", "Files", "Worktrees", "Automatic approvals", "Teams", "Memory", "Shared hosts", "Model servers", "Build folders", "Voice input", "Keyboard", "Private analytics", "Extensions", "About"];
     expect(labels).toEqual(qtOrder);
   });
 });

@@ -17,6 +17,26 @@ function setup() {
 }
 
 describe("activity store", () => {
+  it("retires a held inherited page when the selected run changes", async () => {
+    const selected = { ...target, runId: "a", conversationId: "child" };
+    let reply!: (value: Record<string, unknown>) => void;
+    const inheritedHistory = vi.fn(() => new Promise<Record<string, unknown>>(resolve => { reply = resolve; }));
+    const store = createActivity({ follow: async () => {}, unfollow: async () => {}, inheritedHistory });
+    store.follow(selected);
+    store.applyActivity([out("state", { value: { run_id: "a", conversation_id: "child", codex_inherited_history: true }, rev: 1 })]);
+    expect(store.hasEarlierNative()).toBe(true);
+    const pending = store.loadOlder();
+    expect(inheritedHistory).toHaveBeenCalledWith(selected, undefined);
+    store.follow({ ...target, id: "another", key: "run:b", runId: "b", conversationId: "unrelated" });
+    reply({ run_id: "a", conversation_id: "child", history_epoch: "first", events: [
+      { type: "Inherited", inherited_type: "AgentMessage", inherited_from: "parent", detail: "Before the switch" },
+    ] });
+    await pending;
+    expect(store.transcriptSummary()?.inherited_history).toBeUndefined();
+    expect(store.loadingOlder()).toBe(false);
+    store.follow(undefined);
+  });
+
   it("pages accepted messages by exact run and drops late pages after changing selection", async () => {
     const selected = { ...target, runId: "a", conversationId: "first" };
     const base = { run_id: "a", conversation_id: "first", codex_queued_messages: [{ request_id: "new" }],

@@ -385,6 +385,11 @@ pub(super) fn open(read_only: bool) -> anyhow::Result<Connection> {
     }
     if !read_only {
         private_dir(path.parent().unwrap()).map_err(anyhow::Error::msg)?;
+        #[cfg(unix)]
+        if !path.exists() {
+            crate::sqlite_file::create(&path)?;
+        }
+        #[cfg(not(unix))]
         if !path.exists() {
             crate::platform::private_open(fs::OpenOptions::new().write(true).create_new(true))
                 .open(&path)?;

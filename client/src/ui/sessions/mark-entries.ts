@@ -1,7 +1,7 @@
 import { batch } from "solid-js";
 import { GONE, notify, stillListed } from "../../store/actions";
 import { markAllRead, markNeedsAttention, markRead, markReadUnavailable, unreadReplies } from "../../store/marks";
-import { catalog, computerFresh } from "../../store/catalog";
+import { catalog, computerConnected, computerFresh } from "../../store/catalog";
 import { groupOf } from "../../store/organization";
 import { needsAttention, selected, selectedKey, setReadSelectionKey, type MenuEntry } from "../../store/ui";
 import { visibleUnreadReply, type AttentionFacts } from "../../store/attention";
@@ -54,7 +54,7 @@ export function markEntry(s: Session): Extract<MenuEntry, { label: string }> | u
 
 /** Snapshot this project's unread replies, including members hidden by list filters. */
 export function markProjectEntry(project: string, members: readonly Session[]): Extract<MenuEntry, { label: string }> {
-  const unread = (s: Session) => visibleUnreadReply(s, computerFresh(s.computer));
+  const unread = (s: Session) => visibleUnreadReply(s, computerConnected(s.computer));
   const rows = members.filter(unread).map(snapshotOf);
   return {
     label: tr("Mark sessions as read"), icon: "check-check", disabled: rows.length === 0,

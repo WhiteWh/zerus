@@ -9,9 +9,10 @@ export interface RendererDiagnostics {
     buffer_transport: "unavailable";
   };
   overrides: { name: string; value: string | null }[];
+  gpu_memory?: { index: number; used_mib: number; total_mib: number }[] | null;
 }
 
-/** Startup evidence only: a requested mode or policy is not a layer/transport observation. */
+/** Renderer startup evidence and the device-wide memory sample at capture. */
 export function RendererState(props: { read: () => Promise<RendererDiagnostics | null> }) {
   const [state, setState] = createSignal<RendererDiagnostics | null>(null);
   onMount(() => { void props.read().then(setState).catch(() => setState(null)); });
@@ -27,6 +28,14 @@ export function RendererState(props: { read: () => Promise<RendererDiagnostics |
           <dt>{tr("Backing buffer transport")}</dt><dd style={{ margin: 0 }}>{value(snapshot().observed.buffer_transport)}</dd>
         </dl>
         <span class="hint">{tr("The public WebKitGTK API does not expose the layer tree or selected buffer transport.")}</span>
+      </section>
+      <section aria-label={tr("NVIDIA GPU memory at capture")}>
+        <strong>{tr("NVIDIA GPU memory at capture")}</strong>
+        <Show when={snapshot().gpu_memory} fallback={<div>{tr("Unavailable")}</div>}>{devices =>
+          <For each={devices()}>{device =>
+            <div>{tr("GPU %1", device.index)} <code>{tr("%1 of %2 MiB used", device.used_mib, device.total_mib)}</code></div>
+          }</For>
+        }</Show>
       </section>
       <details>
         <summary>{tr("Renderer overrides after startup selection")}</summary>

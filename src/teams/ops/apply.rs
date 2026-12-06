@@ -1,4 +1,5 @@
 use super::*;
+use crate::teams::person::{self, CliPerson};
 use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 enum Saved {
@@ -27,6 +28,25 @@ pub fn apply_with_config(
         })?;
         crate::desktop::teams::repository(config, team)
     })
+}
+
+pub(in crate::teams) fn apply_with_cli_person(
+    store: &mut Store,
+    actor: &Actor,
+    request: &Request,
+    now: i64,
+    config: &crate::config::Config,
+    admission: &CliPerson,
+) -> Result<Reply> {
+    apply_inputs(
+        store,
+        actor,
+        request,
+        now,
+        Some(config),
+        &|team| crate::desktop::teams::repository(config, team),
+        Admission::Cli(admission),
+    )
 }
 
 /// Tests supply a private repository through the same transaction and guards.
@@ -117,6 +137,7 @@ pub(crate) fn apply_with_native_context(
 enum Admission<'a> {
     None,
     Person(crate::desktop::teams::person_actions::kernel::Permit<'a>),
+    Cli(&'a CliPerson),
     ProviderStop(ProviderStopProof<'a>),
 }
 
@@ -161,23 +182,39 @@ fn apply_inputs(
     repository: &dyn Fn(&Team) -> Result<crate::teams::integrate::Repo>,
     admission: Admission<'_>,
 ) -> Result<Reply> {
-    let (mut admission, provider_stop) = match admission {
-        Admission::None => (None, None),
-        Admission::Person(original) => (Some(original), None),
-        Admission::ProviderStop(proof) => (None, Some(proof)),
+    let (mut admission, cli, provider_stop) = match admission {
+        Admission::None => (None, None, None),
+        Admission::Person(original) => (Some(original), None, None),
+        Admission::Cli(proved) => (None, Some(proved), None),
+        Admission::ProviderStop(proof) => (None, None, Some(proof)),
     };
+    let deadline = person::deadline();
     validate_request(request, now)?;
-    if matches!(actor, Actor::Person { .. }) && admission.is_none() {
+    if let Some(cli) = cli {
+        if !matches!(actor, Actor::Person { origin, .. } if *origin == cli.origin()) {
+            return Err(crate::desktop::teams::person_actions::required());
+        }
+    } else if matches!(actor, Actor::Person { .. }) && admission.is_none() {
         return Err(crate::desktop::teams::person_actions::required());
     }
     if let Some(original) = &mut admission {
         original.preflight(actor, request)?;
         original.prepare_store(store.state())?;
     }
-    store.refresh()?;
-    prepare_first(store, actor, request)?;
+    let mut staged = None;
+    if cli.is_some_and(CliPerson::delegated) {
+        if store.db.is_none() {
+            check_first(actor, request)?;
+            staged = Some(store.stage_first()?);
+        }
+    } else {
+        store.refresh()?;
+        prepare_first(store, actor, request)?;
+    }
+    let store = staged.as_mut().map_or(store, |first| &mut first.store);
     let state = store.state().to_owned();
     let task_custody = phase_controls::prepare(store, request);
+    let land_prepared = land::prepare(store, actor, request);
     let db = store.db.as_mut().ok_or_else(missing)?;
     let provider = provider_stop.is_some();
     let tx = if provider {
@@ -226,9 +263,15 @@ fn apply_inputs(
         ));
     }
     if let Some(saved) = replay(&tx, actor, request)? {
+        let _person = cli
+            .map(|proof| proof.hold(&state, deadline, &request.request_id))
+            .transpose()?;
         return saved;
     }
     authority(actor, &request.operation, &team)?;
+    let _person = cli
+        .map(|proof| proof.hold(&state, deadline, &request.request_id))
+        .transpose()?;
     tx.execute_batch("SAVEPOINT operation;").map_err(storage)?;
     let mut ctx = Context {
         db: &tx,
@@ -240,6 +283,7 @@ fn apply_inputs(
         provider_stop,
         closed_confirmation_card: None,
         task_custody: task_custody.as_ref(),
+        land_prepared: land_prepared.as_ref(),
         now,
         reply: Reply {
             ok: true,
@@ -247,6 +291,7 @@ fn apply_inputs(
             member: None,
             node: None,
             item: None,
+            land_receipt: None,
         },
         event: None,
         land_skipped_for: None,
@@ -261,13 +306,36 @@ fn apply_inputs(
         .expected_revision
         .checked_add(own_observations)
         .ok_or_else(stale)?;
+    // These record-only/native reads can refuse at the last source check,
+    // after run has written the audit, revision or existing pipeline verdict.
+    // Preserve the original refused request without committing those writes.
+    let land = matches!(
+        ctx.op,
+        Operation::RecordLand { .. } | Operation::LandVerdict { .. }
+    );
+    if land {
+        tx.execute_batch("SAVEPOINT land_observation")
+            .map_err(storage)?;
+    }
     let result = run(
         &mut ctx,
         &execution_request,
         current.is_some(),
         config,
         repository,
-    );
+    )
+    .and_then(|reply| {
+        land::before_save(&ctx)?;
+        Ok(reply)
+    });
+    if land {
+        tx.execute_batch(if result.is_err() {
+            "ROLLBACK TO land_observation; RELEASE land_observation"
+        } else {
+            "RELEASE land_observation"
+        })
+        .map_err(storage)?;
+    }
     // Storage failure rolls back partial work and leaves the request open.
     // An out-of-date provider observation also leaves no receipt: the next
     // pass supplies a new observation of the current holder.
@@ -281,6 +349,9 @@ fn apply_inputs(
         intent.record(&tx, &result)?;
     }
     tx.commit().map_err(storage)?;
+    if let Some(first) = staged {
+        first.publish()?;
+    }
     result
 }
 fn validate_request(request: &Request, now: i64) -> Result<()> {
@@ -295,13 +366,17 @@ fn prepare_first(store: &mut Store, actor: &Actor, request: &Request) -> Result<
     if store.db.is_some() {
         return Ok(());
     }
+    check_first(actor, request)?;
+    store.ensure()
+}
+fn check_first(actor: &Actor, request: &Request) -> Result<()> {
     let team = validation::creation_team(request, actor)?;
     authority(actor, &request.operation, &team)?;
     validation::validate_create_before_store(&team)?;
     if request.expected_revision != 0 {
         return Err(stale());
     }
-    store.ensure()
+    Ok(())
 }
 fn verify_actor(db: &Connection, actor: &Actor, team: &Team) -> Result<()> {
     if let Actor::Session {
@@ -370,6 +445,12 @@ fn run(
     }
     if matches!(ctx.op, Operation::AdvanceBase { .. }) {
         base::advance(ctx, repository)?;
+    } else if matches!(
+        ctx.op,
+        Operation::RecordLand { .. } | Operation::LandVerdict { .. }
+    ) {
+        land::execute(ctx, repository)?;
+        land::settle(ctx)?;
     } else {
         dispatch(ctx, config)?;
     }
@@ -433,7 +514,11 @@ fn dispatch(ctx: &mut Context<'_>, config: Option<&crate::config::Config>) -> Re
         | Operation::ResumePhase { .. }
         | Operation::MovePhase { .. }
         | Operation::SetPhaseAcceptance { .. } => phase_controls::write(ctx),
-        Operation::AdvanceBase { .. } => unreachable!("handled with the trusted repository reader"),
+        Operation::AdvanceBase { .. }
+        | Operation::RecordLand { .. }
+        | Operation::LandVerdict { .. } => {
+            unreachable!("handled with the trusted repository reader")
+        }
         Operation::ReconcilePhaseReview { .. } => phase_review::review(ctx),
         Operation::SendBackPhase { .. } => rework::send_back(ctx),
         Operation::SubmitPhaseCorrections { .. } | Operation::EditPhaseCorrections { .. } => {
@@ -562,6 +647,7 @@ pub(crate) fn observe_native_intake(
         provider_stop: None,
         closed_confirmation_card: None,
         task_custody: None,
+        land_prepared: None,
         now,
         reply: Reply {
             ok: true,
@@ -569,6 +655,7 @@ pub(crate) fn observe_native_intake(
             member: None,
             node: None,
             item: None,
+            land_receipt: None,
         },
         event: None,
         land_skipped_for: None,

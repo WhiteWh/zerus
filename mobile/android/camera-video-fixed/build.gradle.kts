@@ -97,6 +97,20 @@ dependencies {
     testImplementation("com.google.truth:truth:1.4.4")
 }
 
+// Robolectric otherwise downloads its Android runtime while the test runs, outside
+// Gradle's cache and retries, and a dropped connection failed Nightly. Resolve the
+// single runtime the tests use (@Config(sdk = [33]); Robolectric 4.15.1's SDK 33 jar)
+// as an ordinary dependency and run Robolectric offline against it. A new SDK or
+// Robolectric version must update this coordinate; offline mode then names the jar.
+val robolectricRuntime: Configuration by configurations.creating { isTransitive = false }
+dependencies { robolectricRuntime("org.robolectric:android-all-instrumented:13-robolectric-9030017-i7") }
+tasks.withType<Test>().configureEach {
+    val runtime = robolectricRuntime
+    inputs.files(runtime).withPropertyName("robolectricRuntime").withNormalizer(ClasspathNormalizer::class.java)
+    systemProperty("robolectric.offline", "true")
+    doFirst { systemProperty("robolectric.dependency.dir", runtime.singleFile.parentFile.absolutePath) }
+}
+
 abstract class RetainUpstreamMetadata : DefaultTask() {
     @get:Inject abstract val execOperations: ExecOperations
     @get:InputFile abstract val rebuilt: RegularFileProperty

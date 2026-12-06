@@ -249,6 +249,8 @@ pub enum StageKind {
     Review,
     Test,
     Land,
+    #[serde(rename = "land_v1")]
+    LandV1,
 }
 
 pub(crate) fn stage_kind(value: &Value) -> Option<StageKind> {
@@ -256,6 +258,7 @@ pub(crate) fn stage_kind(value: &Value) -> Option<StageKind> {
         Some("review") => Some(StageKind::Review),
         Some("test") => Some(StageKind::Test),
         Some("land") => Some(StageKind::Land),
+        Some("land_v1") => Some(StageKind::LandV1),
         _ => None,
     }
 }

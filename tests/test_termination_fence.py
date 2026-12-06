@@ -191,7 +191,7 @@ class PasteSettleFence(test_backend_contract.Contract):
         for name in self.fenced:
             self.marker(name, remove=True)
 
-    def settled_send(self, marker=None, install=True):
+    def settled_send(self, marker=None, install=True, *, hidden_below=False):
         name, row, agent = self.launch()
         payload = self.message(row, 'original message')
         wire = json.dumps(payload)
@@ -218,10 +218,25 @@ class PasteSettleFence(test_backend_contract.Contract):
         self.assertIsNone(sender.poll(), 'Send must still wait for the composer')
         original = self.marker(name, marker) if install else None
         # This control is recorded only after the real terminal write. The
-        # fake's internal composer already contains the exact received paste.
-        self.control(agent['pid'], 'write \\e[2J\\e[H' + test_backend_contract.PROMPT + payload['text'])
+        # closing rule proves the whole composer is visible. Leave the cursor
+        # just after the paste, where Claude places it.
+        prompt = test_backend_contract.PROMPT + payload['text']
+        rule = '─' * agent['size'][0]
+        closing = rule
+        if hidden_below:
+            bar = '─── ↓ 1 more '
+            closing = bar + rule[len(bar):]
+        self.control(agent['pid'],
+                     f'write \\e[2J\\e[H{rule}\\r\\n{prompt}\\r\\n{closing}\\e[2;{len(prompt) + 1}H')
         stdout, stderr = sender.communicate(timeout=self.backend.COMMAND)
         actual = self.received(agent['pid'])
+        if hidden_below:
+            self.assertEqual(actual, pasted, 'rows out of view must prevent Enter')
+            self.assertNotEqual(sender.returncode, 0, stdout)
+            self.assertIn('delivery uncertain', stderr)
+            self.assertIn("Claude's composer never showed the pasted message settled", stderr)
+            self.screen(row, lambda _, rows: closing in rows, 'the bar showing hidden composer rows')
+            return
         if not install:
             self.assertEqual(sender.returncode, 0, stderr)
             self.assertEqual(json.loads(stdout)['status'], 'submitted')
@@ -253,6 +268,9 @@ class PasteSettleFence(test_backend_contract.Contract):
 
     def test_unmarked_send_crosses_the_same_settle_barrier_once(self):
         self.settled_send(install=False)
+
+    def test_bar_showing_rows_below_prevents_enter(self):
+        self.settled_send(install=False, hidden_below=True)
 
     def test_null_marker_after_paste_prevents_enter(self):
         self.settled_send(None)

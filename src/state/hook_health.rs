@@ -5,6 +5,8 @@ use crate::{cli, config::Config};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 
+const SESSION_CHANGED: &str = "Hook health session identity changed";
+
 const CONFIG_MAX: usize = 1024 * 1024;
 const REQUEST_MAX: usize = 4096;
 const UNKNOWN: &str = "Native policy, trust and the configuration loaded by a running agent are not verified by this file inspection.";
@@ -243,7 +245,12 @@ pub(super) fn session_report(name: &str, input: &Value) -> Result<Value> {
     bounded(input, "expected_conversation_id", 256, false)?;
     // zerus-ucck P3c: not resolved at dispatch; the request's identities
     // select among sessions that share the label.
-    select_by(name, string(input, "expected_run_id"), string(input, "expected_conversation_id"))?;
+    select_by_or(
+        name,
+        string(input, "expected_run_id"),
+        string(input, "expected_conversation_id"),
+        SESSION_CHANGED,
+    )?;
     // Read a single immutable-target record; never use inspection/reconciliation
     // helpers that can contact a provider or scan native history.
     let path = if opencode::exists(name) {
@@ -266,7 +273,7 @@ pub(super) fn session_report(name: &str, input: &Value) -> Result<Value> {
         || record["run_id"] != input["expected_run_id"]
         || record["conversation_id"] != input["expected_conversation_id"]
     {
-        return Err("Hook health session identity changed".into());
+        return Err(SESSION_CHANGED.into());
     }
     let provider = string(&record, "agent");
     if !AGENTS.contains(&provider) && !["opencode", "dsh"].contains(&provider) {

@@ -9,6 +9,9 @@ pub(super) fn owned_pending(record: &Value) -> bool { record.get("original_owner
 
 pub(super) fn check_relaunch(record: &Value) -> Result<()> {
     if owned_pending(record) { return Err("Original creation still reserved; review without replay".into()); }
+    if record.get("claude_gateway").is_some() {
+        return Err("Start a new OmniRoute test session from Settings".into());
+    }
     Ok(())
 }
 
@@ -56,15 +59,33 @@ pub(super) struct Spawned<C = Child> {
     pub(super) identity: Option<crate::platform::ProcessIdentity>,
 }
 
-pub(super) fn spawn(argv: &[String], name: &str, run_id: &str) -> Result<Spawned> {
+pub(super) fn spawn(
+    argv: &[String],
+    name: &str,
+    run_id: &str,
+    gateway: Option<&crate::claude_gateway::Launch>,
+) -> Result<Spawned> {
     let _guard = lock(None)?;
     let mut record = read_own_run(name, run_id)?.ok_or("session changed while launching agent")?;
     terminating::check_mutation(&record)?;
-    check_relaunch(&record)?;
-    // Windows finds the program and reads npm shims itself (spec D8).
-    let child = crate::platform::agent_command(argv)
-        .and_then(|mut command| zerus_client_core::child_environment::spawn(&mut command))
-        .map_err(|error| format!("{}: {error}", argv[0]))?;
+    let child = match gateway {
+        Some(launch) if record["claude_gateway"] == "omniroute" => {
+            if owned_pending(&record)
+                || record["pid"].as_u64() != Some(u64::from(std::process::id()))
+            {
+                return Err("OmniRoute launch no longer owns this session".into());
+            }
+            launch.spawn().map_err(|error| error.message)?
+        }
+        Some(_) => return Err("OmniRoute launch binding changed".into()),
+        None => {
+            check_relaunch(&record)?;
+            // Windows finds the program and reads npm shims itself (spec D8).
+            crate::platform::agent_command(argv)
+                .and_then(|mut command| zerus_client_core::child_environment::spawn(&mut command))
+                .map_err(|error| format!("{}: {error}", argv[0]))?
+        }
+    };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let identity = crate::platform::process_identity(child.id());
     crate::platform::forward_shutdown(&child);

@@ -488,7 +488,10 @@ fn a_common_object_a_store_lacks_is_created_under_the_lock() {
 #[test]
 fn every_statement_of_the_common_batches_is_seen_by_the_presence_check() {
     for sql in crate::teams::store::COMMON_SCHEMA {
-        let statements = sql.matches(';').count();
+        // The presence check sees one object per top-level CREATE; a trigger
+        // body carries its own semicolons, so the semicolon count is not the
+        // object count.
+        let statements = sql.matches("CREATE").count();
         assert_eq!(crate::teams::store::created(sql).len(), statements, "{sql}");
     }
 }

@@ -30,6 +30,7 @@ import { processes, processViewKey, recordedProcess } from "../../store/processe
 import { selected, toast, contentScale, subagentOpen, setSubagentOpen, setMenu, setDetailTab, takeLatestRequest, type MenuEntry } from "../../store/ui";
 import { activity, processesTarget } from "../../store/session";
 import { computerOffline, orderedRows } from "../../store/catalog";
+import { desktopService } from "../../store/desktopService";
 import { flag, num, setSetting } from "../../store/settings";
 import type { ActivitySource, AttachmentScope } from "../../store/activitySource";
 import { composer, draftKey } from "../../store/composer";
@@ -874,25 +875,23 @@ function Item(props: {
             </Show>
           }>{(queued) => <OutboxHeader item={queued()} />}</Show>
           <Show when={it.kind === "user" && it.receipt}><span class="act-receipt"><Show when={!it.receiptUnconfirmed}><Icon name="check" size={11} /></Show>{it.receipt}</span></Show>
+          <Show when={it.codexBusyMatch}>
+            <button type="button" class="icon-btn small act-delivery-details" aria-label={tr("Details")} title={tr("Details")} aria-expanded={open()} onClick={toggleOpen}>
+              <Icon name="info" size={12} />
+            </button>
+          </Show>
           <span class="grow" />
           <Show when={it.kind === "agent" && !it.excerpt}><button class="icon-btn small act-copy" title={tr("Copy as Markdown")} onClick={() => copyText(it.body ?? "", tr("The reply is on the clipboard"))}><Icon name="copy" size={12} /></button></Show>
         </header>
         {/* A fork's inherited row belongs to its source: never this session's attachments. */}
         <EchoBody item={it} scope={rowScope(it, props.scope)} />
         <Show when={it.kind === "agent" && !it.inherited && it.body}><ReplyMedia text={it.body!} /></Show>
-        <Show when={it.codexBusyMatch}>{(native) => <>
-          <button type="button" class="link" aria-expanded={open()} onClick={toggleOpen}>
-            {tr("Matched by text in the same Codex turn")}
-          </button>
-          <Show when={open()}>
-            <div class="act-body">
-              <p>{tr("The match does not confirm delivery of the Zerus send.")}</p>
-              <p>{tr("Codex input at %1", native().at)}</p>
-              <Body text={native().body ?? ""} />
-              <Show when={native().bodyTruncated}><p>{tr("Message is truncated")}</p></Show>
-            </div>
-          </Show>
-        </>}</Show>
+        <Show when={open() && it.codexBusyMatch}>{(native) => <div class="act-body">
+          <p>{tr("The match does not confirm delivery of the Zerus send.")}</p>
+          <p>{tr("Codex input at %1", native().at)}</p>
+          <Body text={native().body ?? ""} />
+          <Show when={native().bodyTruncated}><p>{tr("Message is truncated")}</p></Show>
+        </div>}</Show>
       </article>
     </Show>
   );
@@ -974,7 +973,8 @@ export function localRows(source: ActivitySource, s: Session | undefined): reado
 }
 
 /** Scrolling near the top reads the previous page, unless one is loading or none is left. */
-export const readsOlder = (source: ActivitySource) => !source.loadingOlder() && !source.olderDone() && source.events().length > 0;
+export const readsOlder = (source: ActivitySource) => !source.loadingOlder() && !source.olderDone()
+  && (source.events().length > 0 || source.hasEarlierNative?.() === true);
 
 /**
  * What the pane shows besides the transcript, for its source and the selected
@@ -991,6 +991,7 @@ export function paneStates(source: ActivitySource, s: Session | undefined) {
     attention: live === "attention",
     error: live === "error",
     offline: live === "offline",
+    listDelayed: s?.computer === "" && !!live && live !== "ended" && live !== "offline" && desktopService.localCatalogStale(),
     /** "This session left the list; its Activity stopped here." */
     ended: source.ended(),
     /** Why the last read failed, as a notice: read-only sources only (the live pane never showed its follow error). */
@@ -1080,7 +1081,8 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
   });
   createEffect(() => {
     const items = built(), loaded = source().loaded();
-    const expired = source().olderDone() && source().events().length > 0 && source().summary()?.history_truncated === true;
+    const expired = !source().hasNewerNative?.() && source().olderDone() && source().events().length > 0
+      && source().summary()?.history_truncated === true;
     const pane = paneStates(source(), s());
     const summary = source().summary(), tool = String(summary?.current_tool || summary?.activity_summary || s()?.summary || "");
     resetTarget();
@@ -1261,6 +1263,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
     end.release(); setFollowing(false); reading.remember();
   };
   const latest = () => {
+    source().showLatestNative?.();
     ownNavigation.reset();
     setOwnReveal(undefined); setOwnPivot(undefined);
     setRestoring(undefined);
@@ -1632,6 +1635,9 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
         onTouchStart={() => { scrollIntent(); motion.hold(); }} onTouchMove={scrollIntent} onTouchEnd={() => motion.release()} onTouchCancel={() => motion.release()}>
         <div class="act-col" style={{ visibility: placed() ? "visible" : "hidden" }}>
           <Show when={!fullWidth()}><ColumnEdge /><ColumnEdge right /></Show>
+          <Show when={source().summary()?.provider_history_notice === "Some inherited Codex history is unavailable."}>
+            <div class="act-older hint">{tr("Some inherited Codex history is unavailable.")}</div>
+          </Show>
           <Show when={subagentOpen()}>
             <div class="subagent-bar">
               <button class="btn small" onClick={() => setSubagentOpen(undefined)}><Icon name="arrow-right" size={12} style={{ rotate: "180deg" }} />{tr("Main activity")}</button>
@@ -1657,16 +1663,17 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
               placed, so the loading heading was drawn twice (zerus-ig5q). */}
           <div class="act-label eyebrow" style={{ position: "relative", flex: "1", "min-width": "0" }}>
             <span style={{ visibility: source().loadingOlder() ? "hidden" : "inherit" }}>{tr("Recorded activity — messages and tool excerpts")}</span>
-            <span class="act-older hint" style={{ position: "absolute", inset: "0", padding: "0", display: "flex", "align-items": "center", "justify-content": "center", "text-transform": "none", "letter-spacing": "normal", "font-weight": "normal", visibility: source().loadingOlder() ? "inherit" : "hidden" }} aria-hidden={!source().loadingOlder()}>{tr("Reading earlier activity…")}</span>
+            <span class="act-older hint" style={{ position: "absolute", inset: "0", padding: "0", display: "flex", "align-items": "center", "justify-content": "center", "text-transform": "none", "letter-spacing": "normal", "font-weight": "normal", visibility: source().loadingOlder() ? "inherit" : "hidden" }} aria-hidden={!source().loadingOlder()}>{source().hasNewerNative?.() ? tr("Reading activity…") : tr("Reading earlier activity…")}</span>
           </div>
           <Show when={source().receiptError?.()}>{reason => <span role="status">{reason()}</span>}</Show>
+          <Show when={source().inheritedError?.()}>{reason => <span role="status">{reason()}</span>}</Show>
           <Show when={source().nextReceiptCursor?.()}>
             <button type="button" class="btn small ghost" disabled={source().receiptLoading?.()} onClick={() => void source().loadEarlierReceipts?.()}>{tr("Earlier sent messages")}</button>
           </Show>
           <Show when={source().hasReceiptPage?.()}>
             <button type="button" class="btn small ghost" onClick={() => source().resetReceiptPage?.()}>{tr("Latest sent messages")}</button>
           </Show>
-          <Show when={!source().olderDone() && source().events().length > 0}>
+          <Show when={!source().olderDone() && (source().events().length > 0 || source().hasEarlierNative?.())}>
             <button type="button" class="btn small ghost act-read-older" disabled={source().loadingOlder()} onClick={() => source().loadOlder()}>{tr("Read earlier activity")}</button>
           </Show>
           {/* Task 244: how this lead session shows the team's notices and its replies to them. */}
@@ -1677,6 +1684,10 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
                 <For each={NOTICE_MODES}>{(mode) => <option value={mode}>{tr(NOTICE_LABEL[mode])}</option>}</For>
               </select>
             </label>
+          </Show>
+          <Show when={source().hasNewerNative?.()}>
+            <button type="button" class="btn small ghost" disabled={source().loadingOlder()} onClick={() => source().loadNewerNative?.()}>{tr("Read newer activity")}</button>
+            <button type="button" class="btn small ghost" onClick={jumpToLatest}>{tr("Latest")}</button>
           </Show>
           </div>
           <Show when={view.expired}>
@@ -1731,6 +1742,9 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
             </Show>
             <Show when={states().offline}>
               <div class="notice warn"><Icon name="wifi-off" size={14} /><div><b>{tr("%1 is offline.", s()?.machine ?? "")}</b> {tr("This is the last activity received. It updates again when the machine reconnects.")}</div></div>
+            </Show>
+            <Show when={states().listDelayed}>
+              <div class="notice" role="status">{tr("List update delayed")}</div>
             </Show>
             <Show when={states().ended}>
               <div class="notice"><Icon name="archive" size={14} /><div>{tr("This session left the list; its Activity stopped here.")}</div></div>

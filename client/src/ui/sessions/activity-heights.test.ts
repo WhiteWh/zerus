@@ -51,18 +51,18 @@ it("does not store zero or invalid geometry", () => {
   expect(heights.get("row", 600)).toBeUndefined();
 });
 
-it("keeps estimates only for loaded rows across transcript updates (the cache bound)", () => {
+it("keeps changed-row estimates until remeasurement and only for loaded rows", () => {
   // #1155 review: the update path, not only retain() itself.
   const heights = new ActivityHeights();
   const page = (ids: string[], changed = "") => new Map(ids.map((id) => [id, id === changed ? `${id}*` : id]));
   let loaded = page(["a", "b", "c"]);
   syncActivityHeights(heights, new Map(), loaded);
   for (const id of ["a", "b", "c"]) heights.set(id, 800, 100);
-  // An older page lands and the tail is trimmed; "b" changed.
+  // An older page lands and the tail is trimmed; "b" changed and is remeasured.
   const next = page(["older", "a", "b"], "b");
   syncActivityHeights(heights, loaded, next); loaded = next;
   expect(heights.get("a", 800)).toBe(100);
-  expect(heights.get("b", 800)).toBeUndefined();
+  expect(heights.get("b", 800)).toBe(100);
   expect(heights.get("c", 800)).toBeUndefined();
   // Another target: nothing of the old transcript remains.
   heights.set("a", 800, 100);

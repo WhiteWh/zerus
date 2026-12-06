@@ -327,11 +327,14 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         println!("{refused}");
         return Ok(1);
     }
-    expect(
+    if !expect_label(
         name,
         &request.expected_run_id,
         &request.expected_conversation_id,
-    )?;
+    )? {
+        println!("{}", json!({"ok": false, "error": "stale_identity"}));
+        return Ok(1);
+    }
     let Some(record) = notifications::current(name)? else {
         println!("{}", json!({"ok": false, "error": "not_found"}));
         return Ok(1);

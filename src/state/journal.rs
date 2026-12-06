@@ -1143,7 +1143,7 @@ fn source_range(index: usize) -> String {
     )
 }
 
-/// `seq, payload, own, name` of the Activity rows that also match `extra`,
+/// `seq, payload, own, name, conversation` of the Activity rows that also match `extra`,
 /// by `seq` (descending when `newest`), at most `limit` of them.
 fn activity_query(extra: &str, newest: bool, limit: &str) -> String {
     let order = if newest { "DESC" } else { "ASC" };
@@ -1154,7 +1154,7 @@ fn activity_query(extra: &str, newest: bool, limit: &str) -> String {
         AND COALESCE(json_extract(payload, '$.origin'), '') != 'cache_keepalive' \
         AND COALESCE(json_extract(payload, '$.detail'), '') NOT LIKE '<zerus-cache-keepalive>%'";
     let branch = |own: u8, range: &str| {
-        format!("SELECT * FROM (SELECT seq, payload, {own} AS own, name FROM events WHERE {range}{quiet}{extra} ORDER BY seq {order} LIMIT {limit})")
+        format!("SELECT * FROM (SELECT seq, payload, {own} AS own, name, conversation FROM events WHERE {range}{quiet}{extra} ORDER BY seq {order} LIMIT {limit})")
     };
     let mut branches = vec![branch(1, OWN_RANGE)];
     branches.extend((0..LINEAGE).map(|index| branch(0, &source_range(index))));
@@ -1408,19 +1408,22 @@ fn message_events(db: &Connection, name: &str, conversation: Option<&str>, scope
         AND json_extract(payload, '$.type') IN ('SessionCleared','UserPromptSubmit','UserPromptQueued','UserMessage','TurnStarted','QuestionAnswered','AgentMessage','Stop')", true, "101"));
     let mut query = db.prepare(query).map_err(|e| e.to_string())?;
     let rows = query.query_map(params![name, conversation, scope], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?, row.get::<_, String>(3)?))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?))
         })
         .map_err(|e| e.to_string())?;
     let (mut events, mut bytes, mut truncated) = (Vec::new(), 2, false);
     for row in rows {
-        let (seq, payload, own, source) = row.map_err(|e| e.to_string())?;
+        let (seq, payload, own, source, conversation) = row.map_err(|e| e.to_string())?;
         if events.len() == MESSAGE_EVENTS_LIMIT { truncated = true; break; }
         // Task #437: the ping and the reply of a keep-warm turn are not
         // messages; a history written before the marks keeps the reply.
-        if legacy_keepalive_reply(db, name, conversation.unwrap_or_default(), seq, own, &payload) { continue; }
+        if legacy_keepalive_reply(db, name, conversation.as_deref().unwrap_or_default(), seq, own, &payload) { continue; }
         let mut event: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
         event["seq"] = json!(seq);
         mark_inherited(&mut event, own, lineage_label(record, &source));
+        if !own && record["agent"] == "codex" {
+            event["conversation_id"] = json!(conversation);
+        }
         let size = event.to_string().len() + usize::from(!events.is_empty());
         if bytes + size > MESSAGE_EVENTS_BYTES { truncated = true; break; }
         bytes += size;
@@ -1708,6 +1711,12 @@ pub(super) fn inspection_with(
         usage
     };
     output["session_clear"] = clear_context::event(&record).unwrap_or(Value::Null);
+    if clear_context::send::ENABLED && archive_id.is_none() {
+        output["codex_clear_send_pending"] = json!(clear_context::send::pending(&record));
+        if let Some(clear) = clear_context::send::proof(&record) {
+            output["codex_clear_send"] = clear.clone();
+        }
+    }
     output["clear_context_request"] = record["clear_context_request"].clone();
     phases.mark("usage");
     if include_processes {
@@ -1747,11 +1756,11 @@ pub(super) fn inspection_with(
         kimi_messages::read_with_turns(&record).map(|(messages, turns, complete)| {
             output["kimi_turns"] = json!(turns);
             output["kimi_turns_complete"] = json!(complete);
-            messages
+            (messages, false, false)
         })
-    } else { provider_messages::read_activity(&record) };
+    } else { provider_messages::recent(&record) };
     match messages {
-        Ok(messages) => {
+        Ok((messages, inherited_unavailable, fork_history)) => {
             // Display-only body candidates never become extra user rows in
             // clients that consume the existing assistant-message window.
             let (bodies, messages): (Vec<_>, Vec<_>) = messages
@@ -1759,6 +1768,13 @@ pub(super) fn inspection_with(
                 .partition(|message| message["type"] == "UserMessageBody");
             output["user_message_bodies"] = json!(bodies);
             output["provider_messages"] = json!(messages);
+            if fork_history {
+                output["codex_inherited_history"] = json!(true);
+            }
+            if inherited_unavailable {
+                output["provider_history_notice"] = json!(codex_fork_history::NOTICE);
+                output["provider_messages_error"] = json!(codex_fork_history::NOTICE);
+            }
         }
         Err(error) => output["provider_messages_error"] = json!(error),
     }
@@ -1822,8 +1838,57 @@ pub(super) fn inspection_with(
     }
     output["events"] = json!(events);
     phases.mark("activity");
-    let (messages, truncated) =
+    let (mut messages, mut truncated) =
         message_events(&db, journal_name, conversation, &scope, &record)?;
+    if record["agent"] == "codex" {
+        let providers = output.get_mut("provider_messages").and_then(|value| match value.take() {
+            Value::Array(rows) => Some(rows),
+            _ => None,
+        });
+        let mut used = std::collections::BTreeSet::new();
+        let joined: Vec<_> = providers.iter().flatten()
+            .map(|native| {
+                native.get("inherited_from")?;
+                let mut matching = messages.iter_mut().filter(|row| codex_fork_history::matches_journal(native, row));
+                let row = matching.next()?;
+                let seq = row["seq"].as_i64()?;
+                if matching.next().is_some() || !used.insert(seq) {
+                    return None;
+                }
+                codex_fork_history::enrich_journal(row, native);
+                if let Some(event) = output["events"].as_array_mut().into_iter().flatten().find(|event| event["seq"] == seq) {
+                    codex_fork_history::enrich_journal(event, native);
+                }
+                Some(seq)
+            })
+            .collect();
+        for event in &mut messages {
+            attachments::join_inherited_codex(event);
+        }
+        // Enrichment and receipt joins can grow the serialized rows. Apply
+        // the inspection envelope to the final, newest contiguous window.
+        let mut bytes = 1;
+        let kept = messages.iter().rev().take_while(|event| {
+            bytes += event.to_string().len() + 1;
+            bytes <= MESSAGE_EVENTS_BYTES
+        }).count();
+        truncated |= kept < messages.len() || messages.iter().any(|event| event["detail_truncated"] == true);
+        messages.drain(..messages.len() - kept);
+        if let Some(providers) = providers {
+            // A join only replaces native evidence if its journal row is
+            // still visible in one of the returned windows.
+            let visible: std::collections::BTreeSet<_> = messages.iter()
+                .chain(output["events"].as_array().into_iter().flatten())
+                .filter_map(|row| row["seq"].as_i64()).collect();
+            let mut providers: Vec<_> = providers.into_iter().zip(joined)
+                .filter_map(|(native, seq)| (!seq.is_some_and(|seq| visible.contains(&seq))).then_some(native))
+                .collect();
+            for native in providers.iter_mut().filter(|row| row.get("inherited_from").is_some()) {
+                codex_fork_history::wire_row(native);
+            }
+            output["provider_messages"] = json!(providers);
+        }
+    }
     output["message_events"] = json!(messages);
     output["message_events_truncated"] = json!(truncated);
     output["message_events_limit"] = json!(MESSAGE_EVENTS_LIMIT);
@@ -1872,16 +1937,18 @@ pub(super) struct TimelineRow {
     pub(super) seq: i64,
     payload: String,
     inherited_from: Option<String>,
+    inherited_conversation: Option<String>,
 }
 
 impl TimelineRow {
-    /// One `seq, payload, own, name` row of [`activity_query`].
+    /// One `seq, payload, own, name, conversation` row of [`activity_query`].
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let own: bool = row.get(2)?;
         Ok(Self {
             seq: row.get(0)?,
             payload: row.get(1)?,
             inherited_from: (!own).then(|| row.get(3)).transpose()?,
+            inherited_conversation: if own { None } else { row.get(4)? },
         })
     }
 
@@ -1890,6 +1957,10 @@ impl TimelineRow {
         let mut event = timeline_event(record, self.seq, &self.payload)?;
         if let Some(source) = &self.inherited_from {
             mark_inherited(&mut event, false, lineage_label(record, source));
+            if record["agent"] == "codex" {
+                event["conversation_id"] = json!(self.inherited_conversation);
+                attachments::join_inherited_codex(&mut event);
+            }
         }
         Ok(event)
     }

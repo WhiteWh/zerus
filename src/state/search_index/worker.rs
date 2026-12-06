@@ -160,19 +160,17 @@ fn preparation_priority(catalog: &Value, elapsed: Duration) -> bool {
         && (catalog["discovery"] != "complete" || catalog["decoder_pending"] == true)
 }
 
-fn step(store: &mut Store, state: &Path, cancel: &AtomicBool) -> Result<()> {
-    store.discover(
-        state,
-        &DiscoveryBudget {
-            entries: 256,
-            path_bytes: 1 << 20,
-            deadline: Instant::now() + Duration::from_millis(25),
-        },
-        cancel,
-    )?;
-    if store.catalog_status()?["decoder_pending"] == true {
+fn step(store: &mut Store, state: &Path, cancel: &AtomicBool) -> Result<DiscoveryProgress> {
+    let discovery = store.discover_for_worker(state, cancel)?;
+    prepare_or_ingest(store, state, cancel)?;
+    Ok(discovery)
+}
+
+fn prepare_or_ingest(store: &mut Store, state: &Path, cancel: &AtomicBool) -> Result<()> {
+    let catalog = store.catalog_status()?;
+    if catalog["decoder_pending"] == true {
         store.prepare_metadata(state, &Budget::interactive(), cancel)?;
-    } else {
+    } else if catalog["discovery"] == "complete" {
         store.consume(state, &Budget::interactive(), cancel)?;
     }
     Ok(())
@@ -229,22 +227,66 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(&state.join("content-search-v1")).unwrap();
+        (temp, store)
+    }
+
+    fn discovered_metadata_fixture(count: usize) -> (tempfile::TempDir, Store) {
+        let (temp, store) = metadata_fixture(count);
         store
             .discover(
-                state,
+                temp.path(),
                 &DiscoveryBudget::interactive(),
                 &AtomicBool::new(false),
             )
             .unwrap();
         (temp, store)
     }
+
+    #[test]
+    fn slow_discovery_setup_does_not_starve_the_worker_census() {
+        use std::sync::Arc;
+
+        let (temp, mut store) = metadata_fixture(3);
+        let delay_setup = Arc::new(AtomicBool::new(false));
+        let delay = delay_setup.clone();
+        store.index.connection().update_hook(Some(
+            move |action: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if table == "meta"
+                    && action == rusqlite::hooks::Action::SQLITE_INSERT
+                    && delay.swap(false, Ordering::Relaxed)
+                {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            },
+        ));
+
+        let cancel = AtomicBool::new(false);
+        for _ in 0..8 {
+            delay_setup.store(true, Ordering::Relaxed);
+            step(&mut store, temp.path(), &cancel).unwrap();
+            assert!(
+                !delay_setup.load(Ordering::Relaxed),
+                "setup delay did not run"
+            );
+            let status = store.catalog_status().unwrap();
+            if status["discovery"] == "complete" {
+                assert_eq!(status["queued_paths"], 3);
+                return;
+            }
+        }
+        panic!(
+            "slow setup starved search discovery: {}",
+            store.catalog_status().unwrap()
+        );
+    }
+
     #[test]
     fn preparation_does_not_rewrite_untaken_metadata_rows() {
         use std::{
             collections::BTreeSet,
             sync::{Arc, Mutex},
         };
-        let (temp, mut store) = metadata_fixture(50);
+        let (temp, mut store) = discovered_metadata_fixture(50);
         let touched = Arc::new(Mutex::new(BTreeSet::new()));
         let collect = touched.clone();
         store.index.connection().update_hook(Some(
@@ -271,7 +313,7 @@ mod tests {
     }
     #[test]
     fn an_already_prepared_catalog_does_not_commit_unchanged_readiness() {
-        let (temp, mut store) = metadata_fixture(30);
+        let (temp, mut store) = discovered_metadata_fixture(30);
         for _ in 0..8 {
             store
                 .prepare_metadata(temp.path(), &Budget::interactive(), &AtomicBool::new(false))
@@ -458,6 +500,55 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_census_with_prepared_headers_cannot_ingest_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        for n in 0..20 {
+            let name = format!("codex/example/incomplete-{n}");
+            let record = json!({"version":1,"name":name,"agent":"codex","run_id":format!("run-{n}"),
+                "conversation_id":uuid::Uuid::new_v4().to_string(),"transcript":state.join("not-yet-opened.jsonl")});
+            fs::write(
+                state.join(format!("{:x}.json", Sha256::digest(name.as_bytes()))),
+                record.to_string(),
+            )
+            .unwrap();
+        }
+        let mut store = Store::open(&state.join("content-search-v1")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let partial = DiscoveryBudget {
+            entries: 12,
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..DiscoveryBudget::interactive()
+        };
+        let observed = store.discover(state, &partial, &cancel).unwrap();
+        assert!(observed.staged > 0 && !observed.complete);
+        let prepare = Budget {
+            deadline: Instant::now() + Duration::from_secs(2),
+            ..Budget::interactive()
+        };
+        store.prepare_metadata(state, &prepare, &cancel).unwrap();
+        let status = store.catalog_status().unwrap();
+        assert_eq!(status["discovery"], "incomplete");
+        assert_eq!(status["decoder_pending"], false);
+
+        // Model a discovery slice that had no time to stage any more paths.
+        let no_progress = DiscoveryBudget {
+            entries: 0,
+            ..DiscoveryBudget::interactive()
+        };
+        assert_eq!(
+            store
+                .discover(state, &no_progress, &cancel)
+                .unwrap()
+                .entries,
+            0
+        );
+        prepare_or_ingest(&mut store, state, &cancel).unwrap();
+        assert_eq!(store.catalog_status().unwrap()["discovery"], "incomplete");
+        assert_eq!(store.index.status().unwrap().sources, 0);
+    }
+
+    #[test]
     // WhiteWh fork: each bounded step is timed, and a hosted Windows runner
     // prepares too few headers per step: fork builds 211 and 214 failed it
     // (once passing on retry). Linux and macOS still run it.
@@ -477,19 +568,45 @@ mod tests {
             .unwrap();
         }
         let mut store = Store::open(&state.join("content-search-v1")).unwrap();
-        for _ in 0..128 {
-            step(&mut store, state, &AtomicBool::new(false)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut steps = 0;
+        let mut entries = 0;
+        let mut staged = 0;
+        let mut stalled_discovery_steps = 0;
+        while started.elapsed() < Duration::from_secs(60) {
+            let discovery = step(&mut store, state, &cancel).unwrap();
+            steps += 1;
+            entries += discovery.entries;
+            staged += discovery.staged;
+            stalled_discovery_steps +=
+                usize::from(!discovery.complete && discovery.entries == 0 && discovery.staged == 0);
             let status = store.catalog_status().unwrap();
+            if status["discovery"] == "complete" && status["decoder_pending"] == false {
+                assert_eq!(discovery::legacy_sources(state).unwrap().records.len(), 200);
+                return;
+            }
             assert_eq!(
                 store.index.status().unwrap().sources,
                 0,
                 "history work delayed metadata needed by fresh fallback"
             );
-            if status["discovery"] == "complete" && status["decoder_pending"] == false {
-                assert_eq!(discovery::legacy_sources(state).unwrap().records.len(), 200);
-                return;
-            }
         }
-        panic!("bounded header preparation did not converge");
+        let headers_prepared: u64 = store
+            .index
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM catalog_queue WHERE reader_version>=?",
+                [metadata_cache::VERSION],
+                |row| row.get(0),
+            )
+            .unwrap();
+        panic!(
+            "bounded header preparation did not converge after {steps} steps in {:?}: \
+             scanned {entries}, staged {staged}, {stalled_discovery_steps} incomplete discovery steps without progress, \
+             {headers_prepared}/200 headers prepared, status {}",
+            started.elapsed(),
+            store.catalog_status().unwrap()
+        );
     }
 }

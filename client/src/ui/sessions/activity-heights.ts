@@ -31,11 +31,11 @@ export class ActivityHeights {
   clear() { this.widths.clear(); }
 }
 
-/** Per transcript update: a row whose content changed loses its estimates,
- * and only loaded rows keep any, so the cache stays bounded by the current
- * transcript (older pages, a trimmed tail or a new target drop the rest). */
-export function syncActivityHeights(heights: ActivityHeights, previous: ReadonlyMap<string, string>, next: ReadonlyMap<string, string>) {
-  for (const [key, value] of next) if (value !== previous.get(key)) heights.invalidate(key);
+/** Per transcript update, changed rows keep their last measurement as an
+ * estimate until their scheduled DOM remeasurement. Only loaded rows keep any,
+ * so the cache stays bounded by the current transcript (older pages, a trimmed
+ * tail or a new target drop the rest). */
+export function syncActivityHeights(heights: ActivityHeights, _previous: ReadonlyMap<string, string>, next: ReadonlyMap<string, string>) {
   heights.retain(new Set(next.keys()));
 }
 

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 
+const SESSION_CHANGED: &str = "Session identity changed; no replacement session was selected";
+
 mod status;
 // Dormant original-claim resource support. Production freshness minting and
 // all producer/adapter wiring remain deliberately unavailable.
@@ -76,7 +78,7 @@ impl Scope {
             || (!self.original_session_id.is_empty()
                 && string(record, "session_id") != self.original_session_id)
         {
-            return Err("Session identity changed; no replacement session was selected".into());
+            return Err(SESSION_CHANGED.into());
         }
         Ok(())
     }
@@ -452,7 +454,12 @@ where
     if request.archive_id.is_some() && (name.starts_with("dsh/") || name.starts_with("opencode/")) {
         let _ = session_id::take_deferred(name);
     } else {
-        expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+        expect_or(
+            name,
+            &request.expected_run_id,
+            &request.expected_conversation_id,
+            SESSION_CHANGED,
+        )?;
     }
     atomic(path, &receipt(request, name, hash, "claimed").to_string())?;
     let scope = Scope {

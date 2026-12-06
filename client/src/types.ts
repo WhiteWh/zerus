@@ -309,6 +309,7 @@ export interface DesktopService {
     code: string;
   };
   connected: boolean;
+  local_catalog_delayed?: boolean;
   reconnecting?: boolean;
   epoch: string | null;
   generation: number | null;
@@ -433,10 +434,14 @@ export const isEmptyBatch = (b: Batch) =>
   !b.git?.length && !b.upserts.length && !b.removes.length && !b.replaces.length && !b.computers.length && !b.machines?.length && !b.activity.length
   && !b.desktop_service && !b.tasks?.length && !b.groups?.length && !b.grouping && !b.processes_view && !b.composer && !b.draft_keys && !b.composer_events?.length && !b.teams?.length;
 
+export interface ClaudeNativeInput { uuid: string; prompt_id: string }
+
 /** One Activity event as `inspect` returns it; unknown fields are kept. */
 export interface ActivityEvent {
   seq?: number;
   claude_prompt_id?: string;
+  claude_terminal?: boolean;
+  claude_native_input?: ClaudeNativeInput;
   claude_outbox_request_id?: string;
   claude_outbox?: boolean;
   claude_queued_outbox?: boolean;
@@ -926,6 +931,9 @@ export interface CreationCard {
   worktree_fenced?: boolean;
   worktree_refusal_id?: string;
   worktree_pending?: boolean;
+  worktree_recovery?: boolean;
+  worktree_store_ready?: boolean;
+  worktree_recovery_error?: string;
   can_resume: boolean; can_edit: boolean;
   /** The exact bound session's full name, empty until bound or on an older host. */
   bound_session: string;
@@ -1020,6 +1028,7 @@ export interface ClearControl {
 }
 /** One local message row (core `local_messages::LocalMessage`). */
 export interface LocalMessage {
+  claude_native_input?: ClaudeNativeInput;
   id: string; text: string; status: "sending" | "sent" | "error"; attachments: Record<string, unknown>[]; run_id: string; conversation_id: string;
   submitted_at: number; error: string; uncertain: boolean; message_id: string | null; submitted_text: string | null; source: string | null; voice: Record<string, unknown> | null;
 }
@@ -1044,6 +1053,7 @@ export interface WaitingMessage {
   /** Unix seconds from the original desktop enqueue. */
   queued_at?: number;
   preview: string;
+  text?: string;
   /** Metadata only. Waiting file bytes never leave the native outbox. */
   attachments?: Pick<AttachmentView, "name" | "mime" | "reference" | "bytes">[];
   state: "waiting" | "reserved" | "unknown" | "failed";
@@ -1062,7 +1072,27 @@ export interface SkipWaiting {
   queue_revision: number;
   queue: [string, WaitingMessage["state"]][];
 }
-export type WaitingRemovalIntent = { kind: "skip_unknown"; binding: SkipWaiting; restore?: boolean };
+export interface ClearedWaiting {
+  handle: number;
+  key: string;
+  request_id: string;
+  selection_epoch: number;
+  route_revision: number;
+  queue_revision: number;
+  editor_revision: number;
+  clear: {
+    id: string;
+    name: string;
+    session_id: string;
+    run_id: string;
+    predecessor: string;
+    reset: boolean;
+    successor?: string;
+  };
+}
+export type WaitingRemovalIntent =
+  | { kind: "skip_unknown"; binding: SkipWaiting; restore?: boolean }
+  | { kind: "cleared"; binding: ClearedWaiting; restore: boolean };
 export type DeliveryObservation = "accepted" | "no_input" | "unresolved";
 export interface TerminalOutboxReceipt {
   request_id: string;
@@ -1070,6 +1100,7 @@ export interface TerminalOutboxReceipt {
   conversation_id: string;
   queued_at?: number | null;
   preview: string;
+  text?: string;
   attachments: EventAttachment[];
   delivery_in_composer?: boolean;
 }
@@ -1091,6 +1122,7 @@ export interface ComposerView {
   ordinary_send_block?: string;
   waiting_in_zerus?: WaitingMessage[];
   skip_waiting?: SkipWaiting;
+  cleared_waiting?: ClearedWaiting;
   terminal_only_outbox?: TerminalOutboxReceipt[];
   attachments_available: boolean; attachments_reason: string; session_status: string; session_status_error: boolean; session_blocks_input: boolean;
   /** The open session's last read failed (Qt's m_inspectError). */

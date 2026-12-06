@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end lifecycle tests: private tmux socket, fake agents, no model calls."""
 import hashlib
+import helper_custody
 import hook_command_fixtures as shell_probes
 import receipt_locator
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,10 @@ import time
 import unittest
 from unittest import mock
 import uuid
+if os.name == 'posix':
+    import threading
+    import errno
+    import fcntl
 
 REPO = Path(__file__).resolve().parents[1]
 # The bounds of the report a missed stop deadline adds to its failure.
@@ -205,6 +210,50 @@ def signal_phase(phase):
             raise AssertionError("direct signal diagnostic source no longer matches AGENT")
         source = source.replace(before, after, 1)
     return source
+
+
+def _io_report_lines(root):
+    """Each HGS_TEST_IO_REPORT file: name, wall-clock mtime, and its rchar line."""
+    report_dir = root / 'io-reports'
+    if not report_dir.is_dir():
+        return []
+    reports = []
+    for path in sorted(report_dir.iterdir()):
+        try:
+            st = path.stat()
+            rchar = next((line for line in path.read_text(errors='replace').splitlines()
+                          if line.startswith('rchar ')), 'rchar <absent>')
+        except OSError:
+            continue
+        reports.append((path.name, st.st_mtime, rchar))
+    return reports
+
+
+def _subtree_entries(root, rel):
+    """Remaining files under one subtree: rel path, size, mtime_ns, inode."""
+    target = root / rel
+    if not target.is_dir():
+        return []
+    entries = []
+    for p in target.rglob('*'):
+        try:
+            st = p.lstat()
+            entries.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino))
+        except OSError:
+            pass
+    return entries
+
+
+def _sqlite_sidecars(root):
+    """Remaining index.sqlite3* sidecars: rel path, size, mtime_ns, inode."""
+    entries = []
+    for p in root.rglob('index.sqlite3*'):
+        try:
+            st = p.lstat()
+            entries.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino))
+        except OSError:
+            pass
+    return entries
 
 
 class DirectSignalTrace:
@@ -634,8 +683,12 @@ class MacPauseProbe:
 
 @unittest.skipUnless(TMUX, "tmux is required")
 class Harness(unittest.TestCase):
+    HELPER_TIMEOUT = 30
+    _io_seq = 0
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="hgs-pause-"))
+        self._io_seq = 0
+        self.custody = helper_custody.HelperCustody() if os.name == 'posix' else None
         self.bin = self.root / ".local/bin"
         self.bin.mkdir(parents=True)
         self.project = self.root / "project with spaces"
@@ -731,11 +784,38 @@ class Harness(unittest.TestCase):
             if time.monotonic() >= deadline:
                 self.fail(f"private tmux processes did not exit: {remaining}; preserved fixtures: {self.root}")
             time.sleep(0.02)
+        custody = getattr(self, "custody", None)
+        if custody is not None:
+            self.hgs("listing-index", "disable")
+            timeout = getattr(self, "HELPER_TIMEOUT", Harness.HELPER_TIMEOUT)
+            try:
+                custody.wait_until(time.monotonic() + timeout)
+            except (OSError, RuntimeError) as error:
+                self.fail(str(error))
+            coverage = self.root / 'state' / 'listing-coverage-v1'
+            name = 'certified-worker.lock'
+            try:
+                fd = os.open(coverage / name, os.O_RDWR)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                self.fail(f'listing-metadata {name} is unreadable: {error}')
+            else:
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as error:
+                        self.fail(f'listing-metadata {name} remains held after helper exit: {error}')
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            custody.close()
         self.remove_fixture_root()
 
     def remove_fixture_root(self):
         codex_refusal_artifacts.preserve(self.root, self.id(), REPO / "artifacts/test-results/python")
         wal = self.root / "state" / "delivery-receipts-v1.sqlite3-wal"
+        teardown_start = time.time()
 
         def failed(function, path, exception):
             # SQLite can remove this sidecar after rmtree enumerates it.
@@ -743,6 +823,23 @@ class Harness(unittest.TestCase):
             error = exception[1]
             if function is os.unlink and Path(path) == wal and isinstance(error, FileNotFoundError):
                 return
+            # Name the racing opener before raising: the hgs child whose io
+            # report mtime is later than teardown start, and the sidecars or
+            # metadata files it left behind.
+            reports = _io_report_lines(self.root)
+            late = [name for (name, mtime, _rchar) in reports if mtime > teardown_start]
+            print('SIDECAR diag path={0!r} error={1!r}\n'
+                  '  teardown_start={2}\n'
+                  '  io-reports={3!r}\n'
+                  '  late-report={4!r}\n'
+                  '  listing-metadata={5!r}\n'
+                  '  certified={6!r}\n'
+                  '  sidecars={7!r}'.format(
+                      path, error, teardown_start, reports, late,
+                      _subtree_entries(self.root, 'state/listing-metadata'),
+                      _subtree_entries(self.root, 'state/certified'),
+                      _sqlite_sidecars(self.root)),
+                  file=sys.stderr)
             raise error.with_traceback(exception[2])
 
         shutil.rmtree(self.root, onerror=failed)
@@ -754,11 +851,23 @@ class Harness(unittest.TestCase):
 
     def hgs(self, *args, rc=0, cwd=None):
         probe = getattr(self, "mac_pause_probe", None)
-        env = probe.environment(args, self.env, self.binding) if probe is not None else self.env
+        env = dict(probe.environment(args, self.env, self.binding) if probe is not None else self.env)
+        self._io_seq = getattr(self, '_io_seq', 0) + 1
+        report_dir = self.root / 'io-reports'
+        report_dir.mkdir(parents=True, exist_ok=True)
+        first = args[0] if args else 'hgs'
+        safe = ''.join(ch if ch.isalnum() else '_' for ch in str(first))
+        env['HGS_TEST_IO_REPORT'] = str(report_dir / f'{self._io_seq:04d}-{safe}')
+        custody = getattr(self, "custody", None)
         p = subprocess.run([str(HGS), *args], env=env,
-                           capture_output=True, text=True, timeout=20, cwd=cwd)
+                           capture_output=True, text=True, timeout=20, cwd=cwd,
+                           pass_fds=(custody.writer,) if custody is not None else ())
         stalled = p.returncode != rc and args[:1] == ("pause",) and "did not exit after SIGTERM" in p.stderr
-        self.assertEqual(p.returncode, rc, p.stdout + p.stderr + (self.stop_report() if stalled else ""))
+        diagnostics = ""
+        if stalled:
+            report = getattr(self, "stop_report", None)
+            diagnostics = report() if report is not None else Harness.stop_report(self)
+        self.assertEqual(p.returncode, rc, p.stdout + p.stderr + diagnostics)
         return p.stdout
 
     def stop_report(self):
@@ -3115,6 +3224,25 @@ exit $status
         self.assertEqual(self.binding(name)["conversation_id"], before["conversation_id"])
 
 
+@unittest.skipUnless(TMUX and not LEGACY_STATE and HGS.is_file() and HGS != REPO / "hgs",
+                     "tmux and a built native CLI are required")
+class SourceLauncher(unittest.TestCase):
+    def test_preserves_the_wrapper_for_native_hooks(self):
+        with tempfile.TemporaryDirectory(prefix="hgs-launcher-") as directory:
+            launcher = Path(directory).resolve() / "hgs"
+            debug = launcher.parent / "target" / "debug"
+            debug.mkdir(parents=True)
+            shutil.copy2(REPO / "hgs", launcher)
+            (debug / "hgs").symlink_to(HGS)
+            result = subprocess.run(
+                [sys.executable, str(REPO / "tests/test_pause.py"),
+                 "Lifecycle.test_wrapper_named_hgs_executable_keeps_one_hook_entry_per_event"],
+                env={**os.environ, "HGS_TEST_BIN": str(launcher)}, capture_output=True,
+                text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 @unittest.skipUnless(shutil.which("git"), "git is required")
 @unittest.skipIf(LEGACY_STATE, "Git session metadata requires the native CLI")
 class GitContext(Harness):
@@ -4502,9 +4630,12 @@ while True:
         name, old, archived = self.save_archive()
         archive_id = archived["archive_id"]
         before = self.archive_info(name, archive_id)
+        archive_path = self.root / "state" / "archives" / (archive_id + ".json")
+        archive_bytes = archive_path.read_bytes()
         self.hgs("resume", "claude/p/other", "--archive", archive_id, "-d", rc=1)
         self.hgs("kill", "claude/p/other", "--archive", archive_id, rc=1)
         self.assertInspectionEqual(self.archive_info(name, archive_id), before)
+        self.assertEqual(archive_path.read_bytes(), archive_bytes)
         Path(old["transcript"]).unlink()
         without_history = self.archive_info(name, archive_id)
         self.assertEqual(without_history["processes"]["notes"], ["Native process history is unavailable"])
@@ -4512,6 +4643,8 @@ while True:
         self.assertInspectionEqual(self.archive_info(name, archive_id), without_history)
         expected = json.loads(json.dumps(before))
         expected["processes"]["notes"] = without_history["processes"]["notes"]
+        self.assertEqual(expected.pop("user_message_bodies"), [])
+        self.assertNotIn("user_message_bodies", without_history)
         # #2162 / zerus-wyrqg: a missing saved conversation also removes the
         # Restore offer. Failed actions still leave the archive unchanged.
         self.assertIn("restore", expected["allowed_actions"])
@@ -4519,6 +4652,7 @@ while True:
         expected["action_reasons"]["restore"] = (
             "This session ended before its first message, so it saved no conversation to restore")
         self.assertInspectionEqual(without_history, expected)
+        self.assertEqual(archive_path.read_bytes(), archive_bytes)
         self.assertFalse(self.binding(name))
 
     def test_new_session_can_reuse_a_name_that_exists_only_in_archive(self):

@@ -35,7 +35,7 @@ import type { Session } from "../ui/sessions/types";
 
 /** What the store reads and drives; the app passes the bridge and the stores, tests their own. */
 export interface CreationsDeps {
-  bridge: Pick<typeof bridge, "creationsView" | "creationDetails" | "creationAction" | "creationPlan" | "onCreations">;
+  bridge: Pick<typeof bridge, "creationsView" | "creationDetails" | "creationAction" | "creationPlan" | "creationRecoverReceipts" | "onCreations">;
   notify(tone: "error" | "warn" | "info", text: string, sticky?: boolean): void;
   /** New session, loaded on demand (Edit choices…). */
   openNewSession(options: { agent: string; project: string; computer: string; account: string; recipe: Record<string, unknown> }): Promise<void>;
@@ -254,6 +254,14 @@ export function createCreations(deps: CreationsDeps) {
     }
   }
 
+  /** The eligible card's only recovery request; the native host owns confirmation and execution. */
+  async function recoverCreation(id: string): Promise<void> {
+    if (!cards[id]?.worktree_recovery) return;
+    try { await deps.bridge.creationRecoverReceipts(id); } catch (failure) {
+      deps.notify("error", errorText(failure), true);
+    }
+  }
+
   /** Edit choices… (1525-1528): New session with the operation as its recipe, while it can still be edited. */
   async function editChoices(id: string): Promise<void> {
     if (!cards[id]?.can_edit) return;
@@ -364,7 +372,7 @@ export function createCreations(deps: CreationsDeps) {
 
   return {
     creations, selectedCreation, selectedCard, revealed, adopted, cardVersion: (id: string) => versions[id] ?? 0,
-    start, apply, selectCreation, choose, act, editChoices, returnToFilters, admitted, adopt,
+    start, apply, selectCreation, choose, act, recoverCreation, editChoices, returnToFilters, admitted, adopt,
     withCreations, creationCount: shownCount, creationFooter, creationStatusMenu, searchCards,
     hideCreation: (id: string) => act(id, "hide"),
     details: (id: string) => deps.bridge.creationDetails(id),
@@ -411,6 +419,7 @@ export const creationCount = app.creationCount;
 export const searchCards = app.searchCards;
 export const withCreations = app.withCreations;
 export const runCreationAction = app.act;
+export const recoverCreation = app.recoverCreation;
 export const hideCreation = app.hideCreation;
 export const editChoices = app.editChoices;
 export const returnToFilters = app.returnToFilters;

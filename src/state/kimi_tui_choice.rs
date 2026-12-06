@@ -23,6 +23,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+pub(super) const PLAIN_SCREEN_LIMIT: usize = 512 << 10;
+
 /// Runs a read-only status observation in which each pane is captured at most
 /// once. A summary reads its pane for the effort footer and again for every
 /// eligible terminal chooser; they now share one screen instead of starting a
@@ -58,17 +60,22 @@ pub(super) fn plain(pane: &str) -> Result<Vec<u8>> {
         return Ok(screen);
     }
     let screen = backend::current().capture(pane, backend::Capture::Plain)?;
+    remember_plain(pane, screen.as_slice());
+    Ok(screen)
+}
+
+/// Keep the first plain screen within the current read-only observation.
+pub(super) fn remember_plain(pane: &str, screen: impl Into<Vec<u8>>) {
     OBSERVED.with(|screens| {
         if let Some(screens) = screens.borrow_mut().as_mut() {
-            screens.insert(pane.to_owned(), screen.clone());
+            screens.entry(pane.to_owned()).or_insert_with(|| screen.into());
         }
     });
-    Ok(screen)
 }
 
 pub(super) fn capture(record: &Value) -> Result<String> {
     let out = plain(string(record, "pane"))?;
-    if out.len() > 512 * 1024 {
+    if out.len() > PLAIN_SCREEN_LIMIT {
         return Err("Terminal snapshot is too large".into());
     }
     String::from_utf8(out).map_err(|_| "Invalid terminal text".into())

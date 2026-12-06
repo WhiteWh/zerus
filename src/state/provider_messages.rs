@@ -86,6 +86,16 @@ fn event_messages(agent: &str, id: &str, event: &Value) -> Vec<Value> {
                     body["message_id"] = json!(format!("codex-client:{client}"));
                 }
             }
+            if agent == "claude"
+                && event["sessionId"] == id
+                && event
+                    .get("promptSource")
+                    .is_none_or(|source| source == "typed")
+                && receipt_index::claude_prompt_uuid(string(&body, "message_id"))
+                && receipt_index::claude_prompt_uuid(string(&event, "promptId"))
+            {
+                body["claude_prompt_id"] = event["promptId"].clone();
+            }
             messages.push(body);
         } else {
             messages.push(message);
@@ -163,6 +173,10 @@ fn repeated(recent: &[Value], message: &Value) -> bool {
     if let Some(client) = message.get("codex_client_id") {
         return recent.iter().rev().take(4).any(|row| row.get("codex_client_id") == Some(client));
     }
+    // A typed Claude row has its own UUID even when two prompts are equal.
+    if message.get("claude_prompt_id").is_some() {
+        return recent.iter().rev().take(4).any(|row| row == message);
+    }
     message["type"] != "AgentThinking" && recent.iter().rev().take(4).any(|m| {
         m["type"] == message["type"]
             && m["detail"] == message["detail"]
@@ -195,12 +209,21 @@ pub(super) fn read(record: &Value) -> Result<Vec<Value>> {
     })
 }
 
-pub(super) fn read_activity(record: &Value) -> Result<Vec<Value>> {
+fn read_activity(record: &Value) -> Result<Vec<Value>> {
+    recent(record).map(|(rows, _, _)| rows)
+}
+
+pub(super) fn recent(record: &Value) -> Result<(Vec<Value>, bool, bool)> {
+    // WhiteWh fork (P2.3): Watch's incremental index answers for a transcript
+    // it follows, unless the conversation inherits a Codex fork's history,
+    // which only the full read below joins.
     if let Some(messages) = super::watch_index::messages(record) {
-        return Ok(messages);
+        if !inherits_history(record) {
+            return Ok((messages, false, false));
+        }
     }
     if string(record, "agent") == "kimi" {
-        return kimi_messages::read(record);
+        return kimi_messages::read(record).map(|rows| (rows, false, false));
     }
     read_snapshot(record,None)
 }
@@ -216,12 +239,31 @@ thread_local! { pub(super) static PROJECTION_NOW: std::cell::RefCell<Option<Valu
 
 /// Full scan of a read-only prefix for replay qualification. None preserves
 /// the command-line reader's existing tail behaviour.
-pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<Vec<Value>> {
+/// Whether a Codex conversation joins rows of the conversation it forked
+/// from (or cannot tell): Watch's index of its own transcript lacks them.
+fn inherits_history(record: &Value) -> bool {
+    if string(record, "agent") != "codex" {
+        return false;
+    }
     let Some((agent, id, path)) = transcript(record) else {
-        return Ok(vec![]);
+        return false;
     };
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    first_line(&mut file, agent, id)?;
+    let Ok(mut file) = File::open(&path) else {
+        return true;
+    };
+    let Ok(first) = first_line(&mut file, agent, id) else {
+        return true;
+    };
+    let chain = codex_fork_history::chain(record, &path, &first);
+    chain.unavailable || chain.paginated || !chain.sources.is_empty()
+}
+
+pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<(Vec<Value>, bool, bool)> {
+    let Some((agent, id, path)) = transcript(record) else {
+        return Ok((vec![], false, false));
+    };
+    let mut file = File::open(&path).map_err(|e| e.to_string())?;
+    let first = first_line(&mut file, agent, id)?;
     let length = file
         .metadata()
         .map_err(|e| e.to_string())?
@@ -235,7 +277,9 @@ pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<Vec
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let mut messages: Vec<Value> = Vec::new();
-    let since = own_since(record);
+    let chain = codex_fork_history::chain(record, &path, &first);
+    let fork_history = chain.unavailable || !chain.sources.is_empty();
+    let since = if chain.paginated { 0.0 } else { own_since(record) };
     // Owner, 2026-11-09: Claude Code 2.1.3xx writes the replies between tool
     // calls only as content-addressed `api-request-blob` lines (no timestamp);
     // the `api-request` that sends them next carries the time.
@@ -271,6 +315,17 @@ pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<Vec
     for blob in pending.drain(..) {
         push_blob(&mut messages, agent, id, blob, &now, since);
     }
+    let mut unavailable = chain.unavailable;
+    let mut budget = 8 * 1024 * 1024;
+    for mut source in chain.sources {
+        match inherited_tail(&mut source, &mut budget) {
+            Ok((rows, available)) => {
+                unavailable |= !available;
+                messages.extend(rows);
+            }
+            Err(_) => unavailable = true,
+        }
+    }
     messages.sort_by(|a,b|a["at"].as_f64().unwrap_or(0.).total_cmp(&b["at"].as_f64().unwrap_or(0.)));
     // Body candidates have their own bounded window; they do not evict the
     // existing newest hundred assistant messages.
@@ -286,7 +341,49 @@ pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<Vec
         *count <= 100
     });
     messages.reverse();
-    Ok(messages)
+    Ok((messages, unavailable, fork_history))
+}
+
+fn inherited_tail(source: &mut codex_fork_history::Source, budget: &mut u64) -> Result<(Vec<Value>, bool)> {
+    use codex_fork_history::End;
+    let start = match source.end {
+        End::Bytes(_) => source.len.saturating_sub(*budget),
+        End::Rows(_) => 0,
+    };
+    let mut skip = false;
+    if start > 0 {
+        source.file.seek(SeekFrom::Start(start - 1)).map_err(|_| codex_fork_history::NOTICE)?;
+        let mut previous = [0];
+        source.file.read_exact(&mut previous).map_err(|_| codex_fork_history::NOTICE)?;
+        skip = previous[0] != b'\n';
+    }
+    source.file.seek(SeekFrom::Start(start)).map_err(|_| codex_fork_history::NOTICE)?;
+    let mut bytes = Vec::new();
+    (&mut source.file).take((*budget).min(source.len - start)).read_to_end(&mut bytes)
+        .map_err(|_| codex_fork_history::NOTICE)?;
+    *budget -= bytes.len() as u64;
+    let mut offset = start;
+    let mut rows = Vec::new();
+    let mut remaining = match source.end { End::Rows(end) => end, End::Bytes(_) => u64::MAX };
+    for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if remaining == 0 || !part.ends_with(b"\n") {
+            break;
+        }
+        let position = offset;
+        offset += part.len() as u64;
+        remaining -= 1;
+        if std::mem::take(&mut skip) || part.len() > LINE_BYTES {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice(part) else { continue };
+        if let Some((mut row, _)) = search::provider_event("codex", &value) {
+            if !repeated(&rows, &row) {
+                source.mark(&mut row, position);
+                rows.push(row);
+            }
+        }
+    }
+    Ok((rows, match source.end { End::Rows(_) => remaining == 0, End::Bytes(_) => *budget > 0 || offset == source.len }))
 }
 
 /// What a [`Tail`] read found.
@@ -329,7 +426,10 @@ impl Tail {
         let (agent, id, path) = transcript(record)?;
         let identity = crate::platform::file_identity(&path)?;
         let mut file = File::open(&path).ok()?;
-        let head: [u8; 32] = Sha256::digest(first_line(&mut file, agent, id).ok()?).into();
+        let first = first_line(&mut file, agent, id).ok()?;
+        let head: [u8; 32] = Sha256::digest(&first).into();
+        let paginated = agent == "codex" && serde_json::from_slice(&first)
+            .is_ok_and(|header| codex_fork_history::paginated(&header));
         let offset = file.metadata().ok()?.len();
         // Opened during a write, the rest of that line is skipped.
         let mut last = [0u8; 1];
@@ -347,7 +447,7 @@ impl Tail {
             partial: Vec::new(),
             skipping,
             recent: Vec::new(),
-            since: own_since(record),
+            since: if paginated { 0.0 } else { own_since(record) },
         })
     }
 
@@ -718,6 +818,29 @@ mod full_own_message {
             assert_eq!(messages[0]["detail"], text);
             assert_eq!(messages[0]["type"], "UserMessageBody");
         }
+    }
+
+    #[test]
+    fn typed_claude_bodies_keep_distinct_prompt_ids_for_equal_sends() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let first_prompt = uuid::Uuid::new_v4().to_string();
+        let other_prompt = uuid::Uuid::new_v4().to_string();
+        let first = json!({"type":"user","sessionId":id,"timestamp":100.0,"promptSource":"typed",
+            "uuid":uuid::Uuid::new_v4(), "promptId": first_prompt,
+            "message":{"role":"user","content":[{"type":"text","text":"same"}]}});
+        let mut other = first.clone();
+        other["uuid"] = json!(uuid::Uuid::new_v4());
+        other["promptId"] = json!(other_prompt);
+        let body = |row: &Value| line_messages("claude", &id, row.to_string().as_bytes()).remove(0);
+        let first_body = body(&first);
+        let other_body = body(&other);
+        assert_eq!(first_body["claude_prompt_id"], first_prompt);
+        assert_eq!(first_body["message_id"], first["uuid"]);
+        assert_eq!(other_body["claude_prompt_id"], other_prompt);
+        assert!(!repeated(std::slice::from_ref(&first_body), &other_body));
+        assert!(repeated(std::slice::from_ref(&first_body), &first_body));
+        other["promptSource"] = json!("queued");
+        assert!(body(&other)["claude_prompt_id"].is_null());
     }
 
     #[test]

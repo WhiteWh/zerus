@@ -8,16 +8,18 @@ while [ -L "$entry" ]; do
     case "$link" in /*) entry=$link ;; *) entry=$parent/$link ;; esac
 done
 here=$(CDPATH= cd -P -- "$(dirname -- "$entry")" && pwd)
-export HGS_EXECUTABLE="$here/hgs"
 for binary in "$here/target/debug/hgs" "$here/target/release/hgs" "$here/.rust-build/target/release/hgs"; do
-    if [ -x "$binary" ]; then exec "$binary" "$@"; fi
+    if [ -x "$binary" ]; then
+        export HGS_EXECUTABLE="${HGS_EXECUTABLE:-$here/hgs}"
+        exec "$binary" "$@"
+    fi
 done
 # Deployed legacy hooks can still refer to the source checkout after installation.
 installed="${HOME}/.local/bin/hgs"
 if [ -x "$installed" ] && [ ! "$installed" -ef "$here/hgs" ]; then
     magic=$(od -An -tx1 -N4 "$installed" | tr -d ' \n')
     case "$magic" in 7f454c46|cffaedfe|feedfacf|cafebabe|bebafeca)
-        export HGS_EXECUTABLE="$installed"
+        export HGS_EXECUTABLE="${HGS_EXECUTABLE:-$installed}"
         exec "$installed" "$@"
     esac
 fi

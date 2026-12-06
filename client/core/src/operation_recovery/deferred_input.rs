@@ -99,6 +99,9 @@ pub struct Checkpoint {
     /// The run and conversation the user consented against.
     pub run_id: String,
     pub conversation_id: String,
+    /// The bound reset route of a verified fresh Send; absent on ordinary sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_clear_id: Option<String>,
     /// An answer's question; absent for every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Question>,
@@ -145,6 +148,7 @@ impl Checkpoint {
             message_sha256: intent.message_sha256,
             run_id: intent.run_id,
             conversation_id: intent.conversation_id,
+            fresh_clear_id: None,
             question: intent.question,
             start: intent.start,
             retry_of: intent.retry_of,
@@ -216,6 +220,10 @@ impl Checkpoint {
             && digest(&self.message_sha256)
             && id(&self.run_id)
             && id(&self.conversation_id)
+            && self
+                .fresh_clear_id
+                .as_deref()
+                .is_none_or(|id| self.kind == Kind::Send && canonical_uuid(id))
             && self
                 .retry_of
                 .as_deref()

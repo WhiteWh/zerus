@@ -3,9 +3,21 @@ use serde::{Deserialize, Serialize};
 use zerus_desktop_migration::canonical_uuid;
 
 pub const HELP_MARKER: &str = "Desktop verified send ABI: desktop-verified-send-v1";
+pub const FRESH_HELP_MARKER: &str =
+    "Desktop verified fresh send ABI: desktop-verified-fresh-send-v1";
 pub const VERSION: u8 = 1;
 /// The same bound as the owned original helper's stdin and pipe custody.
 pub const ENVELOPE_BYTES: usize = 1 << 20;
+// Full ordinary attachment allowance plus the escaped wire and clear binding.
+const FRESH_ENVELOPE_BYTES: usize = 30 << 20;
+
+pub const fn envelope_bytes(fresh: bool) -> usize {
+    if fresh {
+        FRESH_ENVELOPE_BYTES
+    } else {
+        ENVELOPE_BYTES
+    }
+}
 
 /// A host's corroborated observation of one run. Never an input permit.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -43,6 +55,41 @@ impl Readiness {
 pub struct Intent {
     pub session_id: String,
     pub send: super::deferred_send::Intent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<Clear>,
+}
+
+/// One host-observed reset or its accepted main SessionStart. The frontend
+/// uses this as an intent binding; the host checks its current record again.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Clear {
+    pub id: String,
+    pub name: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub predecessor: String,
+    pub reset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+}
+
+impl Clear {
+    pub fn valid(&self) -> bool {
+        canonical_uuid(&self.id)
+            && canonical_uuid(&self.session_id)
+            && self.name.starts_with("codex/")
+            && !self.run_id.is_empty()
+            && !self.predecessor.is_empty()
+            && self
+                .successor
+                .as_ref()
+                .map_or(self.reset, |id| !id.is_empty() && *id != self.predecessor)
+    }
+
+    pub fn awaiting_start(&self) -> bool {
+        self.valid() && self.reset && self.successor.is_none()
+    }
 }
 
 impl Intent {
@@ -53,7 +100,7 @@ impl Intent {
     pub fn verify(&self) -> Result<super::deferred_send::Plan, &'static str> {
         if !canonical_uuid(&self.session_id)
             || !self.send.session.starts_with("codex/")
-            || self.send.original.len() > ENVELOPE_BYTES
+            || self.send.original.len() > envelope_bytes(self.clear.is_some())
             || self.send.checkpoint.len() > zerus_watch_protocol::CONTROL_LINE_BYTES
         {
             return Err("invalid_verified_send_intent");
@@ -61,6 +108,15 @@ impl Intent {
         let plan = self.send.clone().verify_original()?.plan;
         if plan.conversation_id.is_empty() {
             return Err("invalid_verified_send_conversation");
+        }
+        if self.clear.as_ref().is_some_and(|clear| {
+            !clear.awaiting_start()
+                || clear.name != plan.session
+                || clear.session_id != self.session_id
+                || clear.run_id != plan.run_id
+                || clear.predecessor != plan.conversation_id
+        }) {
+            return Err("invalid_verified_fresh_send_clear");
         }
         Ok(plan)
     }
@@ -110,6 +166,7 @@ pub(super) mod tests {
         });
         Intent {
             session_id: "11111111-1111-4111-8111-111111111111".into(),
+            clear: None,
             send: super::super::deferred_send::Intent {
                 scope: super::super::deferred_send::Scope {
                     configuration: "0".repeat(64),
@@ -144,5 +201,37 @@ pub(super) mod tests {
             oversized.verify().unwrap_err(),
             "invalid_verified_send_intent"
         );
+    }
+
+    #[test]
+    fn fresh_send_is_pinned_to_one_verified_reset() {
+        let mut original = intent(b"original file");
+        original.clear = Some(Clear {
+            id: "33333333-3333-4333-8333-333333333333".into(),
+            name: original.send.session.clone(),
+            session_id: original.session_id.clone(),
+            run_id: "run-one".into(),
+            predecessor: "conversation-one".into(),
+            reset: true,
+            successor: None,
+        });
+        assert!(original.valid());
+        for field in [
+            "name",
+            "session_id",
+            "run_id",
+            "predecessor",
+            "successor",
+            "reset",
+        ] {
+            let mut changed = serde_json::to_value(&original).unwrap();
+            changed["clear"][field] = if field == "reset" {
+                json!(false)
+            } else {
+                json!("changed")
+            };
+            let changed: Intent = serde_json::from_value(changed).unwrap();
+            assert!(!changed.valid(), "{field} cannot be rebound");
+        }
     }
 }

@@ -447,6 +447,11 @@ impl Catalog {
             return Err("Receipt index is unavailable".into());
         }
         let path = state.join(DATABASE);
+        #[cfg(unix)]
+        if create {
+            crate::sqlite_file::create(&path).map_err(|_| "Receipt index is unavailable")?;
+        }
+        #[cfg(not(unix))]
         if create {
             match crate::platform::private_open(OpenOptions::new().write(true).create_new(true))
                 .open(&path)

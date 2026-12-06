@@ -421,7 +421,7 @@ impl Frame {
             || request.expected_run_id != string(record, "run_id")
             || request.expected_conversation_id != string(record, "conversation_id")
         {
-            return Err("Session identity changed; refresh before changing effort".into());
+            return Err(crate::state::effort::EFFORT_TARGET_CHANGED.into());
         }
         Ok(())
     }

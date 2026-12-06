@@ -48,9 +48,9 @@ impl<'a> Staged<'a> {
     pub(in crate::state) fn create(directory: &'a Directory) -> Result<Self> {
         directory.verify()?;
         let name = format!(".zerus-conversation-{}.tmp", uuid::Uuid::new_v4());
-        // The shared creator verifies inherited ownership/DACL, regular-file
+        // The shared creator verifies private ownership/DACL, regular-file
         // shape and one link BEFORE the caller may write any conversation bytes.
-        let original_file = create_private_source(&directory.path.join(&name))?;
+        let original_file = create_private_source(directory, &name)?;
         directory.verify()?;
         let original = object(&original_file)?;
         // Streaming gets a duplicate of the same file object. The original

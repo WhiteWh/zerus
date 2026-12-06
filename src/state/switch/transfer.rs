@@ -79,6 +79,7 @@ fn time_left(until: Instant) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", derive(serde::Deserialize, serde::Serialize))]
 struct Stamp {
     identity: crate::platform::FileIdentity,
     bytes: u64,
@@ -176,6 +177,10 @@ fn digest(path: &Path, until: Instant) -> Result<String> {
     read_regular(path, until, |_| Ok(()))
 }
 
+fn fingerprint(path: &Path, until: Instant) -> Result<(String, Stamp)> {
+    read_opened(regular(path, until)?, until, || regular(path, until), &mut |_| Ok(()))
+}
+
 fn regular_at(
     directory: &crate::state::repositories::directory::Directory,
     name: &str,
@@ -183,8 +188,13 @@ fn regular_at(
 ) -> Result<(std::fs::File, Stamp)> {
     time_left(until)?;
     let file = destination::open(directory, name, false)?;
+    let stamp = regular_stamp(&file, until)?;
+    Ok((file, stamp))
+}
+
+fn regular_stamp(file: &std::fs::File, until: Instant) -> Result<Stamp> {
     let (identity, metadata) =
-        crate::platform::FileIdentity::with_metadata(&file).map_err(|e| e.to_string())?;
+        crate::platform::FileIdentity::with_metadata(file).map_err(|e| e.to_string())?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
         || metadata.len() > CONVERSATION_BYTES
@@ -194,13 +204,10 @@ fn regular_at(
         );
     }
     time_left(until)?;
-    Ok((
-        file,
-        Stamp {
-            identity,
-            bytes: metadata.len(),
-        },
-    ))
+    Ok(Stamp {
+        identity,
+        bytes: metadata.len(),
+    })
 }
 fn digest_at(
     directory: &crate::state::repositories::directory::Directory,
@@ -303,12 +310,89 @@ fn check_until(record: &Value, target_home: &Path, until: Instant) -> Result<Adm
     })))
 }
 
-pub(in crate::state) fn copy(prepared: &Prepared) -> Result<PathBuf> {
-    copy_prepared(prepared, |_| Ok(()), |_| Ok(()))
+pub(in crate::state) fn copy(prepared: &Prepared, admit: impl FnOnce() -> Result<()>) -> Result<Copy> {
+    if prepared.destination.is_some() {
+        // Reuse has no publication. Finish verifying the existing copy
+        // before admitting the launch.
+        let copied = copy_prepared(prepared, |_| Ok(()), |_| Ok(()))?;
+        admit()?;
+        return Ok(copied);
+    }
+    copy_prepared(prepared, |_| admit(), |_| Ok(()))
+}
+
+/// The copied conversation in the target account, with the evidence needed to
+/// undo only this switch's own copy. `created` is false when the destination
+/// already existed at preflight (a pre-existing copy is never removed), and
+/// `identity` is the exact object published, so a replacement is never removed.
+pub(in crate::state) struct Copy {
+    pub path: PathBuf,
+    created: bool,
+    identity: Stamp,
+    #[cfg(target_os = "linux")]
+    pub source: Frontier,
+    #[cfg(windows)]
+    directory: crate::state::repositories::directory::Directory,
+    #[cfg(windows)]
+    name: String,
+}
+
+impl std::fmt::Debug for Copy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Copy")
+            .field("path", &self.path)
+            .field("created", &self.created)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(in crate::state) struct Frontier {
+    path: PathBuf,
+    fingerprint: (String, Stamp),
+}
+
+#[cfg(target_os = "linux")]
+impl Frontier {
+    pub(super) fn verify(&self, record: &Value) -> Result<()> {
+        if Path::new(string(record, "transcript")) != self.path
+            || fingerprint(&self.path, Instant::now() + IO_TIME)? != self.fingerprint
+        {
+            return Err("The original conversation changed after it was copied".into());
+        }
+        Ok(())
+    }
+}
+
+impl Copy {
+    /// Remove only the copy this switch itself created, never a pre-existing
+    /// destination or a replacement that arrived after the copy. Windows
+    /// verifies and disposes of the file through one handle. Unix retains the
+    /// copy because unlinking would resolve the name again.
+    #[cfg(windows)]
+    pub(in crate::state) fn remove_own(self) {
+        if !self.created {
+            return;
+        }
+        let until = Instant::now() + IO_TIME;
+        let Ok(file) = destination::open_for_removal(&self.directory, &self.name) else {
+            return;
+        };
+        if regular_stamp(&file, until) == Ok(self.identity)
+            && crate::platform::verify_private_file(&file).is_ok_and(|private| private)
+        {
+            let _ = destination::remove(file);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(in crate::state) fn remove_own(self) {}
 }
 
 #[cfg(test)]
-fn copy_checked(record: &Value, target_home: &Path) -> Result<PathBuf> {
+fn copy_checked(record: &Value, target_home: &Path) -> Result<Copy> {
     copy_before_publish(record, target_home, |_| Ok(()))
 }
 
@@ -317,7 +401,7 @@ fn copy_before_publish(
     record: &Value,
     target_home: &Path,
     before_publish: impl FnOnce(&Path) -> Result<()>,
-) -> Result<PathBuf> {
+) -> Result<Copy> {
     match check(record, target_home)? {
         Admission::Ready(prepared) => copy_prepared(&prepared, before_publish, |_| Ok(())),
         Admission::Unavailable(reason) => Err(reason.into()),
@@ -328,11 +412,11 @@ fn copy_prepared(
     prepared: &Prepared,
     before_publish: impl FnOnce(&Path) -> Result<()>,
     before_verify: impl FnOnce(&Path) -> Result<()>,
-) -> Result<PathBuf> {
+) -> Result<Copy> {
     let until = Instant::now() + IO_TIME;
     let source = &prepared.source;
     let target = &prepared.target;
-    let before = digest(source, until)?;
+    let (before, _source_stamp) = fingerprint(source, until)?;
     let held = prepared.directory.open()?;
     let directory = held.last().unwrap_or_else(|| prepared.directory.anchor());
     let name = target
@@ -376,12 +460,13 @@ fn copy_prepared(
             directory.verify()?;
         }
         before_publish(target)?;
+        time_left(until)?;
         staging.publish(name)?;
         retained = Some(staging);
         original
     };
     before_verify(target)?;
-    if digest(source, until)? != before || digest_at(directory, name, until)? != (before, expected)
+    if digest(source, until)? != before || digest_at(directory, name, until)? != (before.clone(), expected)
     {
         // Retain both the original and any replacement on uncertainty.
         return Err(
@@ -404,7 +489,17 @@ fn copy_prepared(
     drop(retained);
 
     time_left(until)?;
-    Ok(target.clone())
+    Ok(Copy {
+        path: target.clone(),
+        created: prepared.destination.is_none(),
+        identity: expected,
+        #[cfg(target_os = "linux")]
+        source: Frontier { path: source.clone(), fingerprint: (before, _source_stamp) },
+        #[cfg(windows)]
+        directory: crate::state::repositories::directory::Directory::open(&directory.path)?,
+        #[cfg(windows)]
+        name: name.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -424,7 +519,7 @@ mod tests {
         };
         assert!(!home.exists(), "preflight must not create the target home");
         let original_parent = prepared.directory.anchor().object().unwrap();
-        assert_eq!(copy(&prepared).unwrap(), prepared.target);
+        assert_eq!(copy(&prepared, || Ok(())).unwrap().path, prepared.target);
         assert_eq!(
             prepared.directory.anchor().object().unwrap(),
             original_parent
@@ -532,7 +627,7 @@ mod tests {
         };
         std::fs::create_dir_all(prepared.target.parent().unwrap()).unwrap();
         std::fs::write(&prepared.target, "original").unwrap();
-        assert!(copy(&prepared)
+        assert!(copy(&prepared, || Ok(()))
             .unwrap_err()
             .contains("appeared after preflight"));
         assert_eq!(std::fs::read(&prepared.target).unwrap(), b"original");
@@ -596,7 +691,7 @@ mod tests {
         let moved = root.path().join("original-directory");
         std::fs::rename(parent, &moved).unwrap();
         std::fs::create_dir(parent).unwrap();
-        assert!(copy(&prepared).is_err(), "redirected directory must refuse");
+        assert!(copy(&prepared, || Ok(())).is_err(), "redirected directory must refuse");
         assert!(!target.exists(), "replacement directory received a copy");
         assert_eq!(std::fs::read(&source).unwrap(), b"original");
     }
@@ -746,10 +841,11 @@ mod tests {
             json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
         let next = root.path().join("next");
         let copied = copy_checked(&record, &next).unwrap();
-        assert_eq!(copied, next.join("projects/-w/c1.jsonl"));
-        assert_eq!(std::fs::read(&copied).unwrap(), b"{\"turn\":1}\n");
-        assert_eq!(copy_checked(&record, &next).unwrap(), copied);
-        std::fs::write(&copied, "{\"turn\":2}\n").unwrap();
+        assert_eq!(copied.path, next.join("projects/-w/c1.jsonl"));
+        assert!(copied.created);
+        assert_eq!(std::fs::read(&copied.path).unwrap(), b"{\"turn\":1}\n");
+        assert_eq!(copy_checked(&record, &next).unwrap().path, copied.path);
+        std::fs::write(&copied.path, "{\"turn\":2}\n").unwrap();
         assert_eq!(
             check(&record, &next).unwrap_err(),
             "the target account already has a different copy of this conversation"
@@ -770,5 +866,67 @@ mod tests {
             copy_checked(&same, &home).unwrap_err(),
             "the conversation already belongs to this account"
         );
+    }
+
+    #[test]
+    fn remove_own_removes_only_this_switchs_fresh_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("work/c1.jsonl");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "{\"turn\":1}\n").unwrap();
+        let record =
+            json!({"agent":"claude","conversation_id":"c1","launch_dir":"/w","transcript":source});
+        let next = root.path().join("next");
+        // A second switch reuses the first copy. Its cleanup has no authority.
+        let created = copy_checked(&record, &next).unwrap();
+        assert!(created.created);
+        let created_path = created.path.clone();
+        let preexisting = copy_checked(&record, &next).unwrap();
+        assert!(!preexisting.created);
+        preexisting.remove_own();
+        assert!(created_path.exists());
+
+        // Windows deletes its own unchanged copy. Unix retains it.
+        created.remove_own();
+        #[cfg(windows)]
+        assert!(!created_path.exists());
+        #[cfg(unix)]
+        assert!(created_path.exists());
+        // A genuinely new replacement at the same path (a different object)
+        // is never removed, even though the pathname matches. Use a fresh
+        // destination so the copy is actually created, not reused.
+        let elsewhere = root.path().join("elsewhere");
+        let fresh = copy_checked(&record, &elsewhere).unwrap();
+        assert!(fresh.created);
+        let fresh_path = fresh.path.clone();
+        let original_path = fresh_path.with_extension("original");
+        #[cfg(windows)]
+        {
+            // The parent pin denies path-based rename sharing. Move the exact
+            // private leaf by handle and publish the replacement under that pin.
+            let reader = fresh.directory.read_private(&fresh.name).unwrap();
+            assert_eq!(
+                regular_stamp(&reader, Instant::now() + IO_TIME).unwrap(),
+                fresh.identity
+            );
+            let moved = fresh
+                .directory
+                .move_private_for_fault(
+                    &reader,
+                    &fresh.name,
+                    original_path.file_name().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            fresh.directory.write_new(&fresh.name, b"replacement").unwrap();
+            moved.verify_replacement().unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::fs::rename(&fresh_path, &original_path).unwrap();
+            std::fs::write(&fresh_path, "replacement").unwrap();
+        }
+        fresh.remove_own();
+        assert_eq!(std::fs::read(&fresh_path).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&original_path).unwrap(), b"{\"turn\":1}\n");
     }
 }

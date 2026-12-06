@@ -6,6 +6,7 @@ use super::input::{self, Options};
 use super::{not_found_team, storage};
 use crate::config::Config;
 use crate::teams::ops::Actor;
+use crate::teams::person::CliPerson;
 use crate::teams::store::{Cursor, Page, Store, TeamRow};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,16 +16,24 @@ use zerus_team_plan::problem::code;
 use zerus_team_plan::Problem;
 
 /// Explicit, bounded Git read for the Advance base form, never a polling read.
-pub(super) fn base(config: &Config, caller: &Caller, args: &[String]) -> Result<Value, Problem> {
+pub(super) fn base(
+    config: &Config,
+    caller: &Caller,
+    args: &[String],
+    person: Option<&CliPerson>,
+) -> Result<Value, Problem> {
     let options = Options::parse(args, &["--team"], &[])?;
     options.nothing_else("base")?;
-    let store = Store::open(&config.state)?;
-    let identity = actor::resolve(&store, caller)?;
+    let store = actor::open(config, person)?;
+    let identity = actor::resolve_admitted(&store, caller, person)?;
     actor::person_only(&identity, "base")?;
     let id = actor::target_team(&store, &identity, options.team()?)?;
     let team = store.team(&id)?.ok_or_else(|| not_found_team(&id))?;
     let repo = crate::desktop::teams::repository(config, &team)?;
     let refs = crate::teams::integrate::main_refs(&repo)?;
+    if let Some(person) = person {
+        person.recheck()?;
+    }
     Ok(
         json!({"ok":true,"actor":actor::view(&identity.actor),"team":id,"revision":team.revision,"base_commit":team.base_commit,"refs":refs}),
     )
@@ -209,8 +218,9 @@ pub(super) fn list_teams(
         .map(|row| {
             let summary = progress.remove(&row.id).unwrap_or_default();
             let notices = match &store.db {
-                Some(db) if matches!(identity.actor, Actor::Person { .. }) =>
-                    crate::teams::store::person_contact::unread(db, &row.id)?,
+                Some(db) if matches!(identity.actor, Actor::Person { .. }) => {
+                    crate::teams::store::person_contact::unread(db, &row.id)?
+                }
                 _ => 0,
             };
             let mut value = listed_team(&store, row, summary)?;
@@ -295,11 +305,16 @@ fn global_rows_with_next(
 
 /// `waiting [--limit] [--after]`: every open owner card, oldest first. The
 /// person's read; a lead sees its own team's cards with `cards`.
-pub(super) fn waiting(config: &Config, caller: &Caller, args: &[String]) -> Result<Value, Problem> {
+pub(super) fn waiting(
+    config: &Config,
+    caller: &Caller,
+    args: &[String],
+    person: Option<&CliPerson>,
+) -> Result<Value, Problem> {
     let options = Options::parse(args, &["--limit", "--after"], &[])?;
     options.nothing_else("waiting")?;
-    let store = Store::open(&config.state)?;
-    let identity = actor::resolve(&store, caller)?;
+    let store = actor::open(config, person)?;
+    let identity = actor::resolve_admitted(&store, caller, person)?;
     actor::person_only(&identity, "waiting")?;
     let (limit, cursor) = options.page()?;
     let cursor = cursor.map(input::parse_cursor).transpose()?;
@@ -318,6 +333,9 @@ pub(super) fn waiting(config: &Config, caller: &Caller, args: &[String]) -> Resu
             Ok(row)
         })
         .collect::<Result<Vec<_>, Problem>>()?;
+    if let Some(person) = person {
+        person.recheck()?;
+    }
     global_rows_with_next(&identity, rows, page.next.as_ref())
 }
 
@@ -516,7 +534,7 @@ pub(super) fn evidence(
         .stages
         .iter()
         .map(|stage| {
-            json!({
+            let mut value = json!({
                 "node": stage.node,
                 "kind": stage.kind,
                 "round": stage.round,
@@ -527,9 +545,16 @@ pub(super) fn evidence(
                     "pass": verdict.pass,
                     "text": verdict.text,
                 })),
-            })
+            });
+            if let Some(receipt) = &stage.land_receipt {
+                value["land_receipt"] = serde_json::to_value(receipt).map_err(storage)?;
+            }
+            if stage.kind == Some(zerus_team_plan::catalog::StageKind::Land) {
+                value["legacy_land"] = json!(true);
+            }
+            Ok::<Value, Problem>(value)
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "ok": true,
         "actor": actor::view(&identity.actor),
@@ -546,4 +571,24 @@ pub(super) fn evidence(
         "stages": stages,
         "more_stages": evidence.more_stages,
     }))
+}
+
+/// One selected receipt, read-only and with a fresh native source/task check.
+/// Ordinary evidence/history reads never claim this current readiness fact.
+pub(super) fn land_ready(
+    config: &Config,
+    caller: &Caller,
+    args: &[String],
+) -> Result<Value, Problem> {
+    let options = Options::parse(args, &["--team", "--receipt"], &[])?;
+    options.nothing_else("land-ready")?;
+    let receipt = options
+        .get("--receipt")
+        .ok_or_else(|| input::invalid("Select the original Land receipt UUID."))?;
+    let store = Store::open(&config.state)?;
+    let identity = actor::resolve(&store, caller)?;
+    let team = actor::target_team(&store, &identity, options.team()?)?;
+    crate::teams::ops::land::readiness(&store, &identity.actor, &team, receipt, &|team| {
+        crate::desktop::teams::repository(config, team)
+    })
 }

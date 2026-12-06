@@ -350,7 +350,7 @@ fn held_authority(
 }
 
 #[cfg(any(test, debug_assertions))]
-pub(super) fn pause_at(id: &str, phase: &str) {
+pub(crate) fn pause_at(id: &str, phase: &str) {
     if std::env::var("HGS_TEST_ATTEMPT_PAUSE_AT").unwrap_or_else(|_| "admission".into()) != phase {
         return;
     }
@@ -372,7 +372,7 @@ pub(super) fn pause_at(id: &str, phase: &str) {
 pub(super) fn pause(_: &str) {}
 
 #[cfg(not(any(test, debug_assertions)))]
-pub(super) fn pause_at(_: &str, _: &str) {}
+pub(crate) fn pause_at(_: &str, _: &str) {}
 
 /// Freezes the request a `task send` or `task handoff` would submit to `to`,
 /// under the project lock the command holds, before any admission.

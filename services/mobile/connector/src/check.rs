@@ -6,10 +6,10 @@
 //! `integrity_check` or `quick_check`. A hot rollback journal is reported, not
 //! recovered. A running connector is never disturbed: the read takes only a
 //! shared SQLite lock for milliseconds, well inside its 5 s busy timeout.
-use crate::config::{self, Environment, Finding};
+use crate::config::{self, Environment, Finding, WorkspaceIdentity};
 use crate::error::{FOREIGN_BINDING, PRIVATE_DIRECTORY};
 use crate::fsguard::{self, LockState};
-use crate::journal::{ADDED_COLUMNS, INDEXES, JOURNAL, LOCK, SIDECARS};
+use crate::journal::{inventory_proof, ADDED_COLUMNS, INDEXES, JOURNAL, LOCK, SIDECARS};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,8 +40,8 @@ pub fn report(
         let value = config::parse(&text)?;
         findings.extend(config::findings(&value, allow_insecure_localhost));
         let mut validated = config::validate(&value, allow_insecure_localhost, environment)?;
-        config::bind_workspace(&mut validated, path)?;
-        Ok(validated)
+        let workspace = config::bind_workspace(&mut validated, path)?;
+        Ok((validated, workspace))
     });
     let refusal = findings
         .iter()
@@ -72,7 +72,7 @@ pub fn report(
             json!({})
         },
     );
-    if let Ok(config) = &validated {
+    if let Ok((config, workspace)) = &validated {
         if config.encrypted_workspace.is_some() {
             configuration.insert("encrypted_workspace".into(), json!(true));
         }
@@ -93,7 +93,7 @@ pub fn report(
         ] {
             configuration.insert(key.into(), value);
         }
-        let state = state_dir(&config.state_dir, &config.binding);
+        let state = state_dir(&config.state_dir, &config.binding, workspace.as_ref());
         ok &= state["ok"] == true;
         report.insert("state".into(), state);
     }
@@ -103,7 +103,7 @@ pub fn report(
 }
 
 /// The state directory, its files, the lock and the journal.
-fn state_dir(directory: &Path, binding: &str) -> Value {
+fn state_dir(directory: &Path, binding: &str, workspace: Option<&WorkspaceIdentity>) -> Value {
     let mut state = Map::new();
     let directory_status = match directory.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
@@ -162,7 +162,7 @@ fn state_dir(directory: &Path, binding: &str) -> Value {
     );
     let journal = match journal_file {
         "absent" => json!({"status": "absent", "binding": "unbound"}),
-        "private" => journal(&directory.join(JOURNAL), binding, lock),
+        "private" => journal(&directory.join(JOURNAL), binding, lock, workspace),
         _ => json!({"status": "refused"}),
     };
     ok &= journal["ok"] != false;
@@ -172,7 +172,12 @@ fn state_dir(directory: &Path, binding: &str) -> Value {
 }
 
 /// Reads the journal in one short read-only transaction.
-fn journal(path: &Path, binding: &str, lock: LockState) -> Value {
+pub(crate) fn journal(
+    path: &Path,
+    binding: &str,
+    lock: LockState,
+    workspace: Option<&WorkspaceIdentity>,
+) -> Value {
     let mut header = [0u8; 100];
     #[cfg(unix)]
     let opened = std::fs::OpenOptions::new()
@@ -206,14 +211,14 @@ fn journal(path: &Path, binding: &str, lock: LockState) -> Value {
     // one can make its live rollback journal look hot for a moment. SQLite
     // reports that to a read-only reader at once, so look again before
     // calling a journal hot; a real one stays.
-    let mut outcome = read_journal(path);
+    let mut outcome = read_journal(path, workspace);
     for _ in 0..20 {
         match &outcome {
             Err(error)
                 if code(error).is_some_and(|(_, extended)| extended == READONLY_ROLLBACK) =>
             {
                 std::thread::sleep(Duration::from_millis(25));
-                outcome = read_journal(path);
+                outcome = read_journal(path, workspace);
             }
             _ => break,
         }
@@ -245,9 +250,10 @@ struct Contents {
     counts: Vec<(String, i64, i64)>,
     user_version: i64,
     journal_mode: String,
+    inventory_proof: Option<bool>,
 }
 
-fn read_journal(path: &Path) -> rusqlite::Result<Contents> {
+fn read_journal(path: &Path, workspace: Option<&WorkspaceIdentity>) -> rusqlite::Result<Contents> {
     // As in the journal: a symlinked parent directory is fine, and the file
     // itself passed the lstat checks.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -273,6 +279,14 @@ fn read_journal(path: &Path) -> rusqlite::Result<Contents> {
     } else {
         None
     };
+    let inventory_proof = if has("metadata") {
+        let authority = workspace
+            .filter(|_| has("encrypted_requests"))
+            .map(|w| (w.workspace.as_str(), &w.gateway));
+        inventory_proof(&tx, authority)?
+    } else {
+        None
+    };
     let (columns, counts) = if has("requests") {
         let columns = crate::journal::columns(&tx)?.into_iter().collect();
         let counts = tx
@@ -293,6 +307,7 @@ fn read_journal(path: &Path) -> rusqlite::Result<Contents> {
         counts,
         user_version,
         journal_mode,
+        inventory_proof,
     })
 }
 
@@ -373,6 +388,26 @@ const ENCRYPTED_OBJECTS: [(&str, &str, Option<&str>); 14] = [
     ),
 ];
 
+// Earlier and dormant encrypted journals lack this group. If any inventory
+// object is present, all three must match the admitted schema.
+const INVENTORY_OBJECTS: [(&str, &str, Option<&str>); 3] = [
+    (
+        "table",
+        "encrypted_inventory_readers",
+        Some(
+            "CREATE TABLE encrypted_inventory_readers (
+             workspace TEXT NOT NULL, device TEXT NOT NULL, generation INTEGER NOT NULL,
+             opted_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(workspace,device))",
+        ),
+    ),
+    ("index", "sqlite_autoindex_encrypted_inventory_readers_1", None),
+    (
+        "index",
+        "encrypted_inventory_reader_expiry",
+        Some("CREATE INDEX encrypted_inventory_reader_expiry ON encrypted_inventory_readers(expires_at)"),
+    ),
+];
+
 fn schema_sql(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -417,13 +452,24 @@ impl Contents {
         ]
         .into_iter()
         .chain(INDEXES.iter().map(|(name, _)| *name))
-        .chain(ENCRYPTED_OBJECTS.iter().map(|(_, name, _)| *name))
-        .collect();
-        let encrypted = self.objects.iter().any(|(_, name, _)| {
+        .chain(
             ENCRYPTED_OBJECTS
+                .iter()
+                .chain(&INVENTORY_OBJECTS)
+                .map(|(_, name, _)| *name),
+        )
+        .collect();
+        let inventory = self.objects.iter().any(|(_, name, _)| {
+            INVENTORY_OBJECTS
                 .iter()
                 .any(|(_, expected, _)| name == expected)
         });
+        let encrypted = inventory
+            || self.objects.iter().any(|(_, name, _)| {
+                ENCRYPTED_OBJECTS
+                    .iter()
+                    .any(|(_, expected, _)| name == expected)
+            });
         let mut unexpected: Vec<&str> = self
             .objects
             .iter()
@@ -431,7 +477,10 @@ impl Contents {
             .filter(|name| !known.contains(name))
             .collect();
         if encrypted {
-            for &(kind, name, definition) in &ENCRYPTED_OBJECTS {
+            for &(kind, name, definition) in ENCRYPTED_OBJECTS
+                .iter()
+                .chain(INVENTORY_OBJECTS.iter().filter(|_| inventory))
+            {
                 let found = self
                     .objects
                     .iter()
@@ -452,6 +501,11 @@ impl Contents {
                 }
             }
         }
+        let inventory_admitted = if inventory {
+            self.inventory_proof == Some(true)
+        } else {
+            self.inventory_proof.is_none()
+        };
         let schema = if !tables.contains("requests") {
             "uninitialized"
         } else if pending.is_empty() {
@@ -485,6 +539,7 @@ impl Contents {
             .collect();
         let ok = matched != "differs"
             && unexpected.is_empty()
+            && inventory_admitted
             && self.user_version == 0
             && self.journal_mode == "delete";
         let mut result = json!({
@@ -500,6 +555,8 @@ impl Contents {
         });
         if matched == "differs" {
             result["error"] = json!(FOREIGN_BINDING);
+        } else if !inventory_admitted {
+            result["error"] = json!("Inventory schema lacks a matching authenticated first opt-in");
         }
         result
     }
@@ -700,11 +757,27 @@ mod tests {
         (directory, path)
     }
 
+    fn add_inventory_schema(db: &Connection) {
+        for (_, _, definition) in INVENTORY_OBJECTS {
+            if let Some(definition) = definition {
+                db.execute(definition, []).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn an_initialized_encrypted_journal_passes_the_read_only_check() {
         let (_directory, path) = initialized_encrypted();
+        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let inventory: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='encrypted_inventory_readers')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(!inventory);
+        drop(db);
         let before = std::fs::read(&path).unwrap();
-        let report = journal(&path, "protected", LockState::Absent);
+        let report = journal(&path, "protected", LockState::Absent, None);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(report["schema"], "current");
         assert_eq!(report["binding"], "matches");
@@ -719,8 +792,41 @@ mod tests {
         db.execute("CREATE TABLE alien_object (id INTEGER)", [])
             .unwrap();
         drop(db);
-        let report = journal(&path, "protected", LockState::Absent);
+        let report = journal(&path, "protected", LockState::Absent, None);
         assert_eq!(report["unexpected_objects"], json!(["alien_object"]));
+        assert_eq!(report["ok"], false, "{report}");
+    }
+
+    #[test]
+    fn exact_inventory_schema_without_an_authenticated_opt_in_is_refused() {
+        let (_directory, path) = initialized_encrypted();
+        add_inventory_schema(&Connection::open(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        let report = journal(&path, "protected", LockState::Absent, None);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(report["unexpected_objects"], json!([]));
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(
+            report["error"],
+            "Inventory schema lacks a matching authenticated first opt-in"
+        );
+    }
+
+    #[test]
+    fn a_changed_inventory_index_definition_is_refused() {
+        let (_directory, path) = initialized_encrypted();
+        let db = Connection::open(&path).unwrap();
+        add_inventory_schema(&db);
+        db.execute_batch(
+            "DROP INDEX encrypted_inventory_reader_expiry;
+             CREATE INDEX encrypted_inventory_reader_expiry ON encrypted_inventory_readers(generation);",
+        ).unwrap();
+        drop(db);
+        let report = journal(&path, "protected", LockState::Absent, None);
+        assert_eq!(
+            report["unexpected_objects"],
+            json!(["encrypted_inventory_reader_expiry"])
+        );
         assert_eq!(report["ok"], false, "{report}");
     }
 
@@ -734,7 +840,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        let report = journal(&path, "protected", LockState::Absent);
+        let report = journal(&path, "protected", LockState::Absent, None);
         assert!(
             report["unexpected_objects"]
                 .as_array()

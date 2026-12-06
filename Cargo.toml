@@ -44,7 +44,7 @@ shell-words = "1"
 tempfile = "3"
 toml_edit = "0.25"
 unicode-width = "0.2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["serde", "v4"] }
 ruzstd = { version = "0.8", default-features = false }
 ureq = { version = "3.4", default-features = false, features = ["rustls", "platform-verifier"] }
 zerus-replica = { path = "crates/replica" }

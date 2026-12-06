@@ -983,7 +983,8 @@ class NativeKimi(lifecycle.Harness):
         else:
             failure = request('send', rejected)
         self.assertNotEqual(failure.returncode, 0)
-        self.assertIn('settings change not confirmed', failure.stderr)
+        self.assertIn('settings change not confirmed: Kimi is waiting for your effort choice in Terminal',
+                      failure.stderr)
         self.assertIn('Switch effort from max to high?', self.screen(name))
         receipt = Path(self.env['HGS_STATE_DIR']) / 'settings_receipts' / (pending['request_id'] + '.json')
         original = receipt.read_bytes()

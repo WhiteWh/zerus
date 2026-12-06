@@ -684,6 +684,78 @@ impl TaskDoc {
         Ok((attempts, events))
     }
 
+    /// Exact managed execution identity without materializing report text,
+    /// attachments or journal bodies. This optional point proof refuses more
+    /// than one bounded metadata page instead of certifying a partial history.
+    pub fn managed_identity(&self) -> Result<crate::execution::ManagedIdentity> {
+        const ENTRIES: usize = 4096;
+        const BYTES: usize = 1024 * 1024;
+        let list = self.doc.get_list("log");
+        if list.len() > ENTRIES {
+            return Err(Error::new(
+                "Managed identity execution metadata exceeds its bounded page.",
+            ));
+        }
+        let mut points = Vec::new();
+        let mut remaining = BYTES;
+        for index in 0..list.len() {
+            let map = list
+                .get(index)
+                .ok_or_else(|| Error::new("Missing execution metadata."))?
+                .into_container()
+                .map_err(|_| Error::new("Invalid execution metadata."))?
+                .into_map()
+                .map_err(|_| Error::new("Invalid execution metadata."))?;
+            let kind = string(&map, "kind")
+                .ok_or_else(|| Error::new("Missing execution metadata kind."))?;
+            if !matches!(kind.as_str(), "sent" | "resumed" | "reviewed") {
+                continue;
+            }
+            // Exactly the fields the canonical unexplained-execution guard
+            // uses. No message text, reports, attachments or delivery bodies.
+            let point: LogEntry = serde_json::from_value(serde_json::json!({
+                "kind":kind,"actor":decode::<Actor>(&map,"actor")?,
+                "at":integer(&map,"at").unwrap_or(0),
+                "session":string(&map,"session").and_then(|s|serde_json::from_str::<SessionKey>(&s).ok()),
+                "request_id":string(&map,"request_id"),"reviews":string(&map,"reviews"),"of":string(&map,"of")
+            }))?;
+            let id = map.id().to_string();
+            let bytes = serde_json::to_vec(&point)?.len().saturating_add(id.len());
+            if bytes > remaining {
+                return Err(Error::new(
+                    "Managed identity execution metadata exceeds its byte bound.",
+                ));
+            }
+            remaining -= bytes;
+            points.push((id, point));
+        }
+        points.sort_by_key(|(_, point)| point.at);
+        let (ids, log): (Vec<_>, Vec<_>) = points.into_iter().unzip();
+        let (attempts, events) = self.execution_records()?;
+        let mut execution = execution::project(
+            self.stage()?,
+            self.session().as_ref(),
+            self.binding().as_ref(),
+            &log,
+            &attempts,
+            &events,
+            self.requirement(),
+        );
+        if let Some(execution) = execution.as_mut() {
+            execution.unexplained = execution::unexplained(&log, &ids, &attempts);
+            execution.conflict |= !execution.unexplained.is_empty();
+        }
+        Ok(crate::execution::ManagedIdentity {
+            project: string(&self.meta(), "project").unwrap_or_default(),
+            uuid: self.uuid.clone(),
+            stage: self.stage()?,
+            cancelled: integer(&self.fields(), "cancelled_at").is_some(),
+            managed: self.execution_managed(),
+            writable: !self.projection_only && self.schema() <= TASK_SCHEMA,
+            execution,
+        })
+    }
+
     pub fn view(&self) -> Result<TaskView> {
         self.view_with_history_ids().map(|(view, _)| view)
     }

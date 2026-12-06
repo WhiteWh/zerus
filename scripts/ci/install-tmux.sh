@@ -6,7 +6,8 @@ tmux_version=3.7c
 tmux_sha256=7c60cae9a0e25288e2e24750aafc9e8800fc7fd4555e447e1b29ee4201cfb3bf
 work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/zerus-tmux.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-curl -fsSL "https://github.com/tmux/tmux/releases/download/$tmux_version/tmux-$tmux_version.tar.gz" \
+curl -fsSL --retry 6 --retry-all-errors --retry-max-time 240 --max-time 120 \
+    "https://github.com/tmux/tmux/releases/download/$tmux_version/tmux-$tmux_version.tar.gz" \
     -o "$work/tmux-$tmux_version.tar.gz"
 (
     cd "$work"

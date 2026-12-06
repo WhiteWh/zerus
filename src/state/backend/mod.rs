@@ -480,6 +480,9 @@ pub(crate) trait TerminalBackend: Sync {
     fn set_run_marker(&self, _name: &str, _run_id: &str) -> Result<()> {
         Err(UNSUPPORTED.into())
     }
+    fn set_creation_run_marker(&self, _session: &str, _run_id: &str) -> Result<()> {
+        Err("This terminal backend cannot confirm new session identity".into())
+    }
     /// Rename session `$N`.
     fn rename(&self, _id: &str, _name: &str) -> Result<()> {
         Err(UNSUPPORTED.into())

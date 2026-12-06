@@ -48,6 +48,28 @@ pub const SWARM_TIMEOUT: f64 = 3.0;
 /// `hgs task digests --json`, read with the catalog (seconds).
 pub const TASK_DIGESTS_TIMEOUT: f64 = 5.0;
 
+/// Reviewed top-level listing fields a heartbeat forwards, plus the connector
+/// projections present before the snapshot is filtered. Any other top-level
+/// key (peers, ended launches, damaged-binding diagnostics, or a future field)
+/// stays local instead of being forwarded by default. Keep in step with
+/// `services/mobile/tests/test_bb_heartbeat.py` `LISTING_KEYS` "forwarded".
+pub const REVIEWED_SNAPSHOT_KEYS: &[&str] = &[
+    "host",
+    "ok",
+    "hgs_version",
+    "version",
+    "projects",
+    "archive_revision",
+    "archive_paging",
+    "sessions",
+    "metrics",
+    "preferences",
+    "local_sessions",
+    "local_host",
+    "archive_page",
+    "mobile_archive",
+];
+
 pub const RETIRED: &str = "Relay retired a result claim; preserving local outcome";
 pub const REJECTED: &str = "Relay rejected a stored result; preserving local outcome";
 /// The receipt uploaded for a stored row the relay could not accept (g).
@@ -636,6 +658,13 @@ impl<N: Native + 'static> Connector<N> {
 
     /// `Connector.snapshot()`: the listing as phones may see it.
     pub async fn snapshot(self: &Rc<Self>) -> Result<Value, String> {
+        self.snapshot_with_output_limit(None).await
+    }
+
+    pub(super) async fn snapshot_with_output_limit(
+        self: &Rc<Self>,
+        max_output_bytes: Option<usize>,
+    ) -> Result<Value, String> {
         // The archive marker decides the listing's shape, so it is current first.
         self.probe_capabilities().await;
         let paged = self.flags.get().archive;
@@ -645,11 +674,11 @@ impl<N: Native + 'static> Connector<N> {
         }
         let listing = match self.streamed_listing(paged) {
             Some(listing) => listing,
-            None => self
-                .native(Call::new(argv))
-                .await
-                .map_err(native_text)?
-                .json(),
+            None => {
+                let mut call = Call::new(argv);
+                call.max_output_bytes = max_output_bytes;
+                self.native(call).await.map_err(native_text)?.json()
+            }
         };
         let Value::Object(mut snapshot) = listing else {
             return Err(INVALID_SNAPSHOT.into());
@@ -671,17 +700,13 @@ impl<N: Native + 'static> Connector<N> {
         if self.flags.get().windows_gateway {
             sessions.retain(crate::capabilities::windows_session);
         }
-        // Native SSH aliases and the peer-of-peer inventory stay local.
-        snapshot.remove("peers");
-        // Ended launches carry the last screen lines of failed starts for the
-        // desktop's placeholders; terminal text never leaves this computer.
-        snapshot.remove("ended_launches");
-        // Damaged binding filenames and completeness are desktop diagnostics.
-        snapshot.remove("session_issues");
-        snapshot.remove("session_issues_truncated");
         // Presence ages on every listing: outside the snapshot it keeps the
         // relay's unchanged-snapshot shortcut.
         let presence = snapshot.remove("desktop_presence");
+        // Reviewed listing fields only (allowlist): peers, ended launches,
+        // damaged-binding diagnostics and any unreviewed top-level key stay
+        // local, never forwarded by default.
+        snapshot.retain(|key, _| REVIEWED_SNAPSHOT_KEYS.contains(&key.as_str()));
         for row in sessions.iter_mut() {
             // Observation clocks are freshness evidence, not a change in the
             // background work itself.

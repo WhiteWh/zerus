@@ -18,6 +18,19 @@ enum Installer {
     Script(&'static str),
 }
 
+/// The local Arch installation record for Claude Code's native payload.
+/// Read the package database without finding a command through PATH.
+#[cfg(target_os = "linux")]
+pub(crate) fn owns_packaged_claude(image: &Path) -> bool {
+    let mut command = Command::new("/usr/bin/pacman");
+    command
+        .env_clear()
+        .current_dir("/")
+        .args(["-Qqo", "--"])
+        .arg(image);
+    inspection::capture(command, &[], 2).is_ok_and(|output| output.as_slice() == b"claude-code\n")
+}
+
 /// The installer of `provider` on Unix or, with `windows`, on Windows; None for
 /// an agent hgs does not install.
 fn installer(provider: &str, windows: bool) -> Option<Installer> {
@@ -25,7 +38,7 @@ fn installer(provider: &str, windows: bool) -> Option<Installer> {
         |unix, windows_script| Installer::Script(if windows { windows_script } else { unix });
     Some(match provider {
         "codex" => Installer::Npm("@openai/codex"),
-        "dsh" => Installer::Npm("@deepseek-ai/dsh@0.2.2-rc.1"),
+        "dsh" => Installer::Npm("@deepseek-ai/dsh@0.2.2-rc.5"),
         "claude" => script(
             "https://claude.ai/install.sh",
             "https://claude.ai/install.ps1",
@@ -242,7 +255,7 @@ mod tests {
             );
             assert_eq!(
                 installer("dsh", windows),
-                Some(Installer::Npm("@deepseek-ai/dsh@0.2.2-rc.1"))
+                Some(Installer::Npm("@deepseek-ai/dsh@0.2.2-rc.5"))
             );
             for unknown in ["opencode", "sh", "arbitrary-command", ""] {
                 assert_eq!(installer(unknown, windows), None);

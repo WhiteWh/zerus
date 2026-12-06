@@ -140,6 +140,16 @@ fn durable_cuts_never_reissue_unknown_jobs_and_recovery_is_per_sid() {
         control(&format!("cut:{n}"));
     }
 }
+
+#[test]
+fn a_new_identity_cannot_insert_a_null_transition() {
+    control("new-null-transition");
+}
+
+#[test]
+fn rename_admission_recovers_only_the_pinned_original_after_a_durable_cut() {
+    control("rename-runtime-cut");
+}
 #[test]
 fn conflicting_and_irregular_job_data_never_becomes_an_empty_before_image() {
     for case in [
@@ -289,6 +299,70 @@ fn fixture() {
     let writer = lock(None).unwrap();
     let until = Instant::now() + Duration::from_secs(15);
     let legacy = legacy_record_path(string(&data.original, "name"));
+    if case == "new-null-transition" {
+        use launch_identity::{Allocation, Layout};
+        let allocation = Allocation::fresh();
+        let name = "codex/example/new-transition";
+        let original = json!({
+            "version": 1, "name": name, "agent": "codex",
+            "session_id": allocation.session(), "run_id": allocation.run(),
+            "layout_transition": null,
+        });
+        for layout in [Layout::First, Layout::Id] {
+            let mut attempted = original.clone();
+            assert_eq!(
+                layout
+                    .publish(&writer, &allocation, &mut attempted)
+                    .unwrap_err(),
+                "A new launch cannot inherit an original layout transition"
+            );
+            assert_eq!(attempted, original);
+        }
+        assert!(!legacy_record_path(name).exists());
+        assert!(!id_record_path(allocation.session()).unwrap().exists());
+        assert!(!root().join(DIRECTORY).exists());
+        return;
+    }
+    if case == "rename-runtime-cut" {
+        data.original["pid"] = json!(i32::MAX);
+        assert!(attempts::identities_gone(&data.original));
+        atomic(&legacy, &data.original.to_string()).unwrap();
+        let panes = Snapshot::new();
+        cut::arm(9);
+        let interrupted = for_rename(&writer, &data.original, &panes, None, until);
+        cut::disarm();
+        assert!(interrupted.is_err());
+        let bytes = fs::read(&legacy).unwrap();
+        let current = value(&bytes).unwrap();
+        assert_eq!(refuse_pending(&current).unwrap_err(), TRANSFER_PENDING);
+        assert!(for_rename(&writer, &current, &panes, None, until).is_err());
+        let wrong_sid = uuid::Uuid::new_v4().to_string();
+        assert!(for_rename(&writer, &current, &panes, Some(&wrong_sid), until).is_err());
+        let mut substituted = current.clone();
+        substituted["conversation_id"] = json!("another-conversation");
+        assert!(for_rename(&writer, &substituted, &panes, Some(&data.sid), until).is_err());
+        let journal = root().join(DIRECTORY).join(&data.sid).join("before.json");
+        let retained = journal.with_file_name("before-retained.json");
+        fs::rename(&journal, &retained).unwrap();
+        assert_eq!(refuse_pending(&current).unwrap_err(), TRANSFER_PENDING);
+        assert!(for_rename(&writer, &current, &panes, Some(&data.sid), until).is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), bytes);
+        fs::rename(&retained, &journal).unwrap();
+
+        let after = for_rename(&writer, &current, &panes, Some(&data.sid), until).unwrap();
+        assert!(refuse_pending(&after).is_ok());
+        data.check(&after);
+        let allocation = launch_identity::Allocation::fresh();
+        let mut later = data.original.clone();
+        later["session_id"] = json!(allocation.session());
+        later["run_id"] = json!(allocation.run());
+        let error = launch_identity::Layout::First
+            .publish(&writer, &allocation, &mut later)
+            .unwrap_err();
+        assert!(error.contains("legacy input key is reserved"), "{error}");
+        assert!(!legacy.exists());
+        return;
+    }
     if case.starts_with("cid-") {
         let cid = match case.as_str() {
             "cid-missing" | "cid-race-missing-to-null" => None,

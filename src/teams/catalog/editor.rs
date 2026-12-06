@@ -150,7 +150,12 @@ fn publish(config: &Path, record: &Record) -> Result<(), Problem> {
 }
 
 /// Caller and writer lock are established by catalog_cmd before this function.
-pub(crate) fn import(config: &Path, edit: Edit, actor: &Value) -> Result<Value, Problem> {
+pub(in crate::teams) fn import(
+    config: &Path,
+    edit: Edit,
+    actor: &Value,
+    admit: impl FnOnce(&str) -> Result<Option<crate::state::PersonAuthority>, Problem>,
+) -> Result<Value, Problem> {
     id(&edit.request_id)?;
     if edit.schema != 1 {
         return Err(Problem::new(
@@ -180,12 +185,17 @@ pub(crate) fn import(config: &Path, edit: Edit, actor: &Value) -> Result<Value, 
     }
     let input_digest = digest(&edit)?;
     if let Some(old) = record(config, &edit.request_id)? {
-        if old.input_digest != input_digest {
+        if old.input_digest != input_digest
+            || (actor.get("person_request").is_some()
+                || old.receipt["actor"].get("person_request").is_some())
+                && old.receipt["actor"] != *actor
+        {
             return Err(Problem::new(
                 "request_conflict",
                 "This request UUID already names another catalog edit.",
             ));
         }
+        let _authority = admit(&edit.request_id)?;
         return Ok(old.receipt);
     }
     if revision(&selected(config)?)? != edit.expected_revision {
@@ -202,12 +212,30 @@ pub(crate) fn import(config: &Path, edit: Edit, actor: &Value) -> Result<Value, 
         input_digest,
         receipt: json!({"ok":true,"schema":1,"request_id":edit.request_id,"outcome":"uncertain","actor":actor}),
     };
+    let _authority = admit(&edit.request_id)?;
     publish(config, &record)?;
     write_encoded(config, &bytes).map_err(write_error_serde)?;
     crate::platform::sync_dir(&config.join(DIR)).map_err(write_error_serde)?;
     record.receipt = json!({"ok":true,"schema":1,"request_id":edit.request_id,"outcome":"done","revision":revision(&edit.catalog)?,"actor":actor});
     publish(config, &record).map_err(write_error_serde)?;
     Ok(record.receipt)
+}
+
+pub(in crate::teams) fn save_for_request(
+    config: &Path,
+    catalog: Catalog,
+    actor: &Value,
+    admit: impl FnOnce(&str) -> Result<Option<crate::state::PersonAuthority>, Problem>,
+) -> Result<String, Problem> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let edit = Edit {
+        schema: 1,
+        request_id: request_id.clone(),
+        expected_revision: revision(&selected(config)?)?,
+        catalog,
+    };
+    import(config, edit, actor, admit)?;
+    Ok(request_id)
 }
 
 #[cfg(test)]
@@ -231,7 +259,7 @@ mod tests {
         };
         publish(config, &record).unwrap();
         assert_eq!(
-            import(config, edit, &json!({"kind":"person"})).unwrap()["outcome"],
+            import(config, edit, &json!({"kind":"person"}), |_| Ok(None)).unwrap()["outcome"],
             "uncertain"
         );
         assert!(!path(config).exists(), "no replay");
@@ -266,7 +294,7 @@ mod publication_tests {
         save(config, &latest).unwrap();
         let before = std::fs::read(path(config)).unwrap();
         assert_eq!(
-            import(config, edit, &json!({"kind":"person"})).unwrap()["outcome"],
+            import(config, edit, &json!({"kind":"person"}), |_| Ok(None)).unwrap()["outcome"],
             "uncertain"
         );
         assert_eq!(std::fs::read(path(config)).unwrap(), before);

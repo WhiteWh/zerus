@@ -22,7 +22,11 @@ impl Catalog {
                 Err("Choose a model before setting effort.".into())
             };
         }
-        let chosen=self.models.iter().find(|m|m.id==values.model).ok_or("This model is absent from the current account catalog. Choose another model or Provider settings.")?;
+        let chosen=self.models.iter().find(|m|m.id==values.model).ok_or(if self.catalog_unavailable {
+            "The Claude model list is unavailable. Open Terminal, run /model in Claude, then refresh."
+        } else {
+            "This model is absent from the current account catalog. Choose another model or Provider settings."
+        })?;
         if !values.effort.is_empty()
             && (!self.effort_supported || !chosen.effort_options.contains(&values.effort))
         {
@@ -77,6 +81,7 @@ mod tests {
         assert_eq!(parsed.provider_defaults.effort, "low");
         assert_eq!(parsed.models[0].effort_labels, ["Low", "High"]);
         assert_eq!(parsed.models[0].default_effort, "high");
+        assert!(!parsed.catalog_unavailable);
         assert!(!serde_json::to_string(&parsed)
             .unwrap()
             .contains("private_unknown"));
@@ -120,6 +125,21 @@ mod tests {
                 ..Default::default()
             })
             .is_err());
+    }
+    #[test]
+    fn unavailable_catalog_keeps_its_default_and_names_terminal_recovery() {
+        let (binding, mut reply) = sample();
+        reply["catalog_unavailable"] = json!(true);
+        let parsed = Catalog::parse(&binding, &reply).unwrap();
+        assert!(parsed.catalog_unavailable);
+        assert_eq!(parsed.defaults.model, "missing");
+        let error = parsed
+            .validate(&Values {
+                model: "missing".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(error, "The Claude model list is unavailable. Open Terminal, run /model in Claude, then refresh.");
     }
     #[test]
     fn choices_and_effort_lists_are_bounded() {

@@ -556,9 +556,24 @@ wire_api="responses"
         fresh = test_clear_context.ClearContext.inspect(self)
         self.assertEqual(fresh['session_clear']['type'], 'SessionCleared')
         self.assertTrue(fresh['resume_message_can_send'], fresh.get('resume_message_reason'))
-        # Codex reports the cleared conversation only with the next turn's SessionStart.
-        test_input.InputTransport.send(self, test_input.InputTransport.payload(self, text='First fixture message'))
+        self.submit_reset_in_terminal('First fixture message')
         self.assert_new_conversation(fresh['session_clear']['at'])
+
+    def submit_reset_in_terminal(self, message):
+        # A plain CLI request still names the predecessor before SessionStart.
+        # Only the native user's input (this private pane) can start the reset
+        # here. The signed Desktop helper is qualified separately.
+        request = test_input.InputTransport.payload(self, text=message)
+        refused = subprocess.run(
+            [str(test_input.HGS), 'send', self.name, '--json'],
+            input=json.dumps(request), env=self.env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('Codex is changing context', refused.stderr)
+        self.assertNotIn(message, self.tmux('capture-pane', '-p', '-t', self.pane))
+        self.tmux('send-keys', '-t', self.pane, '-l', message)
+        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
+        self.tmux('send-keys', '-t', self.pane, 'Enter')
 
     def test_a_confirmed_clear_then_old_session_end_accepts_the_first_new_message(self):
         import test_clear_context
@@ -579,8 +594,7 @@ wire_api="responses"
         self.assertEqual(ended['conversation_id'], self.conversation_id)
         self.assertEqual(ended['conversation_state'], 'ended')
         message = 'First fixture message after the old conversation ended'
-        receipt = test_input.InputTransport.send(self, test_input.InputTransport.payload(self, text=message))
-        self.assertEqual(receipt['status'], 'submitted')
+        self.submit_reset_in_terminal(message)
         fresh = self.settle(lambda: (value if (value := test_clear_context.ClearContext.inspect(self)).get('conversation_id') != self.conversation_id
                             and value.get('phase') == 'idle' and value.get('prompt') == message else None),
                             'The native successor did not finish its first turn')
@@ -614,7 +628,7 @@ wire_api="responses"
         self.assertTrue(current['session_clear']['awaiting_session_start'])
         self.assertNotIn('resume_pending', current)
         fresh = test_clear_context.ClearContext.inspect(self)
-        test_input.InputTransport.send(self, test_input.InputTransport.payload(self, text='First restored fixture message'))
+        self.submit_reset_in_terminal('First restored fixture message')
         self.assert_new_conversation(fresh['session_clear']['at'])
         current = json.loads(self.record_path.read_text())
         self.assertFalse(self.archive_path.exists())

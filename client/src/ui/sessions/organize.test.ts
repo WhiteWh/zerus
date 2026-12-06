@@ -128,7 +128,7 @@ describe("placement", () => {
   });
 
   it("moves a session dropped on an ended parent's container into its project, never before it (zerus-sa9qn.17)", () => {
-    const box: Row = { type: "container", id: "container:ended:\nm\ns1", project: "alpha",
+    const box: Row = { type: "container", id: "container:alpha:s1", project: "alpha", collapseKey: "ended:\nm\ns1",
       container: { name: "kimi/p/s1", title: "s1", agent: "kimi", computer: "", machine: "workstation", state: "archived" } };
     const boxed = layout([header("alpha"), box, card(C)]);
     for (const y of [45, 120]) {

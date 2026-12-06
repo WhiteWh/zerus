@@ -879,6 +879,76 @@ mod tests {
     }
 
     #[test]
+    fn bounded_managed_identity_preserves_canonical_attempt_and_unknown_guards() {
+        let mut document = task();
+        let same = |document: &TaskDoc| {
+            let compact = document.managed_identity().unwrap();
+            let full = document.view().unwrap();
+            assert_eq!(
+                (&compact.project, &compact.uuid, compact.stage),
+                (&full.project, &full.uuid, full.stage)
+            );
+            assert_eq!(compact.execution, full.execution);
+        };
+        same(&document);
+        send(&mut document, ONE, "api");
+        same(&document); // Unknown delivery is still Unknown.
+        settle(&mut document, ONE);
+        same(&document);
+        document.begin_attempt(ONE, &agent("api"), 21).unwrap();
+        same(&document);
+        document
+            .report_attempt(ONE, "Completed", ReportKind::Ready, None, &agent("api"), 22)
+            .unwrap();
+        same(&document);
+        // A reused native request is never proof for another execution entry.
+        let entry = document
+            .log(
+                "sent",
+                &Actor::Person,
+                23,
+                "body is not read",
+                Some(&run("web")),
+            )
+            .unwrap();
+        entry.insert("request_id", ONE).unwrap();
+        document.doc.commit();
+        same(&document);
+        let identity = document.managed_identity().unwrap();
+        assert!(identity.execution.as_ref().unwrap().conflict);
+        assert_eq!(identity.execution.as_ref().unwrap().unexplained.len(), 1);
+        let id = identity.execution.unwrap().unexplained[0].clone();
+        document.review_entry(&id, &Actor::Person, 24).unwrap();
+        same(&document);
+    }
+
+    #[test]
+    fn managed_identity_refuses_an_incomplete_metadata_page_without_disabling_task_reads() {
+        let document = task();
+        for n in 0..4097 {
+            document
+                .log(
+                    "note",
+                    &Actor::Person,
+                    n,
+                    "Historical body is outside the native identity proof",
+                    None,
+                )
+                .unwrap();
+        }
+        document.doc.commit();
+        assert!(document
+            .managed_identity()
+            .unwrap_err()
+            .to_string()
+            .contains("bounded page"));
+        assert!(
+            document.view().unwrap().log.len() >= 4097,
+            "ordinary supported task reads remain available"
+        );
+    }
+
+    #[test]
     fn an_original_report_cannot_ready_a_new_generation_in_the_same_executor() {
         let mut task = task();
         send(&mut task, ONE, "api");

@@ -18,6 +18,12 @@
   .cr-status { font-size: var(--fs-sm); color: var(--z-color-muted); }
   textarea.field.cr-text { flex: 1 1 auto; min-height: 0; height: auto; resize: none; padding: 10px; border-radius: 6px;
     font-size: calc(13px * var(--content-scale, 1)); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cr-recovery { display: flex; flex-direction: column; gap: 8px; }
+  .cr-recovery p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cr-recovery-ready { color: var(--z-color-text); }
+  .cr-recovery-error { color: var(--z-color-warn); }
+  .cr-command { display: flex; align-items: flex-start; gap: 8px; }
+  .cr-command code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
   /* Qt's grid: Continue setup and Check result, Stop, Edit choices… and Hide status, Return to filters. */
   .cr-actions { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
   .cr-actions .c1 { grid-column: 1; }

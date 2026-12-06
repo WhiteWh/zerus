@@ -398,6 +398,11 @@ fn run(args: &[String]) -> GraphResult<Value> {
     .map_err(anyhow::Error::msg)?
     .ok_or_else(|| anyhow::anyhow!("Graph cache is updating; retain the last snapshot"))?;
     let path = directory.join("index.sqlite3");
+    #[cfg(unix)]
+    if !path.exists() {
+        crate::sqlite_file::create(&path)?;
+    }
+    #[cfg(not(unix))]
     if !path.exists() {
         crate::platform::private_open(fs::OpenOptions::new().write(true).create_new(true))
             .open(&path)?;

@@ -85,6 +85,19 @@ describe("child sessions in the list", () => {
     expect(cards(out)[0].team).toEqual({ total: 4, working: 1, asking: 2, needsYou: 1, errors: 0, collapsed: false });
   });
 
+  it("rolls a stopped parent's unread reply, error and request into child attention, not person-only requests (zerus-sa9qn.58)", () => {
+    const out = rows([
+      session(1, undefined, { state: "stopped", status: "ended" }),
+      session(2, 1, { status: "ready", unread: true, needs_attention: true }),
+      session(3, 1, { status: "error", needs_attention: true, needs_action: true }),
+      session(4, 1, { status: "attention", attention: "approval" }),
+    ]);
+    // The rollup keeps child attention (the unread reply, the actionable error
+    // and the pending approval) plus the error apart from it, never collapsing
+    // them into an Asking-only person count.
+    expect(cards(out)[0].team).toMatchObject({ asking: 0, needsYou: 3, errors: 1 });
+  });
+
   it("counts children's errors and gives a compact parent a second line (owner 2026-11-07)", () => {
     const out = rows([session(1), session(2, 1, { status: "error" }), session(3, 1)], { compact: () => true });
     const [parent, child] = cards(out);

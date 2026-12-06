@@ -15,6 +15,7 @@ pub(crate) mod drafts;
 pub(crate) mod editing;
 pub(crate) mod evidence;
 mod holder;
+pub(crate) mod land;
 pub(crate) mod layout;
 pub(crate) mod phase_controls;
 mod phase_read;
@@ -70,6 +71,38 @@ pub struct Store {
     pub(crate) db: Option<Connection>,
 }
 
+/// A first delegated operation is prepared privately so taking its SQLite
+/// transaction never waits for a published store while holding state Root.
+pub(super) struct StagedStore {
+    pub(super) store: Store,
+    directory: tempfile::TempDir,
+}
+
+impl StagedStore {
+    pub(super) fn publish(mut self) -> Result<()> {
+        if let Some(db) = self.store.db.take() {
+            db.close().map_err(|(_, error)| storage(error))?;
+        }
+        let directory = self.store.state.join("teams");
+        if !crate::platform::verify_private(&directory, crate::platform::Private::Directory)
+            .map_err(storage)?
+        {
+            return Err(Guard::DirectoryPrivacy.problem());
+        }
+        let source = self.directory.path().join("teams-v1.sqlite3");
+        let target = directory.join("teams-v1.sqlite3");
+        // A raced first creation is never replaced.
+        #[cfg(unix)]
+        crate::sqlite_file::publish(&source, &target).map_err(storage)?;
+        #[cfg(not(unix))]
+        {
+            std::fs::hard_link(&source, &target).map_err(storage)?;
+            std::fs::remove_file(&source).map_err(storage)?;
+        }
+        crate::platform::sync_dir(&directory).map_err(storage)
+    }
+}
+
 pub(crate) fn storage(error: impl std::fmt::Display) -> Problem {
     Problem::new(
         code::STORAGE_FAILED,
@@ -113,6 +146,51 @@ impl Store {
             Err(e) => return Err(storage(e)),
         };
         Ok(Self { state, db })
+    }
+
+    /// A delegated command must not perform schema maintenance while opening
+    /// the store. Ordinary opens retain the existing migration behavior.
+    pub(super) fn open_for_person_request(state: &Path) -> Result<Self> {
+        if !super::enabled(state) {
+            return Err(Problem::new(code::TEAMS_INACTIVE, "Teams preview is off."));
+        }
+        let store = Self::existing_unmigrated(state)?;
+        if let Some(db) = &store.db {
+            let version: u32 = db
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(storage)?;
+            if !layout::native(version) {
+                return Err(Problem::new(
+                    code::INVALID_STATE,
+                    "Open Teams in the Zerus window to finish the store migration.",
+                ));
+            }
+            disposition::as_is(db)?;
+            native_person::validate(db)?;
+            db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+                .map_err(storage)?;
+        }
+        Ok(store)
+    }
+
+    pub(super) fn stage_first(&self) -> Result<StagedStore> {
+        self.active()?;
+        let directory = tempfile::Builder::new()
+            .prefix(".teams-first-")
+            .tempdir_in(&self.state)
+            .map_err(storage)?;
+        crate::platform::restrict_dir(directory.path()).map_err(storage)?;
+        let db = connect(&directory.path().join("teams-v1.sqlite3"), true)?;
+        // Publish one complete database file, with no uncheckpointed WAL.
+        db.execute_batch("PRAGMA journal_mode=DELETE;")
+            .map_err(storage)?;
+        Ok(StagedStore {
+            store: Self {
+                state: self.state.clone(),
+                db: Some(db),
+            },
+            directory,
+        })
     }
 
     /// Retry discovery after another process creates the first team. Absence
@@ -578,8 +656,9 @@ fn parameters_present(db: &Connection) -> Result<bool> {
 }
 
 /// The common batches: only `CREATE ... IF NOT EXISTS` statements.
-const COMMON_SCHEMA: [&str; 6] = [
+const COMMON_SCHEMA: [&str; 7] = [
     include_str!("pipeline-schema.sql"),
+    include_str!("land-schema.sql"),
     include_str!("observation-schema.sql"),
     include_str!("validation-settings.sql"),
     include_str!("read-indexes.sql"),

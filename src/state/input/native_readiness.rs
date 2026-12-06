@@ -10,25 +10,6 @@ pub(in crate::state) fn witness_for_inspection(record: &Value) -> bool {
     witness(record).is_some()
 }
 
-/// Select the exact Codex run without refreshing the presentation projection.
-/// The ordinary input gate admits both idle and working. Child rollout reads
-/// only refine those two states and are unnecessary for this observation.
-pub(super) fn observation_record(name: &str, run: &str, conversation: &str) -> Result<Value> {
-    let candidates = labels::candidates_metadata(name)?;
-    let first = candidates
-        .first
-        .then(|| storage::read_metadata_at(&storage::label_record_path(name), name))
-        .transpose()?;
-    let mut matching = first.into_iter().chain(candidates.by_id).filter(|record| {
-        string(record, "run_id") == run && string(record, "conversation_id") == conversation
-    });
-    let record = matching.next().ok_or("session identity changed; refresh before sending")?;
-    if matching.next().is_some() {
-        return Err("more than one session has this run and conversation; open Terminal".into());
-    }
-    Ok(record)
-}
-
 pub(in crate::state) fn established(record: &Value) -> bool {
     string(record, "expected_id").is_empty()
         && string(record, "error").is_empty()

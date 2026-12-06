@@ -153,7 +153,7 @@ const ADAPTER_VERSION: &str = "0.2.1-rc.2";
 // Task #61 (team ede724c4): 0.2.2-rc.1 was reviewed upstream on 2026-11-05
 // (a27dd5141, with the bridge's native interfaces that are in this tree, and
 // scripts/ci/agent-compatibility.json); a fork merge kept the older list.
-const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1"];
+const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5"];
 /// The harness release recommended to install: the newest reviewed one.
 const VERSION: &str = "0.2.1-rc.5";
 fn reviewed_harness_version(version: &str) -> bool {
@@ -3337,7 +3337,7 @@ pub(super) fn fork(
     if expected_run.is_some_and(|id| id != string(&record, "run_id"))
         || expected_conversation.is_some_and(|id| id != string(&record, "conversation_id"))
     {
-        return Err("source session changed; refresh before forking".into());
+        return Err(super::fork::SOURCE_CHANGED.into());
     }
     if dry && retirement::pending(&record) { return Err(retirement::RESTORE_PENDING.into()); }
     retirement::ready(&mut record)?;
@@ -3452,7 +3452,7 @@ pub(super) fn fork(
     // after the bindings lock is released (zerus-wx3k).
     drop(_guard);
     if let Ok(config) = crate::config::Config::load() {
-        crate::swarm::inherit_fork_project(&config, &target, name, None, &run, &json!(child));
+        crate::swarm::inherit_fork_project(&config, &target, name, None, record["session_id"].as_str(), &run, &json!(child));
     }
     match scope {
         Some(scope) => scope.result(&target, &run, child, None),
@@ -3550,7 +3550,7 @@ fn schedules(record: &Value, args: &[String]) -> Result<Value> {
 pub(super) fn processes(name: &str, output: Option<&str>, stop: Option<&str>, run: Option<&str>, conversation: Option<&str>, generation: Option<&str>) -> Result<i32> {
     let record=binding(name)?;
     if (output.is_some() || stop.is_some()) && (run!=Some(string(&record,"run_id")) || conversation!=Some(string(&record,"conversation_id"))) {
-        return Err("The process belongs to a different session run or conversation".into());
+        return Err(super::processes::SESSION_CHANGED.into());
     }
     let inspected=rpc(&record,"inspect",json!({"sessionId":record["conversation_id"]}))?;
     println!("{}",processes::dsh_dispatch(&record,&inspected,output,stop,generation)?);Ok(0)
@@ -6329,6 +6329,7 @@ mod compatibility_tests {
         assert!(reviewed_harness_version("0.2.1-rc.2"));
         assert!(reviewed_harness_version("0.2.1-rc.5"));
         assert!(reviewed_harness_version("0.2.2-rc.1"));
+        assert!(reviewed_harness_version("0.2.2-rc.5"));
         for unknown in ["0.2.1-rc.1", "0.2.1-rc.3", "0.2.1-rc.4", "0.2.1-rc.6",
             "0.2.1-rc.50", "0.2.1", "0.2.2", "0.2.2-rc.2", "0.3.0", "0.2.1-rc.5+unreviewed", "0.2.1-rc.5\nother"] {
             assert!(!reviewed_harness_version(unknown), "{unknown}");

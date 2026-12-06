@@ -1,0 +1,1212 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+
+const ROWS: usize = 530;
+
+#[test]
+#[ignore = "private Watch subprocess"]
+fn stream_fixture() {
+    assert!(std::env::var_os("ZERUS_WATCH_PAGING_FIXTURE").is_some());
+    let config = crate::config::Config::load().unwrap();
+    assert_eq!(
+        crate::watch::run(&config, &["--json".into()], false).unwrap(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "private listing-index subprocess"]
+fn disable_index_fixture() {
+    assert!(std::env::var_os("ZERUS_WATCH_PAGING_FIXTURE").is_some());
+    let status = control::dispatch(&["disable".into(), "--json".into()]).unwrap();
+    assert_eq!(status["state"], "disabled");
+}
+
+#[test]
+#[ignore = "private ordinary listing subprocess"]
+fn ordinary_listing_fixture() {
+    assert!(std::env::var_os("ZERUS_WATCH_PAGING_FIXTURE").is_some());
+    assert_eq!(
+        crate::cli::dispatch(["ls", "--json", "--local", "--no-archives"].map(str::to_owned).to_vec())
+            .unwrap(),
+        0
+    );
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    state: PathBuf,
+    names: BTreeSet<String>,
+    work: Option<repair::Background>,
+}
+
+impl Fixture {
+    fn new(count: usize) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        for name in ["state", "config", "tmux"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        fs::create_dir(state.join("telemetry")).unwrap();
+        storage::atomic(&state.join(".lock"), "").unwrap();
+        enable(&state);
+        let mut fixture = Self {
+            root,
+            state,
+            names: BTreeSet::new(),
+            work: None,
+        };
+        for number in 0..count {
+            fixture.add(number);
+        }
+        fixture
+    }
+
+    fn binding(&self, name: &str) -> PathBuf {
+        self.state
+            .join(format!("{}.json", storage::label_key(name)))
+    }
+
+    fn add(&mut self, number: usize) -> String {
+        self.add_agent(number, "codex")
+    }
+
+    fn add_agent(&mut self, number: usize, agent: &str) -> String {
+        let name = format!("{agent}/example/row-{number:04}");
+        let value = json!({"version":1,"name":name,"agent":agent,
+            "session_id":uuid::Uuid::new_v4(),"run_id":uuid::Uuid::new_v4(),
+            "conversation_id":uuid::Uuid::new_v4(),"phase":"interrupted","activity":"idle"});
+        storage::atomic(&self.binding(&name), &value.to_string()).unwrap();
+        assert!(self.names.insert(name.clone()));
+        name
+    }
+
+    fn remove_first_source(&mut self) -> String {
+        let name = self
+            .names
+            .iter()
+            .min_by_key(|name| self.binding(name))
+            .unwrap()
+            .clone();
+        fs::remove_file(self.binding(&name)).unwrap();
+        assert!(self.names.remove(&name));
+        name
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.state.join("listing-metadata/certified/index.sqlite3")
+    }
+
+    fn reader(&self) -> Store {
+        Store::read_listing(&self.state, store::Index::Certified).unwrap()
+    }
+
+    fn certificate(&self) -> PathBuf {
+        let reader = self.reader();
+        let cut = reader.active_cut().unwrap().unwrap();
+        self.state.join("listing-coverage-v1").join(
+            point::CERTIFICATES[point::certificate_slot(&reader, &cut).unwrap()],
+        )
+    }
+
+    fn replace_prompt(&self, name: &str, body: &str) {
+        let path = self.binding(name);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["prompt"] = json!(body);
+        storage::atomic(&path, &record.to_string()).unwrap();
+    }
+
+    fn publish_point(&mut self, before: &coverage::Cut) -> coverage::Cut {
+        let step = repair::background_for(&self.state, store::Index::Certified, &mut self.work)
+            .unwrap();
+        assert_eq!(step.cloned_rows, 0);
+        let cut = step.published_cut.expect("bounded replacement did not publish");
+        assert_eq!(cut.generation, before.generation);
+        assert_eq!(cut.high_water, before.high_water + 1);
+        assert!(self.reader().covers(&cut));
+        cut
+    }
+
+    fn publish(&mut self, after: i64) -> (i64, i64) {
+        drop(Store::open(&self.state).unwrap());
+        for _ in 0..2048 {
+            let step = repair::background_for(&self.state, store::Index::Certified, &mut self.work)
+                .unwrap();
+            if step.complete {
+                let store = self.reader();
+                let cut = store.active_cut().unwrap().unwrap();
+                if cut.generation > after {
+                    assert!(store.covers(&cut));
+                    let revision = store
+                        .db
+                        .query_row("SELECT revision FROM meta WHERE id=1", [], |r| r.get(0))
+                        .unwrap();
+                    return (cut.generation, revision);
+                }
+            }
+        }
+        panic!("worker did not certify a generation after {after}");
+    }
+
+    fn write_gate(&self, name: &str, value: &str) {
+        storage::atomic(&self.root.path().join(name), value).unwrap();
+    }
+
+    fn held(&self, point: &str, stream: &mut Stream) -> String {
+        self.held_child(point, &mut stream.child)
+    }
+
+    fn held_child(&self, point: &str, child: &mut Child) -> String {
+        let gate = self.root.path().join(format!("{point}-entered"));
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(value) = fs::read_to_string(&gate) {
+                return value;
+            }
+            assert!(Instant::now() < until, "stream never reached {point}");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "fixture exited before {point}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn command(&self, fixture: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("HGS_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .arg("--exact")
+            .arg(format!(
+                "state::listing_metadata::tests::watch_paging::{fixture}"
+            ))
+            .args(["--ignored", "--quiet", "--nocapture"])
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
+            .env("HGS_SELF", "example")
+            .env("HGS_PEERS", "")
+            .env("HGS_STATE_DIR", &self.state)
+            .env("HGS_CONFIG_DIR", self.root.path().join("config"))
+            .env("TMUX_TMPDIR", self.root.path().join("tmux"))
+            .env("ZERUS_WATCH_PAGING_FIXTURE", self.root.path());
+        command
+    }
+
+    fn stream(&self, point: &str) -> Stream {
+        let mut child = self
+            .command("stream_fixture")
+            .env("ZERUS_WATCH_PAGING_PAUSE", point)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (send, frames) = mpsc::sync_channel(64);
+        let output = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(output)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                // libtest writes its own lines around the real Watch stream.
+                if let Ok(frame) = serde_json::from_str::<Value>(&line) {
+                    if send.send(frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut stream = Stream {
+            child,
+            frames,
+            deadline: Instant::now() + Duration::from_secs(45),
+        };
+        assert_eq!(stream.frame()["t"], "hello");
+        stream
+    }
+}
+
+struct Stream {
+    child: Child,
+    frames: Receiver<Value>,
+    deadline: Instant,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let until = Instant::now() + Duration::from_secs(2);
+        while self.child.try_wait().unwrap().is_none() {
+            if Instant::now() >= until {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Stream {
+    fn frame(&mut self) -> Value {
+        self.frames
+            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+            .expect("Watch frame timed out")
+    }
+
+    fn ping(&mut self) {
+        writeln!(
+            self.child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"op":"ping","id":"gate"})
+        )
+        .unwrap();
+    }
+
+    fn quiescent_through_pong(&mut self) {
+        loop {
+            let frame = self.frame();
+            if frame["t"] == "pong" {
+                assert_eq!(frame["id"], "gate");
+                return;
+            }
+            assert_eq!(
+                frame["t"], "heartbeat",
+                "published at an unverified cut: {frame}"
+            );
+        }
+    }
+
+    fn snapshot(&mut self, expected: &BTreeSet<String>) -> (i64, BTreeMap<String, String>) {
+        let mut keys = BTreeMap::new();
+        let mut page = 0;
+        loop {
+            let frame = self.frame();
+            if frame["t"] == "heartbeat" {
+                continue;
+            }
+            assert_eq!(
+                (&frame["t"], &frame["topic"]),
+                (&json!("snapshot"), &json!("catalog")),
+                "{frame}"
+            );
+            assert_eq!(frame["cursor"], 1);
+            assert_eq!(frame["page"], page);
+            page += 1;
+            for item in frame["items"].as_array().unwrap() {
+                let name = string(&item["row"], "name").to_owned();
+                let key = string(item, "key").to_owned();
+                assert!(keys.insert(name, key).is_none());
+            }
+            if frame["last"] == true {
+                assert!(keys.keys().eq(expected), "incorrect Watch roster: {keys:?}");
+                let meta = self.frame();
+                assert_eq!(
+                    (&meta["t"], &meta["topic"]),
+                    (&json!("snapshot"), &json!("catalog.meta"))
+                );
+                assert_eq!(meta["cursor"], frame["cursor"]);
+                return (frame["cursor"].as_i64().unwrap(), keys);
+            }
+        }
+    }
+
+    fn listing_failure(&mut self, message: &str) {
+        loop {
+            let frame = self.frame();
+            if frame["t"] == "heartbeat" {
+                continue;
+            }
+            assert_eq!(
+                frame["t"], "error",
+                "published with an invalid store: {frame}"
+            );
+            assert_eq!(frame["topic"], "catalog");
+            assert_eq!(frame["code"], "listing_failed");
+            assert!(string(&frame, "message").contains(message), "{frame}");
+            return;
+        }
+    }
+
+    fn replacement_delta(&mut self, previous: i64, added: &str, removed: &str) {
+        loop {
+            let frame = self.frame();
+            if frame["t"] == "heartbeat" {
+                continue;
+            }
+            assert_eq!(frame["t"], "delta", "{frame}");
+            assert_eq!(frame["topic"], "catalog");
+            assert_eq!(frame["cursor"], previous + 1);
+            let upsert = frame["upsert"].as_array().unwrap();
+            assert_eq!(upsert.len(), 1, "{frame}");
+            assert_eq!(upsert[0]["row"]["name"], added);
+            let remove = frame["remove"].as_array().unwrap();
+            assert_eq!(remove.len(), 1, "{frame}");
+            assert_eq!(remove[0]["key"], removed);
+            return;
+        }
+    }
+}
+
+fn damage_database(fixture: &Fixture) {
+    let index = fixture.index_path();
+    fs::write(&index, vec![b'x'; 4096]).unwrap();
+}
+
+#[test]
+fn resident_cut_keeps_its_generation_when_only_directory_timestamps_change() {
+    let mut fixture = Fixture::new(1);
+    fixture.publish(0);
+    let before = fixture.reader().active_cut().unwrap().unwrap();
+    let directory = File::open(&fixture.state).unwrap();
+    let modified = directory.metadata().unwrap().modified().unwrap();
+    directory.set_modified(modified + Duration::from_secs(2)).unwrap();
+
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work)
+        .unwrap();
+    assert!(step.complete);
+    assert!(step.published_cut.is_none());
+    let reader = fixture.reader();
+    assert_eq!(reader.active_cut().unwrap().as_ref(), Some(&before));
+    assert!(reader.covers(&before));
+    let recorded: String = reader.db.query_row(
+        "SELECT dirs FROM generations WHERE generation=?1",
+        [before.generation],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(recorded, repair::directories(&reader).unwrap());
+}
+
+#[test]
+fn selected_overlay_uses_the_newer_record_with_the_same_identity() {
+    let mut fixture = Fixture::new(1);
+    // Kimi's saved rows always require the canonical overlay.
+    let name = fixture.add_agent(1, "kimi");
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("overlay");
+    fixture.held("overlay", &mut stream);
+    fixture.replace_prompt(&name, "New canonical overlay");
+    fixture.write_gate("overlay-release", "");
+    let frame = loop {
+        let frame = stream.frame();
+        if frame["t"] != "heartbeat" {
+            break frame;
+        }
+    };
+    assert_eq!(frame["t"], "snapshot", "{frame}");
+    assert_eq!(frame["topic"], "catalog");
+    assert_eq!(frame["cursor"], 1);
+    assert_eq!(frame["last"], true);
+    let rows: BTreeMap<_, _> = frame["items"].as_array().unwrap().iter()
+        .map(|item| (string(&item["row"], "name"), string(&item["row"], "prompt"))).collect();
+    assert!(rows.keys().copied().eq(fixture.names.iter().map(String::as_str)), "{frame}");
+    assert_eq!(rows[&name.as_str()], "New canonical overlay");
+    let meta = stream.frame();
+    assert_eq!(meta["topic"], "catalog.meta");
+    assert_eq!(meta["cursor"], frame["cursor"]);
+}
+
+#[test]
+fn watch_waits_for_a_matching_certificate_before_opening_a_walk() {
+    let mut fixture = Fixture::new(1);
+    let (generation, _) = fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let name = fixture.names.first().unwrap().clone();
+    let source = fixture.binding(&name);
+    let mut record: Value = serde_json::from_slice(&fs::read(&source).unwrap()).unwrap();
+    record["prompt"] = json!("Settled before Watch admission");
+    write_at(&fixture.state, &source, &record, |publication| {
+        assert!(publication.is_some());
+        storage::atomic_observed(&source, &record.to_string(), publication)
+    })
+    .unwrap();
+    assert!(!fixture.reader().covers(&original));
+
+    let state = fixture.state.clone();
+    let started = Instant::now();
+    let mut current_revision = None;
+    let walk = WatchWalk::start_with_retry(&state, || {
+        // The rejected read has closed its SQLite transaction. Complete the
+        // writer before reopening so they cannot race to recover the WAL.
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(current_revision.is_none(), "fresh certificate did not admit the next read");
+        fixture.add(10);
+        let (_, revision) = fixture.publish(generation);
+        current_revision = Some(revision);
+    }).unwrap();
+    let current_revision = current_revision.expect("Watch must refuse the initial cut and wait");
+    let page = walk.page(None, 10).unwrap();
+    assert!(page.next.is_none());
+    let listed = page.rows.iter().map(|(_, seed)| string(&seed["record"], "name").to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(listed, fixture.names);
+    let row = page.rows.iter().find(|(_, seed)| seed["record"]["name"] == name).unwrap();
+    assert_eq!(row.1["record"]["prompt"], record["prompt"]);
+    assert_eq!(walk.finish(&state).unwrap().revision(), current_revision);
+}
+
+#[test]
+fn watch_refuses_an_unresolved_gap_or_intent_after_the_admission_wait() {
+    for gap_lost in [true, false] {
+        let mut fixture = Fixture::new(1);
+        fixture.publish(0);
+        if gap_lost {
+            gap(&fixture.state);
+        } else {
+            let key = Key::at(&fixture.state, &fixture.binding(fixture.names.first().unwrap())).unwrap();
+            Store::open(&fixture.state).unwrap().reserve(&key, None).unwrap();
+        }
+        let started = Instant::now();
+        let error = match WatchWalk::start(&fixture.state) {
+            Ok(_) => panic!("Watch opened a walk without current coverage"),
+            Err(error) => error,
+        };
+        assert!(publication_pending(&error), "{error}");
+        let elapsed = started.elapsed();
+        eprintln!("Watch admission timed out after {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+}
+
+#[test]
+fn watch_keeps_the_certified_roster_after_a_same_identity_write_before_admission() {
+    let mut fixture = Fixture::new(1);
+    let name = fixture.add_agent(1, "kimi");
+    fixture.publish(0);
+    fixture.replace_prompt(&name, "New record before the walk");
+    let mut stream = fixture.stream("");
+    let frame = loop {
+        let frame = stream.frame();
+        if frame["t"] != "heartbeat" {
+            break frame;
+        }
+    };
+    assert_eq!(frame["t"], "snapshot", "{frame}");
+    assert_eq!(frame["last"], true);
+    let rows = frame["items"].as_array().unwrap();
+    assert_eq!(rows.len(), fixture.names.len());
+    let row = rows.iter().find(|item| item["row"]["name"] == name).unwrap();
+    assert_eq!(row["row"]["prompt"], "New record before the walk");
+}
+
+#[test]
+fn watch_finishes_after_a_later_same_identity_write_to_an_opened_record() {
+    let mut fixture = Fixture::new(0);
+    let name = fixture.add_agent(1, "kimi");
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("final");
+    fixture.held("final", &mut stream);
+    fixture.replace_prompt(&name, "New record after projection");
+    fixture.write_gate("final-release", "");
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
+fn relaunch_during_an_overlay_refuses_the_original_walk() {
+    let mut fixture = Fixture::new(0);
+    let name = fixture.add_agent(1, "kimi");
+    let (generation, _) = fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("overlay");
+    fixture.held("overlay", &mut stream);
+    let path = fixture.binding(&name);
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["run_id"] = json!(uuid::Uuid::new_v4());
+    storage::atomic(&path, &record.to_string()).unwrap();
+    stream.ping();
+    fixture.write_gate("overlay-release", "");
+    stream.quiescent_through_pong();
+    fixture.publish(generation);
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
+fn watch_can_publish_one_complete_generation_behind_and_then_catch_up() {
+    let mut fixture = Fixture::new(1);
+    let original_names = fixture.names.clone();
+    let (generation, _) = fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("final");
+    fixture.held("final", &mut stream);
+    let added = fixture.add(2);
+    fixture.publish(generation);
+    fixture.write_gate("final-release", "");
+    let (cursor, _) = stream.snapshot(&original_names);
+    for _ in 0..32 {
+        let frame = stream.frame();
+        if frame["topic"] == "catalog" {
+            assert_eq!(frame["t"], "delta", "{frame}");
+            assert_eq!(frame["cursor"], cursor + 1);
+            assert_eq!(frame["upsert"][0]["row"]["name"], added);
+            return;
+        }
+    }
+    panic!("the Watch catalog did not catch up");
+}
+
+#[test]
+fn an_ordinary_read_retains_one_generation_and_refuses_more_than_three_steps_behind() {
+    for advances in [3, 4] {
+        let mut fixture = Fixture::new(2);
+        let original_names = fixture.names.clone();
+        let (mut generation, _) = fixture.publish(0);
+        let reader = pages::Reader::open_unpaged(&fixture.state).unwrap();
+        let cut = reader.admit(None).unwrap();
+        let first = reader.cut_page(&cut, None, 1).unwrap();
+        for i in 0..advances {
+            fixture.add(10 + i);
+            (generation, _) = fixture.publish(generation);
+        }
+        let last = reader.cut_page(&cut, first.next.as_ref(), 1).unwrap();
+        assert!(last.next.is_none());
+        let names = first.rows.into_iter().chain(last.rows)
+            .map(|(_, seed)| string(&seed["record"], "name").to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names, original_names);
+        let result = reader.verify_end(&cut);
+        if advances == 3 {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(publication_pending(&error), "{error}");
+        }
+    }
+}
+
+#[test]
+fn ordinary_listing_publishes_the_admitted_generation_after_three_rebuilds() {
+    let mut fixture = Fixture::new(1);
+    let original = fixture.names.clone();
+    let (mut generation, _) = fixture.publish(0);
+    let mut child = fixture.command("ordinary_listing_fixture")
+        .env("ZERUS_LISTING_PAUSE_POINT", "closed")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(8);
+    while !fixture.state.join("reader-closed").exists() {
+        if Instant::now() >= until || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("listing did not reach publication: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for i in 0..3 {
+        fixture.add(10 + i);
+        (generation, _) = fixture.publish(generation);
+    }
+    fs::write(fixture.state.join("worker-closed"), "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let body: Value = serde_json::from_str(stdout.lines().find(|line| line.starts_with('{')).unwrap()).unwrap();
+    let names = body["sessions"].as_array().unwrap().iter()
+        .map(|row| string(row, "name").to_owned()).collect::<BTreeSet<_>>();
+    assert_eq!(names, original);
+}
+
+#[test]
+fn a_nonregular_selected_overlay_is_a_hard_watch_error() {
+    let mut fixture = Fixture::new(0);
+    let name = fixture.add_agent(0, "kimi");
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("overlay");
+    fixture.held("overlay", &mut stream);
+    let path = fixture.binding(&name);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fixture.write_gate("overlay-release", "");
+    stream.listing_failure("Selected listing source is not regular");
+}
+
+#[test]
+fn retired_and_retained_continuations_restart_with_a_certified_replacement() {
+    for retire in [false, true] {
+        let mut fixture = Fixture::new(ROWS);
+        let (first, _) = fixture.publish(0);
+        fixture.write_gate("armed", "");
+        let mut stream = fixture.stream("continuation");
+        fixture.held("continuation", &mut stream);
+        fixture.remove_first_source();
+        fixture.add(ROWS);
+        let (second, _) = fixture.publish(first);
+        if retire {
+            fixture.add(ROWS + 1);
+            let (third, _) = fixture.publish(second);
+            // Collection runs at the start of a worker batch and retains
+            // the active generation and its immediate predecessor.
+            fixture.add(ROWS + 2);
+            fixture.publish(third);
+        }
+        let was_retained = fixture
+            .reader()
+            .db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM generations WHERE generation=?1 AND complete=1)",
+                [first],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert_eq!(was_retained, !retire);
+        stream.ping();
+        fixture.write_gate("continuation-release", "");
+        stream.quiescent_through_pong();
+        stream.snapshot(&fixture.names);
+    }
+}
+
+#[test]
+fn supersession_waits_for_coverage_of_the_intact_new_generation() {
+    let mut fixture = Fixture::new(ROWS);
+    let (first, _) = fixture.publish(0);
+    let certificate = fixture.certificate();
+    let old = fs::read_to_string(&certificate).unwrap();
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("continuation");
+    fixture.held("continuation", &mut stream);
+    fixture.remove_first_source();
+    fixture.add(ROWS);
+    fixture.publish(first);
+    let certificate = fixture.certificate();
+    let certified = fs::read_to_string(&certificate).unwrap();
+    storage::atomic(&certificate, &old).unwrap();
+    stream.ping();
+    fixture.write_gate("continuation-release", "");
+    stream.quiescent_through_pong();
+    storage::atomic(&certificate, &certified).unwrap();
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
+fn held_watch_recovers_two_replacements_from_its_applied_cut_in_one_delta() {
+    let mut fixture = Fixture::new(2);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("point-open");
+    let (cursor, keys) = stream.snapshot(&fixture.names);
+    fixture.held("point-open", &mut stream);
+    let names: Vec<_> = fixture.names.iter().cloned().collect();
+    fixture.replace_prompt(&names[0], "First independent point");
+    let first = fixture.publish_point(&original);
+    fixture.replace_prompt(&names[1], "Second independent point");
+    fixture.publish_point(&first);
+    stream.ping();
+    fixture.write_gate("point-open-release", "");
+    stream.quiescent_through_pong();
+    let frame = stream.frame();
+    assert_eq!(frame["t"], "delta", "{frame}");
+    assert_eq!(frame["cursor"], cursor + 1);
+    assert_eq!(frame["remove"], json!([]));
+    let upserts: BTreeMap<_, _> = frame["upsert"].as_array().unwrap().iter()
+        .map(|item| (string(item, "key"), string(&item["row"], "prompt"))).collect();
+    assert_eq!(upserts, BTreeMap::from([
+        (keys[&names[0]].as_str(), "First independent point"),
+        (keys[&names[1]].as_str(), "Second independent point"),
+    ]));
+}
+
+#[test]
+fn held_point_stamp_recheck_withholds_the_superseded_row() {
+    let mut fixture = Fixture::new(1);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let mut stream = fixture.stream("point-final");
+    let (cursor, _) = stream.snapshot(&fixture.names);
+    let name = fixture.names.iter().next().unwrap().clone();
+    fixture.write_gate("armed", "");
+    fixture.replace_prompt(&name, "Staged replacement");
+    let staged = fixture.publish_point(&original);
+    fixture.held("point-final", &mut stream);
+
+    // Rewrite in place so the source version changes without a directory
+    // membership change. The old certificate alone cannot authorize emission.
+    let path = fixture.binding(&name);
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["prompt"] = json!("Newer canonical replacement");
+    fs::write(&path, record.to_string()).unwrap();
+    stream.ping();
+    fixture.write_gate("point-final-release", "");
+    stream.quiescent_through_pong();
+    fixture.publish_point(&staged);
+    let frame = stream.frame();
+    assert_eq!(frame["t"], "delta", "{frame}");
+    assert_eq!(frame["cursor"], cursor + 1);
+    assert_eq!(frame["upsert"][0]["row"]["prompt"], "Newer canonical replacement");
+}
+
+#[test]
+fn disable_at_the_held_point_boundary_restarts_with_legacy_on_the_same_stream() {
+    let mut fixture = Fixture::new(1);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let mut stream = fixture.stream("point-final");
+    let (cursor, _) = stream.snapshot(&fixture.names);
+    let name = fixture.names.iter().next().unwrap().clone();
+    fixture.write_gate("armed", "");
+    fixture.replace_prompt(&name, "Staged replacement");
+    fixture.publish_point(&original);
+    fixture.held("point-final", &mut stream);
+    let disabled = fixture.command("disable_index_fixture").output().unwrap();
+    assert!(disabled.status.success(), "{}", String::from_utf8_lossy(&disabled.stderr));
+    fixture.replace_prompt(&name, "Legacy replacement after disable");
+    fixture.write_gate("point-final-release", "");
+    let frame = stream.frame();
+    assert_eq!(frame["t"], "delta", "{frame}");
+    assert_eq!(frame["cursor"], cursor + 1);
+    assert_eq!(frame["upsert"][0]["row"]["prompt"], "Legacy replacement after disable");
+}
+
+#[test]
+fn point_publications_retain_one_predecessor_and_restart_a_held_watch_walk() {
+    let mut fixture = Fixture::new(ROWS);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("continuation");
+    fixture.held("continuation", &mut stream);
+    let name = fixture.names.iter().last().unwrap().clone();
+    let source = fixture.binding(&name);
+    let source = source.file_name().unwrap().to_str().unwrap();
+    // Seek immediately before the changed source, regardless of its rank.
+    let seek = &source[..source.len() - 1];
+    fixture.replace_prompt(&name, "First saved prompt");
+    let first = fixture.publish_point(&original);
+    fixture.replace_prompt(&name, "Second saved prompt");
+    let second = fixture.publish_point(&first);
+    let reader = fixture.reader();
+    let retained = reader.page_limit(Some(&pages::Cursor::after_cut(&first, seek)), 1).unwrap();
+    assert!(!retained.fresh);
+    assert_eq!(retained.rows[0].1["record"]["prompt"], "First saved prompt");
+    let current = reader.page_limit(Some(&pages::Cursor::after_cut(&second, seek)), 1).unwrap();
+    assert!(current.fresh);
+    assert_eq!(current.rows[0].1["record"]["prompt"], "Second saved prompt");
+    assert!(reader.page_limit(Some(&pages::Cursor::after_cut(&original, seek)), 1)
+        .err().unwrap().to_string().contains("retired"));
+    drop(reader);
+    stream.ping();
+    fixture.write_gate("continuation-release", "");
+    stream.quiescent_through_pong();
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
+fn point_proof_limits_require_a_new_generation_before_more_replacements() {
+    for (extra_bytes, admitted) in [(0, 32), (64 << 10, 7)] {
+        let mut fixture = Fixture::new(1);
+        let name = fixture.names.iter().next().unwrap().clone();
+        let path = fixture.binding(&name);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["recovery_user_text"] = json!("r".repeat(extra_bytes));
+        storage::atomic(&path, &record.to_string()).unwrap();
+        fixture.publish(0);
+        let mut cut = fixture.reader().active_cut().unwrap().unwrap();
+        for replacement in 0..admitted {
+            fixture.replace_prompt(&name, &format!("Replacement {replacement}"));
+            cut = fixture.publish_point(&cut);
+        }
+        fixture.replace_prompt(&name, "Replacement at the proof bound");
+        let (generation, revision) = fixture.publish(cut.generation);
+        assert!(generation > cut.generation);
+        assert_eq!(revision, cut.high_water + 1);
+        let rebuilt = fixture.reader().active_cut().unwrap().unwrap();
+        fixture.replace_prompt(&name, "Replacement after the full publication");
+        fixture.publish_point(&rebuilt);
+    }
+}
+
+#[test]
+fn a_missing_point_revision_is_a_hard_watch_error() {
+    let mut fixture = Fixture::new(2);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let names: Vec<_> = fixture.names.iter().cloned().collect();
+    fixture.replace_prompt(&names[0], "First replacement");
+    let first = fixture.publish_point(&original);
+    fixture.replace_prompt(&names[1], "Second replacement");
+    fixture.publish_point(&first);
+    let db = Connection::open(fixture.index_path()).unwrap();
+    db.execute("DELETE FROM source_changes WHERE revision=?1", [first.high_water]).unwrap();
+    let error = WatchCut::observe(&fixture.state).err().unwrap();
+    assert!(error.to_string().contains("active display replacement proof is incomplete"), "{error}");
+    assert!(!publication_pending(&error));
+}
+
+#[test]
+fn staged_point_rollback_preserves_cuts_and_reclamation_recovers_capacity() {
+    let mut fixture = Fixture::new(2);
+    let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    writer.db.execute("UPDATE meta SET revision=5000 WHERE id=1", []).unwrap();
+    drop(writer);
+    fixture.publish(0);
+    let name = fixture.names.iter().next().unwrap().clone();
+    let other = fixture.names.iter().last().unwrap().clone();
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.replace_prompt(&name, "Previous");
+    let previous = fixture.publish_point(&original);
+    fixture.replace_prompt(&name, "Committed");
+    let committed = fixture.publish_point(&previous);
+    let mut writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    let count: i64 = writer.db.query_row("SELECT items FROM point_history", [], |row| row.get(0)).unwrap();
+    let tx = writer.db.transaction().unwrap();
+    for rev in 1..=4096 - count {
+        tx.execute(
+            "INSERT INTO point_versions VALUES(?1,1,'retired',?2,'seed','stamp',75)",
+            params![rev, rev - 1],
+        ).unwrap();
+    }
+    tx.commit().unwrap();
+    assert!(!point::reserve(&writer, 1024).unwrap());
+    drop(writer);
+
+    let idle = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert!(idle.complete && idle.published_cut.is_none());
+    let reader = fixture.reader();
+    let remaining: i64 = reader.db.query_row("SELECT items FROM point_history", [], |row| row.get(0)).unwrap();
+    assert!((1..=128).contains(&(4096 - remaining)));
+    assert!(point::reserve(&reader, 1024).unwrap());
+    drop(reader);
+
+    fixture.replace_prompt(&other, "Never certified");
+    fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(|| anyhow::bail!("Held point rollback")));
+    let error = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap_err();
+    assert!(error.to_string().contains("Held point rollback"));
+    assert!(fixture.work.is_none());
+    let reader = fixture.reader();
+    assert_eq!(reader.active_cut().unwrap().unwrap(), committed);
+    assert!(reader.matches_certificate(&committed));
+    let page = reader.page_limit(Some(&pages::Cursor::after_cut(&previous, "")), 128).unwrap();
+    assert!(page.rows.iter().any(|(_, row)| row["record"]["prompt"] == "Previous"));
+    assert!(reader.page_limit(Some(&pages::Cursor::after_cut(&original, "")), 128).is_err());
+    drop(reader);
+    let coverage = fixture.state.join("listing-coverage-v1");
+    let orphan = point::CERTIFICATES.iter().find_map(|name| {
+        let path = coverage.join(name);
+        let bytes = fs::read(&path).ok()?;
+        let cut: Value = serde_json::from_slice(&bytes).ok()?;
+        (cut["generation"] == committed.generation && cut["high_water"] == committed.high_water + 1)
+            .then_some((path, bytes))
+    }).expect("rollback fixture never staged a certificate");
+
+    fixture.publish(committed.generation);
+    match fs::read(orphan.0) {
+        Ok(bytes) => assert_ne!(bytes, orphan.1),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+    let recovered = fixture.reader().active_cut().unwrap().unwrap();
+    fixture.replace_prompt(&name, "Point path after restart");
+    fixture.publish_point(&recovered);
+}
+
+#[test]
+fn idle_reclamation_obeys_the_history_byte_reservation() {
+    let mut fixture = Fixture::new(1);
+    let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    writer.db.execute("UPDATE meta SET revision=80 WHERE id=1", []).unwrap();
+    drop(writer);
+    fixture.publish(0);
+    let mut writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    let tx = writer.db.transaction().unwrap();
+    let seed = "a".repeat((256 << 10) - "retired".len() - "stamp".len() - 64);
+    for rev in 1..=64 {
+        tx.execute(
+            "INSERT INTO point_versions VALUES(?1,1,'retired',?2,?3,'stamp',262144)",
+            params![rev, rev - 1, seed],
+        ).unwrap();
+    }
+    tx.commit().unwrap();
+    assert!(!point::reserve(&writer, 1024).unwrap());
+    drop(writer);
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert!(step.complete && step.published_cut.is_none());
+    let reader = fixture.reader();
+    let bytes: i64 = reader.db.query_row("SELECT bytes FROM point_history", [], |row| row.get(0)).unwrap();
+    assert!((1..=512 << 10).contains(&((16 << 20) - bytes)));
+    assert!(point::reserve(&reader, 1024).unwrap());
+}
+
+#[test]
+fn cold_shared_write_fence_preserves_publication_pending() {
+    let fixture = Fixture::new(0);
+    drop(Store::open_index(&fixture.state, store::Index::Certified).unwrap());
+    let error = pages::Reader::open_certified(&fixture.state).err().unwrap();
+    assert!(matches!(error.downcast_ref::<PublicationPending>(), Some(PublicationPending::SharedFence(_))), "{error}");
+}
+
+#[test]
+fn shared_sqlite_contention_preserves_publication_pending() {
+    let mut fixture = Fixture::new(1);
+    fixture.publish(0);
+    let shared = Connection::open(fixture.state.join("listing-metadata/index.sqlite3")).unwrap();
+    shared.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
+    let error = Store::read(&fixture.state).err().unwrap();
+    assert!(sqlite_busy(&error), "{error}");
+    let error = pages::Reader::open_certified(&fixture.state).err().unwrap();
+    assert!(
+        matches!(error.downcast_ref::<PublicationPending>(), Some(PublicationPending::SharedFence("database is locked"))),
+        "{error}"
+    );
+}
+
+#[test]
+fn missing_manifest_or_active_replacement_row_is_a_hard_watch_error() {
+    for remove_manifest in [false, true] {
+        let mut fixture = Fixture::new(2);
+        fixture.publish(0);
+        let original = fixture.reader().active_cut().unwrap().unwrap();
+        let name = fixture.names.iter().next().unwrap().clone();
+        fixture.replace_prompt(&name, "A new saved prompt");
+        let current = fixture.publish_point(&original);
+        let db = Connection::open(fixture.index_path()).unwrap();
+        let diagnostic = if remove_manifest {
+            db.execute("DELETE FROM point_cuts WHERE position=0", []).unwrap();
+            "certificate slot is missing"
+        } else {
+            db.execute(
+                "DELETE FROM snapshots WHERE generation=?1 AND source=(SELECT overlay FROM point_cuts WHERE position=1)",
+                [current.generation],
+            ).unwrap();
+            "active display replacement row is missing"
+        };
+        let error = WatchCut::observe(&fixture.state).err().unwrap();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(!publication_pending(&error));
+    }
+}
+
+#[test]
+fn a_second_source_or_disable_after_staging_prevents_point_commit() {
+    for disable in [false, true] {
+        let mut fixture = Fixture::new(2);
+        fixture.publish(0);
+        let before = fixture.reader().active_cut().unwrap().unwrap();
+        let name = fixture.names.iter().next().unwrap().clone();
+        let other = fixture.binding(fixture.names.iter().last().unwrap());
+        let marker = fixture.state.join("listing-metadata/disabled");
+        fixture.replace_prompt(&name, "First change under test");
+        fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(move || {
+            if disable {
+                checked(storage::atomic(&marker, "1"))?;
+            } else {
+                let mut value: Value = serde_json::from_slice(&fs::read(&other)?)?;
+                value["prompt"] = json!("Second source after staging");
+                checked(storage::atomic(&other, &value.to_string()))?;
+            }
+            Ok(())
+        }));
+        let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+        assert!(fixture.work.as_ref().unwrap().before_point_commit.is_none());
+        assert!(step.published_cut.as_ref().is_none_or(|cut| cut.generation != before.generation));
+        if disable {
+            assert!(fixture.state.join("listing-metadata/disabled").is_file());
+            assert!(WatchCut::observe(&fixture.state).err().unwrap().is::<WatchIndexDisabled>());
+        } else {
+            let cut = step.published_cut.unwrap_or_else(|| {
+                fixture.publish(before.generation);
+                fixture.reader().active_cut().unwrap().unwrap()
+            });
+            assert_eq!(cut.high_water, before.high_water + 2);
+        }
+    }
+}
+
+#[test]
+fn missing_active_generation_and_database_damage_are_hard_at_continuation() {
+    for damage in [false, true] {
+        let mut fixture = Fixture::new(ROWS);
+        let (first, _) = fixture.publish(0);
+        fixture.write_gate("armed", "");
+        let mut stream = fixture.stream("continuation");
+        fixture.held("continuation", &mut stream);
+        let diagnostic = if damage {
+            damage_database(&fixture);
+            "cannot be read"
+        } else {
+            let db = Connection::open(fixture.index_path()).unwrap();
+            db.execute("DELETE FROM generations WHERE generation=?1", [first])
+                .unwrap();
+            "advertised Watch listing generation is missing"
+        };
+        fixture.write_gate("continuation-release", "");
+        stream.listing_failure(diagnostic);
+    }
+}
+
+#[test]
+fn cold_missing_empty_busy_and_locked_observations_keep_one_stream() {
+    for cold in ["missing", "empty", "busy", "locked"] {
+        let mut fixture = Fixture::new(2);
+        let point = match cold {
+            "missing" => "",
+            "empty" => {
+                let dir = fixture.index_path().parent().unwrap().to_owned();
+                fs::create_dir(dir).unwrap();
+                storage::atomic(&fixture.index_path(), "").unwrap();
+                ""
+            }
+            _ => {
+                fixture.publish(0);
+                fixture.write_gate("armed", "");
+                "initial"
+            }
+        };
+        let mut stream = fixture.stream(point);
+        if !point.is_empty() {
+            fixture.held(point, &mut stream);
+        }
+        stream.ping();
+        if !point.is_empty() {
+            fixture.write_gate("initial-release", cold);
+        }
+        stream.quiescent_through_pong();
+        if point.is_empty() {
+            fixture.publish(0);
+        } else {
+            // Hold the injected contention through all admission attempts.
+            fixture.write_gate("initial-release", "");
+        }
+        stream.snapshot(&fixture.names);
+    }
+}
+
+#[test]
+fn disabled_index_during_continuation_switches_to_legacy_on_the_same_stream() {
+    for point in ["continuation", "canonical-writer"] {
+        let mut fixture = Fixture::new(ROWS);
+        fixture.publish(0);
+        fixture.write_gate("armed", "");
+        let mut stream = fixture.stream(point);
+        fixture.held(point, &mut stream);
+        fixture.remove_first_source();
+        fixture.add(ROWS);
+
+        let writer = fs::File::open(fixture.state.join(".lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&writer).unwrap();
+        let disable = fixture.command("disable_index_fixture").output().unwrap();
+        assert!(
+            disable.status.success(),
+            "{}",
+            String::from_utf8_lossy(&disable.stderr)
+        );
+        stream.ping();
+        fixture.write_gate(&format!("{point}-release"), "");
+        stream.quiescent_through_pong();
+        drop(writer);
+        stream.snapshot(&fixture.names);
+    }
+}
+
+#[test]
+fn an_enabled_index_still_reports_a_held_canonical_writer() {
+    let mut fixture = Fixture::new(ROWS);
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("continuation");
+    fixture.held("continuation", &mut stream);
+    let writer = fs::File::open(fixture.state.join(".lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&writer).unwrap();
+    fixture.write_gate("continuation-release", "");
+    stream.listing_failure("waiting for the canonical writer");
+}
+
+#[test]
+fn final_reopen_preserves_the_published_catalog_on_contention_or_hard_error() {
+    for fault in ["busy", "locked", "damage", "replacement", "epoch"] {
+        let mut fixture = Fixture::new(2);
+        let (first, revision) = fixture.publish(0);
+        let mut stream = fixture.stream("final");
+        let (previous, keys) = stream.snapshot(&fixture.names);
+        fixture.write_gate("armed", &(revision + 1).to_string());
+        let removed = fixture.remove_first_source();
+        let added = fixture.add(2);
+        let (_, staged) = fixture.publish(first);
+        assert_eq!(fixture.held("final", &mut stream), staged.to_string());
+        let diagnostic = match fault {
+            "damage" => {
+                damage_database(&fixture);
+                "cannot be read"
+            }
+            "replacement" => {
+                let backup = fixture.root.path().join("original.sqlite3");
+                fs::rename(fixture.index_path(), &backup).unwrap();
+                fs::copy(backup, fixture.index_path()).unwrap();
+                "store was replaced"
+            }
+            "epoch" => {
+                let db = Connection::open(fixture.index_path()).unwrap();
+                db.execute(
+                    "UPDATE meta SET epoch=?1",
+                    [uuid::Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+                "store epoch changed"
+            }
+            _ => "",
+        };
+        stream.ping();
+        fixture.write_gate(
+            "final-release",
+            if diagnostic.is_empty() { fault } else { "" },
+        );
+        if diagnostic.is_empty() {
+            stream.quiescent_through_pong();
+            stream.replacement_delta(previous, &added, &keys[&removed]);
+        } else {
+            stream.listing_failure(diagnostic);
+            stream.quiescent_through_pong();
+        }
+    }
+}
+
+#[test]
+fn legacy_watch_retries_a_changed_census_on_the_same_stream() {
+    let mut fixture = Fixture::new(1);
+    assert!(fixture.command("disable_index_fixture").status().unwrap().success());
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("legacy-census");
+    fixture.held("legacy-census", &mut stream);
+    fixture.add(1);
+    stream.ping();
+    fixture.write_gate("legacy-census-release", "");
+    stream.quiescent_through_pong();
+    stream.snapshot(&fixture.names);
+}
+
+#[test]
+fn ordinary_listing_retries_a_changed_canonical_source_before_publication() {
+    let fixture = Fixture::new(1);
+    assert!(fixture.command("disable_index_fixture").status().unwrap().success());
+    fixture.write_gate("armed", "");
+    let mut child = fixture.command("ordinary_listing_fixture")
+        .env("ZERUS_WATCH_PAGING_PAUSE", "canonical-publication")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().unwrap();
+    fixture.held_child("canonical-publication", &mut child);
+    let name = fixture.names.iter().next().unwrap();
+    fixture.replace_prompt(name, "Replacement before publication");
+    fixture.write_gate("canonical-publication-release", "");
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let body: Value = stdout.lines().find_map(|line| serde_json::from_str(line).ok()).unwrap();
+    let rows = body["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], name.as_str());
+    assert_eq!(rows[0]["prompt"], "Replacement before publication");
+}

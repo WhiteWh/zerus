@@ -36,6 +36,8 @@
   .irow-ico { flex: none; width: var(--insp-row-ico); height: 16px; display: grid; place-items: center; color: var(--z-color-muted); }
   .irow-ico .state-dot { margin: 0; }
   .irow-val { flex: 1; min-width: 0; }
+  [data-queue-index] .irow { align-items: flex-start; }
+  [data-queue-index] .irow-val { white-space: pre-wrap; overflow-wrap: anywhere; }
   /* Subagents (zerus-5ffek): each row is laid out on its own; the finished fold. */
   .isub > .irow { contain: content; }
   .isub-more { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--z-color-muted); text-align: left; }

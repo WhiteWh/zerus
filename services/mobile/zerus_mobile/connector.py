@@ -58,6 +58,17 @@ MAX_RESULT = 1024 * 1024
 ARCHIVE_SNAPSHOT_TTL = 45
 LOCAL_MACHINE_GUARD = contextvars.ContextVar("mobile_local_machine_guard", default=None)
 
+# Reviewed top-level listing fields a heartbeat forwards, plus the connector
+# projections present before the snapshot is filtered. Any other top-level key
+# (peers, ended launches, damaged-binding diagnostics, or a future field) stays
+# local instead of being forwarded by default. Keep in step with
+# services/mobile/tests/test_bb_heartbeat.py LISTING_KEYS "forwarded".
+REVIEWED_SNAPSHOT_KEYS = frozenset({
+    "host", "ok", "hgs_version", "version", "projects", "archive_revision", "archive_paging",
+    "sessions", "metrics", "preferences", "local_sessions", "local_host", "archive_page",
+    "mobile_archive",
+})
+
 
 class ConnectorError(Exception):
     """A deliberately sanitized error, suitable for transmission and logs."""
@@ -511,16 +522,13 @@ class Connector:
                 self.archive_preview_next=current+(300 if self.archive_preview_meta["available"] else 15)
             snapshot["sessions"].extend(self.archive_preview)
             snapshot["mobile_archive"]=self.archive_preview_meta
-        snapshot.pop("peers", None)  # Native SSH aliases and peer-of-peer inventory stay local.
-        # Ended launches carry the last screen lines of failed starts for the
-        # desktop's placeholders; terminal text never leaves this computer.
-        snapshot.pop("ended_launches", None)
-        # Damaged binding filenames and completeness are desktop diagnostics.
-        snapshot.pop("session_issues", None)
-        snapshot.pop("session_issues_truncated", None)
         # Presence ages on every listing; keeping it out of the snapshot preserves
         # the relay's unchanged-snapshot shortcut.
         presence = snapshot.pop("desktop_presence", None)
+        # Reviewed listing fields only (allowlist): peers, ended launches,
+        # damaged-binding diagnostics and any unreviewed top-level key stay
+        # local, never forwarded by default.
+        snapshot = {key: value for key, value in snapshot.items() if key in REVIEWED_SNAPSHOT_KEYS}
         self.presence = presence if isinstance(presence, dict) else None
         # Observation clocks are control freshness evidence, not a change in
         # the background work itself. Preserve semantic snapshot deduplication.

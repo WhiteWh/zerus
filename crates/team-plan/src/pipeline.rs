@@ -127,7 +127,7 @@ pub fn after_skipping_land(pipeline: &Pipeline, mut index: u32, passed: bool) ->
     while pipeline
         .stages
         .get(index as usize)
-        .is_some_and(|stage| stage.kind == StageKind::Land)
+        .is_some_and(|stage| stage.kind.is_land())
     {
         index += 1;
     }

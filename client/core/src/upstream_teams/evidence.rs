@@ -40,6 +40,10 @@ pub struct StageEvidence {
     pub round: u64,
     pub state: String,
     pub verdict: Option<VerdictEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub land_receipt: Option<zerus_team_plan::land::Receipt>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_land: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -142,6 +146,7 @@ pub fn project(reply: &Value, team: &str, node: u64) -> Result<TaskEvidence, Tea
     if rows.len() > MAX_STAGES {
         return Err(invalid("The evidence exceeds its stage bound."));
     }
+    let mut land_bytes = zerus_team_plan::land::MAX_RECEIPT_BYTES;
     let stages = rows
         .iter()
         .map(|stage| {
@@ -161,8 +166,54 @@ pub fn project(reply: &Value, team: &str, node: u64) -> Result<TaskEvidence, Tea
                 }
                 _ => return Err(invalid("The stage gives no verdict field.")),
             };
+            let stage_node = count(&stage["node"], "stage")?;
+            let land_receipt = match stage.get("land_receipt") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let size = serde_json::to_vec(value)
+                        .map_err(|_| invalid("The Land receipt cannot be decoded."))?
+                        .len();
+                    if size > land_bytes {
+                        return Err(invalid("The Land receipt exceeds its byte bound."));
+                    }
+                    land_bytes -= size;
+                    let receipt: zerus_team_plan::land::Receipt =
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| invalid("The Land receipt is malformed."))?;
+                    receipt.validate().map_err(|_| {
+                        invalid(
+                            "The Land receipt has invalid version, source or report provenance.",
+                        )
+                    })?;
+                    if stage["kind"] != "land_v1"
+                        || receipt.team != team
+                        || u64::from(receipt.qualification.stage.node) != stage_node
+                        || u64::from(receipt.qualification.target.node) != node
+                    {
+                        return Err(invalid(
+                            "The Land receipt names another team or stage/target task.",
+                        ));
+                    }
+                    if let Some(verdict) = &verdict {
+                        if verdict.generation != u64::from(receipt.qualification.stage.generation) {
+                            return Err(invalid(
+                                "The Land receipt names another verdict generation.",
+                            ));
+                        }
+                    }
+                    Some(receipt)
+                }
+            };
+            if stage["kind"] == "land_v1"
+                && verdict.as_ref().is_some_and(|v| v.pass)
+                && land_receipt.is_none()
+            {
+                return Err(invalid(
+                    "The qualified Land verdict is missing its source-bound receipt.",
+                ));
+            }
             Ok(StageEvidence {
-                node: count(&stage["node"], "stage")?,
+                node: stage_node,
                 kind: optional_name(&stage["kind"], "stage kind")?,
                 round: count(&stage["round"], "round")?,
                 state: stage["state"]
@@ -170,6 +221,8 @@ pub fn project(reply: &Value, team: &str, node: u64) -> Result<TaskEvidence, Tea
                     .map(|state| view::cut(state, NAME_CHARS))
                     .ok_or_else(|| invalid("The stage gives no state."))?,
                 verdict,
+                land_receipt,
+                legacy_land: stage["kind"] == "land",
             })
         })
         .collect::<Result<Vec<_>, TeamError>>()?;

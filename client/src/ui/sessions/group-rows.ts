@@ -21,14 +21,14 @@ export type Row =
       teamSummary?: TeamSummary; teamFirst?: boolean; teamLast?: boolean;
       /** Task 455: a lead's member rows (the strip counts exactly these). */
       teamMembersShown?: number }
-  | { type: "child"; id: string; parent: Session; child: Subagent; first: boolean; last: boolean }
+  | { type: "child"; id: string; parent: Session; child: Subagent; depth: number; first: boolean; last: boolean }
   | { type: "creation"; id: string; creation: CreationCard }
   /**
    * An ended parent that still has live child sessions (zerus-sa9qn.17): a
    * presentational container its children nest under. It is never a
    * session row: it grants no selection, drag, attention or action of its own.
    */
-  | { type: "container"; id: string; project: string; container: Container; depth?: number; parentKey?: string; lastChild?: boolean;
+  | { type: "container"; id: string; project: string; container: Container; collapseKey: string; depth?: number; parentKey?: string; lastChild?: boolean;
       team?: Team; fromParent?: { name: string; key?: string } };
 
 /**
@@ -39,6 +39,7 @@ export type Row =
  */
 export interface Container {
   key?: string;
+  formerParentKey?: string;
   name: string;
   title: string;
   agent: AgentKind;
@@ -50,7 +51,7 @@ export interface Container {
 
 /**
  * A parent's child sessions: all, working, quiet requests its children hold
- * for it (`asking`) and requests only the person can answer (`needsYou`).
+ * for it (`asking`) and child sessions needing attention (`needsYou`).
  * Informational: it never raises the parent's own attention (spec 2.3).
  */
 export interface Team { total: number; working: number; collapsed: boolean; asking?: number; needsYou?: number; errors?: number }
@@ -68,8 +69,10 @@ export interface ListInput {
   filtering?: boolean;
   /** "Hide projects without active sessions" (SettingsPage.h:232), on by default. */
   hideEmpty?: boolean;
-  /** The window's online state of a row's computer (Qt's `entry.online`). */
+  /** The window's online state of a row's computer (Qt's `entry.online`): whether its catalog observations are current. */
   online: (s: Session) => boolean;
+  /** The connection for unread reply presentation. */
+  connected?: (s: Session) => boolean;
   /** The project filter's project ids; empty is every project. */
   projects: readonly string[];
   expanded: (key: string) => boolean;
@@ -104,6 +107,8 @@ export interface ListInput {
    * the live list only. Archive rows never use it.
    */
   containers?: boolean;
+  /** One former parent's container is hidden in this window. */
+  hiddenFormerParentKey?: string;
   /** The machine UUID of a row's computer, to tell a parent gone from this computer from one on another. */
   machineOf?: (s: Session) => string | undefined;
 }
@@ -145,7 +150,7 @@ export function withSubagents(team: Team | undefined, kids: readonly Subagent[],
  * own parent is resolved the same way, so ended chains nest. One worklist
  * over the shown rows and one map per kind: no extra read per row.
  */
-export function withContainers(listed: readonly Session[], all: readonly Session[], input: Pick<ListInput, "parentKey" | "machineOf">) {
+export function withContainers(listed: readonly Session[], all: readonly Session[], input: Pick<ListInput, "parentKey" | "machineOf" | "hiddenFormerParentKey">) {
   const containers = new Map<string, Container>();
   const ghostOf = new Map<string, string>();
   if (!input.parentKey) return { ordered: listed, containers, ghostOf };
@@ -173,10 +178,11 @@ export function withContainers(listed: readonly Session[], all: readonly Session
     const gone = link.state === "archived" || link.state === "saved" || (link.state === "missing" && input.machineOf?.(s) === link.machine);
     if (!gone) continue;
     const key = `ended:${s.computer}\n${link.machine}\n${link.session_id || `c:${link.conversation_id}`}`;
+    if (key === input.hiddenFormerParentKey) continue;
     if (!containers.has(key)) {
       const prefix = link.name.slice(0, Math.max(0, link.name.indexOf("/")));
       const agent: AgentKind = prefix === "dsh" ? "deepseek" : (AGENTS as readonly string[]).includes(prefix) ? prefix as AgentKind : s.agent;
-      containers.set(key, { name: link.name, title: tagOf(link.name), agent, computer: s.computer, machine: s.machine,
+      containers.set(key, { formerParentKey: key, name: link.name, title: tagOf(link.name), agent, computer: s.computer, machine: s.machine,
                             state: link.state === "archived" ? "archived" : "ended" });
       ghosts.set(key, { key } as Session);
     }
@@ -271,7 +277,9 @@ export function groupRows(input: ListInput): Row[] {
       const row: Extract<Row, { type: "card" }> = { type: "card", id: s.key, session: shown, expandable: isLead && teamMembers.length > 0, expanded: expanded || membersShown, compactRow: input.compact(s.key), ...extra, team,
                  teamSummary: isLead ? summary : undefined, teamMembersShown: isLead ? teamMembers.length : undefined };
       out.push(row);
-      if (expanded) kids.forEach((child, i) => out.push({ type: "child", id: `${s.key}/${child.id}`, parent: shown, child, first: i === 0, last: i === kids.length - 1 }));
+      if (expanded) kids.forEach((child, i) => out.push({
+        type: "child", id: `${s.key}/${child.id}`, parent: shown, child, depth: (row.depth ?? 0) + 1, first: i === 0, last: i === kids.length - 1,
+      }));
       if (membersShown) {
         teamMembers.forEach((member, i) => out.push({
           type: "card", id: member.key, session: member, expandable: false, expanded: false,
@@ -402,7 +410,9 @@ export function groupRows(input: ListInput): Row[] {
       const from = fromParent(s, parent);
       const container = containers?.get(s.key);
       if (container) {
-        const row: Extract<Row, { type: "container" }> = { type: "container", id: `container:${s.key}`, project, container, depth, parentKey: parent,
+        // A missing parent can appear in several projects. Only its render identity is project-scoped.
+        const id = `container:${container.key ?? JSON.stringify([project, s.key])}`;
+        const row: Extract<Row, { type: "container" }> = { type: "container", id, project, container, collapseKey: s.key, depth, parentKey: parent,
                    lastChild: parent ? last : undefined, team: counts && { ...counts, collapsed }, ...from };
         out.push(row); connect(row, parent);
         continue;
@@ -432,7 +442,7 @@ export function groupRows(input: ListInput): Row[] {
       const up = input.online(s);
       if (countedHeaderAttention(s, up)) attention++;
       // An offline computer's unread replies count too (visibleUnreadReply, HgsClient.h:104-105).
-      if (!quietAttention(s) && visibleUnreadReply(s, up)) unread++;
+      if (!quietAttention(s) && visibleUnreadReply(s, input.connected?.(s) ?? up)) unread++;
       if (isWorking(s, up)) working++;
     }
     out.push({ type: "header", id: `h:${h.id}`, project: h.id, name: h.name, color: h.color, palette: h.palette,

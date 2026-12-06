@@ -140,13 +140,20 @@ them and signing/publication have no cache access.
 
 The existing **Publish Dev** workflow is the third, independently serialized lane.
 It starts after the build/sign/seal CI run succeeds and validates that run's
-immutable candidate. The separate **CI regression** workflow starts on the same
-completion event, runs the full main test matrix against that exact commit and
-reports its own failures. Regression failures remain visible and become follow-up
-work; they do not block or retract a usable Dev build. It has read-only cache
-access and no signing or publication credentials. PR/manual, Stable and Nightly
-retain their existing test matrices. Internal same-repository PRs need no extra
-manual trust step for Dev integration. Active signing and publication are never cancelled by a
+immutable candidate. The separate **CI regression** workflow wakes on trusted
+CI completions, including cancelled runs, and at minutes 13 and 43 each hour.
+One running regression keeps its slot while newer wake-ups can replace the one
+pending request. The selector pins the latest upstream main commit when the
+slot opens. It defers to active exact-source Release or Nightly verification
+and reuses complete exact-source results, including failures. A small 90-day
+artifact indexes each complete regression by tested SHA. The observer checks the
+attempt's jobs before reusing it. Cancelled or incomplete suites are eligible on
+the next wake-up. A tick with no work due uses only the read-only selector.
+Regression failures remain visible and become follow-up work. Dev publication
+remains independent. Regression uses read-only caches and has no signing or
+publication credentials. PR/manual, Stable and Nightly retain their existing test
+matrices. Internal same-repository PRs need no extra manual trust step for Dev
+integration. Active signing and publication are never cancelled by a
 new main push. All queues retain GitHub's default single pending entry, so newer
 pending work can replace older pending work; every revision is not promised a
 published build. Existing monotonic candidate/catalog checks reject stale delivery.

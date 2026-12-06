@@ -106,7 +106,7 @@ fn probe() {
         let id = save(&record);
         assert!(archive::read_archive(string(&record, "name"), &id).is_ok());
         assert!(
-            super::super::catalog().is_err(),
+            super::super::catalog(Instant::now() + PAGE_BUDGET).is_err(),
             "known write advertised incomplete native coverage as ready"
         );
         assert!(lookup(&record).unwrap_err().starts_with(INCOMPLETE));

@@ -700,6 +700,19 @@ impl TerminalBackend for Tmux {
         )
         .map(drop)
     }
+    fn set_creation_run_marker(&self, session: &str, run_id: &str) -> Result<()> {
+        if !session
+            .strip_prefix('$')
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err(super::INVALID_SESSION_ID.text().into());
+        }
+        tmux(
+            &owned(&["set-option", "-t", session, "@hgs_run", run_id]),
+            true,
+        )
+        .map(drop)
+    }
     fn rename(&self, id: &str, name: &str) -> Result<()> {
         tmux(&owned(&["rename-session", "-t", id, name]), true).map(drop)
     }

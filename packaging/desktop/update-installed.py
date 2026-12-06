@@ -257,6 +257,18 @@ def native():
     return records
 
 
+def native_kept(before, after):
+    """PIDs of a census that the process of before still holds.
+
+    A process is its kernel birth, PID and start time; its comm is not an
+    identity. A tmux server is "tmux: client" until it sets its title, a pane
+    process forked by a server wears the server's name until it execs, and a
+    launcher script becomes its interpreter. A census taken in such a moment
+    must not report the same untouched process as replaced.
+    """
+    return [p for p, value in before.items() if p in after and after[p]['start'] == value['start']]
+
+
 def socket_path(pid):
     """The GUI's single-instance socket, read from the process itself."""
     if MAC:
@@ -1414,12 +1426,14 @@ def update(built, installed, rollback=False):
             for note in notes:
                 say(note)
         after = native()
-        replaced = [p for p, value in before.items() if p in after and after[p] != value]
+        kept_native = set(native_kept(before, after))
+        replaced = sorted(p for p in before if p in after and p not in kept_native)
         if replaced:
-            problems.append(f'native process identities changed: {replaced}')
+            problems.append('native process identities changed: ' + '; '.join(
+                f'{p} was {before[p]} and is {after[p]}' for p in replaced))
         if problems:
             raise UpdateError('the new GUI runs, but ' + '; '.join(problems))
-        retained = sum(after.get(p) == value for p, value in before.items())
+        retained = len(kept_native)
         provenance(installed, info, installed_at, kept, retained)
         shutil.rmtree(saved)
         saved = None

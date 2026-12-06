@@ -14,7 +14,7 @@ fn invalid(message: impl Into<String>) -> Problem {
     Problem::new(code::INVALID_STATE, message)
 }
 
-fn refs(git: &Git) -> Result<Vec<MainRef>, Problem> {
+pub(super) fn refs(git: &Git) -> Result<Vec<MainRef>, Problem> {
     let mut refs = Vec::new();
     // One snapshot of literal refs: revision parsing can DWIM a missing
     // refs/remotes/origin/main into refs/heads/refs/remotes/origin/main.
@@ -59,7 +59,7 @@ pub(crate) fn main_refs(repo: &Repo) -> Result<Vec<MainRef>, Problem> {
     refs(&Git::repo(repo)?)
 }
 
-fn contains(git: &Git, base: &str, commit: &str) -> Result<bool, Problem> {
+pub(super) fn contains(git: &Git, base: &str, commit: &str) -> Result<bool, Problem> {
     let output = git.run(&["merge-base", "--is-ancestor", base, commit])?;
     match output.status.code() {
         Some(0) => Ok(true),

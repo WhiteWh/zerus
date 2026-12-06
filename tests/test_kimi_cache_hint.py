@@ -118,17 +118,20 @@ class CacheHint(unittest.TestCase):
         # The saved record is Ready; the terminal chooser alone keeps a fork
         # unavailable and schedules a settings change, in inspect and the list.
         self.record.update(base=['kimi']);self.write_record()
-        reason="Wait until the agent's question is answered"
+        # A live Kimi needs the source closed before fork; the settings change
+        # still waits for Ready. The pending-question reason no longer precedes it.
+        reason="Pause or close this Kimi session before forking its saved context"
+        action_reason="This session cannot fork its confirmed native context yet"
         ls=subprocess.run([str(fixtures.HGS),'ls','--local','--json'],env=self.env,text=True,capture_output=True,timeout=12)
         self.assertEqual(ls.returncode,0,ls.stderr)
         row=next(r for r in json.loads(ls.stdout)['sessions'] if r['name']==self.name)
         for info in (self.inspect(),row):
             self.assertEqual((info['fork_supported'],info['fork_reason']),(False,reason))
-            self.assertNotIn('fork',info['allowed_actions']);self.assertEqual(info['action_reasons']['fork'],reason)
+            self.assertNotIn('fork',info['allowed_actions']);self.assertEqual(info['action_reasons']['fork'],action_reason)
             self.assertEqual(info['settings_apply_when'],'ready')
         r=subprocess.run([str(fixtures.HGS),'fork',self.name,'-n','branch','-d','--dry-run'],env=self.env,
                          text=True,capture_output=True,timeout=12)
-        self.assertNotEqual(r.returncode,0,r.stdout);self.assertIn('context choice',r.stderr)
+        self.assertNotEqual(r.returncode,0,r.stdout);self.assertIn('Pause or close',r.stderr)
         self.assertEqual(self.received(),b'')
     def test_all_native_options_and_stable_identity_during_navigation(self):
         for choice in range(4):

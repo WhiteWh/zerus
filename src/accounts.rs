@@ -12,6 +12,8 @@ mod permission_status;
 mod permission_scope;
 pub(crate) mod marks;
 mod install;
+#[cfg(target_os = "linux")]
+pub(crate) use install::owns_packaged_claude;
 mod deepseek;
 mod local_model;
 mod deepseek_spend;

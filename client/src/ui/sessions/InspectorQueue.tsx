@@ -9,7 +9,7 @@ import { shownSearchPreview } from "./Activity";
 import type { Session } from "./types";
 import { QUEUED_ORIGINAL_LIMIT, requestQueuedOriginalJump, sameQueueSelection, type QueuedOriginal, type QueuedOriginalJump } from "./queued-original-navigation";
 
-type IndexRow = { original: QueuedOriginal; preview: string; state: WaitingMessage["state"] };
+type IndexRow = { original: QueuedOriginal; text: string; state: WaitingMessage["state"] };
 /** A bounded projection of the current native view, never retained delivery state. */
 export function inspectorQueueRows(session: Session | undefined, view: ComposerView | null | undefined,
   waiting: readonly WaitingMessage[], opening: boolean, child: string | undefined): IndexRow[] {
@@ -23,7 +23,7 @@ export function inspectorQueueRows(session: Session | undefined, view: ComposerV
     && row.conversation_id === session.conversationId && bounded.filter(other => other.request_id === row.request_id).length === 1)
     .map(row => ({ original: { sessionKey: session.key, draftKey: key, handle: view.handle,
       runId: session.runId!, conversationId: session.conversationId!, requestId: row.request_id },
-      preview: row.preview.slice(0, 240), state: row.state }));
+      text: row.text ?? row.preview, state: row.state }));
 }
 const stateLabel = (state: WaitingMessage["state"]) => state === "unknown" ? tr("Delivery not confirmed")
   : state === "reserved" ? tr("Sending…") : state === "failed" ? tr("Not sent") : tr("Queued in Zerus");
@@ -51,9 +51,9 @@ export function InspectorQueue() {
       <header class="icard-head"><span class="icard-toggle"><span class="icard-title">{tr("Queued in Zerus")}</span></span><span class="icard-aside">{rows().length}</span></header>
       <div class="icard-body"><ol style={{ margin: "0", padding: "0", "list-style": "none" }}>
         <For each={rows()}>{(row, index) => <li data-queue-request={row.original.requestId}>
-          <button type="button" class="irow" disabled={!!shownSearchPreview()} title={tr("Activity")} aria-label={`${tr("Activity")}: ${index() + 1}: ${row.preview || tr("Message with files")}`}
+          <button type="button" class="irow" disabled={!!shownSearchPreview()} title={tr("Activity")} aria-label={`${tr("Activity")}: ${index() + 1}: ${row.text || tr("Message with files")}`}
             onClick={() => open(row.original)}>
-            <span class="irow-ico">{index() + 1}</span><span class="irow-val ell">{row.preview || tr("Message with files")}</span>
+            <span class="irow-ico">{index() + 1}</span><span class="irow-val">{row.text || tr("Message with files")}</span>
             <span class="irow-label">{stateLabel(row.state)}</span><Icon name="arrow-up-right" size={13} />
           </button>
         </li>}</For>

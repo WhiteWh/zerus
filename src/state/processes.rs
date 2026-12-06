@@ -1,6 +1,9 @@
 //! Provider-owned shell jobs. A returned tool call may still own background work.
 //! Reads never consume a provider's output cursor or infer completion from Stop.
 use super::*;
+
+pub(super) const SESSION_CHANGED: &str =
+    "The process belongs to a different session run or conversation";
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -73,6 +76,7 @@ fn active(job: &Value) -> bool {
         "starting" | "approval" | "running" | "stopping" | "unknown"
     )
 }
+
 fn new_job(record: &Value, owner: &str, call: &str, command: &str, at: f64) -> Value {
     let provider =
         record["subagents"][owner]
@@ -397,13 +401,17 @@ pub(super) fn event_job(record: &Value, event: &Value) -> Option<String> {
 }
 
 fn collect(record: &Value, live: bool) -> (Jobs, Vec<String>) {
+    collect_with_owner(record, live, None)
+}
+
+fn collect_with_owner(record: &Value, live: bool, owner_birth: Option<&str>) -> (Jobs, Vec<String>) {
     let mut jobs: Jobs = serde_json::from_value(record["shell_jobs"].clone()).unwrap_or_default();
     let mut notes = Vec::new();
     if let Err(e) = native::collect(record, &mut jobs, live) {
         notes.push(e);
     }
     if live {
-        match control::collect(record, &mut jobs) {
+        match control::collect(record, &mut jobs, owner_birth) {
             Err(e) => notes.push(e),
             Ok(()) => claude_background(record, &mut jobs, now()),
         }
@@ -470,6 +478,23 @@ pub(super) fn claude_background(record: &Value, jobs: &mut Jobs, at: f64) {
     for key in placed {
         jobs.remove(&key);
     }
+}
+
+
+/// Recheck the selected live session at the action boundary. Fleet listings
+/// continue to share a WorkSample across rows.
+pub(super) fn any_live(record: &Value, owner_birth: Option<&str>) -> bool {
+    if string(record, "run_id").is_empty() {
+        return false;
+    }
+    let (jobs, _) = collect_with_owner(record, true, owner_birth);
+    jobs.values().any(|job| {
+        job["conversation_id"] == record["conversation_id"]
+            && matches!(
+                string(job, "status"),
+                "starting" | "approval" | "running" | "stopping"
+            )
+    })
 }
 
 fn projection(jobs: &Jobs, mut notes: Vec<String>, complete: bool) -> Value {
@@ -670,7 +695,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         && (run != Some(string(&record, "run_id"))
             || conversation != Some(string(&record, "conversation_id")))
     {
-        return Err("The process belongs to a different session run or conversation".into());
+        return Err(SESSION_CHANGED.into());
     }
     if let Some(id) = stop {
         if archive.is_some() {

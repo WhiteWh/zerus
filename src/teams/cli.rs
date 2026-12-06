@@ -17,60 +17,103 @@ mod reads;
 #[cfg(test)]
 mod tests;
 
+use super::person::CliPerson;
 use crate::config::Config;
 use serde_json::{json, Value};
 use zerus_team_plan::problem::code;
 use zerus_team_plan::Problem;
 
-pub(super) const USAGE: &str = "usage: hgs team preview on|off|status | catalog show|snapshot|receipt|import|export | template list|show|save|import|export|remove | create|start-planning --template ID | list|waiting|status|base|inbox|queue|cards|journal|phases [--team ID] [--limit 1..200] [--after CURSOR] [--bundle] | phase --team ID --phase N | observed --team ID --phase N [--node N] [--window-ms N] [--limit 1..200] [--after CURSOR] | journal --recorded-timings [same page flags] [--timing-seqs IDS] | evidence --team ID --node N | current | validation-config (JSON read) | advance-base|validation-settings|settings|pause|resume|stop|archive|decide|admit|route|set-deps|set-phase-barrier|pause-phase|resume-phase|move-phase|set-phase-acceptance|submit-draft-phase|edit-draft-phase|approve-phase|reject-phase|undo-reject-phase|accept-phase|send-back-phase|submit-phase-corrections|edit-phase-corrections|approve-phase-corrections|reject-phase-corrections|undo-phase-correction-rejection|accept|return|reassign|hold|release|cancel|reply|reply-to-person|acknowledge-note|ask|verdict|pause-member|resume-member|stop-member|archive-member|add-member|lead-add-member|swap-member|rename-team|set-goal (JSON on stdin)";
+pub(super) const USAGE: &str = "usage: hgs team preview on|off|status | catalog show|snapshot|receipt|import|export | template list|show|save|import|export|remove | create|start-planning --template ID | list|waiting|status|base|inbox|queue|cards|journal|phases [--team ID] [--limit 1..200] [--after CURSOR] [--bundle] | phase --team ID --phase N | observed --team ID --phase N [--node N] [--window-ms N] [--limit 1..200] [--after CURSOR] | journal --recorded-timings [same page flags] [--timing-seqs IDS] | evidence --team ID --node N | land-ready --team ID --receipt UUID | current | validation-config (JSON read) | advance-base|validation-settings|settings|pause|resume|stop|archive|decide|admit|route|set-deps|set-phase-barrier|pause-phase|resume-phase|move-phase|set-phase-acceptance|submit-draft-phase|edit-draft-phase|approve-phase|reject-phase|undo-reject-phase|accept-phase|send-back-phase|submit-phase-corrections|edit-phase-corrections|approve-phase-corrections|reject-phase-corrections|undo-phase-correction-rejection|accept|return|reassign|hold|release|cancel|reply|reply-to-person|acknowledge-note|ask|verdict|record-land|land-verdict|pause-member|resume-member|stop-member|archive-member|add-member|lead-add-member|swap-member|rename-team|set-goal (JSON on stdin)";
+
+pub(super) fn mutation(words: &[&str]) -> bool {
+    match words {
+        ["create" | "start-planning", ..]
+        | ["preview", "on" | "off", ..]
+        | ["catalog", "import", ..]
+        | ["template", "save" | "import" | "remove", ..] => true,
+        [verb, ..] => commands::variant(verb).is_some(),
+        [] => false,
+    }
+}
 
 /// The running command. `args` are the words after `team`; `provided` is a
 /// test's stdin, and `None` reads this command's own stdin when it needs one.
 pub(super) fn dispatch(config: &Config, args: &[String]) -> (Value, i32) {
     let words = input::words(args);
-    // None of these commands has an independent Session alternative. Refuse
-    // before caller inspection; neither detachment nor a different state root
-    // can supply a window gesture. The writer repeats this boundary too.
-    if words.first().is_some_and(|word| {
-        matches!(
-            word.as_str(),
-            "create"
-                | "start-planning"
-                | "advance-base"
-                | "validation-settings"
-                | "decide"
-                | "settings"
-                | "add-member"
-                | "swap-member"
-                | "rename-team"
-                | "set-goal"
-                | "set-deps"
-                | "set-phase-acceptance"
-                | "stop"
-                | "archive"
-                | "stop-member"
-                | "archive-member"
-        )
-    }) {
-        return refusal(crate::desktop::teams::person_actions::required());
-    }
     let caller = crate::teams::caller::caller(config);
-    let mutation = words
-        .first()
-        .is_some_and(|word| commands::variant(word).is_some());
-    if mutation && matches!(caller, actor::Caller::Person) {
-        return refusal(crate::desktop::teams::person_actions::required());
-    }
-    run(config, &caller, &words, None)
+    let command = words.first().map(String::as_str).unwrap_or_default();
+    let required = matches!(
+        command,
+        "create"
+            | "start-planning"
+            | "advance-base"
+            | "validation-settings"
+            | "decide"
+            | "settings"
+            | "add-member"
+            | "swap-member"
+            | "rename-team"
+            | "set-goal"
+            | "set-deps"
+            | "set-phase-acceptance"
+            | "stop"
+            | "archive"
+            | "stop-member"
+            | "archive-member"
+            | "approve-phase"
+            | "reject-phase"
+            | "undo-reject-phase"
+            | "approve-phase-corrections"
+            | "reject-phase-corrections"
+            | "undo-phase-correction-rejection"
+            | "catalog"
+            | "template"
+            | "base"
+            | "waiting"
+    );
+    let either = commands::variant(command).is_some()
+        && !matches!(
+            command,
+            "ask"
+                | "verdict"
+                | "record-land"
+                | "land-verdict"
+                | "lead-add-member"
+                | "reply-to-person"
+                | "acknowledge-note"
+        );
+    let person = if required {
+        match CliPerson::prove(&caller) {
+            Ok(proof) => Some(proof),
+            Err(problem) if is_read(&words) => return problem_reply(problem, true),
+            Err(problem) => return refusal(problem),
+        }
+    } else if either {
+        CliPerson::prove(&caller).ok()
+    } else {
+        None
+    };
+    run_admitted(config, &caller, &words, None, person.as_ref())
 }
 
+#[cfg(test)]
 fn run(
     config: &Config,
     caller: &actor::Caller,
     args: &[String],
     provided: Option<&str>,
 ) -> (Value, i32) {
-    match execute(config, caller, args, provided) {
+    run_admitted(config, caller, args, provided, None)
+}
+
+fn run_admitted(
+    config: &Config,
+    caller: &actor::Caller,
+    args: &[String],
+    provided: Option<&str>,
+    person: Option<&CliPerson>,
+) -> (Value, i32) {
+    match execute(config, caller, args, provided, person) {
         Ok(reply) => (reply, 0),
         Err(problem) if is_read(args) => problem_reply(problem, true),
         Err(problem) => refusal(problem),
@@ -92,25 +135,27 @@ fn execute(
     caller: &actor::Caller,
     args: &[String],
     provided: Option<&str>,
+    person: Option<&CliPerson>,
 ) -> Result<Value, Problem> {
     let (command, rest) = args
         .split_first()
         .ok_or_else(|| input::usage("name a team command"))?;
     match command.as_str() {
-        "catalog" | "template" => catalog_cmd::run(config, caller, command, rest, provided),
-        "create" => commands::create(config, caller, rest, provided),
-        "start-planning" => create::run_kind(config, caller, rest, provided, true),
+        "catalog" | "template" => catalog_cmd::run(config, caller, command, rest, provided, person),
+        "create" => create::run_kind(config, caller, rest, provided, false, person),
+        "start-planning" => create::run_kind(config, caller, rest, provided, true, person),
         "validation-config" => provider_settings::read(config, caller, rest, provided),
         "status" => reads::status(config, caller, rest),
         "observed" => observed_timing::read(config, caller, rest),
-        "base" => reads::base(config, caller, rest),
+        "base" => reads::base(config, caller, rest, person),
+        "land-ready" => reads::land_ready(config, caller, rest),
         "phases" | "phase" => phases::read(config, caller, command, rest),
         "list" => reads::list_teams(config, caller, rest),
-        "waiting" => reads::waiting(config, caller, rest),
+        "waiting" => reads::waiting(config, caller, rest, person),
         "inbox" | "queue" | "cards" | "journal" => reads::list(config, caller, command, rest),
         "current" => reads::current(config, caller, rest),
         "evidence" => reads::evidence(config, caller, rest),
-        other => commands::run(config, caller, other, rest, provided),
+        other => commands::run(config, caller, other, rest, provided, person),
     }
 }
 
@@ -173,7 +218,8 @@ fn is_read(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some(
             "validation-config" | "status" | "base" | "list" | "waiting" | "inbox" | "queue"
-            | "cards" | "journal" | "current" | "phases" | "phase" | "observed" | "evidence",
+            | "cards" | "journal" | "current" | "phases" | "phase" | "observed" | "evidence"
+            | "land-ready",
         ) => true,
         Some("catalog" | "template") => matches!(
             args.get(1).map(String::as_str),

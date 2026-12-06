@@ -144,6 +144,8 @@ impl Reference {
         )
     }
 }
+pub(crate) const SESSION_CHANGED: &str = "Session changed before copying its reference; refresh it";
+
 pub(crate) fn create(config: &Config, args: &[String]) -> cli::Result<i32> {
     let name = args.first().ok_or_else(|| {
         Error::new(
@@ -182,10 +184,7 @@ pub(crate) fn create(config: &Config, args: &[String]) -> cli::Result<i32> {
     if expected_run.is_some_and(|id| id != text("run_id"))
         || expected_conversation.is_some_and(|id| id != text("conversation_id"))
     {
-        return Err(Error::new(
-            1,
-            "Session changed before copying its reference; refresh it",
-        ));
+        return Err(Error::new(1, SESSION_CHANGED));
     }
     if !agent.is_empty() {
         let child =

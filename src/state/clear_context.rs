@@ -6,6 +6,9 @@ use super::*;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
+pub(super) mod send;
+
+const SESSION_CHANGED: &str = "session identity changed; refresh before clearing";
 const CLEAR_OBSERVATION: Duration = Duration::from_secs(4);
 
 #[derive(Deserialize)]
@@ -268,6 +271,7 @@ fn codex_reset_panel_below(screen: &str, cwd: &str, home: &Path) -> bool {
 // in the exact live empty composer; keep the native ID until its real hook.
 pub(super) fn observe_terminal(record: &mut Value) -> Result<bool> {
     if cleanup_pending(record) { return Ok(false); }
+    send::retain_observed_reset(record)?;
     // A resume awaiting its deferred SessionStart has no hook-confirmed idle
     // state: its exact process must still own the restored conversation.
     let resumed = resume_clearable(record) || (ended_terminal_resume(record)
@@ -298,6 +302,7 @@ pub(super) fn observe_terminal(record: &mut Value) -> Result<bool> {
     record["session_clear"] = json!({"at":now(),"run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"previous_conversation_id":record["conversation_id"],
         "source":"native_terminal","awaiting_session_start":true});
+    send::remember(record, true);
     for key in ["prompt","last_message","last_error"] { record.as_object_mut().unwrap().remove(key); }
     if let Some(mut clear) = event(record) {
         clear["hook_event_name"] = json!("SessionCleared");
@@ -422,6 +427,13 @@ fn blocked(record: &Value) -> Option<String> {
 pub(super) fn available(record: &Value, live: bool) -> bool {
     unavailable(record, live).is_none()
 }
+
+/// A newer native failed completion overrides saved Ready for ordinary
+/// context actions. Explicit Clear has its own verified failed-turn path.
+pub(super) fn ready_for_context(record: &Value) -> bool {
+    telemetry::settled(record) && !provider_errors::completed_failure(record)
+}
+
 /// Why native clear and compaction are unavailable, in the person's words;
 /// `None` exactly when `available`. A busy session names the work that keeps
 /// it from Ready, as the session tree lists it: the main agent's turn and
@@ -435,7 +447,7 @@ pub(super) fn unavailable(record: &Value, live: bool) -> Option<String> {
     if !string(record,"expected_id").is_empty() { return Some("The agent has not confirmed the resumed conversation yet".into()); }
     // Kimi profile groups can outlast the main turn's Stop, which records the
     // session idle; like the listing, wait for them and other remaining work.
-    if telemetry::settled(record) { return None; }
+    if ready_for_context(record) { return None; }
     Some(waiting(record, string(record,"phase")))
 }
 /// `unavailable` as an inspection reports it. A native chooser recognized
@@ -673,7 +685,7 @@ pub(super) fn startup_choice(cards: &Value) -> bool {
 fn checked_chooser(name: &str, request: &Request) -> Result<Value> {
     let record=read(name)?;
     if string(&record,"run_id")!=request.expected_run_id || string(&record,"conversation_id")!=request.expected_conversation_id {
-        return Err("session identity changed; refresh before clearing".into());
+        return Err(SESSION_CHANGED.into());
     }
     if !matches(&record,panes_of(&live()?,&record)) || !process_alive(&record) {
         return Err("the exact agent process is no longer running; resume it explicitly".into());
@@ -728,7 +740,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if dsh::exists(name) {return Err("This DeepSeek harness does not expose a native context reset. Use its native UI.".into());}
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label, before the first read.
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    expect_or(name, &request.expected_run_id, &request.expected_conversation_id, SESSION_CHANGED)?;
     let mut guard=Some(lock(None)?);
     let current=read(name)?;
     // A resume before its deferred SessionStart is verified as for its first message.
@@ -760,6 +772,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         record["clear_context_request"]["restore_archive_id"] = record["restore_archive_id"].clone();
         record["clear_context_request"]["restore_archive_run_id"] = archived["run_id"].clone();
     }
+    send::remember(&mut record, false);
     write(&mut record)?;
     atomic(&path,&json!({"status":"in_progress","run_id":request.expected_run_id,"conversation_id":request.expected_conversation_id}).to_string())?;
     // No Ctrl-U: never discard a native draft. Escape only on explicit request.

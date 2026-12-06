@@ -149,6 +149,13 @@ fn repair(path: &Path, kind: Private) -> bool {
             record(path, kind, &reason, "check");
             false
         }
+        // An ACL write whose result could not be confirmed stays for a check.
+        #[cfg(windows)]
+        Ok(PrivateRepair::Unverified(reason)) => {
+            journal(json!({"path":path,"kind":kind_name(kind),"unverified":reason}));
+            record(path, kind, &reason, "check");
+            false
+        }
         Err(error) => {
             record(path, kind, &format!("it could not be checked: {error}"), "check");
             false

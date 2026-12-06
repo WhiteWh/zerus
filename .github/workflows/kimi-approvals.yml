@@ -23,6 +23,7 @@ on:
       - 'src/state/kimi_plan.rs'
       - 'src/state/questions.rs'
       - 'src/state/question_terminal.rs'
+      - 'src/state/repositories/directory/windows_publication.rs'
       - 'src/state/mod.rs'
       - 'tests/kimi_release.py'
       - 'tests/test_kimi_release.py'

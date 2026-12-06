@@ -62,7 +62,7 @@ impl Publication {
             directory.write_new(name, bytes)
         }
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(in crate::state) fn replace(
         publication: Option<&mut Self>,
         directory: &Directory,

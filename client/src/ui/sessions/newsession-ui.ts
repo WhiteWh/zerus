@@ -195,7 +195,27 @@ export function launchSummary(usage: Usage, now: number): string {
   return limits.length ? limits.join("  ") : tr("limits n/a");
 }
 
+const UNNAMED = new Set(["", "Default account", "Native account"]);
+
 /** The row's texts (updateUsage 1002-1023). */
+export function launchAccountText(profile: Pick<Profile, "provider" | "id" | "label">, usage: Usage | undefined,
+  choice: Pick<AccountChoice, "now" | "cachedEmail"> & { visibleName?: string }) {
+  let name = choice.visibleName ?? usage?.identity.email ?? "";
+  if (!name) name = choice.cachedEmail?.(profile.provider, profile.id) ?? "";
+  if (!name) name = profile.label;
+  if (choice.visibleName === undefined && UNNAMED.has(name)) name = tr("Account n/a");
+  const summary = usage ? launchSummary(usage, choice.now) : tr("limits n/a");
+  // A terse balance ("$6.20") is named in full for the tooltip and assistive technology.
+  const title = usage && balanceCompact(usage) ? balanceTitle(usage) : "";
+  const about = title ? `\n${title}` : "";
+  const historical = !!usage && (usage.offline || usage.refresh_error);
+  const tone = usage ? severest(windowsAt(usage.windows, choice.now).filter((w) => Number.isFinite(w.used))) : undefined;
+  return {
+    name, summary, tone: !historical && tone && tone !== "normal" ? tone : undefined,
+    tooltip: `${name}\n${summary}${about}`, accessible: `${providerName(profile.provider)} ${name}\n${summary}${about}`,
+  };
+}
+
 function texts(group: Account, profile: Profile, choice: AccountChoice) {
   const usage = group.usage;
   const name = accountDisplayName(group, profile, choice.cachedEmail?.(profile.provider, profile.id));

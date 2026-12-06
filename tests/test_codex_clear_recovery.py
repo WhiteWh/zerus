@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
         self.hook(self.event)  # The controller cannot supply the real native caller.
         self.assertEqual(json.loads(self.record_path.read_text())['conversation_id'], self.conversation_id)
         self.record = observed; self.write_record()
-        self.send(self.payload(text='Fresh message after reset'))
+        clear.submit_cleared_terminal(self, 'Fresh message after reset')
         self.wait_for(lambda: (self.root / 'submitted').exists()
                       and b'Fresh message after reset' in (self.root / 'submitted').read_bytes())
         current = self.emit()

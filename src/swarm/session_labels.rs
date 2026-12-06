@@ -20,11 +20,10 @@ pub(crate) use cache::{cached, due_local, refresh_local, refresh_peer};
 
 // This CLI has not yet completed every storage/native writer transition.
 // Changing this requires the complete reviewed floor, not merely a marker.
-const NATIVE_CONTINUITY: bool = false;
+pub(crate) const NATIVE_CONTINUITY: bool = false;
 
 /// Dormant P3e writer gate. This is capability data, never native admission or
 /// consent. Earlier reader-only observations cannot satisfy it.
-#[allow(dead_code)]
 pub(crate) fn cached_for_writes(config: &Config) -> bool {
     NATIVE_CONTINUITY && cache::cached_for_writes(config)
 }

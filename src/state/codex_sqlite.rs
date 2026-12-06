@@ -73,7 +73,10 @@ mod snapshot {
         SnapshotError::Failed(error.to_string())
     }
     fn live(until: Instant) -> SnapshotResult<()> {
-        if Instant::now() >= until {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = TEST_DEADLINE_NOW.with(|clock| clock.get().unwrap_or(now));
+        if now >= until {
             Err(failed("Codex catalog read deadline expired"))
         } else {
             Ok(())
@@ -183,6 +186,10 @@ mod snapshot {
     }
 
     fn read_wal(path: &Path, until: Instant) -> SnapshotResult<Option<Source>> {
+        #[cfg(test)]
+        if let Some(mut hook) = BEFORE_WAL_READ.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
         match read_source(path, until) {
             Ok(source) => Ok(Some(source)),
             Err(SnapshotError::Missing) => Ok(None),
@@ -369,6 +376,8 @@ mod snapshot {
     thread_local! {
         pub(in crate::state) static AFTER_DIRECTORY: DirectoryHook = const { DirectoryHook::new(None) };
         pub(in crate::state) static AFTER_READ: ReadHook = const { ReadHook::new(None) };
+        pub(in crate::state) static BEFORE_WAL_READ: ReadHook = const { ReadHook::new(None) };
+        pub(in crate::state) static TEST_DEADLINE_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
         // Successfully checksummed frames and an optional deterministic
         // expiry checkpoint. Production builds contain neither field.
         pub(in crate::state) static WAL_PROGRESS: std::cell::Cell<(usize, Option<usize>)> = const { std::cell::Cell::new((0, None)) };
@@ -625,7 +634,8 @@ mod snapshot {
 pub(super) use snapshot::{has_queued_input, queued_clients, rollout_paths};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(in crate::state) use snapshot::{
-    AFTER_DIRECTORY, AFTER_READ, MAX_SOURCE, RAW_OPENS, WAL_PROGRESS,
+    AFTER_DIRECTORY, AFTER_READ, BEFORE_WAL_READ, MAX_SOURCE, RAW_OPENS, TEST_DEADLINE_NOW,
+    WAL_PROGRESS,
 };
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

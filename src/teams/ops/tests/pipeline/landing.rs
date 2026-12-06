@@ -208,3 +208,66 @@ fn turning_landing_off_keeps_the_handed_out_stage_and_skips_its_successor() {
     assert!(stages(&h, parent).is_empty());
     assert_eq!(skips(&h, parent)[0].kind, "verdict");
 }
+
+#[test]
+fn a_plain_pass_cannot_satisfy_the_versioned_land_contract() {
+    let (mut h, parent) = land_pipeline(true, Acceptance::Pipeline, &[StageKind::LandV1]);
+    let stage = stage_attempt(&mut h, parent, "m3");
+    let holder = bound(&h, "m3");
+    let before = (
+        h.node(stage),
+        h.node(parent),
+        h.store.team(TEAM).unwrap().unwrap().revision,
+    );
+    let error = h.run(&holder, verdict(stage, 1, true)).unwrap_err();
+    assert_eq!(error.code, code::INVALID_STATE);
+    assert!(error.message.contains("plain pass"), "{error:?}");
+    assert_eq!(
+        before,
+        (
+            h.node(stage),
+            h.node(parent),
+            h.store.team(TEAM).unwrap().unwrap().revision
+        )
+    );
+    let count: u64 = h
+        .store
+        .db
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM verdicts WHERE team=?1 AND node=?2",
+            params![TEAM, stage],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn a_return_from_versioned_land_needs_no_false_qualification() {
+    let (mut h, parent) = land_pipeline(true, Acceptance::Lead, &[StageKind::LandV1]);
+    let stage = stage_attempt(&mut h, parent, "m3");
+    let holder = bound(&h, "m3");
+    h.run(&holder, verdict(stage, 1, false)).unwrap();
+    let pass: bool = h
+        .store
+        .db
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT pass FROM verdicts WHERE team=?1 AND node=?2",
+            params![TEAM, stage],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!pass);
+    let receipts: u64 = h
+        .store
+        .db
+        .as_ref()
+        .unwrap()
+        .query_row("SELECT count(*) FROM land_receipts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(receipts, 0);
+}

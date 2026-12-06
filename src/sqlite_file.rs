@@ -82,7 +82,7 @@ pub fn create(path: &Path) -> io::Result<()> {
 }
 
 /// Moves `from` to `to` only if nothing is at `to`.
-fn publish(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn publish(from: &Path, to: &Path) -> io::Result<()> {
     let source = CString::new(from.as_os_str().as_bytes())?;
     let target = CString::new(to.as_os_str().as_bytes())?;
     #[cfg(target_os = "linux")]

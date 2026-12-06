@@ -153,6 +153,7 @@ mod tests {
             error: String::new(),
             uncertain: false,
             message_id: None,
+            claude_native_input: None,
             submitted_text: None,
             source: None,
             voice: None,

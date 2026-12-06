@@ -45,7 +45,7 @@ describe("ended parents keep their live child sessions (zerus-sa9qn.17)", () => 
     expect(box.team).toMatchObject({ total: 2, working: 1, collapsed: false });
     // Nested, so no "from PARENT" chip; the container itself names no parent.
     expect(cards(out).map((c) => c.fromParent)).toEqual([undefined, undefined, undefined]);
-    expect(cards(out)[0]).toMatchObject({ depth: 1, parentKey: box.id.slice("container:".length), lastChild: false });
+    expect(cards(out)[0]).toMatchObject({ depth: 1, parentKey: box.collapseKey, lastChild: false });
     expect(rowHeight(box)).toBe(ROW_HEIGHT.collapsedTeam);
   });
 
@@ -127,7 +127,10 @@ describe("ended parents keep their live child sessions (zerus-sa9qn.17)", () => 
       machineOf: () => MACHINE, containers: true,
     });
     expect(out.map((r) => r.type === "header" ? r.name : shape([r])[0])).toEqual(["alpha", "s4", "[s1 archived]", "  s2", "beta", "[s1 archived]", "  s3"]);
-    expect(boxes(out).map((r) => r.project)).toEqual(["alpha", "beta"]);
+    const [alpha, beta] = boxes(out);
+    expect([alpha.project, beta.project]).toEqual(["alpha", "beta"]);
+    expect(new Set(out.map((r) => r.id)).size).toBe(out.length);
+    expect(alpha.collapseKey).toBe(beta.collapseKey);
     // The header counts its sessions only, never a container.
     expect(out.filter((r) => r.type === "header").map((r) => r.type === "header" && r.total)).toEqual([2, 1]);
   });
@@ -138,7 +141,7 @@ describe("ended parents keep their live child sessions (zerus-sa9qn.17)", () => 
     expect(summarize(out, () => true)).toMatchObject({ shown: 1, working: 1 });
     // Archive rows and older callers do not ask for containers.
     expect(boxes(rows([session(2, archived)], { containers: false }))).toEqual([]);
-    const key = boxes(out)[0].id.slice("container:".length);
+    const key = boxes(out)[0].collapseKey;
     const shut = rows([session(2, archived)], { teamCollapsed: (k) => k === key });
     expect(shape(shut)).toEqual(["[s1 archived]"]);
     expect(boxes(shut)[0].team?.collapsed).toBe(true);

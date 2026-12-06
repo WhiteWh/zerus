@@ -28,14 +28,21 @@ def steady(row):
     return row
 
 
+def spawn_watch(test, *args, executable=HGS, text=False):
+    child = subprocess.Popen([str(executable), *args, 'watch', '--json'], env=test.env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=text)
+    if worker := getattr(test, '_listing_worker', None):
+        worker.watch_processes.append(child)
+    return child
+
+
 class Stream:
     """One running `hgs watch --json` and the frames it has written."""
 
     def __init__(self, test, *args, executable=HGS):
         self.test = test
-        self.process = subprocess.Popen([str(executable), *args, 'watch', '--json'], env=test.env,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True)
+        self.process = spawn_watch(test, *args, executable=executable, text=True)
         self.frames = queue.Queue()
         self.seen = []
         self.raw = []
@@ -889,8 +896,7 @@ class WatchStream(unittest.TestCase):
         self.assertEqual(stream.close(), 0)
 
     def test_closed_output_ends_the_stream_quietly(self):
-        process = subprocess.Popen([str(HGS), 'watch', '--json'], env=self.env, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = spawn_watch(self)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         process.stdout.readline()
         process.stdout.close()

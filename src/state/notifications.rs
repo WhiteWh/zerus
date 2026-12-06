@@ -530,7 +530,10 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let request = parse(crate::state::without_bom(&bytes))?;
     // zerus-ucck P3c: the request's run and conversation select among
     // sessions that share the label.
-    expect(name, &request.run_id, &request.conversation_id)?;
+    if !expect_label(name, &request.run_id, &request.conversation_id)? {
+        println!("{}", json!({"ok":false,"error":"stale_identity"}));
+        return Ok(1);
+    }
     let _preference_guard = lock(Some(&root().join("notifications.lock")))?;
     // Same lock files as their writers, without the default lock's rename
     // recovery. An interrupted rename is refused, never completed here.

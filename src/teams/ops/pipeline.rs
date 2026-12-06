@@ -95,11 +95,9 @@ fn step(
     passed: bool,
 ) -> Result<()> {
     let next = match next {
-        kernel::Step::Stage {
-            index,
-            kind: StageKind::Land,
-            ..
-        } if !ctx.team.settings.land_allowed => {
+        kernel::Step::Stage { index, kind, .. }
+            if kind.is_land() && !ctx.team.settings.land_allowed =>
+        {
             ctx.land_skipped_for = Some(n.id);
             kernel::after_skipping_land(spec(ctx, n)?, index, passed)
         }
@@ -165,9 +163,20 @@ pub(super) fn verdict(ctx: &mut Context<'_>) -> Result<()> {
     else {
         unreachable!()
     };
+    finish_verdict(ctx, *node, *generation, *pass, body, false)
+}
+
+pub(in crate::teams::ops) fn finish_verdict(
+    ctx: &mut Context<'_>,
+    node: u32,
+    generation: u32,
+    pass: bool,
+    body: &str,
+    qualified: bool,
+) -> Result<()> {
     ctx.active()?;
-    let n = ctx.live_node(*node)?;
-    if n.kind != NodeKind::Stage || *generation != ctx.generation(*node)? {
+    let n = ctx.live_node(node)?;
+    if n.kind != NodeKind::Stage || generation != ctx.generation(node)? {
         return Err(invalid("Verdict needs a current stage attempt."));
     }
     let target = ctx.live_node(n.stage_of.ok_or_else(missing)?)?;
@@ -175,9 +184,21 @@ pub(super) fn verdict(ctx: &mut Context<'_>) -> Result<()> {
         return Err(invalid("The stage is not the current pipeline round."));
     }
     require_holder(ctx, &n)?;
+    let kind = spec(ctx, &target)?
+        .stages
+        .get(n.stage_index as usize)
+        .map(|s| s.kind);
+    if pass && kind == Some(StageKind::LandV1) && !qualified {
+        return Err(invalid("This Land stage requires its fresh source-bound receipt; a plain pass is not qualification."));
+    }
+    if qualified && kind != Some(StageKind::LandV1) {
+        return Err(invalid(
+            "A qualified Land verdict requires the versioned Land stage.",
+        ));
+    }
     reason(body)?;
     ctx.undecided(n.id)?;
-    let next = kernel::after_verdict(&target, &n, *pass, spec(ctx, &target)?);
+    let next = kernel::after_verdict(&target, &n, pass, spec(ctx, &target)?);
     ctx.db
         .execute(
             "INSERT INTO verdicts(team,node,generation,actor,pass,text) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -200,7 +221,7 @@ pub(super) fn verdict(ctx: &mut Context<'_>) -> Result<()> {
     ctx.db.execute(&format!("UPDATE effects SET state='reported' WHERE team=?1 AND node=?2 AND generation=?3 AND state IN {OPEN_EFFECT_STATES}"),params![ctx.team.id,node,generation]).map_err(storage)?;
     decisions::accept_result(ctx, &n, Decider::Pipeline, false)?;
     ctx.close_inbox(n.id)?;
-    step(ctx, &target, next, body, *pass)
+    step(ctx, &target, next, body, pass)
 }
 fn require_holder(ctx: &Context<'_>, n: &Node) -> Result<()> {
     let holder = handout::holder(ctx, n.id)?;

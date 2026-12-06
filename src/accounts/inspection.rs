@@ -1206,9 +1206,8 @@ mod tests {
         loop {
             match server.accept() {
                 Ok((stream, _)) => {
-                    // A Windows socket accepted from a non-blocking listener
-                    // is non-blocking too: its read timeout would not apply,
-                    // and a request not yet arrived would read as empty.
+                    // Winsock inherits the listener's nonblocking mode. The
+                    // stand-in needs blocking reads with its own deadline.
                     stream.set_nonblocking(false).unwrap();
                     return stream;
                 }
@@ -1224,6 +1223,22 @@ mod tests {
                 Err(error) => panic!("loopback accept failed: {error}"),
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepted_loopback_fixture_socket_waits_for_request_bytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut accepted = accept_with_timeout(&listener);
+        accepted
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+
+        let error = accepted.read_exact(&mut [0u8]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        drop(client);
     }
 
     fn read_request(stream: &mut std::net::TcpStream) -> String {

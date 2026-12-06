@@ -2,7 +2,9 @@
 //! its own identity. An append to an existing turn only supports presentation.
 use super::{codex_header, codex_turn, stamp, text, timestamp};
 use crate::state::string;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,6 +14,83 @@ const APPEND_LIMIT: u64 = 64 << 10;
 const OBSERVE_FOR: Duration = Duration::from_millis(120);
 const BUSY_TAIL: u64 = 2 << 20;
 const BUSY_OBSERVE_FOR: Duration = Duration::from_secs(2);
+const PREFIX_BYTES: u64 = 4096;
+const DEFERRED_APPEND_BYTES: u64 = 256 << 10;
+
+pub(in crate::state) const DEFERRED_WINDOW: f64 = 30.0;
+
+/// Read-only presentation evidence from the original Enter boundary.
+#[derive(Deserialize, Serialize)]
+pub(in crate::state) struct BusyAppend {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    offset: u64,
+    prefix: [u8; 32],
+    pub turn: Value,
+    pub enter_at: f64,
+}
+
+fn prefix(file: &mut File, offset: u64) -> Option<[u8; 32]> {
+    let length = offset.min(PREFIX_BYTES);
+    file.seek(SeekFrom::Start(offset.checked_sub(length)?)).ok()?;
+    let mut bytes = vec![0; length as usize];
+    file.read_exact(&mut bytes).ok()?;
+    (bytes.last() == Some(&b'\n')).then(|| Sha256::digest(bytes).into())
+}
+
+impl BusyAppend {
+    #[cfg(test)]
+    pub(in crate::state) fn fixture(record: &Value, enter_at: f64) -> Option<Self> {
+        BeforeEnter::capture(record)?.deferred(enter_at)
+    }
+
+    pub(in crate::state) fn read(
+        &self, record: &Value, digest: &[u8], until: f64,
+    ) -> Option<f64> {
+        self.read_bounded(record, digest, until, DEFERRED_APPEND_BYTES)
+    }
+
+    pub(in crate::state) fn precedes(
+        &self, later: &Self, record: &Value, digest: &[u8], until: f64,
+    ) -> bool {
+        if self.path != later.path || (self.device, self.inode) != (later.device, later.inode) {
+            return false;
+        }
+        let Some(length) = later.offset.checked_sub(self.offset) else { return false };
+        // Only a complete user append within the later capture's prefix
+        // separates two equal originals. More tool output alone does not.
+        self.read_bounded(record, digest, until.min(later.enter_at), length.min(DEFERRED_APPEND_BYTES)).is_some()
+    }
+
+    fn read_bounded(
+        &self, record: &Value, digest: &[u8], until: f64, bytes: u64,
+    ) -> Option<f64> {
+        let path = Path::new(string(record, "transcript"));
+        if self.path != path || !path.is_absolute() || record["agent"] != "codex" {
+            return None;
+        }
+        let mut file = open(path)?;
+        let before = stamp(&file)?;
+        if (before.0, before.1) != (self.device, self.inode) || before.2 < self.offset {
+            return None;
+        }
+        codex_header(&mut file, string(record, "conversation_id"))?;
+        if prefix(&mut file, self.offset)? != self.prefix || stamp(&file)? != before {
+            return None;
+        }
+        let mut original = BeforeEnter {
+            file, path: self.path.clone(), device: self.device, inode: self.inode,
+            offset: self.offset, active_turn: None, prefix: None,
+        };
+        let until = until.min(self.enter_at + DEFERRED_WINDOW);
+        original.read_append_with_limit(bytes, false, |row| {
+            busy_prompt(row, &self.turn, self.enter_at, until, |body| {
+                Sha256::digest(body.as_bytes()).as_slice() == digest
+            })
+        })?
+    }
+}
 
 pub(in crate::state::input) struct BeforeEnter {
     file: File,
@@ -20,6 +99,7 @@ pub(in crate::state::input) struct BeforeEnter {
     inode: u64,
     offset: u64,
     active_turn: Option<Value>,
+    prefix: Option<[u8; 32]>,
 }
 
 fn open(path: &Path) -> Option<File> {
@@ -49,6 +129,8 @@ impl BeforeEnter {
             .then(|| active_turn(&mut file, offset))
             .flatten()
             .filter(|_| stamp(&file) == Some(before));
+        let prefix = active_turn.as_ref().and_then(|_| prefix(&mut file, offset))
+            .filter(|_| stamp(&file) == Some(before));
         Some(Self {
             file,
             path: path.into(),
@@ -56,11 +138,19 @@ impl BeforeEnter {
             inode,
             offset,
             active_turn,
+            prefix,
         })
     }
 
     pub(in crate::state::input) fn active_turn(&self) -> Option<&Value> {
         self.active_turn.as_ref()
+    }
+
+    pub(in crate::state::input) fn deferred(&self, enter_at: f64) -> Option<BusyAppend> {
+        Some(BusyAppend {
+            path: self.path.clone(), device: self.device, inode: self.inode,
+            offset: self.offset, prefix: self.prefix?, turn: self.active_turn.clone()?, enter_at,
+        })
     }
 
     pub(in crate::state::input) fn append_after(
@@ -71,26 +161,7 @@ impl BeforeEnter {
     ) -> Option<f64> {
         let turn = self.active_turn.clone()?;
         self.observe(started + BUSY_OBSERVE_FOR, |row| {
-            let p = &row["payload"];
-            let body = match (row["type"].as_str(), p["type"].as_str()) {
-                (
-                    Some("event_msg"),
-                    Some(
-                        "task_started" | "turn_started" | "task_complete" | "turn_complete"
-                        | "turn_aborted",
-                    ),
-                ) => return None,
-                (Some("event_msg"), Some("user_message")) => p["message"].as_str(),
-                (Some("response_item"), Some("message")) if p["role"] == "user" => {
-                    text(&p["content"], "input_text")
-                }
-                _ => return Some(None),
-            };
-            let at = timestamp(row)?;
-            if p.get("turn_id").is_some() && codex_turn(p).as_ref() != Some(&turn) {
-                return None;
-            }
-            (at >= enter_at && body == Some(expected)).then_some(Some(at))
+            busy_prompt(row, &turn, enter_at, f64::INFINITY, |body| body == expected)
         })
     }
 
@@ -131,16 +202,23 @@ impl BeforeEnter {
     // Some(None) means there is no complete new turn yet. An invalid or
     // replaced source abandons the witness immediately.
     fn read_append<T>(&mut self, take: impl Fn(&Value) -> Option<Option<T>>) -> Option<Option<T>> {
+        self.read_append_with_limit(APPEND_LIMIT, true, take)
+    }
+
+    fn read_append_with_limit<T>(
+        &mut self, limit: u64, require_entire_append: bool,
+        take: impl Fn(&Value) -> Option<Option<T>>,
+    ) -> Option<Option<T>> {
         let current @ (device, inode, end, _) = stamp(&self.file)?;
         let len = end.checked_sub(self.offset)?;
-        if (device, inode) != (self.device, self.inode) || len > APPEND_LIMIT {
+        if (device, inode) != (self.device, self.inode) || (require_entire_append && len > limit) {
             return None;
         }
         if len == 0 {
             return Some(None);
         }
         self.file.seek(SeekFrom::Start(self.offset)).ok()?;
-        let mut append = vec![0; len as usize];
+        let mut append = vec![0; len.min(limit) as usize];
         self.file.read_exact(&mut append).ok()?;
         if stamp(&self.file)? != current {
             return Some(None);
@@ -159,6 +237,23 @@ impl BeforeEnter {
         }
         Some(None)
     }
+}
+
+fn busy_prompt(
+    row: &Value, turn: &Value, enter_at: f64, until: f64, expected: impl Fn(&str) -> bool,
+) -> Option<Option<f64>> {
+    let p = &row["payload"];
+    let body = match (row["type"].as_str(), p["type"].as_str()) {
+        (Some("event_msg"), Some("task_started" | "turn_started" | "task_complete" | "turn_complete" | "turn_aborted")) => return None,
+        (Some("event_msg"), Some("user_message")) => p["message"].as_str(),
+        (Some("response_item"), Some("message")) if p["role"] == "user" => text(&p["content"], "input_text"),
+        _ => return Some(None),
+    };
+    let at = timestamp(row)?;
+    if p.get("turn_id").is_some() && codex_turn(p).as_ref() != Some(turn) {
+        return None;
+    }
+    (at >= enter_at && at < until && body.is_some_and(expected)).then_some(Some(at))
 }
 
 fn active_turn(file: &mut File, end: u64) -> Option<Value> {

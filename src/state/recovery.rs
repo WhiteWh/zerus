@@ -7,6 +7,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+const SESSION_CHANGED: &str = "Normalized recovery session changed";
 pub(super) const CONTINUATION: &str = "[HGS automatic recovery] The previous turn stopped with a temporary provider error. Continue the current task from the existing conversation. Check any uncertain operation before repeating it.";
 const CODEX_ACKNOWLEDGEMENT_WINDOW: f64 = 600.0;
 
@@ -1343,7 +1344,12 @@ fn scoped_action(request: Value) -> Result<()> {
     let name = string(&request, "name");
     // zerus-ucck P3c: the name arrives in the request, so it is resolved here:
     // its identities select among sessions that share the label.
-    select_by(name, string(&request, "expected_run_id"), string(&request, "expected_conversation_id"))?;
+    select_by_or(
+        name,
+        string(&request, "expected_run_id"),
+        string(&request, "expected_conversation_id"),
+        SESSION_CHANGED,
+    )?;
     let directory = absolute_root()?.join("recovery_receipts");
     private_dir(&directory)?;
     let path = directory.join(format!("{}.json", string(&request, "request_id")));
@@ -1400,7 +1406,7 @@ fn scoped_action(request: Value) -> Result<()> {
             if normalized["run_id"] != request["expected_run_id"]
                 || normalized["conversation_id"] != request["expected_conversation_id"]
             {
-                return Err("Normalized recovery session changed".into());
+                return Err(SESSION_CHANGED.into());
             }
             let key = owner(&current);
             let mut job = load_job(&key);

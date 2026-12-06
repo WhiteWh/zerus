@@ -4,31 +4,25 @@ use super::{
     input::{self, Options},
     request_input, storage,
 };
+use crate::teams::person::CliPerson;
 use crate::{
     config::Config,
     teams::{
         catalog,
-        ops::{self, Operation, Request},
+        ops::{Operation, Request},
         store::Store,
     },
 };
 use serde_json::{json, Map, Value};
 use zerus_team_plan::{model::Delegations, problem::code, Problem, TemplateBundle};
 
-pub(super) fn run(
-    config: &Config,
-    caller: &Caller,
-    args: &[String],
-    provided: Option<&str>,
-) -> Result<Value, Problem> {
-    run_kind(config, caller, args, provided, false)
-}
 pub(super) fn run_kind(
     config: &Config,
     caller: &Caller,
     args: &[String],
     provided: Option<&str>,
     planning: bool,
+    person: Option<&CliPerson>,
 ) -> Result<Value, Problem> {
     let command = if planning { "start-planning" } else { "create" };
     let options = Options::parse(args, &["--template"], &[])?;
@@ -36,11 +30,11 @@ pub(super) fn run_kind(
     let template = options
         .get("--template")
         .ok_or_else(|| input::usage("create needs --template TEMPLATE"))?;
-    let mut store = Store::open(&config.state)?;
-    let identity = actor::resolve(&store, caller)?;
+    let mut store = actor::open(config, person)?;
+    let identity = actor::resolve_admitted(&store, caller, person)?;
     actor::person_only(&identity, command)?;
     let request = prepare(config, &store, template, provided, planning)?;
-    let reply = ops::apply(&mut store, &identity.actor, &request, input::now_ms())?;
+    let reply = super::commands::apply(&mut store, &identity.actor, &request, config, person)?;
     super::commands::reply_view(&identity.actor, &request.team, &reply)
 }
 /// Pure request preparation shared by the command and explicit admitted

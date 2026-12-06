@@ -111,6 +111,29 @@ pub(super) struct Sent {
     pub digest: Digest32,
 }
 
+pub(super) struct Slot {
+    pub index: usize,
+    pub saved_source: Option<String>,
+}
+
+pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
+    let mut slots: BTreeMap<String, Slot> = BTreeMap::new();
+    for (index, (key, row)) in rows.iter_mut().enumerate() {
+        let preferred = self::key(row);
+        let mut saved_source = row.as_object_mut()
+            .and_then(|row| row.remove(crate::state::WATCH_SAVED_SOURCE))
+            .and_then(|source| source.as_str().map(str::to_owned));
+        if preferred != *key {
+            if let Some(first) = slots.get_mut(&preferred) {
+                first.saved_source = None;
+            }
+            saved_source = None;
+        }
+        slots.insert(key.clone(), Slot { index, saved_source });
+    }
+    slots
+}
+
 impl Sent {
     pub(super) fn of(row: &Value, digest: Digest32) -> Self {
         let text = |key| row.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
@@ -254,6 +277,21 @@ mod tests {
         assert_eq!(keys, ["run:r1", "name:sh/p", "name:codex/p/b", "name:sh/p#3"]);
         assert_eq!(meta, json!({"host":"h","ok":true,"ended_launches":[]}));
         assert_eq!(split(json!({"ok":false})).0, vec![]);
+    }
+
+    #[test]
+    fn a_duplicate_preferred_key_cannot_supply_a_saved_replacement_slot() {
+        let listing = json!({"sessions":[
+            {"name":"codex/p/a","run_id":"r1","_watch_saved_source":"a.json"},
+            {"name":"codex/p/b","run_id":"r1","_watch_saved_source":"b.json"},
+            {"name":"codex/p/c","run_id":"r2","_watch_saved_source":"c.json"},
+        ]});
+        let (mut rows, _) = split(listing);
+        let slots = slots(&mut rows);
+        assert!(slots["run:r1"].saved_source.is_none());
+        assert!(slots["name:codex/p/b"].saved_source.is_none());
+        assert_eq!(slots["run:r2"].saved_source.as_deref(), Some("c.json"));
+        assert!(rows.iter().all(|(_, row)| row.get(crate::state::WATCH_SAVED_SOURCE).is_none()));
     }
 
     #[test]

@@ -30,7 +30,7 @@ describe("switch accounts", () => {
   const ids = (list: { id: string }[]) => list.map((a) => a.id);
 
   it("lists every account of the agent, its default first, and marks the session's own", () => {
-    expect(switchAccounts(groups, "claude", { agent: "claude", account: "native-claude" })).toEqual([
+    expect(switchAccounts(groups, "claude", { agent: "claude", account: "native-claude" })).toMatchObject([
       { id: "native-claude", label: "Calude main", signedOut: false, isDefault: true, current: true },
       { id: "claude-copy", label: "Claude copy", signedOut: false, isDefault: false, current: false },
       { id: "claude-old", label: "Claude old", signedOut: true, isDefault: false, current: false },

@@ -161,7 +161,7 @@ impl Request {
                     .session_id
                     .as_ref()
                     .is_none_or(|id| record["session_id"] == *id),
-            "Session identity changed; no replacement was selected"
+            crate::state::SESSION_PROJECT_CHANGED
         );
         ensure!(
             ["parent_session", "parent_session_id"]

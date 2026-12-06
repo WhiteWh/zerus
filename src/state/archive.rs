@@ -10,16 +10,18 @@ pub(super) fn path(id: &str) -> Result<PathBuf> {
 pub(super) fn read_archive(name: &str, id: &str) -> Result<Value> {
     if let Some(store) = native_archive_store::named(name) {
         return store.by_id(id)
-            .and_then(|row| {
-                let row = row.filter(|row| row["name"] == name).ok_or("no such native archive")?;
-                session_id::verify(&row)?;
-                Ok(row)
-            })
+            .and_then(|row| validate_native_body(name, row))
             .map_err(|error| format!("{name}: cannot read archive {id}: {error}"));
     }
     let record = archive_references::read_metadata(&path(id)?)
         .map_err(|error| format!("{name}: cannot read archive {id}: {error}"))?;
     validated_record(name, id, record)
+}
+
+pub(super) fn validate_native_body(name: &str, row: Option<Value>) -> Result<Value> {
+    let row = row.filter(|row| row["name"] == name).ok_or("no such native archive")?;
+    session_id::verify(&row)?;
+    Ok(row)
 }
 
 /// Validate an already captured native body without reopening its pathname.
@@ -164,6 +166,12 @@ pub(super) fn retirement_fenced(record:&Value,current:&Value) -> bool {
 /// The caller holds the state writer lock. Write the durable copy before
 /// releasing its old name; a crash between the two operations cannot lose it.
 pub(super) fn save(record: &Value) -> Result<String> {
+    save_reserved(record, None, |_| Ok(()))
+}
+
+fn save_reserved(
+    record: &Value, reserved: Option<&str>, published: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
     if supervisor::owned_pending(record) {
         return Err("Original descendant owner requires cohort finalization; binding kept".into());
     }
@@ -181,7 +189,8 @@ pub(super) fn save(record: &Value) -> Result<String> {
             "Restored Clear archive cleanup is unfinished; retain the binding for review".into(),
         );
     }
-    let id = publish(record)?;
+    let id = publish(record, reserved)?;
+    published(&id)?;
     // The archived session's own record goes, never its label's holder: a
     // session in the ID layout removes `sessions/<id>.json` (P3a).
     if let Some(current) = storage::current_of(record)? {
@@ -197,13 +206,24 @@ pub(super) fn save(record: &Value) -> Result<String> {
     Ok(id)
 }
 
-fn publish(record: &Value) -> Result<String> {
+fn publish(record: &Value, reserved: Option<&str>) -> Result<String> {
+    if let Some(id) = reserved {
+        let name = string(record, "name");
+        match fs::symlink_metadata(path(id)?) {
+            Ok(_) => {
+                session_action::Scope::for_record(record).check_base(&read_archive(name, id)?)?;
+                return Ok(id.to_owned());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     let db = archive_catalog::writer_catalog()?;
     let existing = verified_existing(&db, record)?;
     let id = if let Some(existing) = existing {
         existing
     } else {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = reserved.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
         let mut archived = record.clone();
         archived["archive_id"] = json!(id);
         archived["archived_at"] = json!(now());
@@ -486,19 +506,27 @@ pub(super) fn manual(name: &str, dry: bool) -> Result<i32> { manual_scoped(name,
 /// (`hgs switch` names it in the new session's first message).
 /// Its folder stays in use by the switch's new session, so archive cleanup
 /// does not run for it; that session's own archive or end applies the rules.
-pub(super) fn manual_id(name: &str, scope: &session_action::Scope) -> Result<String> {
-    archive_stopped(name, false, Some(scope), false)?
+#[cfg(target_os = "linux")]
+pub(super) fn manual_id(
+    name: &str, scope: &session_action::Scope, admit: impl FnOnce(&Value) -> Result<()>,
+    reserved: &str, published: impl FnOnce(&str) -> Result<()>,
+) -> Result<String> {
+    archive_stopped(name, false, Some(scope), false, admit, Some(reserved), published)?
         .ok_or_else(|| format!("{name}: the archive was not written"))
 }
 
 pub(super) fn manual_scoped(name: &str, dry: bool, scope: Option<&session_action::Scope>) -> Result<i32> {
-    if let Some(id) = archive_stopped(name, dry, scope, true)? {
+    if let Some(id) = archive_stopped(name, dry, scope, true, |_| Ok(()), None, |_| Ok(()))? {
         if scope.is_none() {println!("hgs: archived {name} ({id})");}
     }
     Ok(0)
 }
 
-fn archive_stopped(name: &str, dry: bool, scope: Option<&session_action::Scope>, cleanup: bool) -> Result<Option<String>> {
+fn archive_stopped(
+    name: &str, dry: bool, scope: Option<&session_action::Scope>, cleanup: bool,
+    admit: impl FnOnce(&Value) -> Result<()>,
+    reserved: Option<&str>, published: impl FnOnce(&str) -> Result<()>,
+) -> Result<Option<String>> {
     let _guard = lock(None)?;
     let mut record = read(name)?;
     // The session's own terminal (P3b), not another under its label.
@@ -518,10 +546,11 @@ fn archive_stopped(name: &str, dry: bool, scope: Option<&session_action::Scope>,
         println!("hgs: would archive {name}");
         return Ok(None);
     }
+    admit(&record)?;
     record["completion_source"] = json!("manual_archive");
     record["completion_reason"] = json!("user_archived");
     if let Some(scope)=scope {scope.changing();}
-    let id = save(&record)?;
+    let id = save_reserved(&record, reserved, published)?;
     drop(_guard);
     if cleanup {
         super::worktree_lifecycle::after_archive(&record, &id);

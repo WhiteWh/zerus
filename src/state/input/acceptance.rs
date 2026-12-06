@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 mod bootstrap;
 pub(super) mod codex_terminal;
+pub(in crate::state) use codex_terminal::{BusyAppend, DEFERRED_WINDOW};
 mod kimi_order;
 mod uncertainty;
 pub(in crate::state) use kimi_order::{

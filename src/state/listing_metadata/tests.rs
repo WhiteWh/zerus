@@ -10,10 +10,30 @@ mod parity;
 // Windows retains its native publication handle and is tested separately.
 #[cfg(unix)]
 mod readers;
+#[cfg(target_os = "linux")]
+mod watch_paging;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
 mod writers;
+
+#[cfg(unix)]
+thread_local! {
+    static RELEASE_PUBLISHER_GATE_ON_BACKOFF: std::cell::Cell<Option<File>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+pub(super) fn publisher_backoff(backoff: Duration) -> Duration {
+    let Some(gate) = RELEASE_PUBLISHER_GATE_ON_BACKOFF.take() else {
+        return backoff;
+    };
+    // Release only after real contention, without depending on kernel timer
+    // coalescing to wake either the lock holder or the publisher in time.
+    assert!(backoff > Duration::ZERO && backoff <= Duration::from_millis(2));
+    drop(gate);
+    Duration::ZERO
+}
 
 fn enable(root: &Path) {
     let root = checked(Directory::open(&crate::platform::canonical(root).unwrap())).unwrap();

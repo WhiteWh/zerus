@@ -124,6 +124,52 @@ pub(super) fn open(directory: &Directory, name: &str, create: bool) -> Result<Fi
     }
 }
 
+#[cfg(windows)]
+pub(super) fn open_for_removal(directory: &Directory, name: &str) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL,
+        SYNCHRONIZE,
+    };
+
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
+        return Err("Invalid conversation filename".into());
+    }
+    directory.verify()?;
+    // Deny concurrent writers and deleters from the verification through
+    // disposition. As with ordinary destination opens, the parent stays pinned.
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(directory.path.join(name))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub(super) fn remove(file: File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the caller verified this open DELETE-capable file. Windows
+    // applies disposition through that handle and removes it on close.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
 pub(super) fn exists(directory: &Directory, name: &str) -> Result<bool> {
     #[cfg(unix)]
     {

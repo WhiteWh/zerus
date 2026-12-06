@@ -77,6 +77,7 @@ mod inventory {
         ("dsh_native", Routes),
         ("dsh_native_api", OtherProvider),
         ("opencode_native", Routes),
+        ("_watch_saved_source", NotACard),
         ("adopt", NotACard),
         ("agent/disposed", NotACard),
         ("auto", NotACard),

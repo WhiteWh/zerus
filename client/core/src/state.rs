@@ -86,11 +86,11 @@ impl ActivityState {
     /// Merges an activity `event` frame (a provider message, `AgentMessage` or
     /// `AgentThinking`) into the summary's `provider_messages`; true when the
     /// list changed. A frame whose `rev` is not higher than the last one of
-    /// its `id` is stale. The message replaces the one with the same non-empty
-    /// `message_id` and type; otherwise one of the same type and `detail` with
-    /// `at` within 3 s makes it a repeat; otherwise it is inserted in `at`
-    /// order and the newest 100 stay. Without a summary yet nothing merges:
-    /// the first `state` carries the message.
+    /// its `id` is stale. Native Codex client IDs and Claude prompt pairs use
+    /// their scoped identities. Other messages match by type and non-empty
+    /// `message_id` or the legacy three-second text repeat check. New messages
+    /// are inserted in `at` order, keeping the newest 100. The first `state`
+    /// carries messages that arrive before a summary exists.
     pub fn merge_event(&mut self, id: &str, rev: u64, event: Value) -> bool {
         let Some(Value::Object(state)) = self.state.as_mut() else {
             return false;
@@ -137,15 +137,31 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
             && !field(body, "conversation_id").is_empty()
             && crate::creation::canonical_uuid(field(body, "codex_client_id"))
     };
+    let claude_prompt = |body: &Value| {
+        field(body, "type") == "UserMessageBody"
+            && field(body, "source") == "claude_transcript"
+            && !field(body, "conversation_id").is_empty()
+            && crate::creation::canonical_uuid(field(body, "message_id"))
+            && crate::creation::canonical_uuid(field(body, "claude_prompt_id"))
+    };
     let identified = codex_client(&message);
+    let claude_pair = claude_prompt(&message);
     let same = list.iter().position(|old| {
         if identified && codex_client(old) {
             return old["conversation_id"] == message["conversation_id"]
                 && old["codex_client_id"] == message["codex_client_id"];
         }
+        if claude_pair {
+            return field(old, "type") == kind
+                && old["source"] == message["source"]
+                && old["conversation_id"] == message["conversation_id"]
+                && field(old, "message_id") == id
+                && old["claude_prompt_id"] == message["claude_prompt_id"];
+        }
         !id.is_empty()
             && field(old, "type") == kind
             && field(old, "message_id") == id
+            && !claude_prompt(old)
             && (!identified
                 || (old["conversation_id"] == message["conversation_id"]
                     && old["source"] == message["source"]))
@@ -161,6 +177,7 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
     let detail = message.get("detail");
     let when = at(&message);
     let repeat = !identified
+        && !claude_pair
         && list.iter().any(|old| {
             field(old, "type") == kind
                 && old.get("detail") == detail
@@ -2589,6 +2606,53 @@ mod tests {
         assert_eq!(
             activity.state.as_ref().unwrap()["user_message_bodies"],
             json!([first, second])
+        );
+    }
+
+    #[test]
+    fn live_claude_prompt_bodies_keep_equal_text_sends_with_distinct_ids() {
+        let mut activity = ActivityState::default();
+        activity.replace_state(json!({}), 1);
+        let body = |message_id, prompt_id| {
+            json!({"type":"UserMessageBody","source":"claude_transcript","conversation_id":"thread",
+                "message_id":message_id,"claude_prompt_id":prompt_id,"detail":"identical","at":10.0})
+        };
+        let first = body(
+            "00000001-2222-4444-8888-000000000001",
+            "00000003-2222-4444-8888-000000000003",
+        );
+        let second = body(
+            "00000002-2222-4444-8888-000000000002",
+            "00000004-2222-4444-8888-000000000004",
+        );
+        assert!(activity.merge_event("1", 1, first.clone()));
+        assert!(activity.merge_event("2", 1, second.clone()));
+        assert_eq!(
+            activity.state.as_ref().unwrap()["user_message_bodies"],
+            json!([first, second])
+        );
+    }
+
+    #[test]
+    fn live_claude_prompt_conflicts_survive_an_older_watch_event_key() {
+        let mut activity = ActivityState::default();
+        activity.replace_state(json!({}), 1);
+        let native = "00000001-2222-4444-8888-000000000001";
+        let mut conflict = json!({"type":"UserMessageBody","source":"claude_transcript",
+            "conversation_id":"thread","message_id":native,"detail":"same text","at":10.0,
+            "claude_prompt_id":"00000002-2222-4444-8888-000000000002"});
+        let mut exact = conflict.clone();
+        exact["claude_prompt_id"] = json!("00000003-2222-4444-8888-000000000003");
+        assert!(activity.merge_event(native, 1, conflict.clone()));
+        assert!(activity.merge_event(native, 2, exact.clone()));
+        assert!(!activity.merge_event(native, 2, conflict.clone()));
+        exact["detail"] = json!("revised text");
+        assert!(activity.merge_event(native, 3, exact.clone()));
+        conflict["detail"] = json!("revised conflict");
+        assert!(activity.merge_event(native, 4, conflict.clone()));
+        assert_eq!(
+            activity.state.unwrap()["user_message_bodies"],
+            json!([conflict, exact])
         );
     }
 

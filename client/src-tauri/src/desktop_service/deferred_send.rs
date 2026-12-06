@@ -101,11 +101,14 @@ pub(crate) fn intent(
     checkpoint: &Checkpoint,
     stdin: &[u8],
 ) -> Option<wire::Intent> {
+    // Local reset-route metadata never enters the unchanged v1 helper wire.
+    let mut wire_checkpoint = checkpoint.clone();
+    wire_checkpoint.fresh_clear_id = None;
     Some(wire::Intent {
         scope: scope.clone(),
         session: session.into(),
         request_id: checkpoint.request_id.clone(),
-        checkpoint: serde_json::to_string(checkpoint).ok()?,
+        checkpoint: serde_json::to_string(&wire_checkpoint).ok()?,
         original: String::from_utf8(stdin.to_vec()).ok()?,
     })
 }

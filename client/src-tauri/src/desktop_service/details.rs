@@ -203,13 +203,18 @@ impl Hub {
         self.lease = None;
         self.retiring.clear();
         self.sources.clear();
-        self.git_bindings.clear();
         let mut changes = self
             .routes
             .iter()
             .filter(|(key, _)| key.topic == topic::GIT)
             .map(|(_, entry)| entry.route.connection(false, "service_unavailable"))
             .collect::<Vec<_>>();
+        changes.extend(
+            std::mem::take(&mut self.git_bindings)
+                .into_keys()
+                .filter(|key| !self.routes.contains_key(key))
+                .map(|key| git::unavailable(&key, "service_unavailable")),
+        );
         self.routes.retain(|key, _| key.topic != topic::GIT);
         for entry in self.routes.values_mut() {
             // Old queued deliveries cannot acquire the next lease's identity.

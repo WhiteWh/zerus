@@ -22,6 +22,48 @@ SPEC.loader.exec_module(DISK)
 
 
 class HostedDiskTests(unittest.TestCase):
+    def test_quick_cache_warmer_admits_its_actual_disk_calls(self):
+        workflow = (ROOT / ".github/workflows/quick-cache-warm.yml").read_text()
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        job_key = jobs.splitlines()[0].strip().removesuffix(":")
+        self.assertEqual(job_key, "warm")
+        prefix = "        run: python3 scripts/ci/ubuntu-disk.py "
+        calls = [line.removeprefix(prefix).split() for line in jobs.splitlines() if line.startswith(prefix)]
+        self.assertEqual(calls, [["prepare"], ["report", "after-cache-save"]])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                   "RUNNER_OS": "Linux", "GITHUB_WORKSPACE": str(workspace)}
+            for key in (job_key, "warm-extra", "publish"):
+                for args in calls:
+                    with self.subTest(key=key, args=args), \
+                            patch.dict(os.environ, {**env, "GITHUB_JOB": key}, clear=True), \
+                            patch.object(DISK.Path, "cwd", return_value=workspace), \
+                            patch.object(DISK.Path, "home", return_value=workspace), \
+                            patch.object(sys, "argv", ["ubuntu-disk.py", *args]), \
+                            patch.object(DISK.shutil, "disk_usage", return_value=SimpleNamespace(total=100, used=60, free=40)), \
+                            patch.object(DISK.shutil, "rmtree") as remove, \
+                            patch.object(DISK.subprocess, "run") as run, \
+                            contextlib.redirect_stdout(io.StringIO()) as output:
+                        if key != job_key:
+                            with self.assertRaisesRegex(ValueError, "unexpected hosted job for disk diagnostics"):
+                                DISK.main()
+                            run.assert_not_called()
+                            self.assertEqual(output.getvalue(), "")
+                        else:
+                            DISK.main()
+                            phases = [json.loads(line)["phase"] for line in output.getvalue().splitlines()]
+                            if args[0] == "prepare":
+                                self.assertEqual(phases, ["before-unused-tools", "after-unused-tools"])
+                                run.assert_called_once_with(
+                                    ["sudo", "rm", "-rf", "--one-file-system", "--", *DISK.UNUSED_TOOLS], check=True,
+                                )
+                            else:
+                                self.assertEqual(phases, ["after-cache-save"])
+                                run.assert_not_called()
+                        remove.assert_not_called()
+
     def test_refuses_local_self_hosted_and_other_jobs_before_cleanup(self):
         valid = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
                  "RUNNER_OS": "Linux", "GITHUB_JOB": "quick", "GITHUB_WORKSPACE": str(ROOT)}
@@ -72,11 +114,14 @@ class HostedDiskTests(unittest.TestCase):
                     DISK.relay_before_image(workspace)
             self.assertTrue((outside / "original").exists())
 
-    def test_quick_cannot_retire_relay_builds(self):
-        with patch.dict(os.environ, {"GITHUB_JOB": "quick"}), patch.object(DISK, "report") as report:
-            with self.assertRaises(ValueError):
-                DISK.relay_before_image(ROOT)
-            report.assert_not_called()
+    def test_quick_and_warm_cannot_retire_relay_builds(self):
+        for key in ("quick", "warm"):
+            with self.subTest(key=key), patch.dict(os.environ, {"GITHUB_JOB": key}), \
+                    patch.object(DISK, "report") as report, patch.object(DISK.shutil, "rmtree") as remove:
+                with self.assertRaises(ValueError):
+                    DISK.relay_before_image(ROOT)
+                report.assert_not_called()
+                remove.assert_not_called()
 
     def test_native_report_sizes_its_target_and_caches_without_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:

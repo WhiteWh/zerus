@@ -15,8 +15,8 @@ use std::{
     env, fmt, fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Instant,
+    process::{Output, Stdio},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug)]
@@ -161,6 +161,9 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs test runner --json   a test runner's side (test-runner-v1): the queue's suite of an exact commit, isolated
        hgs [@host] terminal <session> --json scoped terminal screen/input; draft/submit_draft for the composer draft
        hgs [@host] AGENT DIRECTORY --new -n TAG -d --launch-id UUID
+       hgs account claude-gateway status|set|confirm-route --json   local experimental OmniRoute profile
+       hgs account claude-gateway launch DIRECTORY --profile-revision UUID --launch-id UUID
+       claude-omniroute-profile-v1
        hgs [@host] session-action <session> --json scoped native lifecycle action
        hgs session-action-status <session> --json read an original exact lifecycle receipt
        hgs @host --expect-machine ID session-action-status <session> --json
@@ -864,7 +867,21 @@ pub(crate) fn dispatch_process(args: Vec<String>) -> Result<i32> {
     if args == ["desktop", "verified-send", "--json"] {
         platform::prepare_environment();
         local_sessions()?;
-        return crate::desktop::verified_send::dispatch().map_err(|err| Error::new(1, err.to_string()));
+        return crate::desktop::verified_send::dispatch(false).map_err(|err| Error::new(1, err.to_string()));
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["desktop", "verified-fresh-send", "--json"] {
+        platform::prepare_environment();
+        local_sessions()?;
+        return crate::desktop::verified_send::dispatch(true).map_err(|err| Error::new(1, err.to_string()));
+    }
+    #[cfg(target_os = "macos")]
+    if args == [zerus_client_core::run::rendezvous::ARG, "desktop", "verified-fresh-send", "--json"] {
+        zerus_client_core::run::rendezvous::dispatch_args(args)
+            .map_err(|_| Error::new(2, "original helper rendezvous refused"))?;
+        platform::prepare_environment();
+        local_sessions()?;
+        return crate::desktop::verified_send::dispatch(true).map_err(|err| Error::new(1, err.to_string()));
     }
     if args.first().is_some_and(|arg| arg == "send-verified") {
         #[cfg(target_os = "linux")]
@@ -1045,8 +1062,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     // machine it advertised. This check also works on Windows, without a
     // shell, stdin rewriting or a second native process.
     let mut guarded = false;
+    let mut _guard_scope: Option<crate::state::GuardedScope> = None;
     if args.first().is_some_and(|a| a == "--expect-machine") {
         guarded = true;
+        _guard_scope = Some(crate::state::GuardedScope::enter());
         let expected = args.get(1).ok_or_else(|| Error::new(2, "Missing expected machine identity"))?;
         if uuid::Uuid::parse_str(expected).ok().is_none_or(|id| id.to_string() != *expected) {
             return Err(Error::new(1,"Mobile target identity changed; refresh computers"));
@@ -1329,6 +1348,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             println!("       hgs send-verified <codex session> [--observe] --json   use an exact local Linux launch proof");
             #[cfg(target_os = "linux")]
             println!("{}", zerus_client_core::desktop::verified_send::HELP_MARKER);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!("{}", zerus_client_core::desktop::verified_send::FRESH_HELP_MARKER);
             println!("Encrypted workspace ABI: guarded-local-v1");
             println!("WSL local receiver ABI: wsl-local-v1 (OpenCode existing-only)");
             #[cfg(target_os = "linux")]
@@ -1522,6 +1543,52 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             return state::session_graph::forward_send(&target, args, origin);
         }
     }
+    if command == "account" && args.first().is_some_and(|op| op == "claude-gateway") {
+        let args = &args[1..];
+        if guarded || client != "local" || (!target.is_empty() && !config.is_self(&target)) {
+            return Err(Error::new(
+                1,
+                "Open Settings on this computer to manage its OmniRoute profile",
+            ));
+        }
+        if dry || agent_caller() {
+            return Err(Error::new(
+                1,
+                "An interactive owner must choose the local OmniRoute profile",
+            ));
+        }
+        if let [op, directory, revision_flag, revision, launch_flag, launch_id] = args {
+            if op == "launch"
+                && revision_flag == "--profile-revision"
+                && launch_flag == "--launch-id"
+            {
+                if !Path::new(directory).is_absolute() || !Path::new(directory).is_dir() {
+                    return Err(Error::new(
+                        1,
+                        "Choose an existing local folder for the test session",
+                    ));
+                }
+                local_sessions()?;
+                let id = uuid::Uuid::parse_str(launch_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(|| Error::new(1, "Choose a fresh OmniRoute launch UUID"))?;
+                let recipe = crate::claude_gateway::recipe(&config, revision)?;
+                // A repeated ID in this folder targets the same new-only slot.
+                let arguments = [
+                    directory.clone(),
+                    "--new".into(),
+                    "-d".into(),
+                    "-n".into(),
+                    format!("omniroute-{}", id.simple()),
+                    "--launch-id".into(),
+                    id.to_string(),
+                ];
+                return launch(&config, "claude", &arguments, &client, false, Some(recipe));
+            }
+        }
+        return crate::claude_gateway::status_or_save(&config, args);
+    }
     if !target.is_empty() && !config.is_self(&target) {
         return remote(&config, &target, command, args, dry);
     }
@@ -1683,13 +1750,13 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         // WhiteWh fork: continue a Claude desktop app session in Zerus.
         "claude-app" => match crate::claude_app::dispatch(args)? {
             crate::claude_app::Outcome::Done(code) => Ok(code),
-            crate::claude_app::Outcome::Launch(argv) => launch(&config, "claude", &argv, &client, dry),
+            crate::claude_app::Outcome::Launch(argv) => launch(&config, "claude", &argv, &client, dry, None),
         },
         "project" => project(&config, args, dry),
         "task" => crate::tasks::dispatch(&config, args, dry),
         // WhiteWh fork: `hgs team` is the fork's own teams (state::teams, the
         // arm above); upstream's Agent Teams CLI (crate::teams) is not wired.
-        _ => launch(&config, command, args, &client, dry),
+        _ => launch(&config, command, args, &client, dry, None),
     }
 }
 
@@ -1719,6 +1786,9 @@ fn run(args: &[String]) -> Result<i32> {
         if count.required {
             let mut plain = args.to_vec();
             plain[0] = n.to_string();
+            if let Some(layout) = count.creation {
+                return state::run_creation(&plain, layout).map_err(|error| Error::new(1, error));
+            }
             return state_command("run", &plain);
         }
         return state_command("run", args);
@@ -1894,21 +1964,59 @@ fn peer_json_archives(config: &Config, peer: &str, archives: bool) -> Value {
             }
         }
     }
-    let words = if archives { vec!["ls", "--local", "--json"] } else { vec!["ls", "--local", "--json", "--no-archives"] };
-    let output = crate::remote_shell::hgs(config, peer, &words).map_err(|e| std::io::Error::other(e.message)).and_then(|remote| platform::ssh_output(
-        crate::ssh_bytes::command(&remote)?
-            .args(crate::machines::ssh_options(config, peer))
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                &crate::windows_peer::connect_timeout(config, peer, 3),
-                peer,
-                &remote,
-            ])
-            .stderr(Stdio::piped()),
-    ));
+    peer_json_value(peer, peer_listing_output(config, peer, peer_json_words(archives), None))
+}
+
+fn peer_json_words(archives: bool) -> &'static [&'static str] {
+    if archives {
+        &["ls", "--local", "--json"]
+    } else {
+        &["ls", "--local", "--json", "--no-archives"]
+    }
+}
+
+fn peer_listing_output(
+    config: &Config,
+    peer: &str,
+    words: &[&str],
+    deadline: Option<Instant>,
+) -> Result<Output> {
+    // WhiteWh fork: a WSL peer is reached through wsl.exe, not SSH.
+    if let Some(profile) = crate::wsl::profile(config, peer) {
+        let args: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        return crate::wsl::capture(profile, &args, 16 * 1024 * 1024, 10);
+    }
+    let remote = match deadline {
+        Some(deadline) => crate::remote_shell::listing_within(config, peer, words, deadline)?,
+        None => crate::remote_shell::hgs(config, peer, words)?,
+    };
+    let mut command = crate::ssh_bytes::command(&remote)?;
+    if deadline.is_some() {
+        command.args(crate::remote_shell::FLEET_SSH_OPTIONS);
+    }
+    command
+        .args(crate::machines::ssh_options(config, peer))
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            &crate::windows_peer::connect_timeout(config, peer, 3),
+            peer,
+            &remote,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    match deadline {
+        Some(deadline) => crate::remote_shell::listing_output(&mut command, deadline),
+        None => Ok(platform::ssh_output(&mut command)?),
+    }
+}
+
+fn peer_json_value(peer: &str, output: Result<Output>) -> Value {
     let (error, detail) = match output {
+        Err(error) if error.code == crate::remote_shell::FLEET_CLEANUP_UNVERIFIED => {
+            ("cleanup_unverified", error.message)
+        }
         Ok(out) if out.status.success() && !out.stdout.is_empty() => {
             match serde_json::from_slice::<Value>(&out.stdout) {
                 Ok(value) if value.is_object() => return value,
@@ -1935,6 +2043,10 @@ fn peer_json_archives(config: &Config, peer: &str, archives: bool) -> Value {
         }
         Err(err) => ("offline", format!("Could not start SSH: {err}")),
     };
+    peer_listing_error(peer, error, &detail)
+}
+
+fn peer_listing_error(peer: &str, error: &str, detail: &str) -> Value {
     // Preserve the legacy object key order used by simple shell consumers.
     let mut value = serde_json::Map::new();
     value.insert("host".into(), json!(peer));
@@ -2227,7 +2339,7 @@ fn resolve_label(command: &str, args: &[String]) -> Result<()> {
             Error::new(refusal.code,refusal.text)
         });
     }
-    state::resolve_label(name, label_guard(command, args)).map_err(|refusal| {
+    state::resolve_command_label(command, name, label_guard(command, args)).map_err(|refusal| {
         if let Some(value) = refusal.value.filter(|_| args.iter().any(|arg| arg == "--json")) {
             println!("{value}");
         }
@@ -2508,25 +2620,28 @@ pub(crate) const PERSON_ONLY_FORWARDED: &[&str] = &["task", "team", "question-ro
 
 /// The command a forwarded call runs: past `--expect-machine ID [--client
 /// C]` and the private `__state` entry.
-fn routed_command<'a>(command: &'a str, args: &'a [String]) -> Option<&'a str> {
-    let (first, then) = if command == "--expect-machine" {
+fn routed_words<'a>(command: &'a str, args: &'a [String]) -> Option<(&'a str, &'a [String])> {
+    let (command, args) = if command == "--expect-machine" {
         let at = if args.get(1).is_some_and(|arg| arg == "--client") {
             3
         } else {
             1
         };
-        (
-            args.get(at).map(String::as_str),
-            args.get(at + 1).map(String::as_str),
-        )
+        let (inner, rest) = args.get(at..)?.split_first()?;
+        (inner.as_str(), rest)
     } else {
-        (Some(command), args.first().map(String::as_str))
+        (command, args)
     };
-    if first == Some("__state") {
-        then
+    if command == "__state" {
+        let (inner, rest) = args.split_first()?;
+        Some((inner.as_str(), rest))
     } else {
-        first
+        Some((command, args))
     }
+}
+
+fn routed_command<'a>(command: &'a str, args: &'a [String]) -> Option<&'a str> {
+    routed_words(command, args).map(|(command, _)| command)
 }
 
 #[cfg(test)]
@@ -2551,6 +2666,13 @@ pub(crate) fn agent_caller() -> bool {
     (set("HGS_SESSION") && set("HGS_RUN_ID"))
         || env::var_os("HGS_AGENT").is_some_and(|agent| agent == "dsh")
         || state::session_graph::caller_record().is_some()
+}
+
+fn local_team_writer() -> Error {
+    Error::new(
+        1,
+        "Run this Teams command locally on the computer that owns the team.",
+    )
 }
 
 /// The refusal of a person-only command an agent would run on another
@@ -2723,6 +2845,11 @@ fn remote_via(
         return Err(Error::new(1, state::retired_agy::RETIRED));
     }
     // Every route to another computer passes here, before any ssh is built.
+    if routed_words(command, args)
+        .is_some_and(|(verb, words)| verb == "team" && crate::teams::mutation(words))
+    {
+        return Err(local_team_writer());
+    }
     person_only_forwarding(command, args)?;
     let login = account_sign_in(command, args);
     let answer_input = forwarded_answer_input(command, args)?;
@@ -3308,7 +3435,9 @@ fn private_stores(raw: &mut Value) {
     }
 }
 /// `ls --json --local --no-archives`, which `hgs watch` streams.
-pub(crate) fn local_listing(config: &Config) -> Result<Value> { local_json_archives(config, false) }
+pub(crate) fn local_listing(config: &Config) -> anyhow::Result<Value> {
+    read_local_json_archives(config, false, None)
+}
 /// Task #18 of team c536f0e5 (P2.6b): one peer's object of `ls --json
 /// --no-archives`, listed as `ls` lists it; the team worker's fallback for a
 /// peer whose catalog stream does not follow it.
@@ -3356,30 +3485,165 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
     })
     .map_err(|error| Error::new(1, state::listing_public_error(&error)))
 }
+
+// This rank rides only the internal page rows. The complete catalog strips it.
+const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
+
+pub(crate) fn local_indexed_listing(config: &Config) -> anyhow::Result<(Value, state::WatchCut)> {
+    const MAX_PAGES: usize = 4096;
+    const MAX_BYTES: usize = 512 << 20;
+    let root = state::watch_source::state_root();
+    let walk = state::WatchWalk::start(&root)?;
+    let launches = state::launches::Evidence::read();
+    let terminal_listing = terminal().listing().map_err(|error| Error::new(1, error))?;
+    let mut cursor = None;
+    let mut result: Option<Value> = None;
+    let mut sessions = Vec::new();
+    let mut issues = Vec::new();
+    let mut issues_truncated = false;
+    let mut bytes = 0usize;
+    let profile = std::env::var_os("ZERUS_WATCH_PROFILE").is_some();
+    let profile_started = Instant::now();
+    for _ in 0..MAX_PAGES {
+        let page_started = Instant::now();
+        let query = state::ListingQuery {
+            paged: true,
+            cursor: cursor.clone(),
+            page_size: 512,
+            counts: false,
+            watch: Some(&walk),
+        };
+        let replies = state::ListingReplies::default();
+        let mut page = state::retry_ordinary_listing(Some(&query), |until| {
+            local_json_archives_attempt(config, false, Some(&query), until, &replies, Some(&terminal_listing))
+        })?;
+        let next = page["listing_page"]["next_cursor"].as_str().map(str::to_owned);
+        if page["listing_page"]["coverage"] != "ready"
+            || page["listing_page"]["complete"] != next.is_none()
+        {
+            anyhow::bail!("Session listing returned an incomplete replacement");
+        }
+        let rows = page["sessions"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .ok_or_else(|| anyhow::anyhow!("Invalid indexed session listing"))?;
+        let page_rows = rows.len();
+        bytes = bytes.saturating_add(serde_json::to_vec(&rows)?.len());
+        if bytes > MAX_BYTES {
+            anyhow::bail!("Indexed watch listing exceeds its 512-MiB bound");
+        }
+        let page_meta = page.as_object_mut().unwrap();
+        issues_truncated |= page_meta.remove("session_issues_truncated") == Some(Value::Bool(true));
+        if let Some(Value::Array(page_issues)) = page_meta.remove("session_issues") {
+            let remaining = state::DISPLAY_ISSUE_LIMIT - issues.len();
+            issues_truncated |= page_issues.len() > remaining;
+            issues.extend(page_issues.into_iter().take(remaining));
+        }
+        sessions.extend(rows);
+        if result.is_none() {
+            result = Some(page);
+        }
+        if profile {
+            eprintln!(
+                "watch-page rows={} page_ms={} total_ms={} next={}",
+                page_rows,
+                page_started.elapsed().as_millis(),
+                profile_started.elapsed().as_millis(),
+                next.is_some()
+            );
+        }
+        match next {
+            Some(next) => {
+                #[cfg(test)]
+                state::pause_watch_paging("continuation", None)?;
+                cursor = Some(next);
+            }
+            None => {
+                let mut result = result.expect("one indexed page is always present");
+                result.as_object_mut().unwrap().remove("listing_page");
+                let unclaimed = state::watch_source::UNCLAIMED_TERMINAL;
+                let claimed: std::collections::BTreeSet<_> = sessions
+                    .iter()
+                    .filter(|row| row[unclaimed] != true)
+                    .filter_map(|row| row[WATCH_TERMINAL_RANK].as_u64())
+                    .collect();
+                sessions.retain(|row| {
+                    row[unclaimed] != true
+                        || row[WATCH_TERMINAL_RANK].as_u64().is_none_or(|rank| !claimed.contains(&rank))
+                });
+                // Canonical watch visits the terminal roster, saved local
+                // bindings, DeepSeek and OpenCode in that order. Page order
+                // within each group stays stable.
+                sessions.sort_by_key(|row| {
+                    if let Some(rank) = row[WATCH_TERMINAL_RANK].as_u64() {
+                        return (0, rank);
+                    }
+                    match row["backend"].as_str() {
+                        Some("dsh") => (2, 0),
+                        Some("opencode") => (3, 0),
+                        _ => (1, 0),
+                    }
+                });
+                for row in sessions.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove(WATCH_TERMINAL_RANK);
+                    row.remove(unclaimed);
+                }
+                if sessions.iter().any(|row| row["parent"].is_object()) {
+                    state::parent_link::decorate(&mut sessions);
+                }
+                let cut = walk.finish(&root)?;
+                let ended = launches.ended(&sessions);
+                if !ended.is_empty() {
+                    result["ended_launches"] = json!(ended);
+                }
+                result["sessions"] = Value::Array(sessions);
+                if !issues.is_empty() {
+                    result["session_issues"] = Value::Array(issues);
+                }
+                if issues_truncated {
+                    result["session_issues_truncated"] = Value::Bool(true);
+                }
+                return Ok((result, cut));
+            }
+        }
+    }
+    anyhow::bail!("Indexed watch listing exceeds its 4096-page bound")
+}
+
 fn local_json_archives(config: &Config, archives: bool) -> Result<Value> {
     local_json_archives_with(config, archives, None)
 }
 fn local_json_archives_with(
     config: &Config,
     archives: bool,
-    ordinary: Option<&state::ListingQuery>,
+    ordinary: Option<&state::ListingQuery<'_>>,
 ) -> Result<Value> {
+    read_local_json_archives(config, archives, ordinary).map_err(|error| {
+        match error.downcast::<Error>() {
+            Ok(error) => error,
+            Err(error) if ordinary.is_some() => Error::new(1, state::listing_public_error(&error)),
+            Err(error) => Error::new(1, error.to_string()),
+        }
+    })
+}
+
+fn read_local_json_archives(
+    config: &Config,
+    archives: bool,
+    ordinary: Option<&state::ListingQuery<'_>>,
+) -> anyhow::Result<Value> {
     let replies = state::ListingReplies::default();
     state::retry_ordinary_listing(ordinary, |until| {
-        local_json_archives_attempt(config, archives, ordinary, until, &replies)
-    })
-    .map_err(|error| match error.downcast::<Error>() {
-        Ok(error) => error,
-        Err(error) if ordinary.is_some() => Error::new(1, state::listing_public_error(&error)),
-        Err(error) => Error::new(1, error.to_string()),
+        local_json_archives_attempt(config, archives, ordinary, until, &replies, None)
     })
 }
 fn local_json_archives_attempt(
     config: &Config,
     archives: bool,
-    ordinary: Option<&state::ListingQuery>,
+    ordinary: Option<&state::ListingQuery<'_>>,
     until: Instant,
     replies: &state::ListingReplies,
+    watch_terminal: Option<&state::backend::Listing>,
 ) -> anyhow::Result<Value> {
     if !platform::local_sessions() {
         // A control console: no tmux, session state or local projects. Absent
@@ -3407,12 +3671,23 @@ fn local_json_archives_attempt(
     phases.mark("projects");
     // Before the terminal lists: a launch's session that this listing does not
     // show existed before it began and has ended.
-    let launches = state::launches::Evidence::read();
+    let launches = watch_terminal.is_none().then(state::launches::Evidence::read);
     phases.mark("launches");
     // A listing that fails is an error: no sessions would show live ones as stopped.
-    let listing = terminal().listing().map_err(|e| Error::new(1, e))?;
+    let local_terminal;
+    let listing = if let Some(watch_terminal) = watch_terminal {
+        watch_terminal
+    } else {
+        local_terminal = terminal().listing().map_err(|error| Error::new(1, error))?;
+        &local_terminal
+    };
     phases.mark("terminal");
-    let sessions = state::listed_rows(&listing);
+    let mut sessions = state::listed_rows(listing);
+    if watch_terminal.is_some() {
+        for (rank, row) in sessions.iter_mut().enumerate() {
+            row[WATCH_TERMINAL_RANK] = json!(rank);
+        }
+    }
     let mut raw = json!({"host":config.host(),"ok":true,"hgs_version":env!("CARGO_PKG_VERSION"),"projects":projects,"sessions":sessions,"peers":config.peers,"metrics":crate::metrics::snapshot(&config.state)});
     phases.mark("raw");
     // Phone alerts wait while the owner is active here; see src/presence.rs.
@@ -3431,18 +3706,19 @@ fn local_json_archives_attempt(
     }
     phases.mark("local_host");
     // A session renamed before merge_listing reads the panes keeps its ID.
-    let ids = state::listed_ids(&listing);
+    let ids = state::listed_ids(listing);
     let mut merged = match ordinary {
         Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query, until, replies),
-        None => state::merge_canonical_listing(raw, &ids, archives, until, replies)
-            .map_err(anyhow::Error::msg),
+        None => state::merge_canonical_listing(raw, &ids, archives, until, replies),
     }?;
     phases.mark("merge");
     merged["archive_paging"] = json!(true);
     merged["archive_revision"] = json!(state::archive_catalog::revision().map_err(|e|Error::new(1,e))?);
-    let ended = launches.ended(merged["sessions"].as_array().map_or(&[], Vec::as_slice));
-    if !ended.is_empty() {
-        merged["ended_launches"] = json!(ended);
+    if let Some(launches) = launches {
+        let ended = launches.ended(merged["sessions"].as_array().map_or(&[], Vec::as_slice));
+        if !ended.is_empty() {
+            merged["ended_launches"] = json!(ended);
+        }
     }
     phases.mark("ended");
     crate::external_workstreams::append_listing(config,&mut merged)?;
@@ -3496,6 +3772,53 @@ fn local_list(config: &Config) -> Result<()> {
     }
     Ok(())
 }
+
+const FLEET_PEER_BUDGET: Duration = Duration::from_millis(1800);
+
+enum PeerListing {
+    Finished(Result<Output>),
+    TimedOut(u128),
+}
+
+fn fleet_list<T>(
+    config: &Config,
+    words: &[&str],
+    local: impl FnOnce() -> Result<T>,
+) -> Result<(T, Vec<PeerListing>)> {
+    std::thread::scope(|scope| {
+        let started = Instant::now();
+        let deadline = started + FLEET_PEER_BUDGET;
+        let workers: Vec<_> = config
+            .peers
+            .iter()
+            .map(|peer| {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let output = peer_listing_output(config, peer, words, Some(deadline));
+                    let elapsed = started.elapsed();
+                    if elapsed >= FLEET_PEER_BUDGET
+                        && !matches!(&output, Err(error) if error.code == crate::remote_shell::FLEET_CLEANUP_UNVERIFIED)
+                    {
+                        PeerListing::TimedOut(elapsed.as_millis())
+                    } else {
+                        PeerListing::Finished(output)
+                    }
+                })
+            })
+            .collect();
+        let local = local();
+        let peers = workers
+            .into_iter()
+            .map(|worker| match worker {
+                Ok(worker) => worker.join().unwrap_or_else(|_| {
+                    PeerListing::Finished(Err(Error::new(1, "Peer listing worker failed")))
+                }),
+                Err(error) => PeerListing::Finished(Err(error.into())),
+            })
+            .collect();
+        Ok((local?, peers))
+    })
+}
+
 fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
     let dry = global_dry || has(args, "--dry-run");
     if dry && !platform::local_sessions() {
@@ -3539,23 +3862,39 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
             cursor,
             page_size,
             counts: false,
+            watch: None,
         };
-        let local = if cfg!(target_os = "linux") {
-            local_json_archives_with(config, archives, Some(&query))?
-        } else {
-            if paged {
-                return Err(Error::new(
+        let local = || {
+            if cfg!(target_os = "linux") {
+                local_json_archives_with(config, archives, Some(&query))
+            } else if paged {
+                Err(Error::new(
                     1,
                     "Indexed session listing is not qualified on this platform",
-                ));
+                ))
+            } else {
+                local_json_archives(config, archives)
             }
-            local_json_archives(config, archives)?
         };
         if has(args, "--local") {
-            println!("{local}");
+            println!("{}", local()?);
         } else {
+            let (local, peers) = fleet_list(config, peer_json_words(archives), local)?;
             let mut fleet = vec![local];
-            fleet.extend(config.peers.iter().map(|peer| peer_json_archives(config, peer, archives)));
+            fleet.extend(config.peers.iter().zip(peers).map(|(peer, result)| {
+                match result {
+                    PeerListing::Finished(output) => peer_json_value(peer, output),
+                    PeerListing::TimedOut(elapsed) => {
+                        let mut row = peer_listing_error(
+                            peer,
+                            "timed_out",
+                            &format!("SSH listing timed out after {elapsed} ms"),
+                        );
+                        row["elapsed_ms"] = json!(elapsed);
+                        row
+                    }
+                }
+            }));
             println!("{}", json!(fleet));
         }
         return Ok(0);
@@ -3569,36 +3908,20 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
         return Ok(0);
     }
     println!("{}:", config.host());
-    local_list(config)?;
-    for peer in &config.peers {
+    let ((), peers) = fleet_list(config, &["ls", "--local"], || local_list(config))?;
+    for (peer, result) in config.peers.iter().zip(peers) {
         println!("{peer}:");
-        if let Some(profile) = crate::wsl::profile(config, peer) {
-            match crate::wsl::capture(profile, &["ls".into(), "--local".into()], 16 * 1024 * 1024, 10) {
-                Ok(out) if out.status.success() => print!("{}", String::from_utf8_lossy(&out.stdout)),
-                _ => println!("  offline"),
+        match result {
+            PeerListing::Finished(Ok(out)) if out.status.success() => {
+                println!("{}", String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'));
             }
-            continue;
-        }
-        let Ok(remote) = crate::remote_shell::hgs(config, peer, &["ls", "--local"]) else {
-            println!("  offline");
-            continue;
-        };
-        let mut flags = crate::machines::ssh_options(config, peer);
-        flags.extend(
-            [
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                &crate::windows_peer::connect_timeout(config, peer, 3),
-                peer,
-                &remote,
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        match platform::ssh_capture(&flags) {
-            Some(out) => println!("{}", out.trim_end_matches('\n')),
-            None => println!("  offline"),
+            PeerListing::TimedOut(elapsed) => println!("  timed out ({elapsed} ms)"),
+            PeerListing::Finished(Err(error))
+                if error.code == crate::remote_shell::FLEET_CLEANUP_UNVERIFIED =>
+            {
+                println!("  {}", error.message);
+            }
+            PeerListing::Finished(_) => println!("  offline"),
         }
     }
     Ok(0)
@@ -3848,7 +4171,16 @@ fn rename(config: &Config, args: &[String], mut dry: bool) -> Result<i32> {
     }
     let result = state_command("rename", &state_args)?;
     if result == 0 && !dry && archive.is_none() && config.tab {
-        if let Err(error) = terminal().refresh_titles(new) {
+        let rename_title = if state::session_id::selected()
+            .is_some_and(|selection| selection.name == new && selection.id_layout)
+        {
+            state::terminal_of(new)
+                .map_err(|error| Error::new(1, error))
+                .and_then(|target| terminal().refresh_titles(&target))
+        } else {
+            terminal().refresh_titles(new)
+        };
+        if let Err(error) = rename_title {
             eprintln!("hgs: session renamed; could not update a terminal title: {error}");
         }
     }
@@ -4184,6 +4516,7 @@ struct LaunchOptions {
     tag: String,
     fresh: bool,
     new_only: bool,
+    require_creation: bool,
     resume: bool,
     resume_id: Option<String>,
     remote_control: bool,
@@ -4271,6 +4604,7 @@ impl LaunchOptions {
                 }
                 "--fresh" => options.fresh = true,
                 "--new" => options.new_only = true,
+                "--require-session-creation-v1" => options.require_creation = true,
                 "--bare" => options.bare = true,
                 "--rc" => options.remote_control = true,
                 "--dry-run" => options.dry = true,
@@ -4462,13 +4796,21 @@ fn launch(
     args: &[String],
     client: &str,
     global_dry: bool,
+    gateway_recipe: Option<Vec<String>>,
 ) -> Result<i32> {
+    let switch_project = crate::swarm::SwitchProject::take_env();
+    let experimental = gateway_recipe.is_some();
     let mut options = LaunchOptions::parse(args, global_dry)?;
     if retired_agy_program(command) || options.account.as_deref() == Some(state::retired_agy::ACCOUNT) {
         return Err(Error::new(1, state::retired_agy::RETIRED));
     }
     let (directory, project) = resolve_project(config, command, &options)?;
     let command_name = basename(command);
+    if options.require_creation
+        && (!options.new_only || !matches!(command_name.as_str(), "claude" | "codex" | "kimi"))
+    {
+        return Err(Error::new(1, state::launch_identity::WRITER_CLOSED));
+    }
     // This launch's own mode becomes the agent's native flag, which the
     // account default then leaves alone.
     if let Some(mode) = options.permissions.as_deref() {
@@ -4617,16 +4959,43 @@ fn launch(
             }
         )
     });
-    let existing = session_exists(&session);
-    if !options.tag.is_empty() && !existing && !binding_exists(config, &session)? {
+    let tracked = matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes")
+        && env::var("HGS_TRACKING").as_deref() != Ok("0");
+    let terminal_exists = session_exists(&session);
+    let creation = if options.new_only
+        && tracked
+        && !experimental
+        && options.resume_id.is_none()
+        && state::launch_identity::writer_enabled(config)
+    {
+        Some(
+            state::launch_identity::Layout::for_creation(&session, terminal_exists)
+                .map_err(|error| Error::new(1, error))?,
+        )
+    } else {
+        None
+    };
+    if options.require_creation && creation.is_none() {
+        return Err(Error::new(1, state::launch_identity::WRITER_CLOSED));
+    }
+    let existing = creation.is_none() && terminal_exists;
+    if creation.is_none()
+        && !options.tag.is_empty()
+        && !existing
+        && !binding_exists(config, &session)?
+    {
         if let Some(problem) = zerus_client_core::actions::tag_problem(&options.tag) {
             return Err(Error::new(1, problem));
         }
     }
-    if state::parent_link::claimed_launch() && (existing || binding_exists(config, &session)?) {
+    if creation.is_none()
+        && state::parent_link::claimed_launch()
+        && (existing || binding_exists(config, &session)?)
+    {
         return Err(Error::new(1, "--parent applies only to new sessions; use hgs parent adopt for an existing session"));
     }
-    if explicit_account
+    if creation.is_none()
+        && explicit_account
         && (existing || (!options.fresh && binding_exists(config, &session)?))
     {
         return Err(Error::new(1, "This session already has an account. Open it from Sessions, or choose a new session name."));
@@ -4644,7 +5013,7 @@ fn launch(
             return Err(Error::new(1, format!("conversation {id} is already open as {tracked}; open it from Sessions")));
         }
     }
-    if options.new_only && (existing || binding_exists(config, &session)?) {
+    if creation.is_none() && options.new_only && (existing || binding_exists(config, &session)?) {
         return Err(Error::new(
             1,
             format!(
@@ -4653,8 +5022,12 @@ fn launch(
         ));
     }
     // Attaching/restoring a named session keeps its saved account binding.
-    if !explicit_account && options.resume_id.is_none() && !existing
-        && (options.fresh || !binding_exists(config, &session)?) {
+    if !experimental
+        && !explicit_account
+        && options.resume_id.is_none()
+        && !existing
+        && (creation.is_some() || options.fresh || !binding_exists(config, &session)?)
+    {
         options.account = crate::accounts::default_account(config, &command_name)?;
         if let Some(id) = &options.account {
             account_environment = crate::accounts::select(config, id, &command_name)?;
@@ -4758,8 +5131,19 @@ fn launch(
         }
     }
     let program = if command_name == "sh" && cfg!(windows) { base.len() } else { 1 };
-    crate::project_launcher::apply(&directory, &command_name, options.bare, program, &mut base, &mut resume)
+    if let Some(recipe) = gateway_recipe {
+        base = recipe;
+    } else {
+        crate::project_launcher::apply(
+            &directory,
+            &command_name,
+            options.bare,
+            program,
+            &mut base,
+            &mut resume,
+        )
         .map_err(|error| Error::new(1, error))?;
+    }
     if let Some(id) = &options.resume_id {
         base.extend([
             match command_name.as_str() {
@@ -4838,8 +5222,11 @@ fn launch(
     }
     // Capture the account defaults in the new conversation's launch recipe.
     // Saved resumes/forks and explicit native choices retain their own settings.
-    if !existing && !auto && options.resume_id.is_none()
-        && (options.fresh || !binding_exists(config, &session)?)
+    if !experimental
+        && !existing
+        && !auto
+        && options.resume_id.is_none()
+        && (creation.is_some() || options.fresh || !binding_exists(config, &session)?)
         && ["codex", "claude", "kimi", "qwen"].contains(&command_name.as_str()) {
         crate::accounts::apply_model_defaults(config, options.account.as_deref().unwrap_or(""), &command_name, &mut base)?;
     }
@@ -4853,6 +5240,13 @@ fn launch(
     }
     let executable = executable_path()?.to_string_lossy().into_owned();
     let hint_environment = crate::config::agent_hint_environment(&command_name);
+    if experimental {
+        let config_directory = std::path::absolute(&config.dir)?;
+        let config_directory = config_directory
+            .to_str()
+            .ok_or_else(|| Error::new(1, "The local configuration path must be UTF-8"))?;
+        account_environment.push(format!("HGS_CONFIG_DIR={config_directory}"));
+    }
     #[cfg(unix)]
     let supervisor_environment = account_environment
         .iter().chain(&hint_environment).cloned().collect::<Vec<_>>();
@@ -4900,7 +5294,8 @@ fn launch(
     }
     environment.extend(hint_environment);
     environment.extend(platform::gui_env());
-    if !options.fresh
+    if creation.is_none()
+        && !options.fresh
         && (requested_saved || (options.resume_id.is_none() && binding_exists(config, &session)?))
     {
         if !options.detached && !options.dry {
@@ -4929,19 +5324,46 @@ fn launch(
             Ok(rc)
         };
     }
-    let tracked = matches!(command_name.as_str(), "claude" | "codex" | "kimi" | "qwen" | "hermes")
-        && env::var("HGS_TRACKING").as_deref() != Ok("0");
+    if experimental && !tracked {
+        return Err(Error::new(
+            1,
+            "An OmniRoute test session requires local session tracking",
+        ));
+    }
     let allocation = tracked.then(state::launch_identity::Allocation::fresh);
-    let helper = if tracked && !options.dry {
+    if creation.is_some() && !options.dry {
+        state::launch_identity::helper::require_creation(&executable)
+            .map_err(|error| Error::new(1, error))?;
+    }
+    let helper = if creation.is_none() && tracked && !options.dry {
         Some(state::launch_identity::helper::Observed::probe(&executable))
     } else {
         None
     };
-    let count = match (&helper, &allocation) {
-        (Some(helper), Some(allocation)) => helper
-            .count(allocation.session(), allocation.run(), if auto { resume.len() } else { 0 })
-            .map_err(|error| Error::new(1, error))?,
-        _ => if auto { resume.len().to_string() } else { "0".into() },
+    let mut launch_terminal = session.clone();
+    let count = if let Some(layout) = creation {
+        let allocation = allocation.as_ref().expect("tracked creation allocation");
+        launch_terminal = layout
+            .terminal(&session, allocation)
+            .map_err(|error| Error::new(1, error))?;
+        layout.count(allocation)
+    } else {
+        match (&helper, &allocation) {
+            (Some(helper), Some(allocation)) => helper
+                .count(
+                    allocation.session(),
+                    allocation.run(),
+                    if auto { resume.len() } else { 0 },
+                )
+                .map_err(|error| Error::new(1, error))?,
+            _ => {
+                if auto {
+                    resume.len().to_string()
+                } else {
+                    "0".into()
+                }
+            }
+        }
     };
     // The Unix login shell is the pane's root process. On Windows PowerShell
     // runs under `--run` as well: the host starts every root process as a new
@@ -4972,7 +5394,7 @@ fn launch(
         words
     };
     let mut spec = LaunchSpec {
-        name: session.clone(),
+        name: launch_terminal.clone(),
         cwd: directory,
         env: environment,
         command,
@@ -5004,8 +5426,7 @@ fn launch(
         }
         spec.env.extend([
             format!("HGS_SESSION={session}"),
-            // A new session's terminal is its label (zerus-ucck P3b).
-            format!("HGS_TERMINAL_NAME={session}"),
+            format!("HGS_TERMINAL_NAME={launch_terminal}"),
             format!("HGS_AGENT={command_name}"),
             format!(
                 "HGS_ACCOUNT_ID={}",
@@ -5028,6 +5449,11 @@ fn launch(
             "HGS_TRACKING=1".into(),
         ]);
         let allocation = allocation.as_ref().expect("tracked launch allocation");
+        if options.new_only {
+            if let Some(project) = switch_project {
+                spec.env.push(format!("{}={project}", crate::swarm::SWITCH_PROJECT_ENV));
+            }
+        }
         let handoff = helper.as_ref().map_or_else(
             || allocation.environment(),
             |helper| helper.environment(allocation),
@@ -5076,9 +5502,15 @@ fn launch(
         }
     };
     let rc = exit.code;
+    if creation == Some(state::launch_identity::Layout::Id) {
+        state::session_id::select(
+            &session,
+            allocation.as_ref().expect("tracked creation").session(),
+        );
+    }
     if !report_startup_failure(&session)
         && !exit.server_died
-        && !session_exists(&session)
+        && !session_exists(&launch_terminal)
         && start.elapsed().as_secs() < 3
     {
         eprintln!("hgs: session {session} ended immediately — command not found on this box? try --dry-run");

@@ -700,6 +700,7 @@ fn readiness_view_contains_only_live_nodes_and_their_archived_direct_leaves() {
         provider_stop: None,
         closed_confirmation_card: None,
         task_custody: None,
+        land_prepared: None,
         now: 1234,
         reply: Reply {
             ok: true,
@@ -707,6 +708,7 @@ fn readiness_view_contains_only_live_nodes_and_their_archived_direct_leaves() {
             member: None,
             node: None,
             item: None,
+            land_receipt: None,
         },
         event: None,
         land_skipped_for: None,

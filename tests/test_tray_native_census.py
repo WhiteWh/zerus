@@ -72,6 +72,54 @@ class TrayNativeCensus(unittest.TestCase):
                     child.wait(timeout=3)
                 child.stdout.close()
 
+    def test_a_kept_process_is_its_birth_and_not_its_name(self):
+        # 7 took its own name between the censuses; 8 is another process on the
+        # same number; 9 left; 10 is new.
+        before = {"7": {"name": "tmux: client", "start": "Thu Nov 26 12:34:56 2026"},
+                  "8": {"name": "codex", "start": "Thu Nov 26 12:34:50 2026"},
+                  "9": {"name": "node", "start": "Thu Nov 26 12:34:40 2026"}}
+        after = {"7": {"name": "tmux: server", "start": "Thu Nov 26 12:34:56 2026"},
+                 "8": {"name": "codex", "start": "Thu Nov 26 12:35:02 2026"},
+                 "10": {"name": "claude", "start": "Thu Nov 26 12:35:04 2026"}}
+        self.assertEqual(UPDATER.native_kept(before, after), ["7"])
+        self.assertEqual(UPDATER.native_kept(before, {}), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "real Linux procfs process identity")
+    def test_linux_keeps_a_real_process_that_took_its_own_name(self):
+        code = (
+            "import ctypes,sys; "
+            "name=lambda value: ctypes.CDLL(None).prctl(15,value.encode(),0,0,0); "
+            "assert name(sys.argv[1])==0; print('ready',flush=True); sys.stdin.read(1); "
+            "assert name(sys.argv[2])==0; print('renamed',flush=True); sys.stdin.read()"
+        )
+        child = subprocess.Popen([sys.executable, "-c", code, "tmux: client", "tmux: server"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                self.assertTrue(ready.select(3), "private child did not reach its owned barrier")
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            pid, start = str(child.pid), Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            with patch.object(UPDATER, "MAC", False):
+                before = UPDATER.native()
+                child.stdin.write("x")
+                child.stdin.flush()
+                with selectors.DefaultSelector() as ready:
+                    ready.register(child.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(3), "private child did not take its name")
+                self.assertEqual(child.stdout.readline().strip(), "renamed")
+                after = UPDATER.native()
+            self.assertEqual((before.get(pid), after.get(pid)),
+                             ({"name": "tmux: client", "start": start}, {"name": "tmux: server", "start": start}))
+            self.assertIn(pid, UPDATER.native_kept(before, after))
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                child.wait(timeout=3)
+            child.stdout.close()
 
 if __name__ == "__main__":
     unittest.main()

@@ -242,62 +242,71 @@ pub fn run(started: Started) -> u8 {
     #[cfg(windows)]
     let stop_state = config.state_dir.clone();
     let local = tokio::task::LocalSet::new();
-    let code = local.block_on(&tokio, async move {
-        let relay = http::Relay::new(&config.transport, &config.token, roots);
-        let native = native::Process::new(config.hgs_path.clone(), settings.default_timeout);
-        let connector = Rc::new(runtime::Connector::new(
-            native,
-            journal,
-            settings,
-            Box::new(now),
-        ));
-        let native_edits_slot = session_labels::Selection::allows_native_edits(labels.as_ref());
-        let work = async {
-            if let Some(private_dir) = config.encrypted_workspace {
+    // Box the whole body so its state machine lives on the heap, not on the
+    // caller's stack. Debug Windows executables reserve only 1 MiB for this
+    // thread.
+    let code = local.block_on(
+        &tokio,
+        Box::pin(async move {
+            let relay = http::Relay::new(&config.transport, &config.token, roots);
+            let native = native::Process::new(config.hgs_path.clone(), settings.default_timeout);
+            let connector = Rc::new(runtime::Connector::new(
+                native,
+                journal,
+                settings,
+                Box::new(now),
+            ));
+            let native_edits_slot = session_labels::Selection::allows_native_edits(labels.as_ref());
+            // Box the request future here too: its nested serve/signals state
+            // machine is large, and only the boxed pointer crosses the join below.
+            let work = Box::pin(async {
+                if let Some(private_dir) = config.encrypted_workspace {
+                    #[cfg(unix)]
+                    let stop = signals(&connector.stopping);
+                    #[cfg(windows)]
+                    let stop =
+                        windows_management::signals(&connector.stopping, stop_state, generation);
+                    return encrypted_runtime::run(
+                        &connector,
+                        &relay,
+                        &private_dir,
+                        native_edits_slot,
+                        stop,
+                    )
+                    .await;
+                }
                 #[cfg(unix)]
-                let stop = signals(&connector.stopping);
+                let result = serve(&connector, &relay, signals(&connector.stopping)).await;
                 #[cfg(windows)]
-                let stop = windows_management::signals(&connector.stopping, stop_state, generation);
-                return encrypted_runtime::run(
+                let result = serve(
                     &connector,
                     &relay,
-                    &private_dir,
-                    native_edits_slot,
-                    stop,
+                    windows_management::signals(&connector.stopping, stop_state, generation),
                 )
                 .await;
-            }
-            #[cfg(unix)]
-            let result = serve(&connector, &relay, signals(&connector.stopping)).await;
-            #[cfg(windows)]
-            let result = serve(
-                &connector,
-                &relay,
-                windows_management::signals(&connector.stopping, stop_state, generation),
+                match result {
+                    Ok(()) => 0,
+                    Err(_) => {
+                        runtime::log("ERROR", JOURNAL_FAILURE);
+                        1
+                    }
+                }
+            });
+            let work = async {
+                let code = work.await;
+                connector.stopping.set();
+                code
+            };
+            // Keep the large request future and the label loop off the stack
+            // before join copies their inputs.
+            let (code, ()) = futures_util::future::join(
+                work,
+                Box::pin(session_labels::serve(&connector, labels.as_ref())),
             )
             .await;
-            match result {
-                Ok(()) => 0,
-                Err(_) => {
-                    runtime::log("ERROR", JOURNAL_FAILURE);
-                    1
-                }
-            }
-        };
-        let work = async {
-            let code = work.await;
-            connector.stopping.set();
             code
-        };
-        // Keep the large request future off the stack before join copies its
-        // inputs. Debug Windows executables reserve only 1 MiB for this thread.
-        let (code, ()) = futures_util::future::join(
-            Box::pin(work),
-            session_labels::serve(&connector, labels.as_ref()),
-        )
-        .await;
-        code
-    });
+        }),
+    );
     // Usage refreshes still running are dropped, which kills their children.
     {
         let _context = tokio.enter();

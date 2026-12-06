@@ -491,12 +491,16 @@ fn a_restored_gap_cannot_offset_a_vanished_original() {
 /// which only a complete walk that started after it clears.
 #[test]
 fn a_catch_up_enumeration_failure_stays_visible_until_a_complete_walk() {
+    let _clock = CountOnlySlice::new();
     let temp = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(temp.path(), true).unwrap();
+    let mut newest_original: f64 = 0.0;
     for n in 1..=150 {
-        original(&catalog, n);
+        let path = original(&catalog, n);
+        newest_original = newest_original.max(file_state(&path).unwrap().1);
     }
     let mut migration = walker(temp.path());
+    migration.light = 1;
     let mut appended = false;
     drive(&mut migration, |migration| {
         if !appended {
@@ -510,11 +514,39 @@ fn a_catch_up_enumeration_failure_stays_visible_until_a_complete_walk() {
     assert!(error_for(&catalog, "@enumeration"));
     // An incomplete walk (a change in every listing) keeps it.
     let mut migration = walker(temp.path());
-    let mut next = 5_000;
-    drive(&mut migration, |_| {
-        raw(&catalog, next, next as f64);
-        next += 1;
+    migration.light = 1;
+    assert!(!migration.step().unwrap());
+    let walk = migration.walk.as_mut().unwrap();
+    assert!(walk.entries.is_some());
+    // Let cached originals take the cheap path regardless of fixture setup time.
+    walk.at = newest_original + COARSE_CLOCK + 1.0;
+    let directory = temp.path().join(Source::Terminal.directory());
+    raw(&catalog, 5_000, 5_000.0);
+    assert_ne!(stamp(&directory).unwrap(), walk.started);
+
+    let mut changed_attempts = 0;
+    let attempts = drive(&mut migration, |migration| {
+        let Some(walk) = migration.walk.as_ref() else {
+            return;
+        };
+        let Some(catchup) = walk.catchup.as_ref() else {
+            return;
+        };
+        if walk.attempts == changed_attempts {
+            return;
+        }
+        assert_eq!(walk.attempts, changed_attempts + 1);
+        assert_eq!(stamp(&directory).unwrap(), catchup.started);
+        let next = 5_000 + u128::from(walk.attempts);
+        assert!(raw(&catalog, next, next as f64).is_file());
+        assert_ne!(stamp(&directory).unwrap(), catchup.started);
+        changed_attempts = walk.attempts;
     });
+    assert_eq!(
+        changed_attempts, CATCHUP_ATTEMPTS,
+        "a writer must interleave with every catch-up"
+    );
+    assert_eq!(attempts, CATCHUP_ATTEMPTS);
     assert!(!state(&migration).1);
     assert!(error_for(&catalog, "@enumeration"));
     // A complete walk clears it.

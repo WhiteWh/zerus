@@ -1,17 +1,17 @@
 //! Publish through the original file handle without reopening a pinned parent
 //! for write access. The parent's denied write/delete sharing stays in force.
 use super::{Directory, File, OpenOptions, Result};
-use std::{io::Write, os::windows::fs::OpenOptionsExt, os::windows::io::AsRawHandle};
+use std::{ffi::OsStr, io::Write, os::windows::fs::OpenOptionsExt, os::windows::io::AsRawHandle};
 use windows_sys::{
     Wdk::Storage::FileSystem::{
         FileRenameInformation, FileRenameInformationEx, NtSetInformationFile,
         FILE_RENAME_INFORMATION,
     },
     Win32::{
-        Foundation::{RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE},
+        Foundation::RtlNtStatusToDosError,
         Storage::FileSystem::{
-            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -37,6 +37,7 @@ pub(super) fn publish(
     name: &str,
     bytes: &[u8],
     replace: bool,
+    observe: Option<&mut dyn FnMut(&File)>,
 ) -> Result<File> {
     phase!("validate_name");
     // A bounded single native component; never accept a path, stream, device
@@ -44,18 +45,17 @@ pub(super) fn publish(
     validate_name(name)?;
     phase!("verify_parent_before_create");
     directory.verify()?;
-    let staging = directory
-        .path
-        .join(format!(".hgs-new-{}", uuid::Uuid::new_v4()));
+    let staging = format!(".hgs-new-{}", uuid::Uuid::new_v4());
     // Errors retain the owned staging/published object for review. Never
     // unlink a guessed name after a potentially completed publication.
-    // All flags are combined in ONE custom_flags call. A second setter would
-    // replace the no-reparse/write-through flags instead of adding to them.
-    let mut file = create_private_source(&staging)?;
+    let mut file = create_private_source(directory, &staging)?;
     phase!("write_source");
     file.write_all(bytes).map_err(|e| e.to_string())?;
     phase!("flush_source");
     file.sync_all().map_err(|e| e.to_string())?;
+    if let Some(observe) = observe {
+        observe(&file);
+    }
     phase!("verify_parent_before_rename");
     directory.verify()?;
     phase!("guard_target");
@@ -116,16 +116,9 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_private_source(staging: &std::path::Path) -> Result<File> {
+fn create_private_source(directory: &Directory, staging: &str) -> Result<File> {
     phase!("create_source");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
-        .share_mode(FILE_SHARE_READ)
-        .open(staging)
+    let file = crate::platform::create_private_file_at(&directory.file, OsStr::new(staging))
         .map_err(|e| e.to_string())?;
     phase!("source_privacy");
     if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {

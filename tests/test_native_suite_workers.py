@@ -335,8 +335,13 @@ class NativeSuiteWorkers(unittest.TestCase):
         assignments = workers.partition(inventory, 3)
         actual = collections.Counter(name for indexes in assignments for index in indexes for name in inventory[index])
         self.assertEqual(actual, original)
-        self.assertEqual(sum(original.values()), 127)
-        self.assertEqual([sum(len(inventory[index]) for index in indexes) for indexes in assignments], [43, 42, 42])
+        # The exact inventory grows as Codex native tests are added, so pin the
+        # balancing property, not the total: each suite stays intact and the
+        # greedy partition leaves the busiest worker within one suite of the
+        # least loaded.
+        loads = [sum(len(inventory[index]) for index in indexes) for indexes in assignments]
+        self.assertEqual(sum(loads), sum(original.values()))
+        self.assertLessEqual(max(loads) - min(loads), max(len(group) for group in inventory))
         for name in ('test_codex_input_native.NativeCodexStartup.test_resumed_and_restored_hook_review_blocks_input_until_the_person_answers',
                      'test_clear_input_native.NativeClearInputCodex.test_clear_input_discards_a_residue_and_codex_keeps_running'):
             self.assertEqual(actual[name], 1)

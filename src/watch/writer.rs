@@ -345,6 +345,84 @@ mod tests {
     }
 
     #[test]
+    fn live_claude_prompt_conflicts_survive_watch_coalescing_and_core_merge() {
+        use super::super::{Out, Subscription};
+        use serde_json::json;
+        use zerus_client_core::state::ActivityState;
+
+        let sink = Sink::new(false);
+        let writer = Writer::spawn(sink.clone(), 1 << 20, Duration::from_secs(60), || {});
+        // Keep Watch frames queued while both claims and the exact-pair
+        // revision arrive. The writer will take this non-coalescing frame first.
+        assert!(writer.put(item("held", None)));
+        let out = Out {
+            writer: writer.clone(),
+            reported: Default::default(),
+        };
+        let mut sub = Subscription::new(
+            "run:r".into(),
+            "claude/p/t".into(),
+            Some("r".into()),
+            false,
+            100,
+        );
+        let conversation = "00000001-2222-4444-8888-000000000001";
+        let native = "00000002-2222-4444-8888-000000000002";
+        let conflict_id = "00000003-2222-4444-8888-000000000003";
+        let exact_id = "00000004-2222-4444-8888-000000000004";
+        let body = |prompt_id, detail| {
+            json!({"type":"UserMessageBody","source":"claude_transcript",
+            "conversation_id":conversation,"message_id":native,"claude_prompt_id":prompt_id,"detail":detail,"at":10.0})
+        };
+        let conflict = body(conflict_id, "same text");
+        let exact = body(exact_id, "same text");
+        let revision = body(exact_id, "revised text");
+        for message in [&conflict, &exact, &revision, &revision] {
+            if !out.offer_provider_message(&mut sub, message.clone()) {
+                sink.open();
+                writer.halt();
+                panic!("the private Watch queue overflowed");
+            }
+        }
+        sink.open();
+        let drained = writer.drain(Duration::from_secs(5));
+        writer.halt();
+        assert!(drained, "the private Watch queue did not drain");
+
+        let frames: Vec<_> = sink
+            .lines()
+            .into_iter()
+            .filter_map(|line| {
+                match serde_json::from_value::<protocol::Frame>(line)
+                    .unwrap()
+                    .body
+                {
+                    protocol::Body::Event(event) => Some(event),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(
+            frames.len(),
+            2,
+            "distinct Claude claims must both leave Watch"
+        );
+        assert_ne!(frames[0].id, frames[1].id);
+        assert_eq!((frames[0].rev, frames[1].rev), (1, 2));
+        let mut activity = ActivityState::default();
+        activity.replace_state(json!({"conversation_id":conversation,"run_id":"r"}), 1);
+        for frame in frames {
+            assert!(activity.merge_event(&frame.id, frame.rev, frame.event));
+        }
+        // This is the body window that the Activity renderer uses to reject
+        // a receipt match when either member of the witnessed pair competes.
+        assert_eq!(
+            activity.state.unwrap()["user_message_bodies"],
+            json!([conflict, revision])
+        );
+    }
+
+    #[test]
     fn a_full_queue_refuses_offers_and_put_waits_for_room() {
         let sink = Sink::new(false);
         let one = body("x").len();

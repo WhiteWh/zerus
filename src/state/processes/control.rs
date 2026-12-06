@@ -14,6 +14,8 @@ struct Process {
     executable: String,
     /// When the table that listed it was read, in Unix seconds.
     listed: f64,
+    #[cfg(unix)]
+    tracking_hook_shell: bool,
 }
 
 /// Shells an agent starts for its commands, by `platform::program_name`.
@@ -57,22 +59,63 @@ fn process_table() -> Result<BTreeMap<u32, Process>> {
                     command: String::new(),
                     executable: String::new(),
                     listed,
+                    #[cfg(unix)]
+                    tracking_hook_shell: false,
                 },
             )
         })
         .collect())
 }
-fn verified_table(record: &Value, mut rows: BTreeMap<u32, Process>) -> Result<BTreeMap<u32, Process>> {
-    if !process_alive(record) {
+
+#[cfg(unix)]
+fn tracking_hook_shell(
+    argv: Option<&[String]>,
+    runner: &str,
+    expected: &std::cell::OnceCell<Option<String>>,
+) -> bool {
+    let Some([_, flag, command]) = argv else {
+        return false;
+    };
+    if flag != "-c" || !command.ends_with(" __state hook") {
+        return false;
+    }
+    // Shell operators or additional commands do not match the exact command
+    // installed for the selected run. Match the raw argv before display clipping.
+    expected
+        .get_or_init(|| {
+            if Path::new(runner).is_absolute() {
+                hooks::fresh_command(runner).ok()
+            } else {
+                None
+            }
+        })
+        .as_ref()
+        == Some(command)
+}
+
+fn verified_table(
+    record: &Value,
+    mut rows: BTreeMap<u32, Process>,
+    owner_birth: Option<&str>,
+) -> Result<BTreeMap<u32, Process>> {
+    let root = record["pid"].as_u64().unwrap_or(0) as u32;
+    let owner_current = owner_birth.map_or_else(
+        || process_alive(record),
+        |birth| crate::platform::process_identity(root).is_some_and(|owner| owner.birth == birth),
+    );
+    if !owner_current {
         return Err("The owning agent process changed".into());
     }
-    let root = record["pid"].as_u64().unwrap_or(0) as u32;
     let eligible: Vec<_> = rows
         .keys()
         .copied()
         .filter(|&pid| pid == root || descendant(pid, root, &rows))
         .collect();
     rows.retain(|pid, _| eligible.contains(pid));
+    #[cfg(unix)]
+    let runner = string(record, "hgs");
+    #[cfg(unix)]
+    let expected_hook = std::cell::OnceCell::new();
     rows.retain(|pid, p| {
         if let Some(identity) = crate::platform::listed_identity(*pid, p.parent, p.listed) {
             if identity.parent == p.parent && identity.group == p.group {
@@ -81,6 +124,11 @@ fn verified_table(record: &Value, mut rows: BTreeMap<u32, Process>) -> Result<BT
                 // Read executable/argv from the kernel, not newline-delimited `ps` command
                 // text. A command containing newlines must not spoof a process row or helper.
                 if let Some(image) = crate::platform::describe(*pid) {
+                    #[cfg(unix)]
+                    {
+                        p.tracking_hook_shell = p.parent == root
+                            && tracking_hook_shell(image.argv.as_deref(), runner, &expected_hook);
+                    }
                     p.command = match image.argv {
                         Some(argv) => journal::clipped(&json!(argv.join(" ")), 16000),
                         None => image.executable.clone(),
@@ -92,13 +140,10 @@ fn verified_table(record: &Value, mut rows: BTreeMap<u32, Process>) -> Result<BT
         }
         false
     });
-    Ok(rows)
-}
-fn table(record: &Value) -> Result<BTreeMap<u32, Process>> {
-    if !process_alive(record) {
+    if owner_birth.is_some_and(|birth| rows.get(&root).is_none_or(|owner| owner.birth != birth)) {
         return Err("The owning agent process changed".into());
     }
-    verified_table(record, process_table()?)
+    Ok(rows)
 }
 
 // One lazy OS table per fleet listing, with identities revalidated for each
@@ -133,7 +178,7 @@ impl WorkSample {
             return json!([]);
         }
         if string(record, "agent") == "claude" {
-            if let Ok(rows) = self.rows.get_or_insert_with(process_table).clone().and_then(|rows| verified_table(record, rows)) {
+            if let Ok(rows) = self.rows.get_or_insert_with(process_table).clone().and_then(|rows| verified_table(record, rows, None)) {
                 let lines: Vec<String> = candidates(record, &rows).iter().map(|pid| rows[pid].command.clone()).collect();
                 running.retain(|job| {
                     // Claude runs `bash -c ... eval '<command>'`.
@@ -158,7 +203,7 @@ impl WorkSample {
             return unavailable();
         }
         let Ok(rows) = self.rows.get_or_insert_with(process_table).clone()
-            .and_then(|rows| verified_table(record, rows)) else { return unavailable(); };
+            .and_then(|rows| verified_table(record, rows, None)) else { return unavailable(); };
         let current = roots(record, &rows);
         let first = current.iter().map(|pid| &rows[pid])
             .min_by(|a,b| a.started.total_cmp(&b.started));
@@ -204,8 +249,12 @@ fn candidates(record: &Value, rows: &BTreeMap<u32, Process>) -> Vec<u32> {
             {
                 return false;
             }
-            (p.group == Some(p.pid) && p.group != agent.group)
-                || (p.parent == root && SHELLS.contains(&executable))
+            let direct_shell = p.parent == root && SHELLS.contains(&executable);
+            // A synchronous SessionStart hook can publish the binding before
+            // its shell exits. A separate process group still establishes work.
+            #[cfg(unix)]
+            let direct_shell = direct_shell && !(p.group == agent.group && p.tracking_hook_shell);
+            (p.group == Some(p.pid) && p.group != agent.group) || direct_shell
         })
         .map(|p| p.pid)
         .collect();
@@ -292,8 +341,8 @@ fn job(record: &Value, process: &Process, rows: &BTreeMap<u32, Process>) -> Valu
         "description":format!("PID {} ({} child processes)",process.pid,children),
         "capabilities":{"output":false,"stop":true,"stdin":false}})
 }
-pub(super) fn collect(record: &Value, jobs: &mut Jobs) -> Result<()> {
-    let rows = table(record)?;
+pub(super) fn collect(record: &Value, jobs: &mut Jobs, owner_birth: Option<&str>) -> Result<()> {
+    let rows = verified_table(record, process_table()?, owner_birth)?;
     for pid in roots(record, &rows).into_iter().take(MAX_JOBS) {
         put(jobs, job(record, &rows[&pid], &rows));
     }
@@ -311,7 +360,7 @@ pub(super) fn stop(record: &Value, id: &str) -> Result<Value> {
     {
         return Err("Session changed before stopping the process".into());
     }
-    let rows = table(&current)?;
+    let rows = verified_table(&current, process_table()?, None)?;
     let pid = roots(&current, &rows)
         .into_iter()
         .find(|pid| job(&current, &rows[pid], &rows)["id"] == id)
@@ -363,6 +412,8 @@ mod tests {
             command: "spoofed\n999 1 999 sh".into(),
             executable: exe.into(),
             listed: 0.,
+            #[cfg(unix)]
+            tracking_hook_shell: false,
         };
         let rows: BTreeMap<_, _> = [
             make(10, 1, 10, "/bin/agent"),

@@ -16,6 +16,8 @@ if os.name == "posix":
 
 import test_pause as pause
 
+ROLLBACK_LISTING_MODES = ((), ("--no-archives",), ("--no-archives", "--paged"))
+
 
 # Replace the selected archive from the existing terminal read, while the CLI
 # holds its state writer. Ordinary resume first reconciles (read 1), then
@@ -183,9 +185,9 @@ class ArchiveRestoreSource(pause.Harness):
             finally:
                 self.hgs("listing-index", "disable", "--json")
 
-    def ordinary_listing(self):
-        return subprocess.run([str(pause.HGS), "ls", "--local", "--json"],
-                              env=self.env, capture_output=True, text=True, timeout=6)
+    def ordinary_listing(self, *extra):
+        return subprocess.run([str(pause.HGS), "ls", "--local", "--json", *extra],
+                              env=self.env, capture_output=True, text=True, timeout=12)
 
     def ready_listing(self):
         page = {}
@@ -283,49 +285,60 @@ class ArchiveRestoreSource(pause.Harness):
             self.assertEqual(listing.returncode, 0, stdout + stderr)
             self.assertEqual(json.loads(stdout)["sessions"], [])
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "indexed listing is qualified on Linux")
-    def test_display_rollback_refuses_bodies_and_recovers_the_saved_occupant(self):
-        import fcntl
-
+    @contextmanager
+    def rolled_back_certified_listing(self):
         name, _, archive = self.save_archive(tag="rollback")
         self.hgs("listing-index", "enable", "--json")
 
-        def ls(*extra):
-            return subprocess.run([str(pause.HGS), "ls", "--local", "--json", *extra],
-                                  env=self.env, capture_output=True, text=True, timeout=6)
-
-        def listing_with(occupied):
-            result = ls()
+        def listing_with(saved=None, extra=()):
+            result = self.ordinary_listing(*extra)
             if result.returncode:
                 self.assertEqual(result.stdout, "")
                 return None
             page = json.loads(result.stdout)
-            archived = next((row for row in page["sessions"]
-                             if row.get("archive_id") == archive["archive_id"]), None)
-            occupant = any(row["name"] == name and row["state"] != "archived"
-                           for row in page["sessions"])
-            return page if archived and occupant == occupied and (
-                ("restore" in archived["allowed_actions"]) != occupied) else None
+            archives = [row for row in page["sessions"]
+                        if row["state"] == "archived" or row.get("archive_id")]
+            if extra:
+                self.assertEqual(archives, [])
+            else:
+                archived = next((row for row in archives
+                                 if row.get("archive_id") == archive["archive_id"]), None)
+                if archived is None or ("restore" in archived["allowed_actions"]) == (saved is not None):
+                    return None
+                self.assertEqual(archived["state"], "archived")
+                self.assertEqual(archived["run_id"], archive["run_id"])
+                self.assertEqual(archived["conversation_id"], archive["conversation_id"])
+            occupants = [row for row in page["sessions"]
+                         if row["name"] == name and row["state"] != "archived"]
+            if len(occupants) != int(saved is not None):
+                return None
+            if saved is not None:
+                occupant = occupants[0]
+                self.assertEqual(occupant["state"], "paused")
+                self.assertEqual(occupant["run_id"], saved["run_id"])
+                self.assertEqual(occupant["conversation_id"], saved["conversation_id"])
+            return page
 
-        self.wait(lambda: listing_with(False))
+        self.wait(listing_with)
         state = self.root / "state"
         cache = state / "listing-metadata"
         database = cache / "certified/index.sqlite3"
-        saved = self.root / "older.sqlite3"
+        backup = self.root / "older.sqlite3"
         active = ("SELECT generation,dirs,gap FROM generations WHERE generation = "
                   "(SELECT generation FROM meta WHERE id=1) AND complete=1")
-        with closing(sqlite3.connect(database)) as current, closing(sqlite3.connect(saved)) as older:
+        with closing(sqlite3.connect(database)) as current, closing(sqlite3.connect(backup)) as older:
             current.backup(older)
             generation, _, _ = older.execute(active).fetchone()
 
         self.assertEqual(self.start(tag="rollback"), name)
         self.hgs("pause", name)
-        self.assertTrue(self.binding(name))
-        self.wait(lambda: listing_with(True))
+        saved = self.binding(name)
+        self.assertTrue(saved)
+        self.wait(lambda: listing_with(saved))
 
         with (cache / "writer.lock").open("rb") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX)
-            with closing(sqlite3.connect(saved)) as older, closing(sqlite3.connect(database)) as current:
+            with closing(sqlite3.connect(backup)) as older, closing(sqlite3.connect(database)) as current:
                 latest_generation, current_dirs, current_gap = current.execute(active).fetchone()
                 self.assertGreater(latest_generation, generation)
                 older.backup(current)
@@ -339,16 +352,116 @@ class ArchiveRestoreSource(pause.Harness):
 
             self.assertNotEqual(json.loads(self.hgs("listing-index", "status", "--json"))["state"],
                                 "ready", "status certified the rolled-back cut")
-            for extra in ((), ("--no-archives",), ("--no-archives", "--paged")):
-                with self.subTest(args=extra):
-                    result = ls(*extra)
-                    print(f"rollback generation {generation}, {extra}: "
-                          f"exit={result.returncode}, stdout={len(result.stdout)}, {result.stderr.strip()}",
-                          flush=True)
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertEqual(result.stdout, "")
-                    self.assertIn("stale or unavailable", result.stderr)
-        self.wait(lambda: listing_with(True))
+            yield cache / "index.sqlite3"
+        for extra in ROLLBACK_LISTING_MODES:
+            with self.subTest(recovered=extra):
+                self.wait(lambda: listing_with(saved, extra))
+                print(f"rollback recovery {extra}: exact saved occupant verified", flush=True)
+
+    def assert_rollback_refuses_listing_modes(self, reason):
+        # The CLI can retry an unresolved cut for ten seconds. The subprocess
+        # watchdog must leave time for the CLI to return its own refusal.
+        for extra in ROLLBACK_LISTING_MODES:
+            with self.subTest(args=extra):
+                started = time.monotonic()
+                result = self.ordinary_listing(*extra)
+                print(f"rollback {extra}: elapsed={time.monotonic() - started:.3f}s "
+                      f"exit={result.returncode}, stdout={len(result.stdout)}, {result.stderr.strip()}",
+                      flush=True)
+                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                self.assertEqual(result.stderr.strip(), "hgs: " + reason)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "indexed listing is qualified on Linux")
+    def test_display_rollback_refuses_bodies_and_recovers_the_saved_occupant(self):
+        with self.rolled_back_certified_listing() as shared:
+            # Keep a read transaction open to avoid a cold Shared WAL open
+            # racing the worker's read-only probes during this stale-cut arm.
+            with closing(sqlite3.connect(shared.as_uri() + "?mode=ro", uri=True,
+                                         isolation_level=None)) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT writes FROM meta WHERE id=1").fetchone()
+                self.assert_rollback_refuses_listing_modes(
+                    "Session listing is building, stale or unavailable; no complete body returned")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "indexed listing is qualified on Linux")
+    def test_display_rollback_with_locked_shared_fence_refuses_bodies(self):
+        with self.rolled_back_certified_listing() as shared:
+            with closing(sqlite3.connect(shared, isolation_level=None)) as writer:
+                writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+                writer.execute("BEGIN EXCLUSIVE")
+                writer.execute("SELECT writes FROM meta WHERE id=1").fetchone()
+                self.assert_rollback_refuses_listing_modes(
+                    "Shared listing write fence is unavailable: database is locked")
+
+    def test_codex_restore_retirement_waits_for_archive_catalog_contention(self):
+        self.assert_restore_retirement_waits_for_archive_catalog_contention("codex")
+
+    def test_kimi_restore_retirement_waits_for_archive_catalog_contention(self):
+        self.assert_restore_retirement_waits_for_archive_catalog_contention("kimi")
+
+    def assert_restore_retirement_waits_for_archive_catalog_contention(self, agent):
+        state = self.root / "state"
+        name, original, selected = self.save_archive(agent)
+        archive_id = selected["archive_id"]
+        archive = state / "archives" / (archive_id + ".json")
+
+        def restored():
+            binding = self.binding(name)
+            return (binding.get("conversation_id") == original["conversation_id"]
+                    and binding.get("activity") == "idle"
+                    and not archive.exists())
+
+        with closing(sqlite3.connect(state / "archive-catalog-v1.sqlite3",
+                                     isolation_level=None)) as writer:
+            # The restore writer takes BEGIN IMMEDIATE on this store
+            # when retiring an archive. Contend with metadata alone:
+            # native restore succeeds, leaving the index for the worker.
+            writer.execute("BEGIN IMMEDIATE")
+            self.hgs("resume", name, "--archive", archive_id, "-d")
+            self.wait(restored)
+            self.assertNotEqual(self.binding(name)["run_id"], original["run_id"])
+            selected_row = "SELECT id FROM archive_rows WHERE id=?"
+            self.assertEqual(writer.execute(selected_row, (archive_id,)).fetchone(), (archive_id,))
+            with subprocess.Popen([str(pause.HGS), "__state", "archive-catalog-worker"],
+                                  env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as worker:
+                try:
+                    try:
+                        stdout, stderr = worker.communicate(timeout=.4)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        self.fail(f"Archive catalog worker exited under lock: "
+                                  f"{worker.returncode}\n{stdout}{stderr}")
+                    writer.execute("ROLLBACK")
+                    stdout, stderr = worker.communicate(timeout=6)
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.communicate()
+            self.assertEqual(worker.returncode, 0, stdout + stderr)
+            self.assertIsNone(writer.execute(selected_row, (archive_id,)).fetchone())
+        listing = subprocess.run([str(pause.HGS), "archives", "--json", "--bounded"],
+                                 input="{}", env=self.env, capture_output=True,
+                                 text=True, timeout=6)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(json.loads(listing.stdout)["sessions"], [])
+
+    def test_archive_catalog_worker_refuses_if_startup_contention_persists(self):
+        _, _, selected = self.save_archive()
+        state = self.root / "state"
+        archive = state / "archives" / (selected["archive_id"] + ".json")
+        original = archive.read_bytes()
+        with closing(sqlite3.connect(state / "archive-catalog-v1.sqlite3",
+                                     isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            result = subprocess.run([str(pause.HGS), "__state", "archive-catalog-worker"],
+                                    env=self.env, capture_output=True, text=True, timeout=6)
+            self.assertGreaterEqual(time.monotonic() - started, 1.8)
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertEqual(result.stderr.strip(), "hgs: archive metadata index: database is locked")
+            self.assertEqual(archive.read_bytes(), original)
 
     def test_changed_archive_with_same_run_and_conversation_refuses_before_start(self):
         name, _, selected = self.save_archive()

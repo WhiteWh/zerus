@@ -86,6 +86,23 @@ type Verification<T> = std::result::Result<T, OwnershipUnavailable>;
 pub(super) fn owned_in(state: &Path, common: &Path, path: &Path) -> Verification<Option<Value>> {
     owned_receipt(&receipt_path_in(state, common, path), common, path)
 }
+/// An internal read-only caller may supply its already admitted Git reader.
+/// The ownership comparison and all original receipt/path guards stay shared.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn owned_in_with(
+    state: &Path,
+    common: &Path,
+    path: &Path,
+    read_git: &impl Fn(&Path) -> std::result::Result<Vec<u8>, ()>,
+) -> Verification<Option<Value>> {
+    owned_receipt_with(
+        &receipt_path_in(state, common, path),
+        common,
+        path,
+        &|path| read_git(path).map_err(|()| OwnershipUnavailable),
+    )
+}
+
 fn owned_receipt(receipt: &Path, common: &Path, path: &Path) -> Verification<Option<Value>> {
     owned_receipt_with(receipt, common, path, &|path| {
         git(

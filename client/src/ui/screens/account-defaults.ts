@@ -33,7 +33,8 @@ export function accountModelView(catalog:AccountModelCatalog,model:string,provid
     efforts: normalized.effortSupported ? effortOptions(normalized, model) : [],
     effortEnabled:normalized.effortSupported && !!model && !!chosen?.efforts.length,
     canSave:!model || !!chosen,
-    hint:!normalized.effortSupported ? tr("Kimi manages effort in its native settings. This choice sets the model for new conversations.")
+    hint:provider === "claude" && catalog.catalog_unavailable ? tr("Claude's model list is unavailable. Open Terminal, run /model in Claude, then refresh.")
+      : !normalized.effortSupported ? tr("Kimi manages effort in its native settings. This choice sets the model for new conversations.")
       // DeepSeek's catalog comes from its running host, read without starting one.
       : !normalized.models.length ? provider==="dsh" ? tr("Start or resume a DeepSeek session, then refresh to load its models.") : tr("Open this account's agent once, then refresh to load its models.")
       : model && !chosen ? tr("This model is absent from the current account catalog. Choose another model or Provider settings.")

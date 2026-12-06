@@ -138,7 +138,7 @@ pub(super) fn agent_help(executable: &str) -> Result<String> {
     }
 }
 
-pub(super) fn run(args: &[String]) -> Result<i32> {
+pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) -> Result<i32> {
     let first_count: usize = args
         .first()
         .ok_or("missing launch argument count")?
@@ -155,7 +155,63 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     let mut name = required_env("HGS_SESSION")?;
     let agent = required_env("HGS_AGENT")?;
     let allocation=launch_identity::Allocation::take()?;
+    let creation_config = if creation.is_some() {
+        let config = crate::config::Config::load().map_err(|error| error.message)?;
+        if !launch_identity::writer_enabled(&config) {
+            return Err(launch_identity::WRITER_CLOSED.into());
+        }
+        if first_count != 0
+            || allocation.is_none()
+            || !AGENTS.contains(&agent.as_str())
+            || [
+                "HGS_EXPECTED_ID",
+                "HGS_FRESH_REPLACES",
+                "HGS_ARCHIVE_ID",
+                "HGS_RESUME_SESSION_ID",
+            ]
+            .iter()
+            .any(|key| nonempty_env(key).is_some())
+            || (nonempty_env("HGS_REQUESTED_ID").is_some()
+                && !(agent == "kimi" && nonempty_env("HGS_FORK_PARENT_ID").is_some()))
+            || crate::claude_gateway::is_recipe(&base)
+        {
+            return Err("The new creation recipe no longer matches its launch".into());
+        }
+        Some(config)
+    } else {
+        None
+    };
+    let switch_project = crate::swarm::SwitchProject::take(&name).filter(|_| allocation.is_some());
     home_var(&agent)?;
+    let experimental = crate::claude_gateway::is_recipe(&base);
+    let gateway = if experimental {
+        if agent != "claude"
+            || !first.is_empty()
+            || [
+                "HGS_EXPECTED_ID",
+                "HGS_REQUESTED_ID",
+                "HGS_FRESH_REPLACES",
+                "HGS_ARCHIVE_ID",
+                "HGS_RESUME_SESSION_ID",
+                "HGS_FORK_PARENT_ID",
+            ]
+            .iter()
+            .any(|key| nonempty_env(key).is_some())
+        {
+            return Err("OmniRoute can only start a new disposable Claude Code session".into());
+        }
+        let session = allocation
+            .as_ref()
+            .ok_or("Missing new OmniRoute session identity")?
+            .session();
+        let config = crate::config::Config::load().map_err(|e| e.message)?;
+        let launch = crate::claude_gateway::Launch::prepare(&config, &base, session)
+            .map_err(|e| e.message)?;
+        std::env::set_var("CLAUDE_CONFIG_DIR", &launch.home);
+        Some(launch)
+    } else {
+        None
+    };
     // A pane may still hold the context of the agent whose command started
     // its terminal server (zerus-01sz8); no agent starts with another's.
     for key in super::backend::AGENT_COMMAND_CONTEXT {
@@ -205,17 +261,27 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         // The tmux server may predate this SSH connection and still belong to
         // another security session. Join immediately before the native launch.
         let _ = crate::macos_session::join();
-        crate::accounts::prepare_claude_settings().map_err(|e|e.message)?;
+        if !experimental {
+            crate::accounts::prepare_claude_settings().map_err(|e| e.message)?;
+        }
+    }
+    if !experimental {
+        crate::accounts::prepare_mcp_servers(&agent).map_err(|e| e.message)?;
     }
     if agent == "qwen" {
         qwen_defaults()?;
     }
-    crate::accounts::prepare_mcp_servers(&agent).map_err(|e|e.message)?;
     // A PowerShell interpreter is not an agent version witness. Keep the
     // project script's unknown-version behavior, as for Unix launchers; it is
     // never run again here merely to probe its version.
-    let hook_program = crate::project_launcher::script(&base).unwrap_or(&base[0]);
-    hooks::install_hooks(&agent, hook_program)?;
+    if let Some(launch) = &gateway {
+        hooks::install_gateway_claude_hooks(
+            launch.version_command().map_err(|error| error.message)?,
+        )?;
+    } else {
+        let hook_program = crate::project_launcher::script(&base).unwrap_or(&base[0]);
+        hooks::install_hooks(&agent, hook_program)?;
+    }
     let requested = nonempty_env("HGS_REQUESTED_ID");
     let expected = nonempty_env("HGS_EXPECTED_ID");
     let fresh = nonempty_env("HGS_FRESH").as_deref() == Some("1");
@@ -259,23 +325,64 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     let permission_override: Option<String>;
     // The launch's binding is written under the state lock; a fork's inherited
     // project waits until after it.
-    let (fork_project, child_project, session_id) = {
+    let (switch_project, fork_project, child_project, session_id) = {
         let _guard = lock(None)?;
-        let actual_name = backend::current()
-            .pane_info(
+        let (terminal, creation_terminal) = if let Some(layout) = creation {
+            let config = creation_config
+                .as_ref()
+                .expect("checked creation configuration");
+            if !launch_identity::writer_enabled(config) {
+                return Err(launch_identity::WRITER_CLOSED.into());
+            }
+            let observation = backend::current().pane_info(
+                backend::Target::Pane(&pane),
+                &[
+                    backend::PaneField::SessionName,
+                    backend::PaneField::SessionId,
+                    backend::PaneField::PanePid,
+                ],
+            )?;
+            let fields = observation.fields();
+            let [terminal, session, pid] = fields.as_slice() else {
+                return Err("The new launch's terminal is unavailable".into());
+            };
+            // The Unix launcher execs this supervisor as the pane's root.
+            // An inherited TMUX_PANE alone cannot designate another terminal.
+            if requested_terminal.as_deref() != Some(*terminal)
+                || pid.parse::<u32>().ok() != Some(std::process::id())
+            {
+                return Err("The new launch's terminal identity changed".into());
+            }
+            layout.check_terminal(
+                &name,
+                allocation.as_ref().expect("validated allocation"),
+                terminal,
+            )?;
+            if layout == launch_identity::Layout::First
+                && launch_identity::Layout::for_terminal_label(
+                    &name,
+                    labels::terminal_taken(&name)?,
+                ) != layout
+            {
+                return Err("The newly allocated label is no longer available".into());
+            }
+            (terminal.to_string(), Some(session.to_string()))
+        } else {
+            let observation = backend::current().pane_info(
                 backend::Target::Pane(&pane),
                 &[backend::PaneField::SessionName],
-            )?
-            .value()
-            .to_owned();
-        if actual_name.is_empty() {
+            )?;
+            (observation.value().to_owned(), None)
+        };
+        if terminal.is_empty() {
             return Err("launch pane has no session name".into());
         }
         // The terminal the launch asked for keeps the session's label (P3b).
         // Any other name is adopted as the label, as before, but never one
         // that another session claims as its terminal.
-        let terminal = actual_name;
-        name = launch_label(&name, &terminal, requested_terminal.as_deref(), records)?;
+        if creation.is_none() {
+            name = launch_label(&name, &terminal, requested_terminal.as_deref(), records)?;
+        }
         // The session in the ID layout this run resumes is selected under its
         // label, so every read of that label reaches its own record and
         // verifies its ID (P3a).
@@ -283,7 +390,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             session_id::select(&name, id);
         }
         let mut replaced = None;
-        if expected.is_none() && record_path(&name).exists() {
+        if creation.is_none() && expected.is_none() && record_path(&name).exists() {
             let previous = read(&name)?;
             supervisor::check_relaunch(&previous)?;
             if replaces.as_deref().is_some_and(|run| run != string(&previous, "run_id")) {
@@ -309,7 +416,8 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         } else {
             "new"
         };
-        let infer_project = startup_kind == "new" && replaced.is_none()
+        let switch_project = switch_project.filter(|_| replaced.is_none() && expected.is_none() && requested.is_none());
+        let infer_project = startup_kind == "new" && replaced.is_none() && switch_project.is_none()
             && nonempty_env("HGS_FORK_PARENT_ID").is_none();
         let mut record = started_record(Started {
             name: &name,
@@ -317,7 +425,10 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             run: &token,
             pane: &pane,
             cwd: &cwd,
-            base: &base,
+            // An older helper also refuses resume when no native recipe is
+            // available, so it cannot reopen this conversation against a
+            // different model account after a downgrade.
+            base: if experimental { &[] } else { &base },
             hgs: required_env("HGS_EXECUTABLE")?,
             shell: nonempty_env("SHELL").unwrap_or_else(|| "/bin/bash".into()),
             startup_kind,
@@ -330,6 +441,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         // on, so a later resume applies the same provider or refuses.
         if let Some(model_server) = model_server_record() {
             record["model_server"] = model_server;
+        }
+        if experimental {
+            record["claude_gateway"] = json!("omniroute");
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if agent == "claude" {
@@ -351,7 +465,8 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             record.as_object_mut().unwrap().remove("launch_id");
             let source = nonempty_env("HGS_FORK_SOURCE_NAME").unwrap_or_default();
             record["fork_source_name"] = json!(source);
-            fork_source = Some((source, nonempty_env("HGS_FORK_SOURCE_ARCHIVE")));
+            fork_source = Some((source, nonempty_env("HGS_FORK_SOURCE_ARCHIVE"),
+                nonempty_env("HGS_FORK_SOURCE_SESSION_ID")));
             // The source rows its Activity shows, up to where the fork began.
             if let Some(lineage) = nonempty_env("HGS_FORK_LINEAGE")
                 .and_then(|lineage| serde_json::from_str::<Value>(&lineage).ok())
@@ -368,6 +483,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         }
         std::env::remove_var("HGS_FORK_PARENT_ID");
         std::env::remove_var("HGS_FORK_SOURCE_NAME");
+        std::env::remove_var("HGS_FORK_SOURCE_SESSION_ID");
         std::env::remove_var("HGS_FORK_SOURCE_ARCHIVE");
         std::env::remove_var("HGS_FORK_LINEAGE");
         std::env::remove_var("HGS_FORK_LINEAGE_LABELS");
@@ -448,14 +564,30 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             || allocation.run()!=string(&record,"run_id")) {
             return Err("The new launch no longer matches its original identity".into());
         }
-        backend::current().set_run_marker(&terminal, &token)?;
+        if let Some(session) = creation_terminal {
+            backend::current().set_creation_run_marker(&session, &token)?;
+        } else {
+            backend::current().set_run_marker(&terminal, &token)?;
+        }
         if let Some(owner)=super::worktree_lifecycle::for_folder(std::path::Path::new(string(&record,"launch_dir"))) {
             record["worktree_owner"]=owner;
         }
-        if infer_project {
+        let by_id = creation == Some(launch_identity::Layout::Id);
+        if infer_project && !by_id {
             placement::prepare(&mut record, &cwd);
         }
-        write(&mut record)?;
+        if let Some(layout) = creation {
+            layout.publish(
+                &_guard,
+                allocation.as_ref().expect("validated allocation"),
+                &mut record,
+            )?;
+            if by_id {
+                session_id::select(&name, string(&record, "session_id"));
+            }
+        } else {
+            write(&mut record)?;
+        }
         // A launch that replaces a session in the ID layout without keeping
         // its ID (a retry, or a new session over a stopped one) is written at
         // the label's path. The replaced record goes once the new one is
@@ -470,10 +602,9 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
         }
         // A child its proven parent launched is placed after the state lock
         // is released, like a fork (zerus-d5twt).
-        let child_project = record
-            .get("parent")
-            .filter(|link| infer_project && crate::swarm::placing_parent(link))
-            .map(|link| (link.clone(), record["conversation_id"].clone()));
+        let child_project = (infer_project
+            && (by_id || crate::swarm::placing_parent(&record["parent"])))
+        .then(|| (record["parent"].clone(), record["conversation_id"].clone()));
         // Keep this exact newly-created binding pinned during optional initial
         // placement. A removal/replacement must not inherit the old folder's
         // inference. The swarm lock is nonblocking and Git shares one 3s cap.
@@ -483,26 +614,85 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             }
         }
         let fork_project = fork_source
-            .filter(|(source, _)| !source.is_empty())
-            .map(|(source, archive)| (source, archive, record["conversation_id"].clone()));
+            .filter(|(source, _, _)| switch_project.is_none() && !source.is_empty())
+            .map(|(source, archive, id)| (source, archive, id, record["conversation_id"].clone()));
         (
+            switch_project.map(|project| (project, record["conversation_id"].clone())),
             fork_project,
             child_project,
             string(&record, "session_id").to_owned(),
         )
     };
+    let by_id = creation == Some(launch_identity::Layout::Id);
+    if let Some((project, conversation)) = switch_project {
+        if let Ok(config) = crate::config::Config::load() {
+            if by_id {
+                crate::swarm::place_created_id(
+                    &config,
+                    &name,
+                    &session_id,
+                    &token,
+                    &conversation,
+                    crate::swarm::CreatedFrom::Switch(&project),
+                );
+            } else {
+                project.place(&config, &name, &token, &conversation);
+            }
+        }
+    }
     // A child starts in its parent's project, waiting for a busy catalog
     // outside the state lock while this run still holds its binding.
     if let Some((parent, conversation)) = child_project {
         if let Ok(config) = crate::config::Config::load() {
-            crate::swarm::place_child_session(&config, &name, &cwd, &token, &conversation, &parent);
+            if by_id {
+                crate::swarm::place_created_id(
+                    &config,
+                    &name,
+                    &session_id,
+                    &token,
+                    &conversation,
+                    crate::swarm::CreatedFrom::Directory(&cwd, &parent),
+                );
+            } else {
+                crate::swarm::place_child_session(
+                    &config,
+                    &name,
+                    &cwd,
+                    &token,
+                    &conversation,
+                    &parent,
+                );
+            }
         }
     }
     // A fork's inherited project waits for a busy catalog outside the state
     // lock, writing only while this run still holds its binding (zerus-wx3k).
-    if let Some((source, archive, conversation)) = fork_project {
+    if let Some((source, archive, id, conversation)) = fork_project {
         if let Ok(config) = crate::config::Config::load() {
-            crate::swarm::inherit_fork_project(&config, &name, &source, archive.as_deref(), &token, &conversation);
+            if by_id {
+                crate::swarm::place_created_id(
+                    &config,
+                    &name,
+                    &session_id,
+                    &token,
+                    &conversation,
+                    crate::swarm::CreatedFrom::Fork {
+                        name: &source,
+                        archive: archive.as_deref(),
+                        id: id.as_deref(),
+                    },
+                );
+            } else {
+                crate::swarm::inherit_fork_project(
+                    &config,
+                    &name,
+                    &source,
+                    archive.as_deref(),
+                    id.as_deref(),
+                    &token,
+                    &conversation,
+                );
+            }
         }
     }
     std::env::set_var("HGS_RUN_ID", &token);
@@ -510,25 +700,27 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     std::env::set_var("HGS_SESSION_ID", &session_id);
     std::env::set_var("HGS_STATE_DIR", absolute_root()?);
     std::env::remove_var("HGS_EXPECTED_ID");
-    let config = crate::config::Config::load().map_err(|e|e.message)?;
-    let permission_mode = match permission_override.as_deref() {
-        Some(mode) => mode.to_owned(),
-        None => crate::accounts::permission_mode(&config,
-            &nonempty_env("HGS_ACCOUNT_ID").unwrap_or_default(), &agent).map_err(|e|e.message)?,
-    };
-    // Explicit native flags in the agent's own argv always win. Do not resolve
-    // an account default (or a possibly unavailable saved native mode) at all
-    // when every argv already decides its own permissions.
-    let needs_account_mode = [&base, &first]
-        .iter()
-        .any(|argv| !argv.is_empty() && !crate::accounts::explicit_permissions(&agent, argv));
-    let permission_values = if needs_account_mode {
-        crate::accounts::permission_args(&agent, &permission_mode).map_err(|e|e.message)?
-    } else {
-        Vec::new()
-    };
-    for argv in [&mut base, &mut first] {
-        crate::accounts::apply_permission_values(&agent, &permission_values, argv);
+    if !experimental {
+        let config = crate::config::Config::load().map_err(|e|e.message)?;
+        let permission_mode = match permission_override.as_deref() {
+            Some(mode) => mode.to_owned(),
+            None => crate::accounts::permission_mode(&config,
+                &nonempty_env("HGS_ACCOUNT_ID").unwrap_or_default(), &agent).map_err(|e|e.message)?,
+        };
+        // Explicit native flags in the agent's own argv always win. Do not resolve
+        // an account default (or a possibly unavailable saved native mode) at all
+        // when every argv already decides its own permissions.
+        let needs_account_mode = [&base, &first]
+            .iter()
+            .any(|argv| !argv.is_empty() && !crate::accounts::explicit_permissions(&agent, argv));
+        let permission_values = if needs_account_mode {
+            crate::accounts::permission_args(&agent, &permission_mode).map_err(|e|e.message)?
+        } else {
+            Vec::new()
+        };
+        for argv in [&mut base, &mut first] {
+            crate::accounts::apply_permission_values(&agent, &permission_values, argv);
+        }
     }
     // WhiteWh fork: a fresh Hermes start names its session for its hooks.
     if agent == hermes::AGENT {
@@ -536,7 +728,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     }
     // Claude Code reports its context window only to a status line command.
     // The saved base stays as launched; resume adds the settings again.
-    if agent == "claude" {
+    if agent == "claude" && !experimental {
         if let Some(settings) = claude_statusline::launch_settings(&base[0], &cwd, &[&base, &first]) {
             for argv in [&mut base, &mut first] {
                 claude_statusline::add_settings(argv, &settings);
@@ -558,15 +750,23 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
     }
     let theme = claude_theme::Ticket::new(&agent, &session_id, &token);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if supervisor::ORIGINAL_OWNER {
+    if supervisor::ORIGINAL_OWNER && !experimental {
         return run_agent(supervisor::spawn_owned, first, base, name, token, theme, launch_prompt);
     }
-    run_agent(spawn_agent, first, base, name, token, theme, launch_prompt)
+    run_agent(
+        |argv, name, run_id| spawn_agent(argv, name, run_id, gateway.as_ref()),
+        first,
+        base,
+        name,
+        token,
+        theme,
+        launch_prompt,
+    )
 }
 
 // Static dispatch preserves the legacy spawn/wait operations when the gate is off.
 fn run_agent<C: supervisor::ChildStatus>(
-    spawn: fn(&[String], &str, &str) -> Result<supervisor::Spawned<C>>,
+    spawn: impl Fn(&[String], &str, &str) -> Result<supervisor::Spawned<C>>,
     first: Vec<String>, base: Vec<String>, name: String, token: String,
     mut theme: Option<claude_theme::Ticket>, mut launch_prompt: Option<kimi_launch::Prompt>,
 ) -> Result<i32> {
@@ -648,8 +848,13 @@ fn nonempty_value(record: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn spawn_agent(argv: &[String], name: &str, run_id: &str) -> Result<supervisor::Spawned> {
-    match supervisor::spawn(argv, name, run_id) {
+fn spawn_agent(
+    argv: &[String],
+    name: &str,
+    run_id: &str,
+    gateway: Option<&crate::claude_gateway::Launch>,
+) -> Result<supervisor::Spawned> {
+    match supervisor::spawn(argv, name, run_id, gateway) {
         Ok(child) => Ok(child),
         Err(error) => {
             let _guard = lock(None)?;
@@ -676,7 +881,10 @@ pub(super) fn pausable(record: &Value, resumed_idle: impl FnOnce() -> bool) -> b
             || unconfirmed_fresh(record)
             // Codex defers SessionStart after resume until the next turn; a
             // verified resume waits at its restored conversation's empty composer.
-            || resumed_idle())
+            || resumed_idle()
+            // A turn that ended in a terminal provider failure returns the
+            // agent to its idle prompt and is pauseable like an idle turn.
+            || telemetry::failed_turn_settled(record))
 }
 
 struct PauseTarget {
@@ -714,6 +922,18 @@ fn pause_check(name: &str, snapshot: &Snapshot, _explicit: bool) -> Result<Pause
     let alive = legacy_alive;
     if !alive {
         return Err(format!("{name}: tracked process is no longer present"));
+    }
+    #[cfg(target_os = "linux")]
+    let owner_birth = witness
+        .as_ref()
+        .map(|witness| native::birth(witness.originals().0))
+        .transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    let owner_birth: Option<String> = None;
+    if processes::any_live(&record, owner_birth.as_deref()) {
+        return Err(format!(
+            "{name}: wait for background work to finish before pausing"
+        ));
     }
     pause_recipe(&record)?;
     Ok(PauseTarget {
@@ -843,6 +1063,16 @@ fn pause_record(
         {
             return Err("session changed while pausing".into());
         }
+        #[cfg(target_os = "linux")]
+        let owner_birth = original
+            .as_ref()
+            .map(native::Original::child_birth)
+            .transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let owner_birth: Option<String> = None;
+        if processes::any_live(&current, owner_birth.as_deref()) {
+            return Err("wait for background work to finish before pausing".into());
+        }
         let pid = current["pid"]
             .as_u64()
             .and_then(|pid| i32::try_from(pid).ok())
@@ -932,6 +1162,13 @@ fn pause_record(
 pub(super) fn pause(names: &[String], dry: bool) -> Result<i32> { pause_scoped(names,dry,None) }
 
 pub(super) fn pause_scoped(names: &[String], dry: bool, scope: Option<&session_action::Scope>) -> Result<i32> {
+    pause_scoped_checked(names, dry, scope, |_| Ok(()))
+}
+
+pub(super) fn pause_scoped_checked(
+    names: &[String], dry: bool, scope: Option<&session_action::Scope>,
+    admit: impl Fn(&Value) -> Result<()>,
+) -> Result<i32> {
     let snapshot = live()?;
     // Verified Pause requires the initiating run and conversation. An ID-only
     // command could select a newer run after a same-session relaunch.
@@ -986,6 +1223,7 @@ pub(super) fn pause_scoped(names: &[String], dry: bool, scope: Option<&session_a
                     return Err("Session changed while checking; retry pause".into());
                 }
             }
+            admit(&current)?;
         }
         for target in &mut saved {
             let record = &mut target.record;
@@ -1074,7 +1312,7 @@ fn distinct_labels(names: Vec<String>) -> Result<Vec<String>> {
 /// 8 characters of its session ID, else with the whole ID. It only mints a
 /// free name: an occupied one is never attached to or reused, and when a
 /// terminal takes the name before the launch, the launch fails.
-fn pick_terminal(record: &Value, snapshot: &Snapshot) -> Result<String> {
+pub(super) fn pick_terminal(record: &Value, snapshot: &Snapshot) -> Result<String> {
     let label = string(record, "name");
     let id = string(record, "session_id");
     let mut names = vec![label.to_owned()];
@@ -1122,7 +1360,7 @@ fn launch_label(
 /// could mint, such as its own resume still starting. A terminal another
 /// session's launch started, or that hgs never started, does not count. An
 /// environment that cannot be read refuses, and nothing is launched.
-fn already_live(record: &Value, snapshot: &Snapshot) -> Result<bool> {
+pub(super) fn already_live(record: &Value, snapshot: &Snapshot) -> Result<bool> {
     if terminal_live(snapshot, record)? {
         return Ok(true);
     }
@@ -1976,6 +2214,10 @@ fn supervisor_started(
 /// `hgs resume <session> --fresh`: the stopped session's own launch recipe,
 /// account and model with a new conversation, like /clear in a live agent.
 /// The earlier conversation stays in native history and above the boundary.
+pub(super) fn fresh_guard_changed(name: &str) -> String {
+    format!("{name}: saved binding changed; refresh before starting fresh")
+}
+
 pub(super) fn fresh(args: &[String], dry: bool) -> Result<i32> {
     let (name, expected_run) = match args {
         [name] => (name, None),
@@ -2021,7 +2263,7 @@ pub(super) fn fresh(args: &[String], dry: bool) -> Result<i32> {
     if expected_run.is_some_and(|run| run != string(&current, "run_id"))
         || saved_binding(&current) != saved_binding(record)
     {
-        return Err(format!("{name}: saved binding changed; refresh before starting fresh"));
+        return Err(fresh_guard_changed(name));
     }
     if archive::equivalent(&current, &archive::complete_records()?) {
         return Err(format!(

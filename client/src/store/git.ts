@@ -5,7 +5,7 @@ export const GIT_ROWS = 48;
 export const gitPath = (s: Session) => s.state === "archived" || s.gitMetadataState === "not_repo"
   ? "" : s.gitRoot || s.cwdCanonical || s.cwdPath;
 const folderKey = (s: Session) => JSON.stringify([s.computer, gitPath(s)]);
-type Facts = { value: Record<string, unknown>; at: number };
+type Facts = { value: Record<string, unknown>; at: number; lastKnown?: boolean };
 
 /** Only the currently visible/selected rows retain Git display facts. */
 export function createGitProjection(port: {
@@ -23,7 +23,8 @@ export function createGitProjection(port: {
     const v = fact.value, number = (key: string) => typeof v[key] === "number" && Number.isSafeInteger(v[key]) && (v[key] as number) >= 0 ? v[key] as number : undefined;
     const changed = number("changed_files"), ahead = number("ahead"), behind = number("behind");
     const scope = (!s.gitRoot || v.root === s.gitRoot) && (!s.branch || v.branch === s.branch || (s.gitDetached && v.detached === true));
-    const local = v.state === "ok" && changed !== undefined && scope;
+    if (fact.lastKnown && !scope) return undefined;
+    const local = !fact.lastKnown && v.state === "ok" && changed !== undefined && scope;
     const age = typeof v.remote_age_seconds === "number" && v.remote_age_seconds >= 0 ? v.remote_age_seconds : undefined;
     const upstream = typeof v.upstream === "string" ? v.upstream : "";
     const remote = local && !!upstream.trim() && v.remote_state === "verified" && age !== undefined && age < 60;
@@ -59,9 +60,20 @@ export function createGitProjection(port: {
         }
         const key = JSON.stringify([update.computer, update.key]);
         if (!paths.has(key)) continue;
-        if (update.kind === "state" && update.payload?.value && typeof update.payload.value === "object")
-          facts.set(key, { value: update.payload.value, at: clock() });
-        else facts.delete(key);
+        const value = update.kind === "state" ? update.payload?.value : undefined;
+        const prior = facts.get(key);
+        const noObservation = update.kind === "unavailable" && update.payload?.code === "git_catalog_pending";
+        const incomplete = (value?.state === "unavailable" || value?.state === "timeout")
+          && (!value.root || value.root === prior?.value.root)
+          && (!value.branch || value.branch === prior?.value.branch);
+        if (prior?.value.state === "ok" && (noObservation || incomplete)) {
+          // A missing sample does not overwrite the last observed count.
+          facts.set(key, { ...prior, lastKnown: true });
+        } else if (value && typeof value === "object") {
+          facts.set(key, { value, at: clock() });
+        } else {
+          facts.delete(key);
+        }
       }
       refresh();
     },

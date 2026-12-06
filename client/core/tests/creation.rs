@@ -783,9 +783,115 @@ fn a_host_refusal_stops_the_new_invocation_but_cannot_settle_prior_unknown_statu
             assert_eq!(operation["worktree_refusal_id"], request_id);
             assert_eq!(operation["worktree_previous"], json!([request_id]));
             assert!(operation["worktree_id"].is_null());
-            assert!(can_resume(&operation));
+            assert!(!can_resume(&operation));
             assert!(driver.launches.is_empty());
         }
+    }
+}
+
+#[test]
+fn store_recovery_records_failure_and_ready_state_without_ever_resuming_the_refusal() {
+    let mut driver = Driver::loaded();
+    let id = driver.submit(plan(&auto_choices()));
+    driver.flush();
+    let (flight, _) = driver.call();
+    driver.answer(flight, identity("/srv/repo"));
+    let (flight, _) = driver.call();
+    driver.answer(flight, ok(catalog("/srv/repo")));
+    driver.flush();
+    let (flight, call) = driver.call();
+    let Call::CreateWorktree {
+        request_id,
+        branch,
+        common_dir,
+        destination,
+        ..
+    } = call
+    else {
+        panic!("unexpected call {call:?}");
+    };
+    let refusal = store_refusal(&request_id);
+    driver.answer(
+        flight,
+        creation::created(
+            Exit::Code {
+                code: 1,
+                stdout: serde_json::to_vec(&refusal).unwrap(),
+                stderr: String::new(),
+            },
+            &request_id,
+            &branch,
+            &common_dir,
+            true,
+            &destination,
+        ),
+    );
+    assert!(receipt_recovery_eligible(&driver.op(&id)));
+    assert!(driver
+        .creations
+        .recover_receipts(StoreRecovery {
+            id: id.clone(),
+            refusal_id: crate::id(999),
+            result: Ok(json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"})),
+        })
+        .is_empty());
+
+    let effects = driver.creations.recover_receipts(StoreRecovery {
+        id: id.clone(),
+        refusal_id: request_id.clone(),
+        result: Err("Synthetic guard refusal".into()),
+    });
+    driver.take(effects);
+    driver.flush();
+    let failed = driver.op(&id);
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["error"], WORKTREE_STORE_REFUSED);
+    assert_eq!(failed["worktree_recovery_error"], "Synthetic guard refusal");
+    assert!(receipt_recovery_eligible(&failed));
+    assert!(!can_resume(&failed));
+    assert!(driver.creations.resume(&id).is_empty());
+
+    let effects = driver.creations.recover_receipts(StoreRecovery {
+        id: id.clone(),
+        refusal_id: request_id,
+        result: Ok(json!({"schema":1,"status":"fresh_ready","past_outcome":"unknown"})),
+    });
+    driver.take(effects);
+    driver.flush();
+    let ready = driver.op(&id);
+    assert_eq!(ready["state"], "store_ready");
+    assert_eq!(ready["error"], WORKTREE_STORE_READY);
+    assert_eq!(ready["worktree_store_ready"], true);
+    assert!(ready.get("worktree_recovery_error").is_none());
+    assert!(!receipt_recovery_eligible(&ready));
+    assert!(!can_resume(&ready));
+    assert!(driver.creations.can_edit(&id));
+    assert!(driver.creations.resume(&id).is_empty());
+    assert!(driver.creations.stop(&id).is_empty());
+    assert_eq!(driver.op(&id), ready);
+    assert!(driver.calls.is_empty());
+    assert!(driver.launches.is_empty());
+
+    let mut reopened = Driver::new();
+    let effects = reopened.creations.load(Journal::Bytes(driver.journal));
+    reopened.take(effects);
+    let restored = reopened.op(&id);
+    assert_eq!(restored["state"], "store_ready");
+    assert_eq!(restored["worktree_store_ready"], true);
+    assert!(!can_resume(&restored));
+    assert!(reopened.creations.can_edit(&id));
+    for damaged in [None, Some("not-a-uuid")] {
+        let mut malformed = restored.clone();
+        if let Some(value) = damaged {
+            malformed["worktree_refusal_id"] = json!(value);
+        } else {
+            malformed
+                .as_object_mut()
+                .unwrap()
+                .remove("worktree_refusal_id");
+        }
+        assert!(!valid_operation(&id, &malformed));
+        assert!(!can_resume(&malformed));
     }
 }
 

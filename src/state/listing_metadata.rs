@@ -1,5 +1,5 @@
 //! Advisory card inputs, never action, process or absence authority.
-//! An internal cache accelerates qualified Linux ls; watch and authority stay canonical.
+//! An internal cache accelerates qualified Linux ls and watch; authority stays canonical.
 use super::*;
 use repositories::directory::Directory;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -12,16 +12,24 @@ pub(super) mod control;
 mod coverage;
 mod damage;
 pub(in crate::state) use damage::Capture as DisplayIssueCapture;
+pub(crate) use damage::LIMIT as DISPLAY_ISSUE_LIMIT;
 pub(super) mod listing;
 mod model;
+mod point;
 mod publication;
+mod publisher_trace;
 mod reconcile;
 mod repair;
 mod store;
+mod watch;
 pub(super) mod worker;
 // Store-side helpers also remain available to private repair controls.
 #[allow(dead_code)]
 mod pages;
+pub(crate) use pages::{Reader as ListingReader, RevisionGap};
+pub(crate) use watch::{SavedChange, WatchCut, WatchIndexDisabled, WatchWalk};
+#[cfg(test)]
+pub(crate) use watch::pause as pause_watch_paging;
 use model::{Key, Seed};
 pub(super) use publication::Publication;
 #[cfg(any(test, not(target_os = "linux")))]
@@ -30,22 +38,57 @@ use store::Store;
 
 /// A reader can try a new observation while a publication settles.
 #[derive(Debug)]
-struct PublicationPending(&'static str);
+enum PublicationPending {
+    Listing(&'static str),
+    ListingDirectoryStamp(&'static str),
+    Canonical(&'static str),
+    Rebuilding(&'static str),
+    SharedFence(&'static str),
+}
+
+const SHARED_FENCE_UNAVAILABLE: &str = "Shared listing write fence is unavailable";
 
 impl std::fmt::Display for PublicationPending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        match self {
+            Self::Listing(reason)
+            | Self::ListingDirectoryStamp(reason)
+            | Self::Canonical(reason)
+            | Self::Rebuilding(reason) => f.write_str(reason),
+            Self::SharedFence(reason) => write!(f, "{SHARED_FENCE_UNAVAILABLE}: {reason}"),
+        }
     }
 }
 
 impl std::error::Error for PublicationPending {}
 
 fn sqlite_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref().is_some_and(sqlite_contended)
+}
+
+pub(super) fn sqlite_contended(error: &rusqlite::Error) -> bool {
     matches!(
-        error.downcast_ref::<rusqlite::Error>(),
-        Some(rusqlite::Error::SqliteFailure(code, _))
+        error,
+        rusqlite::Error::SqliteFailure(code, _)
             if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
+}
+
+pub(super) fn wait_for_publication(until: Instant) -> bool {
+    const BACKOFF: Duration = Duration::from_millis(20);
+    if Instant::now() + BACKOFF >= until {
+        return false;
+    }
+    std::thread::sleep(BACKOFF);
+    Instant::now() < until
+}
+
+pub(crate) fn publication_pending(error: &anyhow::Error) -> bool {
+    error.is::<PublicationPending>() || sqlite_busy(error)
+}
+
+pub(crate) fn canonical_publication_pending(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<PublicationPending>(), Some(PublicationPending::Canonical(_)))
 }
 
 pub(super) fn observation_epoch(root: &Path) -> Option<String> {
@@ -87,6 +130,18 @@ fn enabled(root: &Path) -> bool {
     inspect().unwrap_or(false)
 }
 
+pub(crate) fn watch_enabled(root: &Path) -> bool {
+    if !changes::qualified() {
+        return false;
+    }
+    control::automatic(root);
+    enabled(root)
+}
+
+pub(crate) fn repair_watch(root: &Path) {
+    worker::request(root);
+}
+
 fn checked<T>(value: Result<T>) -> anyhow::Result<T> {
     value.map_err(anyhow::Error::msg)
 }
@@ -101,26 +156,23 @@ pub(crate) fn public_index_error(error: &anyhow::Error) -> String {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn gap(root: &Path) {
-    gap_at(root, store::Index::Shared);
+    let _ = gap_at(root, store::Index::Shared);
 }
 
-fn gap_at(root: &Path, index: store::Index) {
-    let attempt = || -> anyhow::Result<()> {
+fn gap_at(root: &Path, index: store::Index) -> Option<uuid::Uuid> {
+    let attempt = || -> anyhow::Result<uuid::Uuid> {
         let root = checked(Directory::open(&crate::platform::canonical(root)?))?;
         let dir = index.directory(checked(root.ensure_child("listing-metadata"))?)?;
-        checked(
-            dir.replace_file(
-                "coverage-lost.json",
-                format!(
-                    "{{\"version\":1,\"complete\":false,\"nonce\":\"{}\"}}\n",
-                    uuid::Uuid::new_v4()
-                )
-                .as_bytes(),
-            ),
-        )
+        let nonce = uuid::Uuid::new_v4();
+        checked(dir.replace_file(
+            "coverage-lost.json",
+            format!("{{\"version\":1,\"complete\":false,\"nonce\":\"{nonce}\"}}\n").as_bytes(),
+        ))?;
+        Ok(nonce)
     };
-    let _ = attempt();
+    attempt().ok()
 }
 
 /// Canonical I/O runs exactly once even if advisory durability is unavailable.
@@ -166,21 +218,55 @@ fn publish<T>(
     record: Option<&Value>,
     source: impl FnOnce(Option<&mut Publication>) -> Result<T>,
 ) -> Result<T> {
-    let prepare = || -> anyhow::Result<(Store, String, bool)> {
+    let mut retry_wait = None;
+    let mut absorbed_wait = None;
+    let mut prepare = || -> anyhow::Result<(Store, String, bool)> {
         // An unsupported projection is still a canonical change. Reserve a
         // small unknown intent; never publish it as a display row or absence.
         let (seed, supported) = match record.map(|r| Seed::encode(key, r)).transpose() {
             Ok(seed) => (seed, true),
             Err(_) => (Some("{\"version\":1,\"unavailable\":true}".into()), false),
         };
-        let mut store = Store::open(root)?;
+        // Contention here precedes both the intent and the canonical write.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut first_busy = None;
+        let opened = loop {
+            match Store::open(root) {
+                Err(error) if error.is::<store::PublisherBusy>() => {
+                    let now = Instant::now();
+                    first_busy.get_or_insert(now);
+                    let remaining = deadline.saturating_duration_since(now);
+                    if !remaining.is_zero() {
+                        let backoff = remaining.min(Duration::from_millis(2));
+                        #[cfg(all(test, unix))]
+                        let backoff = tests::publisher_backoff(backoff);
+                        std::thread::sleep(backoff);
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(error);
+                    }
+                }
+                result => break result,
+            }
+        };
+        retry_wait = first_busy.map(|started| started.elapsed());
+        if opened.is_ok() {
+            absorbed_wait = retry_wait;
+        }
+        let mut store = opened?;
         let id = store.reserve(key, seed.as_deref())?;
         Ok((store, id, supported))
     };
     let prepared = prepare();
-    if !prepared.as_ref().is_ok_and(|(_, _, supported)| *supported) {
-        gap(root);
-    }
+    let mut fallback = match &prepared {
+        Ok((_, _, true)) => None,
+        result => Some(publisher_trace::Gap::mark(
+            root,
+            store::Index::Shared,
+            publisher_trace::Phase::Prepare,
+            result.as_ref().err(),
+        )),
+    };
     let mut publication = Publication::default();
     let witness = (record.is_some() && prepared.as_ref().is_ok_and(|(_, _, supported)| *supported))
         .then_some(&mut publication);
@@ -198,10 +284,21 @@ fn publish<T>(
                 };
                 store.settle(&id, stamp.as_deref())
             })();
-            if settled.is_err() {
-                gap(root);
+            if let Err(error) = settled {
+                fallback = Some(publisher_trace::Gap::mark(
+                    root,
+                    store::Index::Shared,
+                    publisher_trace::Phase::Settle,
+                    Some(&error),
+                ));
             }
         }
+    }
+    if let Some(fallback) = fallback {
+        fallback.record(root, retry_wait);
+    }
+    if let Some(wait) = absorbed_wait {
+        publisher_trace::absorbed(root, wait);
     }
     result
 }

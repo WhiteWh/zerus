@@ -34,6 +34,8 @@ fn terminal_identity(
 #[serde(deny_unknown_fields)]
 struct Request { request_id: String, expected_run_id: String, expected_conversation_id: String, expected_turn_started: f64 }
 
+const TURN_CHANGED: &str = "The session or turn changed; nothing was stopped";
+
 pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if args.len()!=2 || args[1]!="--json" { return Err("usage: hgs interrupt <session> --json".into()); }
     let mut bytes=Vec::new(); io::stdin().take(8193).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
@@ -42,7 +44,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let uuid=uuid::Uuid::parse_str(&request.request_id).map_err(|_|"Invalid request identity")?;
     let uncertain =
         |e: String| format!("Interrupt delivery uncertain: {e}. Check Terminal before retrying");
-    expect(&args[0], &request.expected_run_id, &request.expected_conversation_id)?;
+    expect_or(&args[0], &request.expected_run_id, &request.expected_conversation_id, TURN_CHANGED)?;
     // A native DeepSeek RPC belongs only to its stable conversation. Wait for
     // that guard before taking any machine-wide metadata/receipt lock.
     let dsh_session=if dsh::exists(&args[0]) {Some(dsh::dispatch_lock::acquire(&args[0])?.0)} else {None};
@@ -52,7 +54,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if request.expected_run_id.is_empty() || record["run_id"]!=request.expected_run_id
         || record["conversation_id"]!=request.expected_conversation_id
         || record["turn_started"].as_f64().unwrap_or(0.0)!=request.expected_turn_started {
-        return Err("The session or turn changed; nothing was stopped".into());
+        return Err(TURN_CHANGED.into());
     }
     let path=absolute_root()?.join("interrupt_receipts").join(format!("{uuid}.json"));
     let pending_guard=if dsh_session.is_some() {Some(lock(None)?)} else {None};

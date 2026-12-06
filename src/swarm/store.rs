@@ -333,6 +333,9 @@ impl LockedStore {
     pub fn try_load_scoped(config: &Config) -> Result<Self> {
         Self::load_with(config, true, Wait::Now, false).map(Self::taken)
     }
+    pub(super) fn load_scoped_until(config: &Config, deadline: std::time::Instant) -> Result<Option<Self>> {
+        Self::load_with(config, true, Wait::Until(deadline), false)
+    }
     fn load_with(config: &Config, scoped: bool, wait: Wait, refresh: bool) -> Result<Option<Self>> {
         super::adoption::guard_load(config)?;
         let dir = config.dir.join("swarm");

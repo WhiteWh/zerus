@@ -1,5 +1,238 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+use std::os::{
+    fd::AsRawFd,
+    unix::net::{SocketAddr, UnixDatagram},
+};
+
+#[cfg(target_os = "linux")]
+struct TracedRoot {
+    directory: tempfile::TempDir,
+    short_path: Option<(File, PathBuf)>,
+}
+
+#[cfg(target_os = "linux")]
+impl TracedRoot {
+    fn path(&self) -> &Path {
+        self.short_path
+            .as_ref()
+            .map_or(self.directory.path(), |(_, path)| path.as_path())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn traced_fixture() -> (TracedRoot, UnixDatagram) {
+    let directory = fixture();
+    let address = directory.path().join(publisher_trace::SOCKET_PATH);
+    // Keep the fixture on the requested filesystem even with a long TMPDIR.
+    // The test-owned descriptor keeps the short Linux address valid.
+    let short_path = if SocketAddr::from_pathname(address).is_err() {
+        let held = File::open(directory.path()).unwrap();
+        let path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+        Some((held, path))
+    } else {
+        None
+    };
+    let root = TracedRoot {
+        directory,
+        short_path,
+    };
+    let socket = UnixDatagram::bind(root.path().join(publisher_trace::SOCKET_PATH)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    (root, socket)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_trace(socket: &UnixDatagram, root: &Path, expected: [&str; 4]) -> u128 {
+    let mut buffer = [0; 129];
+    let length = socket.recv(&mut buffer).unwrap();
+    assert!(length < buffer.len());
+    let line = std::str::from_utf8(&buffer[..length]).unwrap();
+    assert!(line.ends_with('\n'));
+    let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 6, "{line}");
+    assert_eq!(fields[..4], expected, "{line}");
+    if expected[1] == "gap" {
+        let marker: Value = serde_json::from_slice(
+            &fs::read(root.join("listing-metadata/coverage-lost.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker["nonce"], fields[5]);
+    } else {
+        assert_eq!(fields[5], "-");
+    }
+    let wait = fields[4].parse().unwrap();
+    assert_eq!(
+        socket.recv(&mut buffer).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    wait
+}
+
+#[test]
+fn publisher_busy_clears_without_marking_a_gap() {
+    #[cfg(target_os = "linux")]
+    let (root, trace) = traced_fixture();
+    #[cfg(not(target_os = "linux"))]
+    let root = fixture();
+    let path = path(root.path());
+    let value = record();
+    // Finish SQLite setup before the fixture holds just the real writer gate.
+    drop(Store::open(root.path()).unwrap());
+    let gate = fs::OpenOptions::new()
+        .write(true)
+        .open(root.path().join("listing-metadata/writer.lock"))
+        .unwrap();
+    fs2::FileExt::try_lock_exclusive(&gate).unwrap();
+    RELEASE_PUBLISHER_GATE_ON_BACKOFF.set(Some(gate));
+
+    write_at(root.path(), &path, &value, |publication| {
+        assert!(
+            publication.is_some(),
+            "writer did not reserve after the gate cleared"
+        );
+        storage::atomic_observed(&path, &value.to_string(), publication)
+    })
+    .unwrap();
+
+    assert!(RELEASE_PUBLISHER_GATE_ON_BACKOFF.take().is_none());
+    assert!(!root
+        .path()
+        .join("listing-metadata/coverage-lost.json")
+        .exists());
+    #[cfg(target_os = "linux")]
+    assert!(
+        assert_trace(
+            &trace,
+            root.path(),
+            ["1", "retry_absorbed", "open", "publisher_busy"]
+        ) > 0
+    );
+    let store = Store::open(root.path()).unwrap();
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT writes FROM meta", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn publisher_busy_past_the_deadline_marks_a_gap() {
+    #[cfg(target_os = "linux")]
+    let (root, trace) = traced_fixture();
+    #[cfg(not(target_os = "linux"))]
+    let root = fixture();
+    let path = path(root.path());
+    let value = record();
+    let holder = Store::open(root.path()).unwrap();
+
+    let started = Instant::now();
+    write_at(root.path(), &path, &value, |publication| {
+        assert!(
+            publication.is_none(),
+            "writer admitted while the gate was still held"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        storage::atomic_observed(&path, &value.to_string(), publication)
+    })
+    .unwrap();
+
+    assert!(root
+        .path()
+        .join("listing-metadata/coverage-lost.json")
+        .is_file());
+    #[cfg(target_os = "linux")]
+    assert_trace(
+        &trace,
+        root.path(),
+        ["1", "gap", "prepare", "retry_exhausted"],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), value.to_string());
+    assert_eq!(
+        holder
+            .db
+            .query_row("SELECT writes FROM meta", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publisher_gap_without_trace_listener_keeps_canonical_result() {
+    let root = fixture();
+    let path = path(root.path());
+    let value = record();
+    let _holder = Store::open(root.path()).unwrap();
+    let listing = root.path().join("listing-metadata");
+    let entries = || {
+        fs::read_dir(&listing)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut expected = entries();
+    expected.insert("coverage-lost.json".into());
+    let mut calls = 0;
+    write_at(root.path(), &path, &value, |publication| {
+        assert!(publication.is_none());
+        calls += 1;
+        storage::atomic_observed(&path, &value.to_string(), publication)
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(entries(), expected);
+    assert_eq!(fs::read_to_string(path).unwrap(), value.to_string());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_writer_contention_is_distinct_from_publisher_gate_exhaustion() {
+    let (root, trace) = traced_fixture();
+    drop(Store::open(root.path()).unwrap());
+    // An older/external SQLite writer can hold the transaction without the
+    // separate publisher gate. No gate retry should be counted for this error.
+    let db = Connection::open(root.path().join("listing-metadata/index.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let path = path(root.path());
+    let value = record();
+    write_at(root.path(), &path, &value, |publication| {
+        assert!(publication.is_none());
+        storage::atomic_observed(&path, &value.to_string(), publication)
+    })
+    .unwrap();
+    assert_eq!(
+        assert_trace(
+            &trace,
+            root.path(),
+            ["1", "gap", "prepare", "lock_contention"]
+        ),
+        0
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), value.to_string());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_settlement_is_an_other_gap_and_keeps_the_canonical_write() {
+    let (root, trace) = traced_fixture();
+    let path = path(root.path());
+    let value = record();
+    write_at(root.path(), &path, &value, |publication| {
+        assert!(publication.is_some());
+        storage::atomic(&path, &value.to_string())
+    })
+    .unwrap();
+    assert_eq!(
+        assert_trace(&trace, root.path(), ["1", "gap", "settle", "other"]),
+        0
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), value.to_string());
+}
+
 #[test]
 fn terminal_provider_and_id_publishers_are_covered_without_native_machine_identity() {
     let root = crate::host::staging::private_tempdir();

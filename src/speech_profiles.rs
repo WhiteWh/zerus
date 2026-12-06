@@ -235,9 +235,8 @@ mod host {
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::{
-        fs::{self, OpenOptions},
-        io,
-        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        fs, io,
+        os::unix::fs::{DirBuilderExt, MetadataExt},
         path::Path,
         time::Duration,
     };
@@ -332,17 +331,7 @@ mod host {
             let path = private.canonicalize()?.join("profiles.sqlite3");
             // Never close an unrelated raw descriptor of a live SQLite inode.
             if !path.try_exists()? {
-                match OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)
-                {
-                    Ok(f) => drop(f),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                    Err(e) => return Err(e.into()),
-                }
+                crate::sqlite_file::create(&path)?;
             }
             let m = fs::symlink_metadata(&path)?;
             ensure!(

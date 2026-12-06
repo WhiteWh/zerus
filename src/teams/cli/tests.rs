@@ -17,6 +17,7 @@ mod guides;
 mod harness;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod hosted;
+mod land;
 // Upstream merge 2026-11-17: the fork keeps upstream's team client unwired;
 // these upstream tests send as a Person, which its engine now refuses without
 // a native gesture, or write the removed UI team fixtures.
