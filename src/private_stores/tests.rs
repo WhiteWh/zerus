@@ -145,8 +145,11 @@ fn a_link_in_place_of_a_store_stays_refused() {
 fn a_file_owned_by_another_account_is_refused_unchanged() {
     // TrustedInstaller owns the system's own folders.
     let system = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32");
-    match platform::repair_private(&system, Private::Directory).unwrap() {
-        PrivateRepair::Refused(reason) => assert!(reason.contains("owned by"), "{reason}"),
+    // Upstream's repair refuses at the parent (TrustedInstaller's too) before
+    // it reads the entry; either refusal leaves the folder as it is.
+    match platform::repair_private(&system, Private::Directory) {
+        Ok(PrivateRepair::Refused(reason)) => assert!(reason.contains("owned"), "{reason}"),
+        Err(error) => assert!(error.to_string().contains("owned"), "{error}"),
         other => panic!("{other:?}"),
     }
     assert!(fix(&system, Private::File, "it is owned by NT SERVICE\\TrustedInstaller").starts_with("takeown /f "));
