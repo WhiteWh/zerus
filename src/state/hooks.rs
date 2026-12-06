@@ -2264,7 +2264,34 @@ fn format_agent(record: &str, environment: Option<String>) -> String {
     }
 }
 
-fn track(name: String, token: String, mut event: Value, output: &mut impl std::io::Write) -> Result<i32> {
+// WhiteWh fork: the phases of the running hook (one per process). Claude
+// waits for its UserPromptSubmit hook before it queues a prompt and cancels
+// it after 15 s; a hook over a second leaves its phases in
+// `<state>/logs/slow-calls.log` (`hook`, `<session>:<event>`).
+thread_local! {
+    static HOOK_PHASES: std::cell::RefCell<Option<super::slow_calls::Phases>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the hook's phase `name` now (nothing outside a hook).
+pub(super) fn hook_mark(name: &'static str) {
+    HOOK_PHASES.with(|phases| {
+        if let Some(phases) = phases.borrow_mut().as_mut() {
+            phases.mark(name);
+        }
+    });
+}
+
+fn track(name: String, token: String, event: Value, output: &mut impl std::io::Write) -> Result<i32> {
+    let subject = format!("{name}:{}", string(&event, "hook_event_name"));
+    HOOK_PHASES.with(|phases| *phases.borrow_mut() = Some(super::slow_calls::Phases::start()));
+    let result = track_inner(name, token, event, output);
+    if let Some(phases) = HOOK_PHASES.with(|phases| phases.borrow_mut().take()) {
+        phases.finish("hook", &subject);
+    }
+    result
+}
+
+fn track_inner(name: String, token: String, mut event: Value, output: &mut impl std::io::Write) -> Result<i32> {
     if nonempty_env("HGS_AGENT").as_deref() == Some("claude") {
         if let std::borrow::Cow::Owned(prompt) = journal::pasted_text(string(&event, "prompt")) {
             event["prompt"] = json!(prompt);
@@ -2290,14 +2317,18 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
         return Ok(2);
     }
     let _guard = lock(None)?;
+    hook_mark("lock");
     let panes = live()?;
+    hook_mark("panes");
     let own = read_own_run(&name, &token)?;
+    hook_mark("record");
     let background = continuations::foreign(own.as_ref(), sid);
     let admitted = if background {
         continuations::owner(&event, sid, &panes)?
     } else {
         own.map(|record| hook_caller::admit(&record).map(|caller| (record, caller))).transpose()?
     };
+    hook_mark("caller");
     let Some((mut record, mut caller)) = admitted else {
         return Ok(0);
     };
@@ -2371,6 +2402,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
             }
         }
     }
+    hook_mark("before_main");
     if pause_active(&record) && ["UserPromptSubmit", "PreToolUse", "TurnStarted"].contains(&kind) {
         eprintln!("hgs is pausing this session; retry after resuming");
         return Ok(2);
@@ -2484,14 +2516,20 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
         write(&mut record)?;
         return Ok(0);
     }
+    hook_mark("start_handling");
     super::hook_health::observe(&mut record, &event);
     telemetry::observe(&mut record, &event);
+    hook_mark("telemetry");
     if caller.foreground_claude() {
         claude_loops::observe(&mut record, &event);
     }
+    hook_mark("claude_loops");
     tasks::observe(&mut record, &event);
+    hook_mark("tasks");
     processes::observe(&mut record, &event);
+    hook_mark("processes");
     keep_warm::observe(&mut record, &mut event, now());
+    hook_mark("keep_warm");
     let main_codex = external_agents::main_codex_hook(&record);
     if main_codex && codex_tasks::observe(&mut record, &event) {
         // A newly created task can emit its own SessionStart immediately.
@@ -2501,7 +2539,9 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     let seen_before = record["input_seen_at"].clone();
     let person_before = person_turn::before(&record);
     let acceptance_allowed = input::acceptance::allows_hook(&record, &event);
+    hook_mark("before_activity");
     journal::update_activity(&mut record, &event);
+    hook_mark("activity");
     if !acceptance_allowed {
         record["input_seen_at"] = seen_before.clone();
     }
@@ -2513,6 +2553,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     // analytics. Persist it after the existing caller/conversation checks and
     // keep-warm classification, before a busy journal can exhaust the hook's
     // native timeout. A later journal failure must not lose this acceptance.
+    hook_mark("person_turn");
     let first_context = input::acceptance::first_native_context(&mut record, &event);
     let kimi_request = if record["input_seen_at"] != seen_before {
         input::acceptance::record_native_context(&mut record, &event)
@@ -2537,8 +2578,10 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
             "pid":record["pid"],"process_start":record["process_start"],"supervisor":record["supervisor"],
             "transcript":record["transcript"],"clear_at":terminal_clear_at});
     }
+    hook_mark("acceptance");
     compact_context::observe(&mut record, &event);
     questions::observe(&mut record, &event);
+    hook_mark("questions");
     let clear_boundary = changed_conversation && record["session_clear"]["journaled"] != true;
     if clear_boundary && successor.is_some() {
         if let Some(mut clear) = clear_context::event(&record) {
@@ -2563,6 +2606,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
             record["session_rebound"]["journaled"] = json!(true);
         }
     }
+    hook_mark("journal");
     let hint = agent_hint::start(&mut record, &event);
     if changed_conversation && clear_context::cleanup_pending(&record) {
         archive::reserve_clear_source(&record)?;
@@ -2602,6 +2646,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
     // Task 134: a team member's unread messages go into this turn as the
     // turn-start hook's added context (the agent reads it; nothing is typed).
     // They stay unread until the member reads them with hgs team inbox.
+    hook_mark("start_context");
     if kind == "UserPromptSubmit" && string(&event, "agent_id").is_empty() && teams::doorbell::turn_hook(&agent) {
         if let Some(context) = teams::working::turn_context_for(string(&record, "name"), string(&record, "run_id")) {
             agent_hint::output_event(output, &context, "UserPromptSubmit")?;
@@ -2616,10 +2661,12 @@ fn track(name: String, token: String, mut event: Value, output: &mut impl std::i
             agent_hint::output_event(output, &context, "PostToolUse")?;
         }
     }
+    hook_mark("team_context");
     let edit_store = edit_store(&record, &event, &agent);
     // The ready conversation and its proof become visible in the same atomic
     // record update; hook() performs no later proof-only binding write.
     write(&mut record)?;
+    hook_mark("write");
     if own_start {
         archive::confirm_restore(&mut record)?;
     }
