@@ -474,14 +474,14 @@ pub fn status_or_save(config: &Config, args: &[String]) -> Result<i32> {
         [op, format] if op == "set" && format == "--json" => {
             let input = bounded(io::stdin().lock(), MAX_DOCUMENT)
                 .map_err(|_| error("Could not read the OmniRoute profile change"))?;
-            let change = serde_json::from_slice(&input)
+            let change = serde_json::from_slice(crate::state::without_bom(&input))
                 .map_err(|_| error("Invalid OmniRoute profile change"))?;
             store.save(change)?;
         }
         [op, format] if op == "confirm-route" && format == "--json" => {
             let input = bounded(io::stdin().lock(), MAX_DOCUMENT)
                 .map_err(|_| error("Could not read the OmniRoute confirmation"))?;
-            let change = serde_json::from_slice(&input)
+            let change = serde_json::from_slice(crate::state::without_bom(&input))
                 .map_err(|_| error("Invalid OmniRoute confirmation"))?;
             store.confirm(change)?;
         }
