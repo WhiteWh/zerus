@@ -339,7 +339,7 @@ fn the_gateway_is_reached_through_the_row_s_host_with_its_own_port_and_path() {
         (json!("ftp://gx10.local/v1"), json!("gx10.local:4000")),
         (
             json!("http://gx10.local:4000/v1?key=1"),
-            json!("http://user@gx10.local:4000"),
+            json!("http://user@gateway.example:4000"),
         ),
         (json!(42), json!(true)),
     ] {
