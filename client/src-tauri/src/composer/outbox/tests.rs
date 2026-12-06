@@ -1959,6 +1959,74 @@ fn claude_fifo_waits_for_native_queue_and_reconciles_one_lost_acknowledgement() 
 }
 
 #[test]
+fn an_unknown_claude_head_is_confirmed_late_from_the_transcript_and_the_queue_moves_on() {
+    // A slow prompt hook under load held Claude's queue entry back past the
+    // settle window: the head stays unknown until the transcript records it.
+    let root = dir("claude-outbox-late-confirm");
+    let store = drafts(&root);
+    let (composers, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    // Only this computer's sessions are checked late.
+    let session = SessionRef { computer: String::new(), ..target_session("claude") };
+    present(&composers, &fake, &session, "claude");
+    let first = enqueue(&composers, "first").waiting_in_zerus[0].request_id.clone();
+    let second = enqueue(&composers, "second").waiting_in_zerus[1].request_id.clone();
+    let idle = details(&session, "claude", false, Some(false));
+    lock(&fake.row).phase = Some("idle".into());
+    *lock(&fake.outcome) = Box::new(|_, _| Outcome::Uncertain { detail: "Claude recorded no submission of this message".into() });
+    settle_next(&composers, &fake, &store, idle.clone());
+    until(&composers, |view| view.waiting_in_zerus[0].state == State::Unknown);
+
+    let confirmed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read = confirmed.clone();
+    let original = first.clone();
+    composers.set_outbox_status(std::sync::Arc::new(move |target, action, request| {
+        if !read.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let query = zerus_client_core::actions::outbox_status(target, action, request).unwrap();
+        assert_eq!(request, original);
+        let input: Value = serde_json::from_slice(query.stdin.as_deref().unwrap()).unwrap();
+        let receipt = json!({"schema":1,"status":"submitted","proof":"native_claude_receipt",
+            "claude_outbox":true,"transport":"terminal","native":"queue","native_input":null,
+            "request_id":request,"name":target.name,"run_id":target.run_id,
+            "conversation_id":target.conversation_id,"input_sha256":input["input_sha256"]});
+        zerus_client_core::actions::outbox_receipt(target, &query, zerus_client_core::Exit::Code {
+            code:0, stdout:serde_json::to_vec(&receipt).unwrap(), stderr:String::new(),
+        })
+    }));
+    // Nothing recorded yet: the late check answers no, and waits its pause.
+    *lock(&fake.outcome) = Box::new(|_, _| Outcome::Failed { detail: "delivery uncertain".into() });
+    lock(&fake.calls).clear();
+    settle_next(&composers, &fake, &store, idle.clone());
+    let checks = || lock(&fake.calls).iter().filter(|call| call.1 == Action::ConfirmSend).count();
+    until(&composers, |_| checks() == 1);
+    settle_next(&composers, &fake, &store, idle.clone());
+    assert_eq!(checks(), 1, "the next late check waits for its pause");
+    assert_eq!(composers.current().unwrap().waiting_in_zerus[0].request_id, first);
+
+    // Claude recorded it: the late check confirms the original, which then
+    // reads as submitted, and the next message is offered.
+    let flag = confirmed.clone();
+    let name = session.name.clone();
+    *lock(&fake.outcome) = Box::new(move |action, request| {
+        if *action == Action::ConfirmSend {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Outcome::Done {
+            receipt: json!({"status":"submitted","request_id":request,"name":name,"run_id":"run-1",
+                "conversation_id":"conv-1","transport":"terminal","native":"queue"}),
+            cleanup: None,
+        }
+    });
+    *lock(&fake.now) += super::LATE_CONFIRM_FIRST;
+    settle_next(&composers, &fake, &store, idle.clone());
+    let waiting = until(&composers, |view| view.waiting_in_zerus.first().is_none_or(|m| m.request_id != first));
+    assert!(waiting.waiting_in_zerus.iter().all(|m| m.request_id != first));
+    assert!(lock(&fake.calls).iter().any(|call| call.1 == Action::ConfirmSend && call.2 == first));
+    let _ = second;
+}
+
+#[test]
 fn saved_outbox_follows_the_session_id_through_rename_and_old_name_reuse() {
     use std::sync::Arc;
 
