@@ -69,8 +69,15 @@ type DeviceState struct {
 	Expected   string `json:"expected_end,omitempty"`
 	Overdue    bool   `json:"overdue,omitempty"`
 	Progress   string `json:"progress,omitempty"`
-	Manage     bool   `json:"manage,omitempty"`
-	Reserve    bool   `json:"reserve,omitempty"`
+	// JobUpdated is the holding job's last start, update or finish, and
+	// JobSilentMinutes how long ago that was: a script killed by force never
+	// finishes its job, and its silence is the sign. EndsBy is when the broker
+	// ends the job itself (its limit).
+	JobUpdated       string `json:"job_updated,omitempty"`
+	JobSilentMinutes *int   `json:"job_silent_minutes,omitempty"`
+	EndsBy           string `json:"ends_by,omitempty"`
+	Manage           bool   `json:"manage,omitempty"`
+	Reserve          bool   `json:"reserve,omitempty"`
 }
 
 var deviceKinds = map[string]bool{"console": true, "computer": true, "mobile": true, "other": true}
@@ -313,7 +320,9 @@ func deviceCommand(cfg *BrokerConfig, args []string) error {
 		endOverdueDeviceJobs(cfg)
 		var list []DeviceState
 		for i := range cfg.Devices {
-			list = append(list, readDevice(cfg, &cfg.Devices[i]))
+			st := readDevice(cfg, &cfg.Devices[i])
+			holdingJob(cfg, &cfg.Devices[i], &st)
+			list = append(list, st)
 		}
 		if list == nil {
 			list = []DeviceState{}
@@ -404,18 +413,12 @@ func jobFreesDevice(cfg *BrokerConfig, j BrokerJob) {
 // devicesFor lists the devices with the caller's rights.
 func (s *brokerServer) devicesFor(r *http.Request) []DeviceState {
 	list := []DeviceState{}
-	jobs := map[string]BrokerJob{}
-	for _, j := range readJobs(s.cfg, 50) {
-		jobs[j.ID] = j
-	}
 	for i := range s.cfg.Devices {
 		d := &s.cfg.Devices[i]
 		st := readDevice(s.cfg, d)
 		st.Reserve = s.gate.mayReserve(r, d)
 		st.Manage = s.gate.manageDevice(r, d)
-		if j, ok := jobs[st.Job]; ok && st.State == "busy" {
-			st.Progress = j.Fields["progress"]
-		}
+		holdingJob(s.cfg, d, &st)
 		list = append(list, st)
 	}
 	return list
