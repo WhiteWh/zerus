@@ -280,6 +280,52 @@ class InputTransport(unittest.TestCase):
         path = self.root / "received"
         return path.read_bytes() if path.exists() else b""
 
+    def test_external_wait_delivers_one_guarded_receipt(self):
+        import signal
+
+        output = self.root / "external-declaration.json"
+        script = self.root / "open-external-wait.py"
+        declaration = json.dumps(dict(request_id=str(uuid.uuid4()), label="Synthetic build"))
+        script.write_text(
+            "import json, pathlib, subprocess\n"
+            f"result = subprocess.run([{str(HGS)!r}, 'wait', 'begin-external', '--json'], "
+            f"input={declaration!r}, text=True, capture_output=True, timeout=10)\n"
+            f"path = pathlib.Path({str(output)!r})\n"
+            "temporary = path.with_suffix('.tmp')\n"
+            "temporary.write_text(json.dumps((result.returncode, result.stdout, result.stderr)))\n"
+            "temporary.rename(path)\n"
+        )
+        env = dict(self.env, HGS_SESSION=self.name, HGS_RUN_ID=self.run_id)
+        # The waiting session must open its own wait. The external publisher
+        # runs outside this ancestry and holds only the resulting ticket.
+        launch = dict(argv=[sys.executable, str(script)], env=env)
+        (self.root / "nested-launch.json").write_text(json.dumps(launch))
+        os.kill(self.record["pid"], signal.SIGUSR2)
+        self.wait_for(output.exists)
+        status, stdout, stderr = json.loads(output.read_text())
+        self.assertEqual(status, 0, stderr)
+        ticket = json.loads(stdout)["reply_ticket"]
+        self.assertEqual(ticket["expected_run_id"], self.run_id)
+
+        def publish(result):
+            return subprocess.run([str(HGS), "wait", "publish-external", "--json"],
+                                  input=json.dumps(ticket | {"result": result}),
+                                  env=self.env, text=True, capture_output=True, timeout=15)
+
+        result = "synthetic build passed"
+        first = publish(result)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        completed = json.loads(first.stdout)
+        self.assertEqual(completed["state"], "completed", completed)
+        self.wait_for(lambda: self.received().endswith(b"\r"))
+        delivered = self.received()
+        self.assertEqual(delivered.count(result.encode()), 1)
+        retry = publish(result)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout), completed)
+        self.assertNotEqual(publish("different result").returncode, 0)
+        self.assertEqual(self.received(), delivered)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux rollout object identity")
     def test_codex_busy_cutoff_cannot_skip_an_unfenced_intervening_send(self):
         from contextlib import closing

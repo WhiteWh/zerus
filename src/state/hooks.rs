@@ -1979,8 +1979,7 @@ mod windows {
 
 #[derive(Default)]
 struct StartOutput {
-    started: bool,
-    hint: Option<&'static str>,
+    context: String,
     agent: String,
 }
 
@@ -2000,27 +1999,13 @@ pub(super) fn hook() -> Result<i32> {
     let event = stdin_json()?;
     let mut output = StartOutput::default();
     let code = track(name, token, event, &mut output)?;
-    if code == 0 {
-        // One hook invocation has exactly one JSON result. The optional hint
-        // and task instructions share its additionalContext, after the normal
-        // tracking/mark commit; failed output never rolls back or retries it.
-        let tasks = if output.started {
-            nonempty_env("HGS_AGENT").and_then(|agent| crate::tasks::session_context(&agent))
-        } else {
-            None
-        };
-        let task_text = tasks
-            .as_ref()
-            .and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str());
-        let context: Vec<_> = output.hint.into_iter().chain(task_text).collect();
-        if !context.is_empty() {
-            let stdout = io::stdout();
-            agent_hint::output_for(
-                &format_agent(&output.agent, nonempty_env("HGS_AGENT")),
-                &mut stdout.lock(),
-                &context.join("\n\n"),
-            )?;
-        }
+    if code == 0 && !output.context.is_empty() {
+        let stdout = io::stdout();
+        agent_hint::output_for(
+            &format_agent(&output.agent, nonempty_env("HGS_AGENT")),
+            &mut stdout.lock(),
+            &output.context,
+        )?;
     }
     Ok(code)
 }
@@ -2281,6 +2266,20 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
         }
     }
     let hint = agent_hint::start(&mut record, &event);
+    let started = kind == "SessionStart" && string(&event, "agent_id").is_empty();
+    let tasks = if started {
+        nonempty_env("HGS_AGENT").and_then(|agent| crate::tasks::session_context(&agent))
+    } else {
+        None
+    };
+    let task_text = tasks.as_ref().and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str());
+    let chunks: Vec<_> = hint.into_iter().chain(task_text).collect();
+    output.context = chunks.join("\n\n");
+    if !output.context.is_empty() {
+        // This records generation. The native process still owns ingestion.
+        record["generated_context"] = json!({"run_id":record["run_id"],
+            "conversation_id":record["conversation_id"],"bytes":output.context.len(),"at":now()});
+    }
     if changed_conversation && clear_context::cleanup_pending(&record) {
         archive::reserve_clear_source(&record)?;
     }
@@ -2291,9 +2290,7 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
             let _ = clear_context::send::settle_fresh_receipt(&record);
         }
         archive::confirm_restore(&mut record)?;
-        output.started = true;
     }
-    output.hint = hint;
     output.agent = string(&record, "agent").to_owned();
     Ok(0)
 }

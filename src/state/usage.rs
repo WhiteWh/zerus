@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
+pub(super) mod economy;
+
 const MAX_READ: u64 = 32 * 1024 * 1024;
 
 /// Test seam for the lock race: signals when a scan of this exact cache is
@@ -171,6 +173,7 @@ fn cache_observation(state: &mut Value, event: &Value, usage: &Value, provider: 
 }
 
 fn observe(state: &mut Value, event: &Value, provider: &str, conversation: &str) {
+    economy::observe(state, event, provider, conversation);
     match provider {
         "codex" if event["type"] == "event_msg" && event["payload"]["type"] == "token_count" => {
             let info = &event["payload"]["info"];
@@ -268,6 +271,10 @@ fn output(state: &Value, provider: &str, partial: bool) -> Value {
         || state["context"]["used"].is_number();
     json!({"status":if available {"ok"} else {"unavailable"},"source":provider,
         "scope":"conversation","includes_subagents":false,"partial":partial,
+        "usage_by_trigger":state["traffic"]["by_trigger"],
+        "last_trigger":state["traffic"]["active"]["origin"],
+        "trigger_usage_partial":partial || state["trigger_usage_partial"] == true,
+        "context_inputs":state["context_inputs"],
         "totals":state["totals"],"last_request":state["last"],"requests":state["requests"],
         "prompt_cache":state["prompt_cache"],"context":state["context"],"model":state["model"],"cost_usd":state["cost_usd"],"cost_stale":state["cost_stale"],
         "cost_incomplete":state["cost_incomplete"],"extras":state["extras"]})
@@ -308,15 +315,16 @@ pub(super) fn scan(path: &Path, cache_path: &Path, provider: &str, conversation:
         .unwrap_or(Value::Null);
     let mut offset = number(&state["offset"]).unwrap_or(0);
     let stamp = json!([identity.modified, identity.modified_nanos]);
-    if state["version"] != 4
+    if state["version"] != 5
         || state["fingerprint"] != fingerprint
         || offset > meta.len()
         || (state["size"] == meta.len() && state["stamp"] != stamp)
     {
-        state = json!({"version":4,"fingerprint":fingerprint,"totals":{},"seen":{},"context":{},"skipping":false});
+        state = json!({"version":5,"fingerprint":fingerprint,"totals":{},"seen":{},"context":{},"skipping":false});
         offset = 0;
         // Codex's last snapshot is cumulative; no need to replay its full log.
         if provider == "codex" && meta.len() > 8 * 1024 * 1024 {
+            state["trigger_usage_partial"] = json!(true);
             offset = meta.len() - 8 * 1024 * 1024;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| e.to_string())?;

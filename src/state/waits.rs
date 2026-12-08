@@ -11,6 +11,7 @@ use std::io::Read;
 use std::fs;
 use std::time::Duration;
 
+mod external;
 mod provider;
 
 const ACTIVE_LIMIT: i64 = 1024;
@@ -79,12 +80,20 @@ fn clean(value: &str, max: usize) -> bool {
 fn public(value: &Value, state: &str) -> Value {
     let mut result = value.clone();
     result["state"] = json!(state);
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("external_request_id");
+        fields.remove("external_digest");
+    }
     result
 }
 fn ticket(value: &Value, token: &str) -> Value {
-    json!({"wait_id":value["id"],"waiter_machine":value["waiter"]["endpoint"]["machine"],
+    let mut result = json!({"wait_id":value["id"],"waiter_machine":value["waiter"]["endpoint"]["machine"],
         "expected_run_id":value["waiter"]["run_id"],"expected_conversation_id":value["waiter"]["endpoint"]["conversation"],
-        "reply_token":token})
+        "reply_token":token});
+    if value["producer"]["provider"] == "external" {
+        result["external"] = json!(true);
+    }
+    result
 }
 
 fn durable_producer(reference: &Reference) -> Option<(&str, &str, &str, &str)> {
@@ -97,36 +106,46 @@ fn durable_producer(reference: &Reference) -> Option<(&str, &str, &str, &str)> {
 }
 
 fn begin(db: &mut Connection, input: &Value, owner: &Value) -> anyhow::Result<Value> {
+    declare(db, input, owner, false)
+}
+
+fn declare(db: &mut Connection, input: &Value, owner: &Value, external: bool) -> anyhow::Result<Value> {
     let id = text(input, "request_id");
     ensure!(uuid(id), "request_id must be a canonical UUID");
     let label = text(input, "label");
-    ensure!(clean(label, 240), "Invalid wait label");
-    let producer = Reference::parse(text(input, "producer_reference"))
-        .map_err(|e| anyhow::anyhow!(e.message))?;
-    ensure!(
-        producer.archive.is_empty()
-            && producer.agent.is_empty()
-            && !producer.conversation.is_empty()
-            && ["claude", "codex", "kimi", "dsh", "opencode"]
-                .contains(&producer.name.split('/').next().unwrap_or("")),
-        "Choose a confirmed independent agent session reference"
-    );
-    ensure!(
-        !text(&owner["endpoint"], "conversation").is_empty(),
-        "The waiting conversation is not confirmed"
-    );
-    ensure!(
-        producer.machine != text(&owner["endpoint"], "machine")
-            || producer.conversation != text(&owner["endpoint"], "conversation")
-            || producer.name.split('/').next() != owner["endpoint"]["provider"].as_str(),
-        "A session cannot wait for itself"
-    );
-    let producer_id = durable_producer(&producer);
+    ensure!(clean(label, 240) && (!external || !label.trim().is_empty()), "Invalid wait label");
+    ensure!(!text(&owner["endpoint"], "conversation").is_empty(), "The waiting conversation is not confirmed");
     let created = now();
-    let payload = json!({"schema":1,"id":id,"waiter":owner,"producer":{
-        "machine":producer.machine,"host":producer.host,"name":producer.name,
-        "provider":producer.name.split('/').next().unwrap_or(""),"run_id":producer.run,"conversation_id":producer.conversation},
-        "producer_reference":input["producer_reference"],"label":label,"created_at":created});
+    let mut payload = json!({"schema":1,"id":id,"waiter":owner,"label":label,"created_at":created});
+    let producer = if external {
+        ensure!(input.get("producer_reference").is_none(), "External waits have no agent producer reference");
+        payload["producer"] = json!({"name":label,"provider":"external"});
+        payload["external_request_id"] = json!(uuid::Uuid::new_v4().to_string());
+        None
+    } else {
+        let producer = Reference::parse(text(input, "producer_reference"))
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        ensure!(
+            producer.archive.is_empty()
+                && producer.agent.is_empty()
+                && !producer.conversation.is_empty()
+                && ["claude", "codex", "kimi", "dsh", "opencode"]
+                    .contains(&producer.name.split('/').next().unwrap_or("")),
+            "Choose a confirmed independent agent session reference"
+        );
+        ensure!(
+            producer.machine != text(&owner["endpoint"], "machine")
+                || producer.conversation != text(&owner["endpoint"], "conversation")
+                || producer.name.split('/').next() != owner["endpoint"]["provider"].as_str(),
+            "A session cannot wait for itself"
+        );
+        payload["producer"] = json!({"machine":producer.machine,"host":producer.host,"name":producer.name,
+            "provider":producer.name.split('/').next().unwrap_or(""),"run_id":producer.run,"conversation_id":producer.conversation});
+        payload["producer_reference"] = input["producer_reference"].clone();
+        Some(producer)
+    };
+    let producer_id = producer.as_ref().and_then(durable_producer);
+    let initial = if external { "awaiting_result" } else { "awaiting_ack" };
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some((old, state, token)) = tx
         .query_row(
@@ -146,15 +165,17 @@ fn begin(db: &mut Connection, input: &Value, owner: &Value) -> anyhow::Result<Va
         // Older journals already retained the reference even when their public
         // producer object omitted the durable ID. An unbound original keeps
         // its exact structured comparison and is never rebound during replay.
-        let recorded = Reference::parse(text(&old, "producer_reference"))
-            .map_err(|_| anyhow::anyhow!("Wait request identity changed"))?;
-        let same_producer = durable_producer(&recorded).map_or_else(
-            || {
-                old["producer"] == payload["producer"]
-                    && (recorded.session.is_empty() || recorded.session == producer.session)
-            },
-            |recorded_id| producer_id == Some(recorded_id),
-        );
+        let same_producer = if let Some(producer) = &producer {
+            let recorded = Reference::parse(text(&old, "producer_reference"))
+                .map_err(|_| anyhow::anyhow!("Wait request identity changed"))?;
+            durable_producer(&recorded).map_or_else(
+                || old["producer"] == payload["producer"]
+                    && (recorded.session.is_empty() || recorded.session == producer.session),
+                |recorded_id| producer_id == Some(recorded_id),
+            )
+        } else {
+            old["producer"]["provider"] == "external"
+        };
         ensure!(
             old["waiter"]["endpoint"] == owner["endpoint"]
                 && old["waiter"]["run_id"] == owner["run_id"]
@@ -185,15 +206,17 @@ fn begin(db: &mut Connection, input: &Value, owner: &Value) -> anyhow::Result<Va
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let producer_identity =
-        producer_id.map_or_else(|| json!([payload["producer"], producer.session]), |id| json!(id));
+    let producer_identity = producer_id.map_or_else(
+        || json!([payload["producer"],producer.as_ref().map(|reference| &reference.session)]),
+        |id| json!(id),
+    );
     let declaration_digest = format!(
         "{:x}",
         Sha256::digest(
             json!([owner["endpoint"], owner["run_id"], producer_identity, label]).to_string()
         )
     );
-    tx.execute("INSERT INTO waits(id,waiter_run,waiter_conversation,state,created,updated,token,payload) VALUES(?1,?2,?3,'awaiting_ack',?4,?4,?5,?6)",params![id,run,conversation,created,token,payload.to_string()])?;
+    tx.execute("INSERT INTO waits(id,waiter_run,waiter_conversation,state,created,updated,token,payload) VALUES(?1,?2,?3,?4,?5,?5,?6,?7)",params![id,run,conversation,initial,created,token,payload.to_string()])?;
     tx.execute("INSERT INTO owners VALUES(?1,?2,1) ON CONFLICT(run,conversation) DO UPDATE SET revision=revision+1",params![run,conversation])?;
     tx.execute(
         "INSERT INTO declarations VALUES(?1,?2)",
@@ -206,7 +229,7 @@ fn begin(db: &mut Connection, input: &Value, owner: &Value) -> anyhow::Result<Va
     // expiring journal details never permits an old declaration to reopen.
     tx.commit()?;
     Ok(
-        json!({"wait":public(&payload,"awaiting_ack"),"reply_ticket":ticket(&payload,&token),"replayed":false}),
+        json!({"wait":public(&payload,initial),"reply_ticket":ticket(&payload,&token),"replayed":false}),
     )
 }
 fn settle(
@@ -254,6 +277,9 @@ fn settle(
             && input["expected_conversation_id"] == value["waiter"]["endpoint"]["conversation"],
         "Waiting conversation identity changed"
     );
+    if value["producer"]["provider"] == "external" {
+        ensure!(action == "cancel", "Use publish-external for an external wait");
+    }
     if action != "cancel" {
         let supplied = text(input, "reply_token").as_bytes();
         ensure!(
@@ -370,7 +396,7 @@ fn completed_result(
 pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
     if args.len() != 2 || args[1] != "--json" {
         return Err(
-            "usage: hgs [@host] wait begin|ack|finish|cancel|list|check-provider --json (JSON stdin)".into(),
+            "usage: hgs [@host] wait begin|begin-external|publish-external|ack|finish|cancel|list|check-provider --json (JSON stdin)".into(),
         );
     }
     let mut bytes = Vec::new();
@@ -389,6 +415,15 @@ pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
     let machine = crate::swarm::local_node_id(&config).map_err(|e| e.to_string())?;
     let mut result = (|| -> anyhow::Result<Value> {
         match args[0].as_str() {
+            "begin-external" => {
+                ensure!(input.get("waiter_reference").is_none(), "An external wait must be opened by its live session");
+                let owner = session_graph::send_origin().context("Run this from the waiting session")?;
+                declare(&mut open_at(&path(), true)?, &input, &owner, true)
+            }
+            "publish-external" => external::publish(
+                &mut open_at(&path(), true)?, &input, &machine,
+                |name, request| external::send(&machine, name, request),
+            ),
             "begin" => {
                 let owner = if let Some(owner) =
                     session_graph::send_origin().filter(|_| input.get("waiter_reference").is_none())
@@ -488,7 +523,7 @@ pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
         }
     })()
     .map_err(|e| e.to_string())?;
-    if args[0] == "begin" {
+    if matches!(args[0].as_str(), "begin" | "begin-external") {
         result["reply_host"] = json!(config.host());
     }
     println!("{result}");

@@ -215,3 +215,27 @@ Settled details expire after 30 days in bounded maintenance batches. Small
 declaration tombstones and operation receipts preserve UUID no-replay guarantees.
 Storage has a 1 GiB ceiling and fails explicitly at capacity. No GUI cache loads
 the full journal.
+
+## External results
+
+An active session can open a one-shot wait for an external build, CI run or
+Ops transition. Send a new `request_id` and a short `label` to
+`hgs wait begin-external --json` from that session. Keep `reply_ticket` private
+and give it to the process responsible for observing the result. The wait is
+already awaiting a result. The process can block in the CI command or watch
+for a meaningful state change while the native model turn ends.
+
+At the event, send the fields of the ticket and a `result` string (at most
+2048 bytes) to `hgs [@waiter] wait publish-external --json`. A successful
+guarded submission settles the wait. The result is delivered as an external
+event to the original run and conversation. A replay of the same result
+only reads the outcome. A different result requires its own wait.
+An unconfirmed delivery remains visible and is never offered again.
+A cancellation prevents a new admission. Once admitted, the original
+submission can already be in progress.
+
+For example, the CI worker can run `gh run watch RUN_ID --exit-status` in
+its own process, retain its log outside the prompt, and publish the run ID,
+exit status and a link when it finishes. An Ops watcher can publish the first
+threshold crossing from its existing read-only polling script. Short status
+updates belong in the external system until they require a decision.
