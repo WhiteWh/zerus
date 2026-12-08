@@ -77,6 +77,10 @@
   .usage td { height: 26px; padding: 0; border-bottom: 1px solid color-mix(in srgb, var(--z-color-divider) 60%, transparent); color: var(--z-color-text-2); }
   .usage tr:last-child td { border-bottom: 0; }
   .usage td:last-child { text-align: right; color: var(--z-color-text); }
+  .session-usage-breakdown .hint { overflow-wrap: anywhere; }
+  .session-usage-breakdown th, .session-usage-breakdown td { padding-inline: 3px; }
+  .session-usage-breakdown th { text-align: left; vertical-align: bottom; }
+  .session-usage-breakdown th:not(:first-child), .session-usage-breakdown td:not(:first-child) { text-align: right; }
   .insp-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 2px 2px 0; }
 
   .inspector { flex-shrink: 0; }
