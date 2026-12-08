@@ -427,6 +427,13 @@ pub(super) fn log_event_with_send(
     if let Some(origin) = turn_origin(record, event) {
         data["turn_origin"] = json!(origin);
     }
+    if ["UserPromptSubmit", "UserPromptQueued", "TurnStarted"].contains(&string(event, "hook_event_name"))
+        && string(&data, "agent_id").is_empty()
+    {
+        if let Some(trigger) = usage::economy::declared_trigger(string(event, "prompt")) {
+            data["reported_turn_trigger"] = json!(trigger);
+        }
+    }
     // A keep-warm ping is not the person's message, and its turn is no reply.
     if let Some(mark) = event["keep_warm"].as_str() {
         data["turn_origin"] = json!("keep_warm");

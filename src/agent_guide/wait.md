@@ -33,3 +33,14 @@ Cancel an abandoned wait: hgs wait cancel --json with request_id, wait_id,
 waiter_machine, expected_run_id and expected_conversation_id.
 List open and settled waits: hgs wait list --json with expected_run_id and
 expected_conversation_id; pass next_cursor as before for older entries.
+
+External CI, build and Ops results:
+  From the waiting session, send request_id and a short label to
+  hgs wait begin-external --json. Give only the reply_ticket to the job.
+  Finish the turn or leave the job in the background. The job waits for
+  completion or a meaningful change outside the model.
+  Publish once: ticket fields + result | hgs @WAITER_HOST wait publish-external --json
+  Result is plain text, at most 2048 bytes. The exact active conversation
+  receives one guarded input. Repeating the same result reads its status.
+  On budget_deferred, retain the result and publish again after usage refresh.
+  On unconfirmed delivery, inspect the original before opening another wait.

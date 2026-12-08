@@ -10689,3 +10689,33 @@ save remains uncertain and is never replayed. The desktop keeps the original
 intent and offers Check result, or an explicit confirmed discard of the draft
 followed by a fresh read. No catalog action launches a team or changes a
 running team's permissions.
+
+## Agent context economy
+
+`hgs inspect SESSION --summary` returns the exact session identity, activity,
+model and effort, bounded wait counts and available usage totals. It omits
+Activity messages and process details. Ordinary inspect retains the full
+interface. On hosted sessions supply the session name and the summary flag.
+
+Activity shows native usage by trigger when supported by the transcript.
+Timers and queued inputs use the native event type when available. External
+job, recovery and peer messages can carry a declared transport label. These
+labels describe telemetry and confer no authority. The counters cover
+observed requests. Older transcripts and large Codex transcript tails can
+have partial attribution, and missing cache buckets stay unknown.
+
+For an exact `hgs hooks SESSION --context --json` request, include the same
+request ID, run and conversation fields as for hook health. This opt-in view
+shows the account and project hook files that were read, bounded event counts,
+managed context generation and context sizes observed in the native transcript.
+No hook command or prompt body is returned. Native trust and the configuration
+actually loaded by a running provider still depend on that provider.
+
+Set an optional automatic allowance with
+`hgs account automatic-budget ACCOUNT --max-used 85`. Once a fresh measured
+account window reaches the threshold, Zerus defers keep-warm, recovery and
+external result callbacks for that account. The policy uses the existing
+credential-validated usage cache and leaves normal messages available.
+Refresh account usage after a hold or remove the threshold with `--off`.
+A held external job keeps its open wait and can publish the same result after
+the hold ends. Provider-owned automatic turns use the native provider's settings.

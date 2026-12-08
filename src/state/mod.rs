@@ -225,6 +225,7 @@ mod resume_input;
 mod scan_cache;
 mod schedules;
 mod waits;
+pub(crate) mod inspect_summary;
 pub(crate) mod watch_source;
 mod search;
 pub(crate) mod search_index;
@@ -2223,6 +2224,22 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
     }
     let explicit_archive = matches!(command.as_str(), "inspect" | "resume" | "rename" | "forget")
         && args.iter().any(|arg| arg == "--archive");
+    if command == "inspect" && args.iter().any(|arg| arg == "--summary") && !explicit_archive {
+        if let Some(name) = args.first() {
+            if opencode::exists(name) || dsh::exists(name) {
+                if args.len() != 2 {
+                    return Err("Hosted inspect --summary takes only the session name".into());
+                }
+                let output = if opencode::exists(name) {
+                    opencode::inspect(name, None)?
+                } else {
+                    dsh::inspect(name, None)?
+                };
+                println!("{}", inspect_summary::project(&output));
+                return Ok(0);
+            }
+        }
+    }
     if !explicit_archive && args.first().is_some_and(|name| opencode::exists(name)) {
         return opencode::dispatch(command, args);
     }
@@ -2266,10 +2283,16 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             let mut archive_id = None;
             let mut agent_id = None;
             let mut include_processes = true;
+            let mut summary = false;
             let mut read_observation = false;
             let mut current_read = false;
             let mut index = 1;
             while index < args.len() {
+                if args[index] == "--summary" {
+                    summary = true;
+                    index += 1;
+                    continue;
+                }
                 if args[index] == "--skip-processes" {
                     include_processes = false;
                     index += 1;
@@ -2301,6 +2324,13 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             if after < 0 {
                 return Err("cursor must be nonnegative".into());
             }
+            if summary {
+                if after != 0 || read_observation {
+                    return Err("--summary omits Activity history and read observations".into());
+                }
+                after = i64::MAX;
+                include_processes = false;
+            }
             let mut output = if let Some(id) = agent_id {
                 subagents::inspection(name, id, archive_id)?
             } else {
@@ -2308,6 +2338,9 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             };
             if read_observation && archive_id.is_none() && agent_id.is_none() {
                 read_marks::observation::enrich(&mut output);
+            }
+            if summary {
+                output = inspect_summary::project(&output);
             }
             println!("{output}");
         }

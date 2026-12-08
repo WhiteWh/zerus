@@ -122,9 +122,9 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs ls --json --local          this box as JSON (for the tray; no ssh)
        hgs [@host] status [--json] [--local]   version, sessions and background services here and on peers
        hgs [@host] version            this hgs version (also --version)
-       hgs [@host] hooks <session> --json   read scoped hook health (hooks-health-v1)
+       hgs [@host] hooks <session> [--context] --json   read scoped hook health (hooks-health-v1)
        hgs [@host] hooks --account ID [--repair] --json   inspect or explicitly repair handlers
-       hgs [@host] inspect <session> [--archive <id>] [--after <cursor>]   activity as JSON
+       hgs [@host] inspect <session> [--archive <id>] [--after <cursor>|--summary]   activity or compact state as JSON
        hgs [@host] inspect <session> --read-observation   raw shared reads for a current journal-backed main session
        hgs [@host] inspect <session> --current-read   with the reply and attention a read mark may acknowledge now
        hgs [@host] reference <session> --json [--archive ID] [--agent ID]   copy a session reference
@@ -142,7 +142,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] history <session> --json bounded exact public history
        hgs [@host] history-projection <session> --json retired and refreshed history rows
        hgs [@host] graph snapshot --json   bounded saved relationship metadata (partial coverage)
-       hgs [@host] wait begin|ack|finish|cancel|list|check-provider --json   explicit independent-agent waits (JSON stdin)
+       hgs [@host] wait begin|begin-external|publish-external|ack|finish|cancel|list|check-provider --json   explicit waits (JSON stdin)
        hgs [@host] terminal <session> --json scoped terminal screen/input
        hgs [@host] AGENT DIRECTORY --new -n TAG -d --launch-id UUID
        hgs account claude-gateway status|set|confirm-route --json   local experimental OmniRoute profile
@@ -199,6 +199,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] account default [ID]   show or select the default account for new sessions
        hgs [@host] account model-settings ID   inspect this account's native model catalog and launch defaults
        hgs [@host] account model-defaults ID --model MODEL [--effort LEVEL] [--revision REV]   defaults for new sessions
+       hgs [@host] account automatic-budget ID [--max-used PERCENT|--off]   quota reserve for background work
        hgs [@host] account permissions ID --mode bypass|provider|default [--revision REV]   default: bypass for Claude, Codex and Kimi
        hgs [@host] account compact-on-expiry ID --enabled true|false [--revision REV]   compact Kimi before an expired-cache send (default on)
        hgs [@host] account permission-scope ID --scope account|computer [--revision REV]   share the permission mode across the account's computers, or keep it per computer
@@ -1236,8 +1237,9 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         _ => {}
     }
     if args.first().is_some_and(|value| value.starts_with("zerus://")) {
-        let local_only = args.len() == 2 && args[1] == "--local";
-        if command != "inspect" || (args.len() != 1 && !local_only) || dry {
+        let local_only = has(&args[1..], "--local");
+        let summary = has(&args[1..], "--summary");
+        if command != "inspect" || args.len() != 1 + usize::from(local_only) + usize::from(summary) || dry {
             return Err(Error::new(1, "Use hgs inspect '<session reference>' for read-only session references"));
         }
         let reference = crate::session_reference::Reference::parse(&args[0])?;
@@ -1261,7 +1263,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             return remote(&config,&target,command,args,false);
         }
         local_sessions()?;
-        println!("{}", crate::session_reference::inspect(&config,&reference)?);
+        let record = crate::session_reference::inspect(&config,&reference)?;
+        println!("{}", if summary { state::inspect_summary::project(&record) } else { record });
         return Ok(0);
     }
     if command == "native-ui" {
@@ -2544,7 +2547,9 @@ fn remote_via(
         return Err(Error::new(1, refusal));
     }
     let mut args = args.to_vec();
-    if command == "inspect" && args.first().is_some_and(|arg| arg.starts_with("zerus://session?")) && args.len()==1 {
+    if command == "inspect" && args.first().is_some_and(|arg| arg.starts_with("zerus://session?"))
+        && !has(&args, "--local")
+    {
         args.push("--local".into());
     }
     if global_dry {
