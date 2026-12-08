@@ -141,6 +141,20 @@ it("waits for a delayed first page and requests the saved window once if it left
   expect(following()).toBe(false);
 });
 
+it("keeps loading text out of a quick switch and shows it when a first page is delayed", async () => {
+  const view = mount(); await settle();
+  const opening = () => view.host.querySelector('.activity .act-col[role="status"]');
+  batch(() => { view.setTarget("slow-" + serial); view.setRows([]); view.setLoaded(false); });
+  await settle();
+  expect(opening()).toBeNull();
+  await vi.advanceTimersByTimeAsync(150);
+  expect(opening()?.textContent).toContain("Reading activity");
+  batch(() => { view.setRows(events(100)); view.setLoaded(true); });
+  await settle();
+  expect(opening()).toBeNull();
+  expect(view.scroller.querySelector<HTMLElement>(".act-col")?.style.visibility).toBe("visible");
+});
+
 it("an explicit Latest request cancels restoration while the first page is pending", async () => {
   const view = mount(); await settle();
   const first = view.target();

@@ -1,6 +1,7 @@
 import { defaultRangeExtractor, type Range } from "@tanstack/solid-virtual";
 
 export const ACTIVITY_OVERSCAN = 8;
+export const ACTIVITY_ESTIMATED_ROW_HEIGHT = 96;
 // Keep the row straddling the top edge while width-dependent estimates settle.
 // Selection and playing media remain retained by activityRange.
 export const ACTIVITY_RESIZE_OVERSCAN = 1;
@@ -8,6 +9,14 @@ export const ACTIVITY_RESIZE_OVERSCAN = 1;
 /** Exclude retained media/selection/premeasure rows from width invalidation. */
 export function activityMeasureWindow(range: Pick<Range, "startIndex" | "endIndex"> | null, count: number, overscan = ACTIVITY_OVERSCAN): number[] {
   return range ? defaultRangeExtractor({ ...range, count, overscan }) : [];
+}
+
+/** Opening a transcript needs the final viewport, including an optional saved row. */
+export function activityOpeningWindow(count: number, viewportHeight: number, anchorIndex: number): number[] {
+  if (!count) return [];
+  const rows = Math.max(1, Math.ceil(viewportHeight / ACTIVITY_ESTIMATED_ROW_HEIGHT));
+  const startIndex = anchorIndex >= 0 ? anchorIndex : Math.max(0, count - rows);
+  return activityMeasureWindow({ startIndex, endIndex: Math.min(count - 1, startIndex + rows - 1) }, count);
 }
 
 /** Height estimates only: mounted rows still get their exact DOM measurement.

@@ -405,6 +405,7 @@
     border: 1px solid var(--z-color-divider); border-radius: var(--z-radius-dialog); background: var(--z-color-pane); overflow: hidden;
     animation: insp-in var(--insp-motion) var(--ease) both; }
   .inspector.leaving { position: absolute; z-index: 2; top: 0; right: 0; bottom: 8px; pointer-events: none; animation: insp-out var(--insp-motion) var(--ease) both; }
+  .inspector-space { flex: 0 0 auto; margin: 0 8px 8px 0; }
   :root[data-skin] .app:has(.layout-right) .inspector { margin-left: 0; }
   /* Width handle: the panel's left 8 px; only the centred grip shows (shared
      rule with the session list's handle in sessions.css). */
