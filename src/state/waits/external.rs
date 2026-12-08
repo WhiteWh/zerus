@@ -72,7 +72,9 @@ pub(super) fn publish(
             recorded == digest,
             "The original external result already owns this wait"
         );
-        return Ok(public(&value, &state));
+        if value["external_delivery"] != "budget_deferred" {
+            return Ok(public(&value, &state));
+        }
     }
     ensure!(state == "awaiting_result", "This wait is not open");
     ensure!(
@@ -95,6 +97,7 @@ pub(super) fn publish(
         .as_ref()
         .and_then(|row| crate::accounts::budget::hold(row, now()))
     {
+        value["external_digest"] = json!(digest);
         value["external_delivery"] = json!("budget_deferred");
         value["external_hold_reason"] = json!(reason);
         update(&transaction, &value, "awaiting_result")?;
