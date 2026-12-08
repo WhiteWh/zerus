@@ -1,5 +1,6 @@
 import { For, Show, createMemo } from "solid-js";
 import { tr, trNoop } from "../../i18n";
+import { InspectorCard } from "./InspectorCard";
 
 const triggers = [
   ["user_input", trNoop("User input")],
@@ -18,7 +19,7 @@ const object = (value: unknown): Record<string, unknown> =>
 const count = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : "—";
 
-export function ActivityUsage(props: { usage: unknown; wait: unknown }) {
+export function SessionUsageBreakdown(props: { usage: unknown; wait: unknown }) {
   const view = createMemo(() => object(props.usage));
   const latest = createMemo(() => triggers.find(([key]) => key === view().last_trigger)?.[1]);
   const rows = createMemo(() => {
@@ -42,13 +43,12 @@ export function ActivityUsage(props: { usage: unknown; wait: unknown }) {
   });
   return (
     <Show when={rows().length || sources().length || holds().length}>
-      <details class="act-older">
-        <summary>{tr("Request usage and context")}</summary>
+      <InspectorCard id="details-usage-breakdown" class="session-usage-breakdown" title={tr("Request usage and context")}>
         <Show when={latest()}>{(trigger) =>
           <div class="hint">{tr("Latest trigger: %1", tr(trigger()))}</div>
         }</Show>
         <Show when={rows().length}>
-          <table class="usage">
+          <div class="act-table-wrap"><table class="usage">
             <thead><tr>
               <th>{tr("Trigger")}</th><th>{tr("Requests")}</th>
               <th>{tr("Cached input")}</th><th>{tr("Fresh input")}</th><th>{tr("Output")}</th>
@@ -58,7 +58,7 @@ export function ActivityUsage(props: { usage: unknown; wait: unknown }) {
                 <td>{count(row.values.cache_read)}</td><td>{count(row.values.uncached_input)}</td>
                 <td>{count(row.values.output)}</td></tr>
             }</For></tbody>
-          </table>
+          </table></div>
           <div class="hint">{view().trigger_usage_partial === true
             ? tr("Observed requests from part of the native history.")
             : tr("Observed native requests for this conversation.")}</div>
@@ -72,7 +72,7 @@ export function ActivityUsage(props: { usage: unknown; wait: unknown }) {
             <Show when={source.values.truncation_observed === true}> {tr("Truncated output observed.")}</Show>
           </div>
         }</For>
-      </details>
+      </InspectorCard>
     </Show>
   );
 }

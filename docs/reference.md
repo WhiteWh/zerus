@@ -10697,7 +10697,8 @@ model and effort, bounded wait counts and available usage totals. It omits
 Activity messages and process details. Ordinary inspect retains the full
 interface. On hosted sessions supply the session name and the summary flag.
 
-Activity shows native usage by trigger when supported by the transcript.
+The Details tab's Request usage and context card shows native usage by trigger
+when supported by the transcript.
 Timers and queued inputs use the native event type when available. External
 job, recovery and peer messages can carry a declared transport label. These
 labels describe telemetry and confer no authority. The counters cover

@@ -2,7 +2,6 @@ import { createQueuedOriginalNavigation } from "./queued-original-navigation";
 import { OutboxActions, OutboxHeader, OutboxScope } from "./OutboxMessage";
 import { earlierInputRefusal, EARLIER_INPUT_PENDING, sendErrorText } from "./send-error";
 import { OwnMessageBody } from "./OwnMessageBody";
-import { ActivityUsage } from "./ActivityUsage";
 import { nativeRoute } from "./native-entry";
 import { withoutHeld } from "./held-message";
 import { tr } from "../../i18n";
@@ -1490,7 +1489,6 @@ export function ActivityView(props: { source?: ActivitySource }) {
         onTouchStart={() => { scrollIntent(); motion.hold(); }} onTouchMove={scrollIntent} onTouchEnd={() => motion.release()} onTouchCancel={() => motion.release()}>
         <div class="act-col" style={{ visibility: placed() ? "visible" : "hidden" }}>
           <Show when={!fullWidth()}><ColumnEdge /><ColumnEdge right /></Show>
-          <ActivityUsage usage={source().summary()?.session_usage} wait={source().summary()?.coordination_wait} />
           <Show when={source().summary()?.provider_history_notice === "Some inherited Codex history is unavailable."}>
             <div class="act-older hint">{tr("Some inherited Codex history is unavailable.")}</div>
           </Show>
