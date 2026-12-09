@@ -296,6 +296,87 @@ pub(super) fn child_policy_notice(
     Ok(())
 }
 
+/// Append one Zerus-side notice to a session's activity journal in its own
+/// transaction. The requester's managed task record is the authoritative
+/// consultation metadata; this is the session Activity projection of that
+/// record, so the journal write is best-effort and a journal failure never
+/// refuses the record. The event value is built by the caller; the journal
+/// supplies only its name, conversation and arrival order.
+pub(super) fn activity_notice(parent: &Value, event: &Value) -> Result<()> {
+    let mut db = event_db()?;
+    let tx = db.transaction().map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO events(name, conversation, payload) VALUES (?1, ?2, ?3)",
+        params![journal_name(parent), string(parent, "conversation_id"), event.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// A durable settings change can be projected again after either database's
+/// writer was busy or after a restart between projection and acknowledgement.
+pub(super) fn advisor_assignment_notice(name: &str, conversation: &str, event: &str) -> Result<()> {
+    let db = event_db_with_timeout(&root(), std::time::Duration::from_millis(100))?;
+    db.execute("INSERT OR IGNORE INTO events(name,conversation,payload) VALUES (?1,?2,?3)",
+        params![name, conversation, event]).map(|_| ()).map_err(|error| error.to_string())
+}
+
+fn retry_advisor_assignment_notices(record: &Value) {
+    let id = string(record, "session_id");
+    if session_id::canonical(id) && string(record, "archive_id").is_empty() {
+        let _ = advisor_settings::Store::project(&root(), id);
+    }
+}
+
+/// The bound on the Zerus-side notices one native provider session's Activity
+/// read merges: the newest notices, the window size the generic inspection's
+/// first page uses.
+const NATIVE_NOTICE_BOUND: usize = 100;
+
+/// Merge a bounded page of Zerus notices into a native provider's timeline.
+/// Both lists keep their own identity and native events keep provider order.
+pub(super) fn merge_zerus_notices(record: &Value, events: Vec<Value>) -> Vec<Value> {
+    retry_advisor_assignment_notices(record);
+    let load = || -> Result<Vec<Value>> {
+        let db = event_db()?;
+        let mut query = db.prepare(
+            "SELECT seq,payload FROM events WHERE name=?1 AND conversation=?2
+             AND json_extract(payload,'$.source') IN ('zerus_advisor','zerus_child_policy')
+             ORDER BY seq DESC LIMIT ?3",
+        ).map_err(|error| error.to_string())?;
+        let rows = query.query_map(
+            params![journal_name(record), string(record, "conversation_id"), NATIVE_NOTICE_BOUND as i64],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).map_err(|error| error.to_string())?;
+        let mut notices = Vec::new();
+        for row in rows {
+            let (seq, raw) = row.map_err(|error| error.to_string())?;
+            let mut notice: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+            if string(&notice, "message_id").is_empty() {
+                notice["message_id"] = json!(format!("journal:{seq}"));
+            }
+            notices.push(notice);
+        }
+        notices.reverse();
+        Ok(notices)
+    };
+    let Ok(mut notices) = load() else { return events; };
+    if notices.is_empty() { return events; }
+    let at = |event: &Value| event["at"].as_f64().unwrap_or(f64::INFINITY);
+    notices.sort_by(|a, b| at(a).total_cmp(&at(b)));
+    let mut merged = Vec::with_capacity(events.len() + notices.len());
+    let mut notices = notices.into_iter().peekable();
+    for event in events {
+        while notices.peek().is_some_and(|notice| at(notice) < at(&event)) {
+            merged.push(notices.next().expect("peeked notice"));
+        }
+        merged.push(event);
+    }
+    merged.extend(notices);
+    merged
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn child_policy_notice_tombstone_and_event_commit_together() {
@@ -331,6 +412,206 @@ fn child_policy_notice_tombstone_and_event_commit_together() {
     assert_eq!(rows(&db), 0);
 }
 
+/// The Activity projection of one consultation is best-effort, but it must land
+/// in the requesting session's own journal: its journal name and conversation,
+/// never another session's. The write happens in the global event journal, so
+/// this runs the fixture in a child process bound to a temporary state dir.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn activity_notice_projects_to_the_callers_own_journal() {
+    let state = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "state::journal::activity_notice_fixture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("HGS_STATE_DIR", state.path())
+        .env("ZERUS_ACTIVITY_NOTICE_FIXTURE", "1")
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+#[ignore = "private child of activity_notice_projects_to_the_callers_own_journal"]
+fn activity_notice_fixture() {
+    if std::env::var_os("ZERUS_ACTIVITY_NOTICE_FIXTURE").is_none() {
+        return;
+    }
+    std::fs::create_dir_all(root()).unwrap();
+    let parent = json!({"name":"claude/example/requester","conversation_id":"conv-1"});
+    let notice = json!({"type":"Notification","source":"zerus_advisor","origin":"task_notification",
+        "advisor_consultation":{"outcome":"consulted","advisor_name":"codex/example/advisor"}});
+    activity_notice(&parent, &notice).unwrap();
+    let (payload, name, conversation): (String, String, String) = event_db()
+        .unwrap()
+        .query_row(
+            "SELECT payload, name, conversation FROM events ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let saved: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(saved, notice);
+    assert_eq!(name, "claude/example/requester");
+    assert_eq!(conversation, "conv-1");
+    // A renamed session is projected to its journal name, never its display name.
+    let renamed = json!({"name":"claude/example/display","journal_name":"claude/example/journal","conversation_id":"conv-2"});
+    activity_notice(&renamed, &json!({"type":"Notification","source":"zerus_advisor"})).unwrap();
+    let (name, conversation): (String, String) = event_db()
+        .unwrap()
+        .query_row(
+            "SELECT name, conversation FROM events WHERE conversation = 'conv-2'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(name, "claude/example/journal");
+    assert_eq!(conversation, "conv-2");
+}
+
+/// The Activity projection of one consultation must reach every supported
+/// read path with its exact wire format: the generic inspection's journal
+/// read and the native providers' merged window. This runs the fixture in a
+/// child process bound to a temporary state dir, and builds the notice
+/// through the production constructor, never a hand-written shape.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn activity_notice_reaches_every_read_path() {
+    let state = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "state::journal::activity_notice_read_paths_fixture",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env("HGS_STATE_DIR", state.path())
+        .env("ZERUS_ACTIVITY_READ_PATHS_FIXTURE", "1")
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+#[ignore = "private child of activity_notice_reaches_every_read_path"]
+fn activity_notice_read_paths_fixture() {
+    if std::env::var_os("ZERUS_ACTIVITY_READ_PATHS_FIXTURE").is_none() {
+        return;
+    }
+    use crate::tasks::advisor::consultation_notice;
+    use zerus_replica::advisor::{Consultation, Outcome};
+    std::fs::create_dir_all(root()).unwrap();
+    // A requester on a native provider: the session Activity read merges the
+    // Zerus-side notices of this session into the provider's window.
+    let record = json!({"name":"dsh/project/current","conversation_id":"conv-1","run_id":"run-1"});
+    let consultation = Consultation {
+        checkpoint: "before-report-attempt".into(),
+        task_ref: "T-234567".into(),
+        attempt: "9d724474-4cf6-4be3-a00a-ae4b6feb064e".into(),
+        input_digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        wait_id: "wa1".into(),
+        outcome: Outcome::Consulted,
+        advisor_name: "codex/example/advisor".into(),
+        advisor_agent: "codex".into(),
+        advisor_account: "advisor@example.invalid".into(),
+        advisor_run: "advisor-run".into(),
+        advisor_conversation: "advisor-conv".into(),
+        advisor_reference:
+            "zerus://session?machine=m1&name=codex%2Fexample%2Fadvisor&conversation=advisor-conv&run=advisor-run"
+                .into(),
+        requester_reference:
+            "zerus://session?machine=m1&name=dsh%2Fproject%2Fcurrent&conversation=conv-1&run=run-1"
+                .into(),
+        delivery_request_id: Some("55555555-5555-4555-8555-555555555555".into()),
+    };
+    let caller = json!({"name":"dsh/project/current","run_id":"run-1","conversation_id":"conv-1"});
+    let notice = consultation_notice(&consultation, &caller, 1_733_700_000.5);
+    activity_notice(&record, &notice).unwrap();
+    // The generic read path: the journal rows exactly as `inspect` shapes them.
+    let db = event_db().unwrap();
+    let scope = activity_scope(&db, &record);
+    let rows =
+        timeline_rows(&db, journal_name(&record), Some("conv-1"), &scope, 0, 10, true).unwrap();
+    assert_eq!(rows.len(), 1);
+    let event = rows[0].event(&record).unwrap();
+    // The production wire format: the seconds `at` the transcript multiplies
+    // by 1,000, the bare outcome word the shared label switch matches, and
+    // both sides with their exact identity.
+    assert_eq!(event["at"].as_f64(), Some(1_733_700_000.5));
+    let advisor = &event["advisor_consultation"];
+    assert_eq!(advisor["outcome"].as_str(), Some("consulted"));
+    assert_eq!(advisor["requester_name"].as_str(), Some("dsh/project/current"));
+    assert_eq!(
+        advisor["requester_reference"].as_str(),
+        Some(consultation.requester_reference.as_str())
+    );
+    assert_eq!(
+        advisor["advisor_name"].as_str(),
+        Some(consultation.advisor_name.as_str())
+    );
+    assert_eq!(advisor["advisor_agent"].as_str(), Some("codex"));
+    assert_eq!(
+        advisor["advisor_account"].as_str(),
+        Some("advisor@example.invalid")
+    );
+    assert_eq!(advisor["checkpoint"].as_str(), Some("before-report-attempt"));
+    assert_eq!(advisor["wait_id"].as_str(), Some("wa1"));
+    assert_eq!(event["message_id"], notice["message_id"]);
+    // The native provider read path: the same notice merged into the
+    // provider's window, following it with a continued seq and its exact
+    // payload untouched.
+    let native = vec![
+        json!({"type":"AgentMessage","seq":7,"at":1_733_699_999.0,"source":"dsh_native","detail":"hello"}),
+        json!({"type":"AgentMessage","seq":8,"at":1_733_700_010.0,"source":"dsh_native","detail":"newer"}),
+    ];
+    let merged = merge_zerus_notices(&record, native);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0]["source"].as_str(), Some("dsh_native"));
+    let notice_event = &merged[1];
+    assert_eq!(notice_event["source"].as_str(), Some("zerus_advisor"));
+    assert!(notice_event["seq"].is_null());
+    assert_eq!(merged[2]["seq"].as_i64(), Some(8));
+    assert_eq!(notice_event["at"].as_f64(), Some(1_733_700_000.5));
+    assert_eq!(notice_event["advisor_consultation"]["outcome"].as_str(), Some("consulted"));
+    assert_eq!(
+        notice_event["advisor_consultation"]["requester_name"].as_str(),
+        Some("dsh/project/current")
+    );
+    assert_eq!(
+        notice_event["advisor_consultation"]["advisor_name"].as_str(),
+        Some(consultation.advisor_name.as_str())
+    );
+    assert_eq!(notice_event["message_id"], notice["message_id"]);
+    // A hook-shaped journal row never merges: the provider window is the
+    // conversation itself, and duplicating it would show the turn twice.
+    let db = event_db().unwrap();
+    for _ in 0..=NATIVE_NOTICE_BOUND {
+        db.execute("INSERT INTO events(name, conversation, payload) VALUES (?1, ?2, ?3)",
+            params![journal_name(&record), record["conversation_id"].as_str(), r#"{"type":"UserPromptSubmit","source":"hook"}"#]).unwrap();
+    }
+    let merged = merge_zerus_notices(&record, vec![]);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0]["source"].as_str(), Some("zerus_advisor"));
+    assert_eq!(merged[0]["message_id"], notice["message_id"]);
+}
+
 fn event_db_at(root: &Path) -> Result<Connection> {
     event_db_with_timeout(root, std::time::Duration::from_secs(3))
 }
@@ -359,6 +640,10 @@ fn event_db_with_timeout(root: &Path, timeout: std::time::Duration) -> Result<Co
     db.busy_timeout(timeout).map_err(|e| e.to_string())?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, name TEXT, conversation TEXT, payload TEXT);
         CREATE INDEX IF NOT EXISTS events_session ON events(name, conversation, seq);
+        CREATE INDEX IF NOT EXISTS events_zerus_notices ON events(name, conversation, seq)
+        WHERE json_extract(payload,'$.source') IN ('zerus_advisor','zerus_child_policy');
+        CREATE UNIQUE INDEX IF NOT EXISTS events_advisor_assignment ON events(name, conversation, json_extract(payload,'$.message_id'))
+        WHERE json_extract(payload,'$.source')='zerus_advisor' AND json_type(payload,'$.advisor_assignment')='object';
         CREATE INDEX IF NOT EXISTS events_subagent_activity ON events(name, conversation,
             json_extract(payload, '$.agent_id'), seq);
         CREATE INDEX IF NOT EXISTS events_kimi_completions ON events(name, conversation,
@@ -1476,6 +1761,9 @@ pub(super) fn inspection_with(
         output["kimi_turns"] = json!([]);
         output["kimi_turns_complete"] = json!(false);
         output["cache_hint"] = Value::Null;
+    }
+    if archive_id.is_none() {
+        retry_advisor_assignment_notices(&record);
     }
     let db = event_db()?;
     // A fork recorded before its lineage finds its source once (zerus-b4qk),

@@ -740,6 +740,25 @@ pub(in crate::state) fn codex_turn(payload: &Value) -> Option<Value> {
     native_turn("codex", payload)
 }
 
+/// Verify that the marked composer message belongs to the currently active
+/// Codex turn. Used for advisory scoping only; this grants no person authority.
+pub(in crate::state) fn advisor_turn(record: &Value, receipt: &Value, turn: &Value) -> bool {
+    let Some(source) = source(Path::new(string(record, "transcript")), Some(string(record, "conversation_id"))) else {
+        return false;
+    };
+    let latest_boundary = source.rows.iter().rev().find(|row| {
+        row["type"] == "event_msg" && matches!(string(&row["payload"], "type"),
+            "task_started" | "turn_started" | "task_complete" | "turn_complete" | "turn_aborted")
+    });
+    latest_boundary.is_some_and(|row| {
+        let payload = &row["payload"];
+        matches!(string(payload, "type"), "task_started" | "turn_started")
+            && codex_turn(payload).as_ref() == Some(turn)
+    }) && scan(&source.rows, "codex", record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY),
+        None, |input, native| native == Some(turn) && input == string(receipt, "submitted_text")).is_some()
+        && source.current()
+}
+
 fn native_turn(agent: &str, payload: &Value) -> Option<Value> {
     if agent == "kimi" {
         return payload["turnId"]

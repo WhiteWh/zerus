@@ -122,6 +122,9 @@
   .sc-foot { top: 62px; height: 20px; font-size: 10px; color: var(--z-list-muted); }
   .sc-title { flex: 0 1 auto; font-size: 14px; font-weight: 600; line-height: 21px; }
   .sc-mute { flex: none; margin-right: 4px; color: var(--z-list-badge-muted); }
+  .sc-advisor { display: inline-grid; place-items: center; flex: none; width: 23px; height: 20px; margin-inline-start: 5px; border-radius: 4px; }
+  .sc-advisor:hover, .sc-advisor:focus-visible { background: var(--z-color-hover); }
+  .sc-advisor:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
   /* The crossed bell sits right after the name (owner, 2026-11-08). */
   .sc-title + .sc-mute { margin-left: 6px; margin-right: 0; }
   .sc-l1 > .sbadge { margin-left: 8px; flex-shrink: .001; }
@@ -400,8 +403,13 @@
   .strip-tile[data-frame="waiting"] { --frame: var(--z-list-frame-waiting); }
   .strip-tile[data-frame="muted"] { --frame: var(--z-list-frame-muted); }
   /* One centred block: marks 20 + 7 + 16 per name line + 5 + 13 (stripLayout). */
-  .st-block { position: absolute; left: 8px; right: 8px; top: 5px; bottom: 5px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; }
+  .strip-tile-open { position: absolute; inset: 0; border-radius: inherit; }
+  .strip-tile-open:focus-visible { outline: 2px solid var(--z-color-accent); outline-offset: 1px; }
+  .st-block { position: absolute; left: 8px; right: 8px; top: 5px; bottom: 5px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; pointer-events: none; }
   .st-top { position: relative; align-self: stretch; display: flex; justify-content: space-between; height: 20px; flex: none; }
+  .st-block:has(.sc-advisor) { left: 5px; right: 5px; }
+  .st-top .sc-advisor { width: 18px; margin-inline-start: 0; pointer-events: auto; }
+  .st-top:has(.sc-advisor) .sc-favorite { margin-inline-start: 0; }
   .st-status, .st-provider { position: relative; }
   .st-provider { margin-top: 1px; }
   .strip-tile .sbadge.k-neutral::after, .strip-child .sbadge.k-neutral::after { content: ""; position: absolute; left: 10.5px; top: 8px; width: 5px; height: 5px; border-radius: 50%; background: var(--z-list-muted); opacity: .6; }
@@ -410,6 +418,7 @@
   .st-question { position: absolute; left: 19px; top: -5px; width: 12px; height: 12px; border-radius: 50%; background: var(--z-list-badge-attention-bg); color: var(--z-list-badge-attention-fg); font: 700 9px/12px var(--z-font-ui); text-align: center; font-style: normal; box-shadow: 0 0 0 2px var(--z-list-tile-surface); }
   .st-question.muted { background: var(--z-list-chip); color: var(--z-list-badge-muted); }
   .st-mute { position: absolute; left: 50%; top: 3px; margin-left: -7px; color: var(--z-list-badge-muted); }
+  .st-top:has(.sc-advisor) .st-mute { width: 11px; height: 11px; left: -3px; top: -3px; margin-left: 0; }
   .st-name { flex: none; margin-top: 7px; max-width: 100%; font-size: 12px; font-weight: 600; line-height: 16px; text-align: center; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
   .st-state { flex: none; margin-top: 5px; max-width: 100%; font-size: 10px; font-weight: 500; line-height: 13px; color: var(--z-list-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .st-state[data-tone="working"] { color: var(--z-list-tone-working); }

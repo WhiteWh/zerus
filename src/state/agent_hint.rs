@@ -141,6 +141,10 @@ fn decide(record: &mut Value, event: &Value, enabled: bool) -> Option<&'static s
 /// One stable UTF-8 JSON document, serialized before the first stdout write.
 /// Field order is explicit and does not depend on serde_json map features.
 pub(super) fn output(writer: &mut impl Write, context: &str) -> Result<()> {
+    output_event(writer, context, "SessionStart")
+}
+
+pub(super) fn output_event(writer: &mut impl Write, context: &str, event: &'static str) -> Result<()> {
     #[derive(serde::Serialize)]
     struct Fields<'a> {
         #[serde(rename = "additionalContext")]
@@ -156,16 +160,16 @@ pub(super) fn output(writer: &mut impl Write, context: &str) -> Result<()> {
     let output = Output {
         fields: Fields {
             context,
-            event: "SessionStart",
+            event,
         },
     };
     let mut bytes =
-        serde_json::to_vec(&output).map_err(|_| "Could not encode SessionStart context")?;
+        serde_json::to_vec(&output).map_err(|_| format!("Could not encode {event} context"))?;
     bytes.push(b'\n');
     writer
         .write_all(&bytes)
         .and_then(|()| writer.flush())
-        .map_err(|_| "Could not write SessionStart context; delivery is unknown".into())
+        .map_err(|_| format!("Could not write {event} context; delivery is unknown"))
 }
 
 pub(super) fn output_for(agent: &str, writer: &mut impl Write, context: &str) -> Result<()> {

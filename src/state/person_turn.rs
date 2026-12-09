@@ -250,6 +250,24 @@ pub(crate) fn delivered(record: &Value, receipt: &Value, native: &Value) -> bool
     }
 }
 
+pub(super) fn advisor_scope(config: &crate::config::Config, record: &Value) -> Option<Value> {
+    let turn = &record[FIELD];
+    if !cfg!(target_os = "linux") || record["agent"] != "codex" || record["main_done"] != false
+        || turn["run_id"] != record["run_id"] || turn["conversation_id"] != record["conversation_id"]
+        || input::acceptance::codex_turn(&json!({"turn_id":turn["native_turn"]})).is_none()
+    {
+        return None;
+    }
+    let (request, receipt, mark) = marked_pending(config, record)?;
+    let now_ms = (now() * 1000.0) as i64;
+    let native = &turn["native_turn"];
+    (turn["request_id"] == request && turn["admitted_at"] == mark.at
+        && (0..=crate::desktop::person_mark::TURN_MS).contains(&(now_ms - mark.at))
+        && receipt["status"] == "submitted" && receipt["sender"].is_null()
+        && input::acceptance::advisor_turn(record, &receipt, native))
+        .then(|| native.clone())
+}
+
 /// Binds or ends the person turn for one admitted main hook event, after the
 /// hook's own activity and acceptance updates and before it writes.
 pub(super) fn observe(record: &mut Value, event: &Value, before: &Before) {

@@ -122,7 +122,10 @@ impl Reference {
         }
         Ok(reference)
     }
-    fn uri(&self) -> String {
+    /// The `zerus://session?...` URI of this reference, percent-encoded. The
+    /// advisor binding keeps it so the interface can show and resolve the
+    /// exact connection.
+    pub(crate) fn uri(&self) -> String {
         let fields = [
             ("machine", &self.machine),
             ("host", &self.host),
@@ -291,7 +294,7 @@ fn caller(config: &Config) -> cli::Result<Option<(Reference, String)>> {
     from_record(config, &record).map(Some)
 }
 
-fn from_record(config: &Config, record: &Value) -> cli::Result<(Reference, String)> {
+pub(crate) fn from_record(config: &Config, record: &Value) -> cli::Result<(Reference, String)> {
     let text = |key: &str| record[key].as_str().unwrap_or_default().to_owned();
     let reference = Reference {
         machine: swarm::local_node_id(config).map_err(|e| Error::new(1, e.to_string()))?,

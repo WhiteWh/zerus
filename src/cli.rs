@@ -1338,7 +1338,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     }
     if command == "send" && args.len() == 2 && args[1] == "--json" && !dry {
         if let Some(origin) = state::session_graph::send_origin() {
-            return state::session_graph::forward_send(&target, args, origin);
+            return state::session_graph::forward_send(&target, target.is_empty() || config.is_self(&target), args, origin);
         }
     }
     if command == "account" && args.first().is_some_and(|op| op == "claude-gateway") {
@@ -5762,7 +5762,12 @@ mod tests {
 
     /// A session reference's verified hop is a route to another computer
     /// too: a person-only command is refused there for an agent before any
-    /// ssh, and the person's goes on (zerus-ppd26.12).
+    /// ssh, and the person's goes on (zerus-ppd26.12). The person's path is
+    /// also subject to the real-ancestry refusal person_only_forwarding
+    /// applies (zerus-m7b08): below a marked agent it refuses even a cleared
+    /// caller marker, so the test branches on the real ancestry instead of
+    /// assuming a clean process tree and stays deterministic in any
+    /// environment.
     #[test]
     fn a_reference_hop_checks_person_only_commands_before_ssh() {
         let config = Config {
@@ -5779,6 +5784,15 @@ mod tests {
         };
         let machine = Some("55555555-5555-4555-8555-555555555555");
         let args = ["zerus://session".to_owned(), "--json".to_owned()];
+        // The person's path carries the real-ancestry refusal
+        // (zerus-m7b08) where person_only_forwarding applies it: below a
+        // marked agent it refuses even a cleared caller marker, before any
+        // ssh. Branch on the actual refusal once, so the test is
+        // deterministic in a clean tree and in an agent's process tree.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let below_agent = crate::tasks::person::check().is_err();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let below_agent = false;
         for command in PERSON_ONLY_FORWARDED {
             TEST_AGENT.with(|agent| agent.set(Some(true)));
             let refused = remote_via(&config, "peer", command, &args, true, machine).unwrap_err();
@@ -5789,11 +5803,12 @@ mod tests {
                 refused.message
             );
             TEST_AGENT.with(|agent| agent.set(Some(false)));
-            assert_eq!(
-                remote_via(&config, "peer", command, &args, true, machine).unwrap(),
-                0,
-                "{command}"
-            );
+            let forwarded = remote_via(&config, "peer", command, &args, true, machine);
+            if below_agent {
+                assert_eq!(forwarded.unwrap_err().code, 1, "{command}");
+            } else {
+                assert_eq!(forwarded.unwrap(), 0, "{command}");
+            }
         }
         TEST_AGENT.with(|agent| agent.set(None));
     }

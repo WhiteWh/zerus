@@ -814,6 +814,7 @@ impl TaskDoc {
                     of: string(&entry, "of"),
                     quick_review: decode(&entry, "quick_review").ok(),
                     technical_review: decode(&entry, "technical_review").ok(),
+                    advisor_consultation: decode(&entry, "advisor_consultation").ok(),
                     person_request: string(&entry, "person_request")
                         .and_then(|raw| serde_json::from_str(&raw).ok()),
                 },
@@ -1285,6 +1286,25 @@ impl TaskDoc {
         self.log("stage", actor, now, to.as_str(), None)?;
         self.commit()?;
         Ok(())
+    }
+
+    /// One advisor consultation fact under the owning writer. Advisory
+    /// metadata only: no stage change, no settlement, no verdict effect.
+    pub(crate) fn record_advisor_consultation(
+        &mut self,
+        consultation: &crate::advisor::Consultation,
+        writer: &SessionKey,
+        message: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.writable()?;
+        let actor = Actor::Agent(writer.clone());
+        let entry = self.log("advisor_consultation", &actor, now, message, None)?;
+        entry.insert(
+            "advisor_consultation",
+            serde_json::to_string(consultation)?,
+        )?;
+        self.commit()
     }
 
     pub(crate) fn record_technical_review(

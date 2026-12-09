@@ -996,6 +996,7 @@ mod tests {
             person_request: None,
             quick_review: None,
             technical_review: None,
+            advisor_consultation: None,
         }
     }
 

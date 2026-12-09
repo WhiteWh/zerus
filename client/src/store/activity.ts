@@ -69,6 +69,15 @@ export function opencodePromptId(e: ActivityEvent): string | undefined {
 export function eventKey(e: ActivityEvent): string {
   const opencode = opencodePromptId(e);
   if (opencode) return `p:opencode:${opencode}`;
+  // The Zerus-side notices (advisor consultations, child-policy advisories)
+  // carry a stable identity digest of their exact fact. The journal merges
+  // them into a native provider window with a synthetic seq that continues
+  // after the provider's newest maximum, so every new native event renumbers
+  // the notices: a notice keyed on its mutable seq moves its row, takes a key
+  // that used to identify another row, and sorts an older notice below later
+  // messages. Its own identity is stable, so it keys before the seq branch.
+  if (typeof e.source === "string" && e.source.startsWith("zerus_")
+      && typeof e.message_id === "string" && e.message_id) return `n:${e.source}:${e.message_id}`;
   if (typeof e.seq === "number" && e.seq > 0) return `s${e.seq}`;
   const voice = e.voice && typeof e.voice.id === "string" ? e.voice.id : "";
   if (e.source === "hgs_voice" && (voice || e.message_id)) return `v${voice || e.message_id}`;

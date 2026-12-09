@@ -51,7 +51,8 @@ const INDEXED_FOLDERS: [&str; 9] = [
 ];
 /// Single files and folders whose own stamp counts. Archive files are added or
 /// removed, which changes the folder.
-const PATHS: [&str; 4] = ["coordination/waits.sqlite3", "coordination/waits.sqlite3-wal", "coordination/waits.sqlite3-journal", "archives"];
+const PATHS: [&str; 5] = ["coordination/waits.sqlite3", "coordination/waits.sqlite3-wal",
+    "coordination/waits.sqlite3-journal", "archives", crate::state::advisor_settings::FILE];
 
 fn entry(path: &Path, metadata: &fs::Metadata) -> u64 {
     let mut hasher = DefaultHasher::new();

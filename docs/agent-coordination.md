@@ -117,6 +117,75 @@ acknowledgements cannot reopen completed waits; cancelled waits reject late
 results. Operation UUIDs bind exact payloads and produce transactional idempotent
 receipts. Settlement never sends, resumes or retries a native conversation.
 
+## Consult a configured Advisor
+
+The advisory pilot runs on the requester's computer. In the requesting
+session, open **Details → Advisor** and click the current value. Pick another
+saved agent session or enter its native session ID, durable Zerus session ID,
+or full session reference. The choice assigns an advisor to that requester
+without sending any input. The session list shows an icon when a requester
+has an advisor. Activity in an established conversation shows assignment,
+replacement and removal as Zerus notices. Retries reuse the same version and
+notice. Activity also retries a projection held up by a busy journal.
+
+The requester can read its assignment with `hgs task advisor-binding --json`
+and `{"op":"status"}` on stdin. The start acknowledgement for a managed task
+supplies conditional Advisor instructions when the requester has a binding.
+Tracked main Codex sessions on Linux and macOS receive the current setting at
+`SessionStart`, `UserPromptSubmit` or `PostToolUse`. The first supported hook
+after a change can update a working session's model context. A waiting session
+receives it on its next native boundary. The hook reads a single saved version
+and records the version after emitting it, including a removal. Repeated hooks
+in the same conversation omit that version. Rapid changes yield the latest
+snapshot. The hook reads the owner-authorized setting on both terminal and
+composer input. An ordinary Linux Codex consultation proves its marked
+composer turn when opening the wait.
+
+The agent can choose to consult when a second opinion could change a
+consequential decision. It shares
+only a focused question and the minimum relevant excerpt. The receiving agent
+is asked to advise only, without executing changes or starting another consultation.
+
+Run `hgs guide advisor` for both sides of the exchange. Its read-only `prepare`
+operation resolves the selected conversation's current run and checks whether it
+is available. A failed preflight sends nothing and the requester continues.
+The binding ID pins the selection the requester prepared. An ordinary Linux Codex
+consultation uses `advisor session-turn`, and the CLI verifies the active native
+turn against the marked composer message before reserving it. Only one reservation
+is allowed for that turn. Its two-minute window and its exact, guarded delivery
+receipts are recorded in the wait journal, with settlement shown in Activity.
+An expired turn wait stops appearing in current wait previews. The requester can
+still cancel it or the advisor can settle an on-time delivery.
+
+A managed task can consult once at `before-report-attempt`. Consultation leaves
+the task's approval and report under the requester's control.
+
+1. In the requesting session, run `hgs wait begin --json` with a fresh
+   `request_id`, the selected advisor's current `producer_reference`, the
+   label `advisor T-xxxxxx ATTEMPT_UUID before-report-attempt`, and
+   `consultation_summary` of up to 8,000 characters. Pass the returned
+   `advisor_request` unchanged to `hgs send ADVISOR --json`. It contains the
+   selected excerpt and reply ticket. Acknowledgement verifies this delivery.
+2. The advisor acknowledges the ticket. For its result, it uses the ticket's
+   `result_request_id` as the **send** `request_id`. It finishes the wait with
+   the original ticket and a fresh **finish** `request_id`. The journal checks
+   the reserved delivery UUID, the advisor run and the requester run against
+   the send receipt. It judges the 30-minute deadline by the recorded
+   submission time.
+3. Before reporting the task, run
+   `hgs task advisor PROJECT/T-xxxxxx --attempt ATTEMPT_UUID --json`.
+   Pass `checkpoint`, the same `summary`, the `wait_id`, the outcome
+   `consulted`, and the reply's `delivery_request_id` on stdin. The task
+   history and Activity show both identities and the recorded outcome.
+4. If the consultation is abandoned, cancel its wait and record `cancelled`
+   with the same summary and wait ID. After cancelling, the requester can
+   record `unavailable` instead. A verified reply after the earlier of
+   the deadline and cancellation can be recorded as `late` against its
+   original cancelled consultation, with its original attempt and
+   `delivery_request_id`. The original requester can record the late reply
+   after a new attempt starts. It also records the cancellation if the task
+   history lacks it. Preserve the original receipts when delivery is uncertain.
+
 ## Check a missing result
 
 The waiting session can check one acknowledged dependency with a producer on

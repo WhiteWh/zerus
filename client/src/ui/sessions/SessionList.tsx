@@ -1,7 +1,8 @@
 import { TextInput } from "../lib/TextField";
 import { ListingIssues } from "./ListingIssues";
 import { steadyTitle } from "../lib/steady-title";
-import { inspectSession, windowVisibility } from "../../bridge";
+import { advisorBinding, inspectSession, windowVisibility } from "../../bridge";
+import { openSession } from "../../store/desk";
 import { sessionTerminalEntry } from "../../store/sessionTerminal";
 import { groupOf } from "../../store/organization";
 import { taskDragOver, taskDrop } from "../../store/taskAssignment";
@@ -9,12 +10,12 @@ import { For, Show, Suspense, batch, createMemo, createEffect, createSignal, laz
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { Icon } from "../lib/icons";
 import { tr, trNoop } from "../../i18n";
-import { listRows, membersByGroup, rowHeight, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, hiddenFormerParentKey, setHiddenFormerParentKey, type Container, type Row } from "./model";
+import { listRows, listedSessionIgnoringCollapse, membersByGroup, rowHeight, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, hiddenFormerParentKey, setHiddenFormerParentKey, type Container, type Row } from "./model";
 import { parentBadgeText,
-  SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, StatusBadge, badgeKind, statusCaption, stripCaption,
+  SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, AdvisorMark, StatusBadge, badgeKind, statusCaption, stripCaption,
   emphasis, childStatus, captionText, openCodeAvailabilityCaption, refusalCaption, gitTooltip, paletteIndex, folderOf, ProviderGlyph,
 } from "./SessionCard";
-import { agentKind, catalog, computerConnected, computerFresh, computerOffline } from "../../store/catalog";
+import { agentKind, catalog, computerConnected, computerFresh, computerOffline, sessionRowId } from "../../store/catalog";
 import { servicePausedEmpty } from "../components/DesktopServiceStatus";
 import { CleanupReviewButton } from "../screens/CleanupChip";
 import { visibleUnreadReply } from "../../store/attention";
@@ -979,6 +980,7 @@ export function sessionRowName(row: Row | undefined): string | undefined {
 function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
+  if (row.session.advisorBindingId) parts.push(tr("Has an advisor"));
   if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
   else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {
@@ -986,6 +988,33 @@ function cardDescription(row: Row | undefined): string | undefined {
     parts.push(...teamSummary(row.team));
   }
   return parts.length ? parts.join("\n") : undefined;
+}
+
+let advisorOpenSerial = 0;
+async function openAdvisorSession(session: Session): Promise<void> {
+  const { computer, sessionId, advisorBindingId } = session;
+  if (!sessionId || !advisorBindingId) return;
+  const serial = ++advisorOpenSerial;
+  const initialPage = page();
+  const initialSelection = selectedKey();
+  const current = () => serial === advisorOpenSerial && page() === initialPage && selectedKey() === initialSelection;
+  try {
+    const { binding } = await advisorBinding(computer, sessionId);
+    if (!current()) return;
+    const advisor = binding?.id === advisorBindingId ? binding.advisor : undefined;
+    const key = advisor && sessionRowId().get(
+      `${computer}\n${advisor.session_id}\n${advisor.conversation}`,
+    );
+    const target = key ? catalog.rows[key] : undefined;
+    if (!target || target.state === "archived") {
+      notify("warn", tr("The session is no longer available."), false, "advisor-open", tr("Advisor"));
+      return;
+    }
+    openSession({ computer: target.computer, key: target.catalogKey, attention: true, preserveFilters: true },
+      { keepFiltersIf: listedSessionIgnoringCollapse });
+  } catch (error) {
+    if (current()) notify("error", String(error), false, "advisor-open", tr("Advisor"));
+  }
 }
 
 /** One virtual row, bound to its id: content updates in place while the row exists. */
@@ -1051,10 +1080,10 @@ function ListRow(props: { id: string; list: RowSource }) {
             onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }} onClick={(e) => selectSession(v().session.key, e)}
             onContextMenu={(e) => sessionContextMenu(e, v().session)}
             onDblClick={(e) => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey) setRowCompact(v().session.key, !compactRows[v().session.key]); }}>
-            <Show when={!v().compactRow} fallback={<CompactCard onOpenActivity={openActivity} onOpenTeam={() => openSessionTeam(v().session.key)} agentTeamSummary={v().agentTeamSummary} agentTeamName={v().agentTeamName} agentTeamRole={v().agentTeamRole} session={v().session} selected={selectedKey() === v().session.key || !!multi[v().session.key]} onExpand={() => setRowCompact(v().session.key, false)}
+            <Show when={!v().compactRow} fallback={<CompactCard onOpenActivity={openActivity} onOpenAdvisor={openAdvisorSession} onOpenTeam={() => openSessionTeam(v().session.key)} agentTeamSummary={v().agentTeamSummary} agentTeamName={v().agentTeamName} agentTeamRole={v().agentTeamRole} session={v().session} selected={selectedKey() === v().session.key || !!multi[v().session.key]} onExpand={() => setRowCompact(v().session.key, false)}
               team={v().team} onToggleTeam={() => setTeamCollapsed(v().session.key, !v().team!.collapsed)}
               fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} />}>
-              <SessionCard onOpenActivity={openActivity} onCompact={() => setRowCompact(v().session.key, true)} onOpenTeam={() => openSessionTeam(v().session.key)} agentTeamSummary={v().agentTeamSummary} agentTeamName={v().agentTeamName} agentTeamRole={v().agentTeamRole} session={v().session} selected={(selectedKey() === v().session.key && !subagentOpen()) || !!multi[v().session.key]} expandable={v().expandable}
+              <SessionCard onOpenActivity={openActivity} onOpenAdvisor={openAdvisorSession} onCompact={() => setRowCompact(v().session.key, true)} onOpenTeam={() => openSessionTeam(v().session.key)} agentTeamSummary={v().agentTeamSummary} agentTeamName={v().agentTeamName} agentTeamRole={v().agentTeamRole} session={v().session} selected={(selectedKey() === v().session.key && !subagentOpen()) || !!multi[v().session.key]} expandable={v().expandable}
                 expanded={!!expandedChildren[v().session.key]} onToggleChildren={() => setExpandedChildren(v().session.key, !expandedChildren[v().session.key])}
                 team={v().team} onToggleTeam={() => setTeamCollapsed(v().session.key, !v().team!.collapsed)}
                 fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} />
@@ -1210,10 +1239,11 @@ function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource
   // A tooltip: no live seconds, and it holds still under the pointer (zerus-5ryrx).
   const tip = steadyTitle(() => [`${s().name}: ${statusCaption(s(), false)}`, props.row.agentTeamName ? tr("Team: %1", props.row.agentTeamName) : "", props.row.agentTeamRole, s().summary, `${folderOf(s())}${s().branch ? ` / ${s().branch}` : ""} on ${s().machine}`, s().git ? gitTooltip(s(), now() * 1000) : "", optionalCount() ? `${optionalCount()} optional question(s) waiting` : ""].filter(Boolean).join("\n"));
   return (
-    <button class="strip-tile" classList={{ selected: selectedKey() === s().key, "context-target": visibleMenu()?.sessionKey === s().key, dragged: dragItem()?.id === s().key }} data-frame={frame()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave} onClick={() => selectSession(s().key)}
+    <div class="strip-tile" classList={{ selected: selectedKey() === s().key, "context-target": visibleMenu()?.sessionKey === s().key, dragged: dragItem()?.id === s().key }} data-frame={frame()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave} onClick={() => selectSession(s().key)}
       draggable={POINTER_DRAG ? undefined : "true"} onDragStart={(e) => startDrag(e, { kind: "session", id: s().key })}
       onPointerDown={(e) => pointerOrganize(e, { kind: "session", id: s().key }, props.list)}
       onContextMenu={(e) => sessionContextMenu(e, s())}>
+      <button type="button" class="strip-tile-open" aria-label={s().name} />
       <span class="st-block">
         <span class="st-top">
           <span class="st-status">
@@ -1222,6 +1252,7 @@ function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource
           </span>
           <Show when={s().muted}><Icon name="mute" size={14} class="st-mute" /></Show>
           <FavoriteMark session={s()} />
+          <AdvisorMark session={s()} onOpen={openAdvisorSession} />
           <span class="st-provider">
             <AgentBadge agent={s().agent} narrow />
             <Show when={optionalCount()}><i class="st-question" classList={{ muted: !!s().muted }}>?</i></Show>
@@ -1230,6 +1261,6 @@ function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource
         <span class="st-name">{s().title}</span>
         <span class="st-state" data-tone={kind()}>{stripCaption(s())}</span>
       </span>
-    </button>
+    </div>
   );
 }
