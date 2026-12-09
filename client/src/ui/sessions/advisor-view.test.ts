@@ -235,6 +235,17 @@ describe("candidateScan", () => {
     return { order, rows };
   };
 
+  it("finds the copied session ID and omits the requesting session", () => {
+    const { order, rows } = catalogOf([["", "codex/task"], ["", "opencode/review"]]);
+    rows[order[0]].sessionId = "durable-requester";
+    rows[order[1]].sessionId = "durable-advisor";
+    rows[order[1]].conversationId = "ses_Example";
+    expect(candidateScan(order, rows, "", "ses_example", 50, undefined, "durable-requester").rows)
+      .toEqual([rows[order[1]]]);
+    expect(candidateScan(order, rows, "", "", 50, undefined, "durable-requester").rows)
+      .toEqual([rows[order[1]]]);
+  });
+
   it("collects a computer's rows in arrival order, honouring the search", () => {
     const { order, rows } = catalogOf([
       ["peer", "codex/one/alpha"],

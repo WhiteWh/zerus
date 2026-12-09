@@ -144,7 +144,8 @@ export function candidateScan(
     const row = rows[order[index]];
     read += 1;
     if (row && row.computer === which && (!requester || row.sessionId !== requester)
-      && (!needle || row.name.toLowerCase().includes(needle) || row.sessionId?.includes(needle))) out.push(row);
+      && (!needle || row.name.toLowerCase().includes(needle) || row.sessionId?.includes(needle)
+        || row.conversationId?.toLowerCase().includes(needle))) out.push(row);
     index += 1;
   }
   const done = index >= order.length;

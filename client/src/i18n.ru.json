@@ -2532,6 +2532,7 @@
   "No accounts.": "Учётных записей нет.",
   "No action reported": "О действиях не сообщается",
   "No additional commits.": "Дополнительных коммитов нет.",
+  "No advisor matches this session name or ID.": "Советник с таким именем или ID сессии не найден.",
   "No application could open this file.": "Ни одно приложение не может открыть этот файл.",
   "No attachments.": "Вложений нет.",
   "No automatic approvals recorded for this filter.": "Для этого фильтра автоматических одобрений не записано.",

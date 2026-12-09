@@ -26,8 +26,10 @@ export function AdvisorPicker(props: {
   const [error, setError] = createSignal("");
   const typed = () => {
     const text = query().trim();
-    if (SESSION_ID.test(text)) return text.toLowerCase();
-    return text.startsWith("zerus://session?") ? text : undefined;
+    if (text.startsWith("zerus://session?")) return text;
+    const exact = candidates().filter((row) => row.conversationId === text || row.sessionId === text.toLowerCase());
+    if (exact.length) return done() && exact.length === 1 ? exact[0].sessionId : undefined;
+    return SESSION_ID.test(text) ? text.toLowerCase() : undefined;
   };
   let cursor: CandidateCursor | undefined;
   const scan = (keys: readonly string[], needle: string) => {
@@ -86,7 +88,9 @@ export function AdvisorPicker(props: {
               )}</For>
             </div>
             <Show when={done() && !candidates().length && !typed()}>
-              <p class="dim">{tr("Mark a session on this computer as an advisor to select it here.")}</p>
+              <p class="dim">{query().trim()
+                ? tr("No advisor matches this session name or ID.")
+                : tr("Mark a session on this computer as an advisor to select it here.")}</p>
             </Show>
             <Show when={!done()}>
               <button type="button" class="btn small" onClick={() => scan(advisorKeys(), query().trim().toLowerCase())}>{tr("Show more")}</button>
