@@ -14,8 +14,8 @@ static CALL: OnceLock<NativeCall> = OnceLock::new();
 
 fn same_scope(a: &Value, b: &Value) -> bool {
     ["session_id", "run_id", "conversation_id", "cwd", "agent_home"]
-        .iter()
-        .all(|field| !string(a, *field).is_empty() && a[*field] == b[*field])
+        .into_iter()
+        .all(|field| !string(a, field).is_empty() && a[field] == b[field])
 }
 
 pub(in crate::state) fn caller() -> Option<Value> {
