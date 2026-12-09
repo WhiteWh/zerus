@@ -1991,6 +1991,26 @@ fn format_agent(record: &str, environment: Option<String>) -> String {
     }
 }
 
+fn advisor_context_event(agent: &str, event: &Value, accepts_input: bool) -> Option<&'static str> {
+    let child = string(event, "agent_id");
+    if !(child.is_empty() || agent == "kimi" && child == "main")
+        || !event["keep_warm"].is_null()
+    {
+        return None;
+    }
+    match (agent, string(event, "hook_event_name")) {
+        ("claude" | "codex", "SessionStart") => Some("SessionStart"),
+        ("claude" | "codex", "UserPromptSubmit") if accepts_input => {
+            Some("UserPromptSubmit")
+        }
+        // Kimi confirms queued composer input at TurnStarted. Its earlier
+        // UserPromptSubmit is the hook whose output the model receives.
+        ("kimi", "UserPromptSubmit") => Some("UserPromptSubmit"),
+        ("claude" | "codex", "PostToolUse") => Some("PostToolUse"),
+        _ => None,
+    }
+}
+
 pub(super) fn hook() -> Result<i32> {
     let (Some(name), Some(token)) = (nonempty_env("HGS_SESSION"), nonempty_env("HGS_RUN_ID"))
     else {
@@ -2273,17 +2293,22 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
         None
     };
     let task_text = tasks.as_ref().and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str());
+    let advisor_agent = match string(&record, "agent") {
+        "codex" if main_codex => "codex",
+        "claude" if caller.foreground_claude() => "claude",
+        "kimi" => "kimi",
+        _ => "",
+    };
     let advisor_event = if cfg!(any(target_os = "linux", target_os = "macos"))
-        && main_codex && !background && string(&event, "agent_id").is_empty() && event["keep_warm"].is_null() {
-        if kind == "PostCompact" || (kind == "SessionStart" && matches!(string(&event, "source"), "compact" | "clear")) {
+        && !background && !advisor_agent.is_empty() && record["conversation_id"] == sid {
+        let child = string(&event, "agent_id");
+        let reset_context = kind == "PostCompact"
+            || kind == "SessionStart" && matches!(string(&event, "source"), "compact" | "clear");
+        if reset_context && (child.is_empty() || advisor_agent == "kimi" && child == "main")
+            && event["keep_warm"].is_null() {
             record.as_object_mut().unwrap().remove("advisor_context");
         }
-        match kind {
-            "SessionStart" => Some("SessionStart"),
-            "UserPromptSubmit" if acceptance_allowed => Some("UserPromptSubmit"),
-            "PostToolUse" => Some("PostToolUse"),
-            _ => None,
-        }
+        advisor_context_event(advisor_agent, &event, acceptance_allowed)
     } else { None };
     let advisor = advisor_event.and_then(|_| crate::tasks::advisor::turn_context(&root(), &record));
     let chunks: Vec<_> = hint.into_iter().chain(task_text).chain(advisor.as_ref().map(|value| value.text.as_str())).collect();
@@ -2307,7 +2332,12 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     if let Some((advisor, event)) = advisor.zip(advisor_event) {
         // The run lock serializes output with other tracking hooks. A failed
         // output leaves the exact rendered revision available at a later hook.
-        agent_hint::output_event(&mut io::stdout().lock(), &output.context, event)?;
+        let mut stdout = io::stdout().lock();
+        if advisor_agent == "kimi" {
+            agent_hint::output_for(advisor_agent, &mut stdout, &output.context)?;
+        } else {
+            agent_hint::output_event(&mut stdout, &output.context, event)?;
+        }
         record["advisor_context"] = advisor.marker;
         let _ = write(&mut record);
         output.context.clear();
@@ -2320,6 +2350,27 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
 mod tests {
     use super::windows::{self as forms, CLAUDE_EXEC_FORM};
     use super::*;
+
+    #[test]
+    fn advisor_context_uses_only_supported_main_hook_output() {
+        let event = |name, child| json!({"hook_event_name":name, "agent_id":child});
+        for agent in ["claude", "codex"] {
+            assert_eq!(advisor_context_event(agent, &event("SessionStart", ""), true), Some("SessionStart"));
+            assert_eq!(advisor_context_event(agent, &event("PostToolUse", ""), true), Some("PostToolUse"));
+        }
+        assert_eq!(advisor_context_event("kimi", &event("UserPromptSubmit", "main"), true), Some("UserPromptSubmit"));
+        assert_eq!(advisor_context_event("kimi", &event("PostToolUse", "main"), true), None);
+        assert_eq!(advisor_context_event("kimi", &event("UserPromptSubmit", "main"), false), Some("UserPromptSubmit"));
+        for agent in ["claude", "codex"] {
+            assert_eq!(advisor_context_event(agent, &event("UserPromptSubmit", ""), false), None);
+        }
+        for agent in ["claude", "codex", "kimi"] {
+            assert_eq!(advisor_context_event(agent, &event("UserPromptSubmit", "child"), true), None);
+            let mut warming = event("UserPromptSubmit", "");
+            warming["keep_warm"] = json!("prompt");
+            assert_eq!(advisor_context_event(agent, &warming, true), None);
+        }
+    }
 
     #[test]
     fn tracking_timeout_new_writes_are_fifteen_seconds_in_every_hook_form() {

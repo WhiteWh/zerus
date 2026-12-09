@@ -6,6 +6,7 @@ use super::*;
 
 const PLUGIN: &str = "zerus.agent-hint.context";
 const VERSION: (u64, u64, u64) = (2, 2, 7);
+const ADVISOR_VERSION: (u64, u64, u64) = (2, 4, 2);
 const REVISION: u64 = 1;
 const PACKAGE: &str =
     r#"{"type":"module","name":"zerus-agent-hint-context","exports":{"./server":"./index.js"}}"#;
@@ -196,7 +197,7 @@ pub(super) fn started(service: &service::Service, overlay: &Overlay) {
             &service_path(),
             &json!({"nonce":overlay.nonce,"pid":service.reg.pid,
             "birth":birth,"id":service.reg.id,"home":config_home(),
-            "registration":service::registration_path()})
+            "registration":service::registration_path(),"advisor_tool":true})
             .to_string(),
         );
     }
@@ -210,6 +211,21 @@ fn owned(service: &service::Registration, marker: &Value) -> bool {
         && marker["nonce"]
             .as_str()
             .is_some_and(|n| uuid::Uuid::parse_str(n).is_ok())
+}
+
+fn advisor_service(service: &service::Registration, marker: &Value) -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        && marker["advisor_tool"] == true
+        && service::version_at_least(&service.version, ADVISOR_VERSION)
+}
+
+pub(in crate::state) fn advisor_ready(record: &Value) -> bool {
+    let Some(marker) = read(&service_path(), 16384) else { return false };
+    let Some(pid) = marker["pid"].as_u64() else { return false };
+    model_record(string(&marker, "nonce"), &pid.to_string(),
+        string(record, "cwd"), string(record, "conversation_id"))
+        .is_some_and(|route| route.advisor && route.record["session_id"] == record["session_id"]
+            && route.record["run_id"] == record["run_id"])
 }
 fn ready(service: &service::Service, marker: &Value, cwd: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -256,7 +272,11 @@ fn ready(service: &service::Service, marker: &Value, cwd: &str) -> bool {
 /// of its own. A failed/missing update leaves a stale digest and omits the hint.
 pub(super) fn note(record: &Value) {
     if !native_id(string(record, "conversation_id"), "ses_")
-        || !record["agent_hint_context"].is_object()
+        || !session_id::canonical(string(record, "session_id"))
+        || record["service"] != "opencode2"
+        || record["creation_pending"] == true
+        || record["rename_shadow"] == true
+        || !string(record, "archive_id").is_empty()
     {
         return;
     }
@@ -358,17 +378,8 @@ pub(super) fn configure(service: &service::Service, record: &mut Value) {
 
 fn admitted(record: &Value, marker: &Value, nonce: &str, cwd: &str, conversation: &str) -> bool {
     let m = &record["agent_hint_context"];
-    record["backend"] == "opencode"
-        && record["agent"] == "opencode"
-        && record["service"] == "opencode2"
+    core_admitted(record, cwd, conversation)
         && record.get("agent_hint").is_none()
-        && (record["creation_pending"].is_null() || record["creation_pending"] == false)
-        && (record["archive_id"].is_null() || record["archive_id"] == "")
-        && (record["rename_shadow"].is_null() || record["rename_shadow"] == false)
-        && !string(record, "run_id").is_empty()
-        && record["conversation_id"] == conversation
-        && record["cwd"] == cwd
-        && record["agent_home"] == config_home().to_string_lossy().as_ref()
         && m["revision"] == REVISION
         && m["enabled"] == true
         && m["state"] == "ready"
@@ -379,13 +390,44 @@ fn admitted(record: &Value, marker: &Value, nonce: &str, cwd: &str, conversation
         && m["nonce"] == nonce
 }
 
+fn core_admitted(record: &Value, cwd: &str, conversation: &str) -> bool {
+    record["backend"] == "opencode"
+        && record["agent"] == "opencode"
+        && record["service"] == "opencode2"
+        && (record["creation_pending"].is_null() || record["creation_pending"] == false)
+        && (record["archive_id"].is_null() || record["archive_id"] == "")
+        && (record["rename_shadow"].is_null() || record["rename_shadow"] == false)
+        && !string(record, "run_id").is_empty()
+        && record["conversation_id"] == conversation
+        && record["cwd"] == cwd
+        && record["agent_home"] == config_home().to_string_lossy().as_ref()
+}
+
 /// Internal bounded read-only helper. Called before ordinary CLI/config/job
 /// dispatch. Temporary lock contention is re-observed within one budget;
 /// other failures, stale records and exhausted contention emit no context.
-pub(crate) fn lookup(args: &[String]) -> Option<&'static str> {
+pub(crate) fn lookup(args: &[String]) -> (Option<&'static str>, Option<String>) {
     let [nonce, pid, cwd, conversation] = args else {
-        return None;
+        return (None, None);
     };
+    let Some(route) = model_record(nonce, pid, cwd, conversation) else {
+        return (None, None);
+    };
+    let advisor = if route.advisor {
+        crate::tasks::advisor::opencode_context(&root(), &route.record)
+    } else {
+        None
+    };
+    (route.static_hint, advisor)
+}
+
+pub(super) struct ModelRoute {
+    pub record: Value,
+    pub advisor: bool,
+    static_hint: Option<&'static str>,
+}
+
+pub(super) fn model_record(nonce: &str, pid: &str, cwd: &str, conversation: &str) -> Option<ModelRoute> {
     if pid.len() > 10
         || nonce.len() > 64
         || uuid::Uuid::parse_str(nonce).is_err()
@@ -419,11 +461,12 @@ pub(crate) fn lookup(args: &[String]) -> Option<&'static str> {
         return None;
     };
     if route["digest"] != format!("{:x}", Sha256::digest(record.to_string().as_bytes()))
-        || !admitted(&record, &marker, nonce, cwd, conversation)
+        || !core_admitted(&record, cwd, conversation)
     {
         return None;
     }
     // Exclude native children even if somebody adopted one as a main binding.
+    let advisor = advisor_service(&reg, &marker);
     let service = service::Service { reg, manual_compact: false, desktop_outbox: false };
     let native = service
         .call_within(
@@ -447,7 +490,8 @@ pub(crate) fn lookup(args: &[String]) -> Option<&'static str> {
         return None;
     }
     birth(pid).filter(|b| marker["birth"] == *b)?;
-    (Instant::now() < deadline).then_some(agent_hint::HINT)
+    let static_hint = admitted(&record, &marker, nonce, cwd, conversation).then_some(agent_hint::HINT);
+    (Instant::now() < deadline).then_some(ModelRoute { record, advisor, static_hint })
 }
 
 #[cfg(test)]
@@ -699,7 +743,7 @@ mod tests {
         }
         let args = vec![nonce, pid.to_string(), cwd.into(), conversation.into()];
         assert_eq!(
-            lookup(&args),
+            lookup(&args).0,
             Some(agent_hint::HINT),
             "the uncontended fixture must be valid"
         );
@@ -722,7 +766,7 @@ mod tests {
             assert!(matches!(result.recv_timeout(Duration::from_millis(75)), Err(mpsc::RecvTimeoutError::Timeout)), "temporary sender contention must be re-observed inside the original callback window");
             drop(held);
             assert_eq!(
-                result.recv_timeout(Duration::from_millis(650)).unwrap(),
+                result.recv_timeout(Duration::from_millis(650)).unwrap().0,
                 Some(agent_hint::HINT)
             );
             worker.join().unwrap();
@@ -750,12 +794,12 @@ mod tests {
         drop(held);
         assert_eq!(
             result.recv_timeout(Duration::from_millis(650)).unwrap(),
-            None
+            (None, None)
         );
         worker.join().unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
         atomic(&path, &record.to_string()).unwrap();
-        assert_eq!(lookup(&args), Some(agent_hint::HINT));
+        assert_eq!(lookup(&args).0, Some(agent_hint::HINT));
         // Long contention still omits within the original 750 ms callback.
         let held = fs::OpenOptions::new()
             .read(true)
@@ -765,13 +809,13 @@ mod tests {
         fs2::FileExt::lock_exclusive(&held).unwrap();
         let before = calls.load(std::sync::atomic::Ordering::SeqCst);
         let started = Instant::now();
-        assert_eq!(lookup(&args), None);
+        assert_eq!(lookup(&args), (None, None));
         assert!(started.elapsed() < Duration::from_millis(750));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
         drop(held);
         // Missing locks never become contention, and no helper creates them.
         fs::remove_file(bindings_lock()).unwrap();
-        assert_eq!(lookup(&args), None);
+        assert_eq!(lookup(&args), (None, None));
         assert!(!bindings_lock().exists());
         stop.send(()).unwrap();
         server.join().unwrap();

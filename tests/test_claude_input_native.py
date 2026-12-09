@@ -40,6 +40,10 @@ class NativeClaudeInput(unittest.TestCase):
     message_fixture = True
     native_env = ('DISABLE_AUTOUPDATER=1',)
     def native_settings(self, work):
+        if self._testMethodName == 'test_advisor_setting_in_the_native_model_request':
+            command = shlex.join([str(fixtures.HGS), '__state', 'hook'])
+            return {'hooks': {event: [{'hooks': [{'type': 'command', 'command': command, 'timeout': 15}]}]
+                              for event in ('UserPromptSubmit', 'Stop')}}
         if 'native_identity' in self._testMethodName:
             # A recorder of Claude's own UserPromptSubmit payloads.
             self.hook_log, command = identity_recorder(self.root)
@@ -86,6 +90,30 @@ class NativeClaudeInput(unittest.TestCase):
     def accepted(self, text):
         return sum(row.get('type') == 'user' and row.get('message', {}).get('content') == text
                    for row in native.records(self.record['transcript']))
+
+    @unittest.skipUnless(sys.platform in ('linux', 'darwin'), 'Advisor hook platforms')
+    def test_advisor_setting_in_the_native_model_request(self):
+        import uuid
+        from advisor_fixture import setting
+
+        self.record['session_id'] = str(uuid.uuid4())
+        self.write_record()
+        candidate = 'codex/fixture/claude-advisor'
+        binding = setting(self.state, self.record, candidate)
+
+        def turn(text):
+            before = len(self.native_requests)
+            self.send(self.payload(text=text))
+            request = self.wait_for(lambda: next((body for body in self.native_requests[before:]
+                                                  if text in json.dumps(body.get('messages'))), None))
+            self.wait_for(lambda: re.search(r'^❯\s*$', self.screen(), re.M))
+            return json.dumps(request)
+
+        context = turn('Check the assigned Claude advisor.')
+        self.assertIn(candidate, context)
+        self.assertIn(binding['id'], context)
+        setting(self.state, self.record, None)
+        self.assertIn('This session has no assigned Advisor', turn('Check the cleared Claude advisor.'))
 
     def test_trailing_backslash_starts_one_turn_with_the_exact_message(self):
         text = 'Continue the fixture\\'

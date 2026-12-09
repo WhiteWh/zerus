@@ -1394,22 +1394,33 @@ pub(crate) fn advisor_consultation_notice(record: &Value, event: &Value) -> Resu
 }
 
 pub(crate) fn advisor_turn(config: &crate::config::Config, record: &Value) -> Option<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if record["backend"] == "opencode" {
+        return opencode::advisor_tool::turn(config, record);
+    }
     person_turn::advisor_scope(config, record)
+}
+
+pub(crate) fn advisor_producer_ready(agent: &str, name: &str, run: &str, conversation: &str) -> bool {
+    if agent != "opencode" {
+        return true;
+    }
+    opencode::binding(name).ok().is_some_and(|record| record["run_id"] == run
+        && record["conversation_id"] == conversation && opencode::advisor_ready(&record))
 }
 
 /// Bounded presentation only. The request's admission independently proved
 /// its native turn; a poll checks that it is still the session's current turn.
 pub(crate) fn current_advisor_turn(id: &str, name: &str, run: &str, conversation: &str) -> Option<Value> {
-    let path = storage::id_record_path(id)?;
-    let record = if path.exists() { storage::read_id(id) }
-        else { storage::read_selected_metadata(name) }.ok()?;
-    if record["session_id"] != id || record["run_id"] != run || record["conversation_id"] != conversation
-        || record["main_done"] != false || record["agent"] != "codex" {
+    let record = parent_link::read_session(id, name).ok()??;
+    if record["session_id"] != id || record["run_id"] != run || record["conversation_id"] != conversation {
         return None;
     }
-    let turn = &record[person_turn::FIELD];
-    (turn["run_id"] == run && turn["conversation_id"] == conversation && turn["native_turn"].is_string())
-        .then(|| turn["native_turn"].clone())
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if record["backend"] == "opencode" {
+        return opencode::advisor_tool::current_turn(&record);
+    }
+    person_turn::advisor_identity(&record).map(Value::from)
 }
 
 /// The one person-authority serialization point (zerus-46l1q, review D3):

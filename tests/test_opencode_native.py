@@ -134,8 +134,13 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.wfile.write(error)
             return
         tool = None
+        advisor = getattr(self.server, 'advisor_tool', None)
+        if advisor and 'zerus_advisor' in tools:
+            operation = advisor(last_user, messages)
+            if operation is not None:
+                tool = ('zerus_advisor', operation)
         # Only an agent turn offers tools; a turn that just received a tool result replies.
-        if tools and not any(m.get('role') == 'tool' for m in messages[-2:]):
+        if tool is None and tools and not any(m.get('role') == 'tool' for m in messages[-2:]):
             if last_user.startswith('HGS_SELF_NATIVE_FIXTURE '):
                 tool = ('shell', {'command':last_user.removeprefix('HGS_SELF_NATIVE_FIXTURE '),'description':'Read fixture identity and launch a child'})
             elif 'HOLD_NATIVE' in last_user:
@@ -151,6 +156,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                         {'label': 'SQLite', 'description': 'Local'}, {'label': 'Postgres', 'description': 'Server'}]})
             elif 'BASH_NATIVE' in last_user:
                 tool = ('shell', {'command': 'printf native-tool-output', 'description': 'Print isolated fixture output'})
+            elif last_user == 'ADVISOR_PREPARE_NATIVE' and 'zerus_advisor' in tools:
+                tool = ('zerus_advisor', {'operation': 'prepare'})
         if tool:
             call = {'index': 0, 'id': ('toolu_' if 'QUESTION_NATIVE_TOOLU' in last_user else 'call_') + uuid.uuid4().hex[:12], 'type': 'function',
                     'function': {'name': tool[0], 'arguments': json.dumps(tool[1])}}

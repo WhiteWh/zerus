@@ -21,6 +21,116 @@ from opencode_fsync_gate import held_sender
 
 
 
+class OpenCodeAdvisorNative(native.OpenCodeNative):
+    model_handler = native.ContextModel
+
+    def test_native_advisor_tool_uses_its_own_session(self):
+        requester = self.create()
+        advisor = self.create()
+
+        def exchanges():
+            self.model.requests.clear()
+            self.hgs(['send', requester['name'], '--json'], self.payload(requester, text='ADVISOR_PREPARE_NATIVE'))
+            result = self.api('POST', f"/api/experimental/session/{requester['conversation_id']}/wait", {})
+            self.assertEqual(result[0], 204, result[1])
+            turns = [r for r in self.model.requests if r['last_user'] == 'ADVISOR_PREPARE_NATIVE']
+            self.assertTrue(turns and 'zerus_advisor' in turns[0]['tools'], [r['tools'] for r in turns])
+            replies = [m['content'] for r in turns for m in r['messages'] if m.get('role') == 'tool']
+            self.assertTrue(replies, turns)
+            return turns[0]['messages'], replies[-1]
+
+        self.assertIn('not_configured', json.dumps(exchanges()[1]))
+        selected = self.hgs(['task', 'advisor-binding', '--json'], dict(
+            op='select', requester=requester['session_id'], reference=advisor['session_id']))['binding']
+        self.assertIsNotNone(selected)
+        model_input, reply = exchanges()
+        self.assertIn(selected['id'], json.dumps(reply))
+        self.assertIn(advisor['name'], json.dumps([m for m in model_input if m.get('role') == 'system']))
+        self.hgs(['task', 'advisor-binding', '--json'], dict(op='clear', requester=requester['session_id']))
+        model_input, reply = exchanges()
+        self.assertIn('not_configured', json.dumps(reply))
+        system = json.dumps([m for m in model_input if m.get('role') == 'system'])
+        self.assertIn('This session has no assigned Advisor', system)
+        self.assertNotIn(selected['id'], system)
+
+    def test_native_advisor_exchange_requires_and_uses_the_composer_turn(self):
+        from advisor_fixture import mark_composer
+
+        requester = self.create()
+        advisor = self.create()
+        binding = self.hgs(['task', 'advisor-binding', '--json'], dict(
+            op='select', requester=requester['session_id'], reference=advisor['session_id']))['binding']
+        begin = dict(request_id=str(uuid.uuid4()), advisor_binding_id=binding['id'],
+                     producer_reference=self.hgs(['reference', advisor['name']]).stdout.strip(),
+                     label='advisor session-turn', consultation_summary='Review the isolated native exchange.')
+        operations = []
+        exchange = {}
+        result_text = 'Advisor fixture result.'
+
+        def tool(operation, request, **fields):
+            return dict(operation=operation, request=json.dumps(request), **fields)
+
+        def next_tool(prompt, messages):
+            if prompt not in ('ADVISOR_UNMARKED_NATIVE', 'ADVISOR_MARKED_NATIVE', 'ADVISOR_RETURN_NATIVE'):
+                return None
+            terminal = next((i for i in range(len(messages) - 1, -1, -1) if messages[i]['role'] == 'user'), 0)
+            replies = [m['content'] for m in messages[terminal + 1:] if m['role'] == 'tool']
+            operations.append((prompt, replies))
+            if prompt == 'ADVISOR_UNMARKED_NATIVE':
+                return None if replies else tool('begin', begin)
+            if prompt == 'ADVISOR_MARKED_NATIVE':
+                if not replies:
+                    return tool('begin', begin)
+                if len(replies) == 1:
+                    try:
+                        exchange.update(json.loads(replies[0]))
+                    except (ValueError, TypeError):
+                        return None
+                    return tool('send', exchange['advisor_request'], target=advisor['name'])
+            if prompt == 'ADVISOR_RETURN_NATIVE':
+                ticket = exchange['reply_ticket']
+                if not replies:
+                    return tool('ack', dict(ticket, request_id=str(uuid.uuid4())))
+                if len(replies) == 1:
+                    return tool('send', dict(self.payload(requester, text=result_text),
+                                request_id=ticket['result_request_id']), target=requester['name'])
+                if len(replies) == 2:
+                    return tool('finish', dict(ticket, request_id=str(uuid.uuid4())))
+            return None
+
+        def completed(binding):
+            status, reply = self.api('POST', f"/api/experimental/session/{binding['conversation_id']}/wait", {})
+            self.assertEqual(status, 204, reply)
+
+        self.model.advisor_tool = next_tool
+        self.addCleanup(delattr, self.model, 'advisor_tool')
+        self.hgs(['send', requester['name'], '--json'], self.payload(requester, text='ADVISOR_UNMARKED_NATIVE'))
+        completed(requester)
+        self.assertIn('confirmed current turn', json.dumps(operations[-1]))
+
+        request = self.payload(requester, text='ADVISOR_MARKED_NATIVE', only_when_idle=True)
+        self.state.chmod(0o700)
+        status = self.hgs(['desktop', 'status', '--json'])
+        mark_composer(self.state, requester, request, status['configuration'])
+        self.hgs(['send', requester['name'], '--when-idle', '--json'], request)
+        completed(requester)
+        self.assertIn('advisor_request', exchange, operations[-3:])
+        outgoing = json.loads(operations[-1][1][-1])
+        self.assertEqual((outgoing['status'], outgoing['sender']['session_id']), ('submitted', requester['session_id']))
+        completed(advisor)
+
+        self.hgs(['send', advisor['name'], '--json'], self.payload(advisor, text='ADVISOR_RETURN_NATIVE'))
+        completed(advisor)
+        [ack, sent, finish] = [json.loads(item) for item in operations[-1][1]]
+        self.assertEqual(ack['state'], 'awaiting_result')
+        self.assertEqual((sent['status'], sent['sender']['session_id']), ('submitted', advisor['session_id']))
+        self.assertEqual(finish['state'], 'completed')
+        completed(requester)
+        events = self.hgs(['inspect', requester['name'], '--skip-processes'])['events']
+        self.assertEqual([e['advisor_consultation']['outcome'] for e in events if 'advisor_consultation' in e], ['consulted'])
+        self.assertIn(result_text, [text for _, text in self.user_messages(requester['conversation_id'])])
+
+
 class OpenCodeHintNative(native.OpenCodeNative):
     model_handler = native.ContextModel
 
@@ -54,7 +164,7 @@ class OpenCodeHintNative(native.OpenCodeNative):
                                    timeout=max(0, sender.fixture_deadline - time.monotonic()))
             self.assertEqual(probe.returncode, 0, probe.stderr)
             self.assertEqual(probe.stderr, '')
-            self.assertEqual(json.loads(probe.stdout), {'context': None})
+            self.assertEqual(json.loads(probe.stdout), {'context': None, 'advisor': None})
             self.assertIsNone(sender.poll())
             self.assertFalse(any(r['last_user'] == text for r in self.model.requests))
         self.assertEqual(sender.returncode, 0, sender.stderr_text)
@@ -109,7 +219,7 @@ class OpenCodeHintNative(native.OpenCodeNative):
                     probe.wait(timeout=.075)
             stdout, stderr = probe.communicate(timeout=1)
             self.assertEqual(probe.returncode, 0, stderr)
-            self.assertEqual(json.loads(stdout), {'context': native.Model.HINT})
+            self.assertEqual(json.loads(stdout), {'context': native.Model.HINT, 'advisor': None})
             self.assertEqual(sender.returncode, 0, sender.stderr_text)
             self.assertEqual(sender.receipt['status'], 'submitted')
             self.assertEqual(sender.receipt['request_id'], payload['request_id'])
@@ -478,6 +588,8 @@ class OpenCodeHintNative(native.OpenCodeNative):
 def load_tests(loader, _tests, _pattern):
     # Reuse the private service fixture, not the parent's contract inventory.
     return loader.loadTestsFromNames([
+        'OpenCodeAdvisorNative.test_native_advisor_tool_uses_its_own_session',
+        'OpenCodeAdvisorNative.test_native_advisor_exchange_requires_and_uses_the_composer_turn',
         'OpenCodeHintNative.test_existing_turn_context_hint',
         'OpenCodeHintNative.test_sender_writer_omits_context_without_error_or_replay',
         'OpenCodeHintNative.test_transient_sender_writer_reobserves_context_without_replaying_the_send',
