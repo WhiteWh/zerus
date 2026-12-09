@@ -1,11 +1,13 @@
-import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { clearAdvisor, selectAdvisor } from "../../bridge";
 import { tr } from "../../i18n";
 import { catalog } from "../../store/catalog";
+import { grouping } from "../../store/organization";
 import { TextInput } from "../lib/TextField";
 import { Icon } from "../lib/icons";
-import { candidateScan, type CandidateCursor } from "./advisor-view";
+import { candidateScan, exactAdvisorMatch, type CandidateCursor } from "./advisor-view";
+import { listRows, membersByGroup } from "./model";
 import type { Session } from "./types";
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -25,41 +27,62 @@ export function AdvisorPicker(props: {
   const [candidates, setCandidates] = createSignal<Session[]>([]);
   const [done, setDone] = createSignal(false);
   const [searching, setSearching] = createSignal(false);
+  const [limit, setLimit] = createSignal(PAGE);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const typed = () => {
     const text = query().trim();
     if (text.startsWith("zerus://session?")) return text;
     const exact = candidates().filter((row) => row.conversationId === text || row.sessionId === text.toLowerCase());
-    if (exact.length) return done() && exact.length === 1 ? exact[0].sessionId : undefined;
+    if (exact.length) return !searching() && exact.length === 1 ? exact[0].sessionId : undefined;
     return SESSION_ID.test(text) ? text.toLowerCase() : undefined;
   };
   const target = () => {
     const selection = chosen();
     return selection && candidates().some((row) => row.sessionId === selection) ? selection : typed();
   };
-  let cursor: CandidateCursor | undefined;
-  let timer: ReturnType<typeof setTimeout>;
-  const readPage = (keys: readonly string[], needle: string) => {
-    let remaining = PAGE;
+  const order = createMemo(() => {
+    const keys = new Set<string>();
+    for (const row of listRows()) if (row.type === "card") keys.add(row.session.key);
+    // Keep sessions hidden by the sidebar's filters or collapsed groups
+    // selectable in the same project and rank order.
+    const members = membersByGroup();
+    for (const header of grouping().headers) {
+      for (const session of members.get(header.id) ?? []) keys.add(session.key);
+    }
+    for (const sessions of members.values()) {
+      for (const session of sessions) keys.add(session.key);
+    }
+    return [...keys];
+  }, undefined, { equals: (a, b) => a.length === b.length && a.every((key, index) => key === b[index]) });
+
+  createEffect(on([order, query, limit], ([keys, input, visibleLimit]) => {
+    const needle = input.trim().toLowerCase();
+    const exact: Session[] = [];
+    const partial: Session[] = [];
+    let cursor: CandidateCursor | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     setSearching(true);
+    setDone(false);
     const scan = () => {
       const page = candidateScan(
-        keys, catalog.rows, props.computer, needle, SCAN_BUDGET, cursor, props.requester, remaining,
+        keys, catalog.rows, props.computer, needle, SCAN_BUDGET, cursor, props.requester,
+        needle ? SCAN_BUDGET : visibleLimit + 1 - partial.length,
       );
       cursor = page.cursor;
-      if (page.rows.length) setCandidates((rows) => [...rows, ...page.rows]);
-      remaining -= page.rows.length;
-      setDone(page.done);
-      if (page.done || !remaining) setSearching(false);
-      else timer = setTimeout(scan, 0);
+      for (const session of page.rows) {
+        const bucket = exactAdvisorMatch(session, needle) ? exact : partial;
+        if (bucket.length <= visibleLimit) bucket.push(session);
+      }
+      if (!page.done && (needle || partial.length <= visibleLimit)) {
+        timer = setTimeout(scan, 0);
+        return;
+      }
+      setCandidates([...exact, ...partial].slice(0, visibleLimit));
+      setDone(page.done && exact.length + partial.length <= visibleLimit);
+      setSearching(false);
     };
     scan();
-  };
-  createEffect(on([() => catalog.order, query], ([keys, needle]) => {
-    cursor = undefined;
-    setCandidates([]);
-    readPage(keys, needle.trim().toLowerCase());
     onCleanup(() => clearTimeout(timer));
   }));
   const save = async (target: string | null) => {
@@ -97,6 +120,8 @@ export function AdvisorPicker(props: {
               value={query()} onInput={(event) => {
                 setChosen(undefined);
                 setError("");
+                setCandidates([]);
+                setLimit(PAGE);
                 setQuery(event.currentTarget.value);
               }} />
             <div class="parent-choices" role="listbox" aria-label={tr("Advisor sessions")} aria-busy={searching()}>
@@ -116,7 +141,7 @@ export function AdvisorPicker(props: {
                 : tr("No other saved session on this computer.")}</p>
             </Show>
             <Show when={!done() && !searching()}>
-              <button type="button" class="btn small" onClick={() => readPage(catalog.order, query().trim().toLowerCase())}>{tr("Show more")}</button>
+              <button type="button" class="btn small" onClick={() => setLimit((count) => count + PAGE)}>{tr("Show more")}</button>
             </Show>
             <Show when={error()}>{(message) => <p role="alert" class="warn-text">{message()}</p>}</Show>
           </div>

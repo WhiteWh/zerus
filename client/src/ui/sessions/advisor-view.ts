@@ -108,6 +108,11 @@ export interface CandidateScanPage {
   done: boolean;
 }
 
+export function exactAdvisorMatch(row: Session, needle: string): boolean {
+  return !!needle && [row.name, row.title, row.sessionId, row.conversationId]
+    .some((value) => value?.toLowerCase() === needle);
+}
+
 /**
  * The settings picker's bounded candidate scan: the catalog rows of one
  * computer and search, paged by a cursor over the catalog's arrival order.
@@ -146,7 +151,7 @@ export function candidateScan(
     read += 1;
     if (row?.sessionId && row.computer === which && row.sessionId !== requester
       && !row.archiveId && row.state !== "archived"
-      && (!needle || row.name.toLowerCase().includes(needle) || row.sessionId.includes(needle)
+      && (!needle || row.name.toLowerCase().includes(needle) || row.title.toLowerCase().includes(needle) || row.sessionId.includes(needle)
         || row.conversationId?.toLowerCase().includes(needle))) out.push(row);
     index += 1;
   }
