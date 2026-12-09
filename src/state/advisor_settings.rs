@@ -57,6 +57,16 @@ fn private_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
 
 impl Store {
     pub(crate) fn open(root: &Path, writable: bool) -> Result<Self> {
+        // SQLite refuses symlinks in the full filename with NOFOLLOW. Resolve
+        // the configured state directory while leaving the database leaf for
+        // both private_file and SQLite to check without following links.
+        let root = match crate::platform::canonical(root) {
+            Ok(root) => root,
+            Err(error) if !writable && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self { db: None });
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let path = root.join(FILE);
         let db = if private_file(&path, writable)?.is_some() {
             let mode = if writable {
@@ -161,5 +171,43 @@ pub(super) fn decorate(rows: &mut [Value]) {
         if let Ok(Some(binding)) = query.query_row([id], |entry| entry.get::<_, Option<String>>(0)).optional() {
             row["advisor_binding_id"] = json!(binding);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advisor_store_accepts_a_state_alias_and_refuses_a_database_symlink() {
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        assert!(Store::open(&state, false).unwrap().binding("fixture").unwrap().is_none());
+        assert!(!state.exists());
+
+        let alias = fixture.path().join("alias");
+        fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        let empty = Store::open(&alias, false).unwrap().snapshot("fixture").unwrap();
+        assert_eq!(empty.version, 0);
+        assert!(!state.join(FILE).exists());
+
+        let mut writer = Store::open(&alias, true).unwrap();
+        writer
+            .set_binding("fixture", Some("binding"), "fixture/session", "conversation", &json!({}))
+            .unwrap();
+        drop(writer);
+        for root in [&state, &alias] {
+            let snapshot = Store::open(root, false).unwrap().snapshot("fixture").unwrap();
+            assert_eq!(snapshot.binding.as_deref(), Some("binding"));
+            assert_eq!(snapshot.version, 1);
+        }
+
+        let database = state.join(FILE);
+        let moved = fixture.path().join("moved.sqlite3");
+        fs::rename(&database, &moved).unwrap();
+        std::os::unix::fs::symlink(moved, database).unwrap();
+        assert!(Store::open(&alias, false).is_err());
+        assert!(Store::open(&alias, true).is_err());
     }
 }

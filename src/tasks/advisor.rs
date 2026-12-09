@@ -1466,7 +1466,7 @@ mod tests {
         assert!(one_line("   ", "wait ID").is_err());
         assert!(one_line(&"x".repeat(NAME_BOUND + 1), "checkpoint").is_err());
         assert!(one_line("two\nlines", "checkpoint").is_err());
-        assert!(one_line(&"w\u{0301}ord", "checkpoint").is_ok());
+        assert!(one_line("w\u{0301}ord", "checkpoint").is_ok());
     }
 
     #[test]
