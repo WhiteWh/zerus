@@ -22,6 +22,7 @@ export function AdvisorPicker(props: {
   onChanged: () => void;
 }) {
   let dialog!: HTMLDialogElement;
+  let results!: HTMLDivElement;
   const [query, setQuery] = createSignal("");
   const [chosen, setChosen] = createSignal<string>();
   const [candidates, setCandidates] = createSignal<Session[]>([]);
@@ -102,7 +103,7 @@ export function AdvisorPicker(props: {
 
   return (
     <Portal ref={() => dialog.showModal()}>
-      <dialog ref={dialog} class="dlg" aria-labelledby="advisor-picker-title" style={{ width: "540px" }}
+      <dialog ref={dialog} class="dlg advisor-picker" aria-labelledby="advisor-picker-title"
         onCancel={(event) => { if (busy()) event.preventDefault(); }} onClose={props.onClose}>
         <form onSubmit={(event) => {
           event.preventDefault();
@@ -113,7 +114,7 @@ export function AdvisorPicker(props: {
             <Icon name="bot" size={18} class="accent" />
             <h2 id="advisor-picker-title">{tr("Choose an advisor")}</h2>
           </div>
-          <div class="dlg-body col">
+          <div class="advisor-picker-search">
             <TextInput class="dlg-input" type="search" autofocus
               aria-label={tr("Find an advisor by session name or ID")}
               placeholder={tr("Find an advisor by session name or ID")}
@@ -122,28 +123,35 @@ export function AdvisorPicker(props: {
                 setError("");
                 setCandidates([]);
                 setLimit(PAGE);
+                results.scrollTop = 0;
                 setQuery(event.currentTarget.value);
               }} />
-            <div class="parent-choices" role="listbox" aria-label={tr("Advisor sessions")} aria-busy={searching()}>
-              <For each={candidates()}>{(session) => (
-                <button type="button" class="menu-item" role="option"
-                  aria-selected={chosen() === session.sessionId}
-                  classList={{ on: chosen() === session.sessionId }}
-                  onClick={() => { setChosen(session.sessionId); setError(""); }}>
-                  <span class="ell">{session.title}</span><span class="grow" />
-                  <span class="dim ell">{session.name}</span>
-                </button>
-              )}</For>
+          </div>
+          <div class="advisor-picker-body">
+            <div ref={results} class="advisor-picker-results">
+              <div role="listbox" aria-label={tr("Advisor sessions")} aria-busy={searching()}>
+                <For each={candidates()}>{(session) => (
+                  <button type="button" class="menu-item advisor-picker-option" role="option"
+                    aria-selected={chosen() === session.sessionId}
+                    classList={{ on: chosen() === session.sessionId }}
+                    onClick={() => { setChosen(session.sessionId); setError(""); }}>
+                    <span class="ell">{session.title}</span>
+                    <span class="dim ell">{session.name}</span>
+                  </button>
+                )}</For>
+              </div>
+              <Show when={!candidates().length && (searching() || (done() && !typed()))}>
+                <p class="advisor-picker-empty dim" role="status">{searching()
+                  ? tr("Loading…")
+                  : query().trim()
+                    ? tr("No advisor matches this session name or ID.")
+                    : tr("No other saved session on this computer.")}</p>
+              </Show>
             </div>
-            <Show when={done() && !candidates().length && !typed()}>
-              <p class="dim">{query().trim()
-                ? tr("No advisor matches this session name or ID.")
-                : tr("No other saved session on this computer.")}</p>
-            </Show>
             <Show when={!done() && !searching()}>
               <button type="button" class="btn small" onClick={() => setLimit((count) => count + PAGE)}>{tr("Show more")}</button>
             </Show>
-            <Show when={error()}>{(message) => <p role="alert" class="warn-text">{message()}</p>}</Show>
+            <Show when={error()}>{(message) => <p role="alert" class="advisor-picker-error warn-text">{message()}</p>}</Show>
           </div>
           <div class="dlg-foot">
             <Show when={props.assigned}>
