@@ -119,13 +119,12 @@ receipts. Settlement never sends, resumes or retries a native conversation.
 
 ## Consult a configured Advisor
 
-The advisory pilot runs on the requester's computer. In the proposed advisor's
-session, open **Details → Advisor** and choose **Mark as advisor**. In the
-requester's session, choose **Choose an advisor** and pick a marked session or
-enter its session ID. The picker accepts the copied native session ID, a
-durable Zerus session ID, or a full session reference. Each requester has
-its own assignment. The session list shows an icon when a requester has
-an advisor.
+The advisory pilot runs on the requester's computer. In the requesting
+session, open **Details → Advisor** and click the current value. Pick another
+saved agent session or enter its native session ID, durable Zerus session ID,
+or full session reference. The choice assigns an advisor to that requester
+without sending any input. The session list shows an icon when a requester
+has an advisor.
 
 The requester can read its assignment with `hgs task advisor-binding --json`
 and `{"op":"status"}` on stdin from its own session. It can consult once at the

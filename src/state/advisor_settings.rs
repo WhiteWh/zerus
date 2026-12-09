@@ -1,14 +1,12 @@
-//! Owner settings for durable session IDs. Listing projects the two flags
-//! from the same store as the consultation admission check.
+//! Advisor assignments keyed by durable requester session ID.
 use super::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::fs;
-use std::io::Read;
 use std::time::Duration;
 
 pub(crate) const FILE: &str = "advisor-sessions.sqlite3";
-const LEGACY: &str = "advisor-binding.json";
-const LEGACY_LIMIT: u64 = 16 * 1024;
+// Older previews read the nullable role column. Keep their table shape so a
+// rollback still reads previously saved assignments.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS advisor_sessions (
     session_id TEXT PRIMARY KEY NOT NULL,
     role INTEGER,
@@ -17,7 +15,6 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS advisor_sessions (
 
 pub(crate) struct Store {
     db: Option<Connection>,
-    legacy_advisor: Option<String>,
 }
 
 fn private_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
@@ -42,23 +39,6 @@ fn private_file(path: &Path, create: bool) -> Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
-// Preserve the previously selected candidate as an Advisor. There is no
-// evidence of which requesters used a computer-wide choice, so it grants no
-// session any assignment. An explicit role setting overrides this import.
-fn legacy_advisor(root: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    private_file(&root.join(LEGACY), false).ok()??
-        .take(LEGACY_LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > LEGACY_LIMIT {
-        return None;
-    }
-    let old: Value = serde_json::from_slice(&bytes).ok()?;
-    let id = string(&old["advisor"], "session_id");
-    (session_id::canonical(id) && session_id::canonical(string(&old, "id"))
-        && session_id::canonical(string(&old, "machine")))
-        .then(|| id.to_owned())
-}
-
 impl Store {
     pub(crate) fn open(root: &Path, writable: bool) -> Result<Self> {
         let path = root.join(FILE);
@@ -78,23 +58,7 @@ impl Store {
         } else {
             None
         };
-        Ok(Self { db, legacy_advisor: legacy_advisor(root) })
-    }
-
-    fn flags(&self, id: &str) -> Result<(bool, Option<String>)> {
-        let legacy_role = self.legacy_advisor.as_deref() == Some(id);
-        let Some(db) = &self.db else { return Ok((legacy_role, None)) };
-        let mut query = db.prepare_cached(
-            "SELECT role, json_extract(binding, '$.id') FROM advisor_sessions WHERE session_id=?1",
-        ).map_err(|error| error.to_string())?;
-        let (role, binding): (Option<bool>, Option<String>) = query.query_row(
-            [id], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(|error| error.to_string())?.unwrap_or_default();
-        Ok((role.unwrap_or(legacy_role), binding))
-    }
-
-    pub(crate) fn is_advisor(&self, id: &str) -> Result<bool> {
-        self.flags(id).map(|(role, _)| role)
+        Ok(Self { db })
     }
 
     pub(crate) fn binding(&self, id: &str) -> Result<Option<String>> {
@@ -102,13 +66,6 @@ impl Store {
         db.query_row("SELECT binding FROM advisor_sessions WHERE session_id=?1",
             [id], |row| row.get::<_, Option<String>>(0),
         ).optional().map(Option::flatten).map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn set_role(&self, id: &str, enabled: bool) -> Result<()> {
-        let db = self.db.as_ref().ok_or("Advisor settings are read-only.")?;
-        db.execute("INSERT INTO advisor_sessions(session_id, role) VALUES (?1, ?2)
-            ON CONFLICT(session_id) DO UPDATE SET role=excluded.role",
-            params![id, enabled]).map(|_| ()).map_err(|error| error.to_string())
     }
 
     pub(crate) fn set_binding(&self, id: &str, binding: Option<&str>) -> Result<()> {
@@ -120,17 +77,16 @@ impl Store {
 }
 
 pub(super) fn decorate(rows: &mut [Value]) {
-    let Ok(store) = Store::open(&root(), false) else { return };
-    if store.db.is_none() && store.legacy_advisor.is_none() {
-        return;
-    }
+    let Ok(Store { db: Some(db) }) = Store::open(&root(), false) else { return };
+    let Ok(mut query) = db.prepare(
+        "SELECT json_extract(binding, '$.id') FROM advisor_sessions WHERE session_id=?1",
+    ) else { return };
     for row in rows {
         let id = string(row, "session_id");
         if !session_id::canonical(id) || !string(row, "archive_id").is_empty() {
             continue;
         }
-        if let Ok((role, binding)) = store.flags(id) {
-            row["advisor_role"] = json!(role);
+        if let Ok(Some(binding)) = query.query_row([id], |entry| entry.get::<_, Option<String>>(0)).optional() {
             row["advisor_binding_id"] = json!(binding);
         }
     }

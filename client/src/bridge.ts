@@ -437,20 +437,9 @@ export interface AdvisorBinding {
   advisor: AdvisorIdentity;
 }
 
-export interface AdvisorSettings {
-  binding: AdvisorBinding | null;
-  is_advisor: boolean;
-  advisor_enabled: boolean;
-}
-
-export async function advisorBinding(computer: string, requester: string): Promise<AdvisorSettings> {
-  if (!inTauri()) return { binding: null, is_advisor: false, advisor_enabled: false };
-  return invoke<AdvisorSettings>("advisor_binding", { computer, requester });
-}
-
-export async function setAdvisorRole(computer: string, session: string, enabled: boolean): Promise<void> {
-  if (!inTauri()) throw "Actions need the desktop app.";
-  await invoke<void>("set_advisor_role", { computer, session, enabled });
+export async function advisorBinding(computer: string, requester: string): Promise<{ binding: AdvisorBinding | null }> {
+  if (!inTauri()) return { binding: null };
+  return invoke<{ binding: AdvisorBinding | null }>("advisor_binding", { computer, requester });
 }
 
 /** One open wait of a waiter: the in-flight consultation evidence. */

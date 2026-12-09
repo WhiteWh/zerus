@@ -980,7 +980,6 @@ function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
   if (row.session.advisorBindingId) parts.push(tr("Has an advisor"));
-  if (row.session.advisorRole) parts.push(tr("Advisor session"));
   if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
   else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {

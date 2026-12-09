@@ -77,7 +77,6 @@ enum Configure {
     /// its state, acknowledgement, label and producer. The Advisor field
     /// restores `consulting` from this, never from a generic acknowledgement.
     Consulting { requester: String, run: String, conversation: String },
-    SetRole { session: String, enabled: bool },
     Select { requester: String, reference: String },
     Clear { requester: String },
 }
@@ -248,7 +247,7 @@ fn eligible_attempt(task: ManagedIdentity) -> Option<CurrentAttempt> {
         .filter(|attempt| !attempt.legacy && attempt.phase == Phase::Running)
 }
 
-/// `hgs task advisor-binding --json`: local roles and per-session assignments.
+/// `hgs task advisor-binding --json`: local per-session assignments.
 /// A selection resolves a durable UUID or a Zerus session reference, and
 /// persists the exact identity verified at that moment.
 pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
@@ -269,16 +268,10 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     .get("session_id")?.as_str().map(str::to_owned)
             });
             let Some(requester) = requester else {
-                return Ok(json!({"binding": null, "is_advisor": false, "advisor_enabled": false}));
+                return Ok(json!({"binding": null}));
             };
             let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
-            let bound = binding(&settings, &requester)?;
-            let enabled = match &bound {
-                Some(bound) => settings.is_advisor(&bound.advisor.session_id).map_err(fail)?,
-                None => false,
-            };
-            Ok(json!({"binding": bound, "is_advisor": settings.is_advisor(&requester).map_err(fail)?,
-                "advisor_enabled": enabled}))
+            Ok(json!({"binding": binding(&settings, &requester)?}))
         }
         Configure::Resolve { reference } => {
             let advisor = resolve_advisor(config, &here, &reference)?;
@@ -301,9 +294,6 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
             let Some(bound) = bound.filter(|bound| bound.machine == here) else {
                 return Ok(json!({"waits": []}));
             };
-            if !settings.is_advisor(&bound.advisor.session_id).map_err(fail)? {
-                return Ok(json!({"waits": []}));
-            }
             let now = now_secs();
             let waits = crate::state::waits::open_waits(&run, &conversation, CONSULTING_BOUND)
                 .map_err(fail)?;
@@ -395,20 +385,13 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 .collect::<Vec<_>>();
             Ok(json!({"binding": bound, "waits": waits}))
         }
-        Configure::SetRole { .. } | Configure::Select { .. } | Configure::Clear { .. } => with_lock(config, || {
+        Configure::Select { .. } | Configure::Clear { .. } => with_lock(config, || {
             let who = actor(&here, &[], false)?;
             let request = person_request_for(
                 &who,
                 "Only the person, or an agent at the person's own request, can change Advisor settings.",
             )?;
             match req {
-                Configure::SetRole { session, enabled } => {
-                    let session = resolve_advisor(config, &here, &session)?;
-                    let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
-                    let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
-                    settings.set_role(&session.session_id, enabled).map_err(fail)?;
-                    Ok(json!({"is_advisor": enabled}))
-                }
                 Configure::Select { requester, reference } => {
                     let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
                     let advisor = resolve_advisor(config, &here, &reference)?;
@@ -417,9 +400,6 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     }
                     let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
                     let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
-                    if !settings.is_advisor(&advisor.session_id).map_err(fail)? {
-                        return Err(fail("Mark this session as an advisor before selecting it."));
-                    }
                     let selected = match binding(&settings, &requester.session_id)? {
                         Some(previous) if previous.machine == here
                             && previous.advisor.session_id == advisor.session_id
@@ -435,14 +415,14 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     };
                     let data = serde_json::to_string(&selected).map_err(fail)?;
                     settings.set_binding(&requester.session_id, Some(&data)).map_err(fail)?;
-                    Ok(json!({"binding": selected, "advisor_enabled": true}))
+                    Ok(json!({"binding": selected}))
                 }
                 Configure::Clear { requester } => {
                     let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
                     let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
                     let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
                     settings.set_binding(&requester.session_id, None).map_err(fail)?;
-                    Ok(json!({"binding": null, "advisor_enabled": false}))
+                    Ok(json!({"binding": null}))
                 }
                 _ => unreachable!(),
             }
@@ -649,9 +629,6 @@ pub(crate) fn reservation_evidence(
     let bound = binding(&settings, requester_id)?
         .filter(|binding| binding.machine == requester_reference.machine)
         .ok_or_else(|| fail("This session has no selected advisor."))?;
-    if !settings.is_advisor(&bound.advisor.session_id).map_err(fail)? {
-        return Err(fail("The selected session is no longer marked as an advisor."));
-    }
     let who = actor(&bound.machine, &[], false)?;
     let Actor::Agent(own) = &who else {
         return Err(fail("The requester must be the managed task's current executor."));

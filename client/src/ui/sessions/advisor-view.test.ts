@@ -223,7 +223,7 @@ describe("advisorFieldOf", () => {
 
 describe("candidateScan", () => {
   const row = (computer: string, name: string): Session =>
-    toSession(computer, `run:${name}`, { name }) as Session;
+    toSession(computer, `run:${name}`, { name, session_id: `session:${name}` }) as Session;
   const catalogOf = (entries: [string, string][]): { order: string[]; rows: Record<string, Session> } => {
     const order: string[] = [];
     const rows: Record<string, Session> = {};
@@ -244,6 +244,15 @@ describe("candidateScan", () => {
       .toEqual([rows[order[1]]]);
     expect(candidateScan(order, rows, "", "", 50, undefined, "durable-requester").rows)
       .toEqual([rows[order[1]]]);
+  });
+
+  it("omits archived sessions and resumes with the next candidate when a page fills", () => {
+    const { order, rows } = catalogOf([["", "codex/archive"], ["", "codex/one"], ["", "claude/two"]]);
+    rows[order[0]].state = "archived";
+    const first = candidateScan(order, rows, "", "", 10, undefined, undefined, 1);
+    expect(first.rows).toEqual([rows[order[1]]]);
+    expect(candidateScan(order, rows, "", "", 10, first.cursor, undefined, 1).rows)
+      .toEqual([rows[order[2]]]);
   });
 
   it("collects a computer's rows in arrival order, honouring the search", () => {

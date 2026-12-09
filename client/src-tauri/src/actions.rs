@@ -2342,7 +2342,7 @@ async fn advisor_call(computer: &str, body: serde_json::Value) -> Result<serde_j
     parse_advisor_json(exit)
 }
 
-/// The role and assignment of one saved session on its own computer.
+/// The advisor assignment of one saved session on its own computer.
 #[tauri::command]
 pub async fn advisor_binding(
     computer: String,
@@ -2368,13 +2368,6 @@ pub async fn advisor_consulting(
         serde_json::json!({"op": "consulting", "requester": requester,
             "run": waiter_run, "conversation": waiter_conversation}),
     ).await
-}
-
-/// Set whether a session is available for other sessions to select.
-#[tauri::command]
-pub async fn set_advisor_role(computer: String, session: String, enabled: bool) -> Result<(), String> {
-    advisor_call(&computer, serde_json::json!({"op": "set_role", "session": session, "enabled": enabled}))
-        .await.map(|_| ())
 }
 
 /// Assign an advisor to one saved session. The CLI verifies owner admission.

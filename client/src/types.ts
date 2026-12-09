@@ -78,7 +78,6 @@ export interface ViewRow {
   notification_revision?: number | null;
   /** The host's Keep cache warm state (`hgs keep-warm`), when it reports one. */
   keep_warm?: KeepWarmState | null;
-  advisor_role?: boolean;
   advisor_binding_id?: string;
   /** The host's per-child question route switch (zerus-sa9qn.32). */
   question_routing?: { send_to_parent: boolean; revision: number } | null;

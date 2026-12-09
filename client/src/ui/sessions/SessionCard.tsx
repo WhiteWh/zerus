@@ -183,18 +183,13 @@ export function SupervisedMark(props: { session: Session }) {
 }
 
 export function AdvisorMarks(props: { session: Session }) {
-  return <>
+  return (
     <Show when={props.session.advisorBindingId}>
       <span class="sc-advisor accent" role="img" aria-label={tr("Has an advisor")} title={tr("Has an advisor")}>
         <Icon name="message-square-reply" size={14} />
       </span>
     </Show>
-    <Show when={props.session.advisorRole}>
-      <span class="sc-advisor muted" role="img" aria-label={tr("Advisor session")} title={tr("Advisor session")}>
-        <Icon name="bot" size={14} />
-      </span>
-    </Show>
-  </>;
+  );
 }
 
 // The prototype's agent artwork loads once, outside the entry chunk; until

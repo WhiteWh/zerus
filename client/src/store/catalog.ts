@@ -217,7 +217,6 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     sharedNotifications: !!v.shared_notifications,
     notificationRevision: typeof v.notification_revision === "number" ? v.notification_revision : undefined,
     keepWarm: keepWarmOf(v.keep_warm),
-    advisorRole: v.advisor_role,
     advisorBindingId: optional(v.advisor_binding_id),
     questionRouting: questionRoutingOf(v.question_routing),
   };
@@ -323,8 +322,6 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
   const owners = new Map<string, string>();
   const members = new Map<string, string[]>();
   const [identityRev, setIdentityRev] = createSignal(0);
-  const advisors = new Set<string>();
-  const [advisorKeys, setAdvisorKeys] = createSignal<readonly string[]>([]);
 
   /** A row's durable identity key; undefined when it has no session ID. */
   const identityKeyOf = (row: Pick<Session, "computer" | "sessionId" | "conversationId">) =>
@@ -496,21 +493,9 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
       // revision bumps with them; the catalog's own revision still bumps for
       // every change, but unrelated revisions never rebuild the index.
       let indexed = false;
-      let advisorsChanged = false;
-      for (const next of upserted) {
-        if (reindex(next.key, next)) indexed = true;
-        const available = !!next.advisorRole && !!next.sessionId && !next.archiveId && next.state !== "archived";
-        if (available === advisors.has(next.key)) continue;
-        if (available) advisors.add(next.key);
-        else advisors.delete(next.key);
-        advisorsChanged = true;
-      }
-      for (const id of gone) {
-        if (unindex(id)) indexed = true;
-        if (advisors.delete(id)) advisorsChanged = true;
-      }
+      for (const next of upserted) if (reindex(next.key, next)) indexed = true;
+      for (const id of gone) if (unindex(id)) indexed = true;
       if (indexed) setIdentityRev((n) => n + 1);
-      if (advisorsChanged) setAdvisorKeys([...advisors]);
       if (gone.size || fresh.length) {
         for (const id of gone) { forgetCurrent(id, catalog.rows[id]); appearedAfter.delete(id); }
         setCatalog(produce((s) => {
@@ -599,11 +584,11 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     return index;
   });
 
-  return { catalog, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, sessionRowId, advisorKeys, gitInterests: git.interests };
+  return { catalog, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, sessionRowId, gitInterests: git.interests };
 }
 
 /** The app's catalog. Tests build their own with `createCatalog`. */
-export const { catalog, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, sessionRowId, advisorKeys, gitInterests } = createCatalog(appMarks, applyMachines);
+export const { catalog, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, sessionRowId, gitInterests } = createCatalog(appMarks, applyMachines);
 
 /** Rows in display order. */
 export const orderedRows = () => catalog.order.map((id) => catalog.rows[id]).filter(Boolean);

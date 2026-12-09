@@ -165,10 +165,9 @@ privileges. A role prompt alone does not enforce read-only behavior;
 provider-specific isolation and a trusted submission path must be defined
 and tested before any "read-only / no tools" guarantee is claimed.
 
-- Advisor identity: the owner can mark existing sessions on the owning
-  computer as advisors, and select one for each requester. The advisor
-  relationship is recorded with exact identity and displayed explicitly in
-  the interface (see the Interface section below).
+- Advisor identity: the owner can select another saved session on the
+  requester's computer as its advisor. The advisor relationship is recorded
+  with exact identity and displayed explicitly in the interface.
 - Consultation transport: the existing guarded send and wait protocol
   (wait begin, scoped reply ticket, ack, send, finish). The pilot is an
   independent advisor consultation, distinct from `hgs wait begin-external`,
@@ -347,13 +346,11 @@ in the interface, never implied.
   advisor (an explicitly identified connection that implies no membership
   and no Review-stage authority), and its state source ties to the chosen
   Option A/B contract.
-- Session details provide the role switch and the requester assignment.
-  The picker lists marked advisors on the requester's computer and also
-  accepts a durable session ID or reference. The list shows separate
-  indicators for an advisor role and an assigned advisor. The former
-  computer-wide choice carries forward as a marked candidate. The owner
-  decides which sessions assign it. The picker reads bounded pages of
-  marked catalog rows; exact resolution occurs once on selection.
+- Clicking the Advisor value in session details opens the picker. It
+  lists other saved sessions on the requester's computer and accepts
+  session IDs and references. The session list shows an icon for a
+  requester with an assignment. The picker reads catalog rows in bounded
+  batches; exact resolution occurs on selection.
 - Identity resolves by reference, not prose: the interface shows names and
   IDs; the person can inspect both sessions with `hgs inspect`, and the CLI
   verifies computer and conversation identities and follows session
