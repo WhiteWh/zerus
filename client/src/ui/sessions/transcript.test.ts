@@ -346,6 +346,23 @@ it("displays Advisor assignment changes as system notices", () => {
   ]);
 });
 
+it("places delayed Advisor notices before a newer local terminal submission", () => {
+  const projection = createTranscriptProjection();
+  const previous: ActivityEvent = { seq: 1, at: 10, type: "Stop", detail: "Earlier response" };
+  const message = local("sent", false, { text: "Continue", submitted_at: 40, source: "zerus_terminal_status" });
+  expect(projection.build([previous], undefined, [message])).toMatchObject([{ body: "Earlier response" }, { body: "Continue" }]);
+
+  const notices = [20, 30].map((at, index): ActivityEvent => ({
+    seq: index + 2, at, type: "Notification", detail: "Advisor changed", source: "zerus_advisor",
+    origin: "task_notification", message_id: `assignment-${index}`,
+    advisor_assignment: { change: "changed", advisor_name: `codex/example/advisor-${index}` },
+  }));
+  expect(projection.build([previous, ...notices], undefined, [message])).toMatchObject([
+    { body: "Earlier response" }, { body: "Changed to codex/example/advisor-0" },
+    { body: "Changed to codex/example/advisor-1" }, { body: "Continue" },
+  ]);
+});
+
 describe("OpenCode inbox messages (ActivityView.cpp:1036-1038, 1072-1087; zerus-5wmh.13.6)", () => {
   const row = (delivery: string, message_id = "msg_queued01"): ActivityEvent =>
     ({ type: "UserPromptSubmit", at: 10, detail: "later", source: "opencode_native", message_id, delivery_state: delivery });

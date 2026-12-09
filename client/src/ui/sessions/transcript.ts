@@ -1633,7 +1633,9 @@ export function createTranscriptProjection() {
       const journalTimes = new Map(provider.filter(event => opencodePromptId(event)
         || (eventAt(event) > 0 && !!event.inherited_from && PROVIDER_SOURCES.has(event.source ?? ""))
         || (Number.isSafeInteger(event.seq) && event.seq! > 0
-          && (!event.source || event.source === "journal" || PROVIDER_SOURCES.has(event.source) || event.source === "dsh_native")))
+          && (!event.source || event.source === "journal" || PROVIDER_SOURCES.has(event.source) || event.source === "dsh_native"
+            || (event.source === "zerus_advisor" && event.type === "Notification"
+              && (event.advisor_assignment || event.advisor_consultation)))))
         .map(event => [keyFor(event, eventKey(event)), eventAt(event)]));
       const displayTimes = new Map<string, number>(), separateReceipts = new Map<string, SeparateReceipt>();
       for (const event of verified) {
