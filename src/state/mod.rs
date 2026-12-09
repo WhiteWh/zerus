@@ -4,6 +4,7 @@
 //! the original helper: an upgrade must never orphan a saved conversation.
 mod answer_channel;
 mod agent_hint;
+pub(crate) mod advisor_settings;
 pub(crate) mod retired_agy;
 mod archive;
 mod native_archive_store;
@@ -945,6 +946,7 @@ fn finish_rows(sessions: &mut [Value], marks: &Value, names: &BTreeMap<String, S
     // rename keeps, to the names that `snapshot` listed (zerus-18u1).
     workspace::enrich(sessions, &workspace::snapshot_cwds(names));
     waits::decorate(sessions);
+    advisor_settings::decorate(sessions);
     parent_link::decorate(sessions);
     crate::accounts::marks::decorate(sessions);
     public_listing::project(sessions);
@@ -1329,9 +1331,14 @@ pub(crate) fn resolve_advisor_reference(
     // one, and the conversation (or run). A renamed session resolves by its
     // exact ID, a stale binding stays unresolved, and a namesake is told apart
     // by the exact ID, never by the provider prefix alone.
-    let mut matching = records
-        .iter()
-        .filter(|record| matches_reference(reference, record));
+    let mut matching = records.iter().filter(|record| {
+        if reference.name.is_empty() && session_id::canonical(&reference.session) {
+            string(record, "session_id") == reference.session
+                && string(record, "archive_id").is_empty()
+        } else {
+            matches_reference(reference, record)
+        }
+    });
     let Some(first) = matching.next() else {
         return Err(
             "The referenced advisor is no longer bound to a saved session; it may have been cleared or forgotten"

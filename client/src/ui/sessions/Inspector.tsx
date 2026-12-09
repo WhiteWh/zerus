@@ -16,6 +16,7 @@ import "../styles/tasks.css";
 import { object, text } from "../screens/tasks-ui";
 import { homeShort, sessionAccount, sessionGoal, sessionPlan, usageRows } from "./inspector-data";
 import { advisorFieldOf, advisorOverdue, advisorStateLabel, type AdvisorField } from "./advisor-view";
+import { AdvisorPicker } from "./AdvisorPicker";
 import { machineCards } from "../../store/machines";
 import { filterFolder, clearFolderFilter } from "../../store/folderFilter";
 import { of, sameKey, native } from "./paths";
@@ -187,31 +188,32 @@ function Details() {
   };
   const home = () => bound().accountHome || account().profile?.home || "";
   const profileId = () => bound().accountId || account().profile?.id || "";
-  // The advisor binding of this session's computer, read once on selection,
-  // plus its bounded live view: the catalog row of the exact durable session
-  // ID (it follows a rename) and the requester's open waits from the durable
-  // wait journal. A failed binding read is "Not reported", never "none". No
-  // per-card fan-out and no full-inspection resolution per selection.
   const advisorScope = createMemo(() => {
     const row = s();
-    return row
-      ? { computer: row.computer, online: !computerOffline(row.computer), run: row.runId || "", conversation: row.conversationId || "" }
+    return row?.sessionId && !row.archiveId && row.state !== "archived"
+      ? { computer: row.computer, requester: row.sessionId, online: !computerOffline(row.computer),
+          run: row.runId || "", conversation: row.conversationId || "",
+          bindingId: row.advisorBindingId, role: row.advisorRole }
       : undefined;
   });
-  const [advisorRead] = createResource(advisorScope, async (scope) => {
+  const [advisorSettings, { refetch: refetchAdvisor }] = createResource(advisorScope, async (scope) => {
     if (!scope?.online) return undefined;
-    // undefined on failure: the field then reports "Not reported".
-    const binding = await bridge.advisorBinding(scope.computer).catch(() => undefined);
-    return { binding };
+    const data = await bridge.advisorBinding(scope.computer, scope.requester).catch(() => undefined);
+    return { scope, data };
   });
+  const advisorRead = () => {
+    const answer = advisorSettings();
+    const scope = advisorScope();
+    if (answer?.scope.requester === scope?.requester && answer?.scope.computer === scope?.computer) return answer?.data;
+  };
   // The bounded open-wait journal read. A failed read is distinct from an
   // empty journal: the field then never claims the absence of a wait.
   const [advisorWaits, { refetch }] = createResource(advisorScope, async (scope) => {
-    if (!scope?.online || !scope.run || !scope.conversation) return { waits: [], failed: false };
+    if (!scope?.online || !scope.run || !scope.conversation) return undefined;
     return bridge
-      .advisorConsulting(scope.computer, scope.run, scope.conversation)
-      .then((waits) => ({ waits, failed: false }))
-      .catch(() => ({ waits: [], failed: true }));
+      .advisorConsulting(scope.computer, scope.requester, scope.run, scope.conversation)
+      .then((waits) => ({ scope, waits, failed: false }))
+      .catch(() => ({ scope, waits: [], failed: true }));
   });
   // The wait journal is durable local state that changes as waits are
   // acknowledged and settled: a bounded refetch tick keeps the field's
@@ -238,18 +240,42 @@ function Details() {
       `${scope.computer}\n${binding.advisor.session_id}\n${binding.advisor.conversation}`,
     );
     const row = rowId === undefined ? undefined : catalog.rows[rowId];
-    if (!row) return advisorFieldOf(binding, null, now());
-    const journal = advisorWaits();
+    if (!row) {
+      const field = advisorFieldOf(binding, null, now());
+      return read.advisor_enabled ? field : { ...field, state: "unavailable" };
+    }
+    const enabled = row.advisorRole ?? read.advisor_enabled;
+    const result = advisorWaits();
+    const journal = result?.scope === scope ? result : undefined;
     return advisorFieldOf(binding, {
       identity: { name: row.name, agent: row.cmd, account: row.accountId || "" },
-      processState: row.processState,
+      processState: enabled ? row.processState : "ended",
       activity: row.activity,
       run: row.runId || "",
       key: row.key,
-      waits: journal?.waits ?? [],
+      waits: enabled ? journal?.waits ?? [] : [],
       waitsFailed: journal?.failed,
     }, now());
   });
+  const [advisorPicker, setAdvisorPicker] = createSignal<{ computer: string; requester: string }>();
+  const [advisorWriteBusy, setAdvisorWriteBusy] = createSignal(false);
+  const [advisorError, setAdvisorError] = createSignal("");
+  const writeAdvisor = async (clear: boolean) => {
+    const scope = advisorScope();
+    if (!scope?.online || advisorWriteBusy()) return;
+    setAdvisorWriteBusy(true);
+    setAdvisorError("");
+    try {
+      if (clear) await bridge.clearAdvisor(scope.computer, scope.requester);
+      else await bridge.setAdvisorRole(scope.computer, scope.requester, !advisorRead()?.is_advisor);
+      await refetchAdvisor();
+      await refetch();
+    } catch (error) {
+      setAdvisorError(String(error));
+    } finally {
+      setAdvisorWriteBusy(false);
+    }
+  };
   // The manual continuation path: cancel the exact overdue open wait. The
   // deliberate owner operation changes only that dependency; the journal is
   // refetched so the field never replays a cancelled wait.
@@ -323,6 +349,32 @@ function Details() {
           <div class="hint">{tr("The open-wait journal could not be read; this field shows the live advisor alone.")}</div>
         </Show>
       </Show>
+      <Show when={advisorScope()?.online && advisorRead()}>
+        <div class="irow">
+          <button type="button" class="btn small" disabled={advisorWriteBusy()}
+            onClick={() => setAdvisorPicker(advisorScope())}>{tr("Choose an advisor")}</button>
+          <Show when={advisorRead()?.binding}>
+            <button type="button" class="btn small" disabled={advisorWriteBusy()}
+              onClick={() => void writeAdvisor(true)}>{tr("Clear advisor")}</button>
+          </Show>
+        </div>
+        <div class="irow">
+          <button type="button" class="btn small" disabled={advisorWriteBusy()}
+            onClick={() => void writeAdvisor(false)}>
+            {advisorRead()?.is_advisor ? tr("Remove advisor role") : tr("Mark as advisor")}
+          </button>
+        </div>
+      </Show>
+      <Show when={advisorError()}>{(error) => <p role="alert" class="warn-text">{error()}</p>}</Show>
+      <Show when={advisorPicker()} keyed>{(scope) => (
+        <AdvisorPicker computer={scope.computer} requester={scope.requester}
+          onClose={() => setAdvisorPicker(undefined)}
+          onAssigned={() => {
+            setAdvisorPicker(undefined);
+            void refetchAdvisor();
+            void refetch();
+          }} />
+      )}</Show>
     </Card>
     <Card id="details-usage" title={tr("Session usage")}><Show when={rows().length} fallback={<div class="hint">{tr("No native usage reported for this conversation yet.")}</div>}><table class="usage"><tbody><For each={rows()}>{([label, val]) => <Show when={val !== tr("Not reported")} fallback={<tr><td>{label}</td><td class="tabular">{val}</td></tr>}>
       <tr class="copyable" tabindex="0" role="button" title={tr("Click to copy")} aria-label={tr("Copy %1: %2", label, val)} onClick={() => void copyValue(val)}

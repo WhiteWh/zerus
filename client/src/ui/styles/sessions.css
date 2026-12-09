@@ -122,6 +122,8 @@
   .sc-foot { top: 62px; height: 20px; font-size: 10px; color: var(--z-list-muted); }
   .sc-title { flex: 0 1 auto; font-size: 14px; font-weight: 600; line-height: 21px; }
   .sc-mute { flex: none; margin-right: 4px; color: var(--z-list-badge-muted); }
+  .sc-advisor { display: inline-flex; align-items: center; flex: none; }
+  .cc-line .sc-advisor { margin-left: 5px; }
   /* The crossed bell sits right after the name (owner, 2026-11-08). */
   .sc-title + .sc-mute { margin-left: 6px; margin-right: 0; }
   .sc-l1 > .sbadge { margin-left: 8px; flex-shrink: .001; }

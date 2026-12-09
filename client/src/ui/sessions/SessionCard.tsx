@@ -182,6 +182,21 @@ export function SupervisedMark(props: { session: Session }) {
   );
 }
 
+export function AdvisorMarks(props: { session: Session }) {
+  return <>
+    <Show when={props.session.advisorBindingId}>
+      <span class="sc-advisor accent" role="img" aria-label={tr("Has an advisor")} title={tr("Has an advisor")}>
+        <Icon name="message-square-reply" size={14} />
+      </span>
+    </Show>
+    <Show when={props.session.advisorRole}>
+      <span class="sc-advisor muted" role="img" aria-label={tr("Advisor session")} title={tr("Advisor session")}>
+        <Icon name="bot" size={14} />
+      </span>
+    </Show>
+  </>;
+}
+
 // The prototype's agent artwork loads once, outside the entry chunk; until
 // then, and for agents without artwork, tiles show the provider glyph.
 const [agentLogos, setAgentLogos] = createSignal<Readonly<Record<string, readonly LogoPath[]>>>();
@@ -489,6 +504,7 @@ export function SessionCard(props: {
         <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
         <span class="sc-title ell" style={titleReserve(s().title, 72)} title={s().name}>{s().title}</span>
         <FavoriteMark session={s()} />
+        <AdvisorMarks session={s()} />
         <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
         <StatusBadge kind={kind()} caption={statusCaption(s())} />
         <Show when={visibleUnreadReply(s(), computerConnected(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}>
@@ -701,6 +717,7 @@ export function CompactCard(props: { session: Session; agentTeamRole?: string; a
       <Show when={s().parent?.state === "live"}><SupervisedMark session={s()} /></Show>
       <span class="sc-title ell" style={titleReserve(s().title, 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{s().title}</span>
       <FavoriteMark session={s()} />
+      <AdvisorMarks session={s()} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <Show when={props.agentTeamName}>{(name) => <span class="sc-team-role">{tr("Team: %1", name())}</span>}</Show>
         <Show when={props.agentTeamRole}>{(role) => <span class="sc-team-role">{role()}</span>}</Show>

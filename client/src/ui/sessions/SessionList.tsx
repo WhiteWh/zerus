@@ -11,7 +11,7 @@ import { Icon } from "../lib/icons";
 import { tr, trNoop } from "../../i18n";
 import { listRows, membersByGroup, rowHeight, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, hiddenFormerParentKey, setHiddenFormerParentKey, type Container, type Row } from "./model";
 import { parentBadgeText,
-  SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, StatusBadge, badgeKind, statusCaption, stripCaption,
+  SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, AdvisorMarks, StatusBadge, badgeKind, statusCaption, stripCaption,
   emphasis, childStatus, captionText, openCodeAvailabilityCaption, refusalCaption, gitTooltip, paletteIndex, folderOf, ProviderGlyph,
 } from "./SessionCard";
 import { agentKind, catalog, computerConnected, computerFresh, computerOffline } from "../../store/catalog";
@@ -979,6 +979,8 @@ export function sessionRowName(row: Row | undefined): string | undefined {
 function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
+  if (row.session.advisorBindingId) parts.push(tr("Has an advisor"));
+  if (row.session.advisorRole) parts.push(tr("Advisor session"));
   if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
   else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {
@@ -1222,6 +1224,7 @@ function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource
           </span>
           <Show when={s().muted}><Icon name="mute" size={14} class="st-mute" /></Show>
           <FavoriteMark session={s()} />
+          <AdvisorMarks session={s()} />
           <span class="st-provider">
             <AgentBadge agent={s().agent} narrow />
             <Show when={optionalCount()}><i class="st-question" classList={{ muted: !!s().muted }}>?</i></Show>

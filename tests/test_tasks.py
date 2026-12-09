@@ -2436,8 +2436,51 @@ class AgentAnswers(DeliveryFixture):
 
 
 @unittest.skipUnless(TMUX and HGS.is_file(), "needs the CLI and isolated tmux fixture")
+class AdvisorSettings(Fixture):
+    def test_role_and_assignment_are_independent_session_settings(self):
+        sessions = [str(uuid.uuid4()) for _ in range(4)]
+        for index, sid in enumerate(sessions):
+            name = f"codex/fixture/session-{index}"
+            # Saved candidates for configuration. None is this test's caller.
+            path = self.state / (hashlib.sha256(name.encode()).hexdigest() + ".json")
+            path.write_text(json.dumps(dict(version=1, name=name, agent="codex",
+                session_id=sid, conversation_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()),
+                paused=True, created=time.time())))
+
+        one, two, advisor_a, advisor_b = sessions
+        legacy = self.state / "advisor-binding.json"
+        legacy.touch(mode=0o600)
+        legacy.write_text(json.dumps(dict(id=str(uuid.uuid4()), machine=str(uuid.uuid4()),
+            advisor=dict(session_id=advisor_a))))
+
+        def setting(op, ok=True, **fields):
+            return self.hgs("advisor-binding", "--json", text=json.dumps(dict(op=op, **fields)), ok=ok)
+
+        self.assertTrue(setting("status", requester=advisor_a)["is_advisor"])
+        self.assertIsNone(setting("status", requester=one)["binding"])
+        self.assertIn("Mark this session", setting("select", requester=two, reference=advisor_b, ok=False))
+        setting("set_role", session=advisor_b, enabled=True)
+        first = setting("select", requester=one, reference=advisor_a)["binding"]
+        second = setting("select", requester=two, reference=advisor_b)["binding"]
+        self.assertEqual(setting("status", requester=one)["binding"], first)
+        self.assertEqual(setting("status", requester=two)["binding"], second)
+        self.assertIn("own advisor", setting("select", requester=advisor_b, reference=advisor_b, ok=False))
+        setting("set_role", session=advisor_a, enabled=False)
+        removed = setting("status", requester=one)
+        self.assertFalse(removed["advisor_enabled"])
+        self.assertEqual(removed["binding"], first)
+        self.assertTrue(setting("status", requester=two)["advisor_enabled"])
+        setting("clear", requester=one)
+        self.assertIsNone(setting("status", requester=one)["binding"])
+        self.assertEqual(setting("status", requester=two)["binding"], second)
+
+
 class AdvisorConsultation(DeliveryFixture):
     def test_scoped_reply_reaches_the_managed_task_and_activity(self):
+        requester = json.loads(self.record_path.read_text())
+        requester_id = str(uuid.uuid4())
+        requester["session_id"] = requester_id
+        self.record_path.write_text(json.dumps(requester))
         advisor = "codex/advisor-fixture/consultant"
         advisor_id = str(uuid.uuid4())
         selection_run = str(uuid.uuid4())
@@ -2464,10 +2507,18 @@ class AdvisorConsultation(DeliveryFixture):
             return json.loads(result.stdout)
 
         reference = cli("reference", advisor, "--json")["uri"]
-        binding = cli("task", "advisor-binding", "--json",
-                      body=dict(op="select", reference=reference))["binding"]
+        def configure(**body):
+            return cli("task", "advisor-binding", "--json", body=body)
+
+        configure(op="set_role", session=advisor_id, enabled=True)
+        self.assertTrue(configure(op="status", requester=advisor_id)["is_advisor"])
+        binding = configure(op="select", requester=requester_id, reference=reference)["binding"]
         self.assertEqual(binding["advisor"]["run"], selection_run)
         self.assertEqual(binding["advisor"]["account"], "native-codex")
+        self.assertIsNone(configure(op="status", requester=advisor_id)["binding"])
+        listed = {row["name"]: row for row in cli("ls", "--local", "--no-archives", "--json")["sessions"]}
+        self.assertEqual(listed[self.name]["advisor_binding_id"], binding["id"])
+        self.assertTrue(listed[advisor]["advisor_role"])
 
         task = self.add("Consult on a fixture decision", "--target", self.name)
         active = self.hgs("send", task["ref"], "--json")["task"]
@@ -2518,7 +2569,7 @@ class AdvisorConsultation(DeliveryFixture):
         self.assertEqual(sent["status"], "submitted")
         self.assertEqual(from_advisor("wait", "ack", "--json", body=ack)["state"], "awaiting_result")
         status = cli("task", "advisor-binding", "--json",
-                     body=dict(op="consulting", run=requester["run_id"],
+                     body=dict(op="consulting", requester=requester_id, run=requester["run_id"],
                                conversation=requester["conversation_id"]))
         self.assertTrue(status["waits"][0]["binds_current_attempt"])
         self.assertTrue(status["waits"][0]["producer_match"])

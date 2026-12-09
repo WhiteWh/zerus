@@ -2330,47 +2330,25 @@ pub async fn session_reference(
     parse_reference(exit)
 }
 
-/// The advisor binding of one computer: the per-computer advisor setting with
-/// the identity verified at its selection, or null when none is set. A read of
-/// the computer's local configuration, so it needs no in-flight guard.
-#[tauri::command]
-pub async fn advisor_binding(computer: String) -> Result<Option<serde_json::Value>, String> {
+async fn advisor_call(computer: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
     if blocked() {
         return Err(REPLAY_NEEDS_HGS.to_owned());
     }
-    let inv = advisor_invocation(&computer, serde_json::json!({"op": "status"}));
-    let hgs = default_hgs();
-    let exit = tauri::async_runtime::spawn_blocking(move || run(&hgs, &inv))
-        .await
-        .map_err(|error| error.to_string())?;
-    let value = parse_advisor_json(exit)?;
-    Ok(value
-        .get("binding")
-        .filter(|binding| !binding.is_null())
-        .cloned())
-}
-
-/// Verify one advisor reference for a computer and report the advisor identity
-/// with its live state, without writing the binding. The bounded resolution
-/// the interface uses on selection and on display. A read, so it needs no
-/// in-flight guard.
-#[tauri::command]
-pub async fn resolve_advisor(
-    computer: String,
-    reference: String,
-) -> Result<serde_json::Value, String> {
-    if blocked() {
-        return Err(REPLAY_NEEDS_HGS.to_owned());
-    }
-    let inv = advisor_invocation(
-        &computer,
-        serde_json::json!({"op": "resolve", "reference": reference}),
-    );
+    let inv = advisor_invocation(computer, body);
     let hgs = default_hgs();
     let exit = tauri::async_runtime::spawn_blocking(move || run(&hgs, &inv))
         .await
         .map_err(|error| error.to_string())?;
     parse_advisor_json(exit)
+}
+
+/// The role and assignment of one saved session on its own computer.
+#[tauri::command]
+pub async fn advisor_binding(
+    computer: String,
+    requester: String,
+) -> Result<serde_json::Value, String> {
+    advisor_call(&computer, serde_json::json!({"op": "status", "requester": requester})).await
 }
 
 /// The in-flight consultation evidence of one waiter on a computer: the open
@@ -2381,58 +2359,42 @@ pub async fn resolve_advisor(
 #[tauri::command]
 pub async fn advisor_consulting(
     computer: String,
+    requester: String,
     waiter_run: String,
     waiter_conversation: String,
 ) -> Result<serde_json::Value, String> {
-    if blocked() {
-        return Err(REPLAY_NEEDS_HGS.to_owned());
-    }
-    let inv = advisor_invocation(
+    advisor_call(
         &computer,
-        serde_json::json!({"op": "consulting", "run": waiter_run, "conversation": waiter_conversation}),
-    );
-    let hgs = default_hgs();
-    let exit = tauri::async_runtime::spawn_blocking(move || run(&hgs, &inv))
-        .await
-        .map_err(|error| error.to_string())?;
-    parse_advisor_json(exit)
+        serde_json::json!({"op": "consulting", "requester": requester,
+            "run": waiter_run, "conversation": waiter_conversation}),
+    ).await
 }
 
-/// Select the advisor for one computer: verify the reference and write the
-/// binding with the identity verified at this selection. A settings write, so
-/// it needs the hgs admission like other guarded changes.
+/// Set whether a session is available for other sessions to select.
+#[tauri::command]
+pub async fn set_advisor_role(computer: String, session: String, enabled: bool) -> Result<(), String> {
+    advisor_call(&computer, serde_json::json!({"op": "set_role", "session": session, "enabled": enabled}))
+        .await.map(|_| ())
+}
+
+/// Assign an advisor to one saved session. The CLI verifies owner admission.
 #[tauri::command]
 pub async fn select_advisor(
     computer: String,
+    requester: String,
     reference: String,
-) -> Result<Option<serde_json::Value>, String> {
-    if blocked() {
-        return Err(REPLAY_NEEDS_HGS.to_owned());
-    }
-    let inv = advisor_invocation(
+) -> Result<(), String> {
+    advisor_call(
         &computer,
-        serde_json::json!({"op": "select", "reference": reference}),
-    );
-    let hgs = default_hgs();
-    let exit = tauri::async_runtime::spawn_blocking(move || run(&hgs, &inv))
-        .await
-        .map_err(|error| error.to_string())?;
-    let value = parse_advisor_json(exit)?;
-    Ok(value.get("binding").filter(|binding| !binding.is_null()).cloned())
+        serde_json::json!({"op": "select", "requester": requester, "reference": reference}),
+    ).await.map(|_| ())
 }
 
-/// Clear the advisor binding of one computer. A settings write.
+/// Clear one saved session's advisor assignment.
 #[tauri::command]
-pub async fn clear_advisor(computer: String) -> Result<(), String> {
-    if blocked() {
-        return Err(REPLAY_NEEDS_HGS.to_owned());
-    }
-    let inv = advisor_invocation(&computer, serde_json::json!({"op": "clear"}));
-    let hgs = default_hgs();
-    let exit = tauri::async_runtime::spawn_blocking(move || run(&hgs, &inv))
-        .await
-        .map_err(|error| error.to_string())?;
-    parse_advisor_json(exit).map(|_| ())
+pub async fn clear_advisor(computer: String, requester: String) -> Result<(), String> {
+    advisor_call(&computer, serde_json::json!({"op": "clear", "requester": requester}))
+        .await.map(|_| ())
 }
 
 /// The advisor pilot's manual-continuation path: cancel one exact open wait

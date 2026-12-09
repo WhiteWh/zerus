@@ -428,7 +428,7 @@ export interface AdvisorIdentity {
   reference: string;
 }
 
-/** The per-computer advisor binding: the one owner-selected advisor session. */
+/** The owner-selected advisor for one saved session. */
 export interface AdvisorBinding {
   id: string;
   machine: string;
@@ -437,23 +437,20 @@ export interface AdvisorBinding {
   advisor: AdvisorIdentity;
 }
 
-/** The advisor resolution: its verified identity plus its live state. */
-export interface AdvisorResolution {
-  advisor: AdvisorIdentity;
-  process_state: string;
-  activity: string;
+export interface AdvisorSettings {
+  binding: AdvisorBinding | null;
+  is_advisor: boolean;
+  advisor_enabled: boolean;
 }
 
-/** The per-computer advisor binding, or null when none is set. */
-export async function advisorBinding(computer: string): Promise<AdvisorBinding | null> {
-  if (!inTauri()) return null;
-  return invoke<AdvisorBinding | null>("advisor_binding", { computer });
+export async function advisorBinding(computer: string, requester: string): Promise<AdvisorSettings> {
+  if (!inTauri()) return { binding: null, is_advisor: false, advisor_enabled: false };
+  return invoke<AdvisorSettings>("advisor_binding", { computer, requester });
 }
 
-/** Verify an advisor reference for a computer: its identity with live state. */
-export async function resolveAdvisor(computer: string, reference: string): Promise<AdvisorResolution> {
+export async function setAdvisorRole(computer: string, session: string, enabled: boolean): Promise<void> {
   if (!inTauri()) throw "Actions need the desktop app.";
-  return invoke<AdvisorResolution>("resolve_advisor", { computer, reference });
+  await invoke<void>("set_advisor_role", { computer, session, enabled });
 }
 
 /** One open wait of a waiter: the in-flight consultation evidence. */
@@ -489,28 +486,29 @@ export interface AdvisorWaitEvidence {
  * acknowledgement or a busy flag alone. */
 export async function advisorConsulting(
   computer: string,
+  requester: string,
   run: string,
   conversation: string,
 ): Promise<AdvisorWaitEvidence[]> {
   if (!inTauri()) throw "Actions need the desktop app.";
   const value = await invoke<{ waits: AdvisorWaitEvidence[] }>("advisor_consulting", {
     computer,
+    requester,
     waiterRun: run,
     waiterConversation: conversation,
   });
   return value.waits ?? [];
 }
 
-/** Select the advisor for a computer: verify the reference and bind it. */
-export async function selectAdvisor(computer: string, reference: string): Promise<AdvisorBinding | null> {
+/** Select an advisor for one session by a durable ID or session reference. */
+export async function selectAdvisor(computer: string, requester: string, reference: string): Promise<void> {
   if (!inTauri()) throw "Actions need the desktop app.";
-  return invoke<AdvisorBinding | null>("select_advisor", { computer, reference });
+  await invoke<void>("select_advisor", { computer, requester, reference });
 }
 
-/** Clear the advisor binding of a computer. */
-export async function clearAdvisor(computer: string): Promise<void> {
+export async function clearAdvisor(computer: string, requester: string): Promise<void> {
   if (!inTauri()) throw "Actions need the desktop app.";
-  await invoke<null>("clear_advisor", { computer });
+  await invoke<void>("clear_advisor", { computer, requester });
 }
 
 /**

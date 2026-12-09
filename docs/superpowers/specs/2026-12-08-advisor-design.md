@@ -165,10 +165,10 @@ privileges. A role prompt alone does not enforce read-only behavior;
 provider-specific isolation and a trusted submission path must be defined
 and tested before any "read-only / no tools" guarantee is claimed.
 
-- Advisor identity: any existing session on the owning computer can serve as
-  the advisor. The advisor relationship is recorded with exact identity and
-  displayed explicitly in the interface (see the Interface section below).
-  The pilot uses one owner-selected advisor session.
+- Advisor identity: the owner can mark existing sessions on the owning
+  computer as advisors, and select one for each requester. The advisor
+  relationship is recorded with exact identity and displayed explicitly in
+  the interface (see the Interface section below).
 - Consultation transport: the existing guarded send and wait protocol
   (wait begin, scoped reply ticket, ack, send, finish). The pilot is an
   independent advisor consultation, distinct from `hgs wait begin-external`,
@@ -245,15 +245,15 @@ Pilot metadata and authoritative identity (round-5 blocker 1):
   (delivered, unavailable, cancelled or late).
 - Advisor reselection never rewrites history: a record keeps the advisor
   identity verified at its own binding time. The current binding lives in
-  the per-computer configuration; the historical views recover after
+  the requester's session settings; the historical views recover after
   restart or reselection by reading the current binding from configuration
   and the historical records from the durable task store, both indexed and
   bounded. The expiring wait journal is never the recovery source for
   historical records; the state restoration contract below governs the
   in-flight consultation.
 - State restoration after a restart (round 6): the Advisor field restores
-  in a fixed order — the current binding from the per-computer
-  configuration; the in-flight consultation from the open wait journal;
+  in a fixed order — the current binding from the requester's session
+  settings; the in-flight consultation from the open wait journal;
   the history from the managed task record. An open wait is durable local
   state, not an expiring settled detail: after a same-run desktop restart,
   an acknowledged open wait whose ticket binds the current task attempt and
@@ -319,8 +319,7 @@ in the interface, never implied.
   configured binding that no longer resolves shows an explicit
   "unresolved" state — the two are never the same field value.
 - State evidence is defined per state (round-5 major 1):
-  - assigned: a durable advisor binding exists in the per-computer
-    configuration;
+  - assigned: a durable binding exists for this requesting session;
   - consulting: an open wait with an acknowledged ticket bound to this
     consultation and its advisory request is in flight; a generic wait
     acknowledgement or a native busy flag alone never establishes this;
@@ -348,12 +347,13 @@ in the interface, never implied.
   advisor (an explicitly identified connection that implies no membership
   and no Review-stage authority), and its state source ties to the chosen
   Option A/B contract.
-- Settings: the per-computer advisor setting names the selected advisor
-  session explicitly and shows the identity, not only an on/off switch.
-  Its candidate picker is a paged bounded indexed list (stable pagination
-  while new records arrive); resolution happens once on selection — no
-  per-card lookup fan-out. The per-team setting belongs to the later Team
-  increment.
+- Session details provide the role switch and the requester assignment.
+  The picker lists marked advisors on the requester's computer and also
+  accepts a durable session ID or reference. The list shows separate
+  indicators for an advisor role and an assigned advisor. The former
+  computer-wide choice carries forward as a marked candidate. The owner
+  decides which sessions assign it. The picker reads bounded pages of
+  marked catalog rows; exact resolution occurs once on selection.
 - Identity resolves by reference, not prose: the interface shows names and
   IDs; the person can inspect both sessions with `hgs inspect`, and the CLI
   verifies computer and conversation identities and follows session

@@ -132,6 +132,7 @@ export function candidateScan(
   needle: string,
   bound: number,
   after?: CandidateCursor,
+  requester?: string,
 ): CandidateScanPage {
   // An append leaves the cursor valid. A replacement or removal can shift
   // it, so restart the bounded scan and let the caller retain its matches.
@@ -142,7 +143,8 @@ export function candidateScan(
   while (index < order.length && read < bound) {
     const row = rows[order[index]];
     read += 1;
-    if (row && row.computer === which && (!needle || row.name.toLowerCase().includes(needle))) out.push(row);
+    if (row && row.computer === which && (!requester || row.sessionId !== requester)
+      && (!needle || row.name.toLowerCase().includes(needle) || row.sessionId?.includes(needle))) out.push(row);
     index += 1;
   }
   const done = index >= order.length;

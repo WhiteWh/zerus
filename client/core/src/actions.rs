@@ -1175,10 +1175,8 @@ pub fn parse_reference(exit: Exit) -> Result<String, String> {
     uri.ok_or_else(|| "Could not read a session reference. Update hgs on this computer.".to_owned())
 }
 
-/// The per-computer advisor binding call: `hgs [@computer] task
-/// advisor-binding --json` with `body` on stdin. `computer` is "" for this
-/// computer, else the SSH alias. A read of the computer's local advisor
-/// configuration, never a guarded action.
+/// The session Advisor settings call: `hgs [@computer] task advisor-binding
+/// --json` with `body` on stdin. `computer` is "" locally, else the SSH alias.
 pub fn advisor_invocation(computer: &str, body: Value) -> Invocation {
     let mut args = vec![
         "task".to_owned(),

@@ -1859,7 +1859,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         actions::update_attention_marks,
         actions::session_reference,
         actions::advisor_binding,
-        actions::resolve_advisor,
+        actions::set_advisor_role,
         actions::advisor_consulting,
         actions::select_advisor,
         actions::clear_advisor,

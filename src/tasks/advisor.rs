@@ -1,22 +1,22 @@
-//! The native Zerus advisor pilot. This file holds the per-computer advisor
-//! binding — the one owner-selected advisor session, with the identity
-//! verified at selection time — and records one consultation as an advisory
+//! The native Zerus advisor pilot. Each requester can bind one owner-selected
+//! advisor session, with the identity verified at selection time. This module
+//! records each consultation as an advisory
 //! fact on the requester's managed task. The private wait journal stays
 //! transport evidence; these records are the authoritative consultation
 //! metadata. Advisory only: a record changes no stage, settles no wait and
 //! satisfies no verdict. See
 //! docs/superpowers/specs/2026-12-08-advisor-design.md.
 use super::*;
+use crate::state::advisor_settings;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::Read,
 };
 use zerus_replica::advisor::{consultation_message, Consultation, Outcome};
 use zerus_replica::execution::{CurrentAttempt, ManagedIdentity, Phase};
 
-const FILE: &str = "advisor-binding.json";
 const LOCK: &str = "advisor-binding.lock";
 const LIMIT: u64 = 16 * 1024;
 /// An 8,000-scalar summary can use 96,000 bytes as JSON surrogate pairs.
@@ -53,8 +53,7 @@ struct Advisor {
     reference: String,
 }
 
-/// The per-computer advisor binding: the one owner-selected advisor session
-/// on this computer. Local configuration, never replicated.
+/// The immutable selection for one requesting session. Local configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -68,7 +67,7 @@ struct Binding {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Configure {
-    Status,
+    Status { requester: Option<String> },
     /// Read-only: verify a reference and report the advisor identity with its
     /// live state, without writing the binding. The bounded resolution the
     /// interface uses on selection and on display.
@@ -77,9 +76,10 @@ enum Configure {
     /// open waits of the journal for that exact waiter, bounded, each with
     /// its state, acknowledgement, label and producer. The Advisor field
     /// restores `consulting` from this, never from a generic acknowledgement.
-    Consulting { run: String, conversation: String },
-    Select { reference: String },
-    Clear,
+    Consulting { requester: String, run: String, conversation: String },
+    SetRole { session: String, enabled: bool },
+    Select { requester: String, reference: String },
+    Clear { requester: String },
 }
 
 /// One consultation's request, read from stdin. The summary is the intended
@@ -119,53 +119,31 @@ fn one_line(value: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn binding(config: &Config) -> Result<Option<Binding>> {
-    let path = config.state.join(FILE);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(m) if m.is_file() && m.len() <= LIMIT => m,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(fail("The advisor binding is unavailable.")),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(fail("The advisor binding is not private."));
-        }
+fn require_session_id(id: &str) -> Result<&str> {
+    if !crate::state::session_id::canonical(id) {
+        return Err(fail("An advisor setting requires a durable session ID."));
     }
-    #[cfg(not(unix))]
-    let _ = metadata;
-    let parsed: Binding =
-        serde_json::from_slice(&bounded(File::open(path).map_err(fail)?, LIMIT)?).map_err(fail)?;
+    Ok(id)
+}
+
+fn binding(settings: &advisor_settings::Store, requester: &str) -> Result<Option<Binding>> {
+    let Some(value) = settings.binding(require_session_id(requester)?).map_err(fail)? else {
+        return Ok(None);
+    };
+    if value.len() as u64 > LIMIT {
+        return Err(fail("The advisor binding exceeds its byte limit."));
+    }
+    let parsed: Binding = serde_json::from_str(&value).map_err(fail)?;
     if !zerus_replica::ids::is_uuid(&parsed.id)
         || !zerus_replica::ids::is_uuid(&parsed.machine)
         || parsed.at <= 0
+        || !crate::state::session_id::canonical(&parsed.advisor.session_id)
         || parsed.advisor.name.trim().is_empty()
         || parsed.advisor.agent.trim().is_empty()
     {
         return Err(fail("Invalid advisor binding."));
     }
     Ok(Some(parsed))
-}
-
-fn save_binding(config: &Config, binding: &Binding) -> Result<()> {
-    let bytes = serde_json::to_vec(binding).map_err(fail)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(fail("The advisor binding exceeds its byte limit."));
-    }
-    let mut out = tempfile::NamedTempFile::new_in(&config.state).map_err(fail)?;
-    out.write_all(&bytes).map_err(fail)?;
-    out.as_file().sync_all().map_err(fail)?;
-    crate::platform::persist(out, config.state.join(FILE)).map_err(fail)?;
-    crate::platform::sync_dir(&config.state).map_err(fail)
-}
-
-fn clear_binding(config: &Config) -> Result<()> {
-    match fs::remove_file(config.state.join(FILE)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(fail(error)),
-    }
 }
 
 fn with_lock<T>(config: &Config, action: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -270,11 +248,9 @@ fn eligible_attempt(task: ManagedIdentity) -> Option<CurrentAttempt> {
         .filter(|attempt| !attempt.legacy && attempt.phase == Phase::Running)
 }
 
-/// `hgs task advisor-binding --json`: the per-computer advisor binding. The
-/// selection resolves a `zerus://` reference through the bounded exact-ID or
-/// metadata route and keeps the identity verified at that moment. The reads
-/// stay bounded: they take this computer's identity alone and never build the
-/// whole task-binding inventory.
+/// `hgs task advisor-binding --json`: local roles and per-session assignments.
+/// A selection resolves a durable UUID or a Zerus session reference, and
+/// persists the exact identity verified at that moment.
 pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
     if !SUPPORTED {
         return Err(fail("The advisor binding is available on Linux and macOS."));
@@ -287,9 +263,25 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
         serde_json::from_slice(&bounded(std::io::stdin().lock(), LIMIT)?).map_err(fail)?;
     let here = crate::swarm::local_node_id(config).map_err(fail)?;
     match req {
-        Configure::Status => Ok(json!({"binding": binding(config)?})),
+        Configure::Status { requester } => {
+            let requester = requester.or_else(|| {
+                crate::state::session_graph::caller_record()?
+                    .get("session_id")?.as_str().map(str::to_owned)
+            });
+            let Some(requester) = requester else {
+                return Ok(json!({"binding": null, "is_advisor": false, "advisor_enabled": false}));
+            };
+            let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
+            let bound = binding(&settings, &requester)?;
+            let enabled = match &bound {
+                Some(bound) => settings.is_advisor(&bound.advisor.session_id).map_err(fail)?,
+                None => false,
+            };
+            Ok(json!({"binding": bound, "is_advisor": settings.is_advisor(&requester).map_err(fail)?,
+                "advisor_enabled": enabled}))
+        }
         Configure::Resolve { reference } => {
-            let advisor = resolve_advisor(&here, &reference)?;
+            let advisor = resolve_advisor(config, &here, &reference)?;
             let details =
                 crate::state::reference_details(&advisor.name, "", "").map_err(fail)?;
             // The live state is read by name; recheck it is the resolved
@@ -301,10 +293,17 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 "activity": details["activity"],
             }))
         }
-        Configure::Consulting { run, conversation } => {
+        Configure::Consulting { requester, run, conversation } => {
             one_line(&run, "run ID")?;
             one_line(&conversation, "conversation ID")?;
-            let bound = binding(config)?;
+            let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
+            let bound = binding(&settings, &requester)?;
+            let Some(bound) = bound.filter(|bound| bound.machine == here) else {
+                return Ok(json!({"waits": []}));
+            };
+            if !settings.is_advisor(&bound.advisor.session_id).map_err(fail)? {
+                return Ok(json!({"waits": []}));
+            }
             let now = now_secs();
             let waits = crate::state::waits::open_waits(&run, &conversation, CONSULTING_BOUND)
                 .map_err(fail)?;
@@ -338,24 +337,18 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     // live re-verification of that run against the advisor's
                     // current instance happens in the interface, which holds the
                     // live row's own run.
-                    let (advisor_wait, producer_match) =
-                        bound.as_ref().map_or((false, false), |bound| {
-                            let advisor_wait = reserved
-                                && wait["advisor_binding"]["id"].as_str() == Some(bound.id.as_str())
-                                && wait["producer"]["conversation_id"]
-                                    .as_str()
-                                    .is_some_and(|conversation| {
-                                        conversation == bound.advisor.conversation
-                                            && wait["advisor_binding"]["conversation"]
-                                                .as_str()
-                                                == Some(conversation)
-                                    });
-                            let producer_match = advisor_wait
-                                && wait["producer"]["run_id"]
-                                    .as_str()
-                                    .is_some_and(|run| !run.is_empty());
-                            (advisor_wait, producer_match)
-                        });
+                    let advisor_wait = reserved
+                        && wait["advisor_task"]["session_id"].as_str() == Some(requester.as_str())
+                        && wait["advisor_binding"]["id"].as_str() == Some(bound.id.as_str())
+                        && wait["producer"]["conversation_id"]
+                            .as_str()
+                            .is_some_and(|conversation| {
+                                conversation == bound.advisor.conversation
+                                    && wait["advisor_binding"]["conversation"]
+                                        .as_str() == Some(conversation)
+                            });
+                    let producer_match = advisor_wait
+                        && wait["producer"]["run_id"].as_str().is_some_and(|run| !run.is_empty());
                     // The reservation's attempt is the task's exact current
                     // managed attempt: a superseded attempt is a stale wait, and
                     // a task this read cannot resolve is unknown — neither is
@@ -402,41 +395,57 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 .collect::<Vec<_>>();
             Ok(json!({"binding": bound, "waits": waits}))
         }
-        Configure::Select { reference } => with_lock(config, || {
-            let who = actor(&here, &[], false)?;
-            // The binding is a settings write: the person, or an agent at the
-            // person's own request, selects this computer's advisor.
-            let request = person_request_for(
-                &who,
-                "only the person, or an agent at the person's own request, selects this computer's advisor",
-            )?;
-            let advisor = resolve_advisor(&here, &reference)?;
-            let selected = Binding {
-                id: uuid::Uuid::new_v4().to_string(),
-                machine: here.clone(),
-                at: now(),
-                authorized_by: who,
-                advisor,
-            };
-            // The final recheck is held through the commit: the person's
-            // authority guard is taken under the state Root lock and held
-            // across the binding write, so a revocation is refused here or
-            // follows the commit, never lands between the check and the write.
-            let deadline = person_deadline();
-            let _authority = recheck_held(request.as_ref(), &here, deadline)?;
-            save_binding(config, &selected)?;
-            Ok(json!({"binding": selected}))
-        }),
-        Configure::Clear => with_lock(config, || {
+        Configure::SetRole { .. } | Configure::Select { .. } | Configure::Clear { .. } => with_lock(config, || {
             let who = actor(&here, &[], false)?;
             let request = person_request_for(
                 &who,
-                "only the person, or an agent at the person's own request, clears this computer's advisor",
+                "Only the person, or an agent at the person's own request, can change Advisor settings.",
             )?;
-            let deadline = person_deadline();
-            let _authority = recheck_held(request.as_ref(), &here, deadline)?;
-            clear_binding(config)?;
-            Ok(json!({"binding": Value::Null}))
+            match req {
+                Configure::SetRole { session, enabled } => {
+                    let session = resolve_advisor(config, &here, &session)?;
+                    let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
+                    let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
+                    settings.set_role(&session.session_id, enabled).map_err(fail)?;
+                    Ok(json!({"is_advisor": enabled}))
+                }
+                Configure::Select { requester, reference } => {
+                    let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
+                    let advisor = resolve_advisor(config, &here, &reference)?;
+                    if requester.session_id == advisor.session_id {
+                        return Err(fail("A session cannot be its own advisor."));
+                    }
+                    let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
+                    let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
+                    if !settings.is_advisor(&advisor.session_id).map_err(fail)? {
+                        return Err(fail("Mark this session as an advisor before selecting it."));
+                    }
+                    let selected = match binding(&settings, &requester.session_id)? {
+                        Some(previous) if previous.machine == here
+                            && previous.advisor.session_id == advisor.session_id
+                            && previous.advisor.conversation == advisor.conversation
+                            && previous.advisor.account == advisor.account => previous,
+                        _ => Binding {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            machine: here.clone(),
+                            at: now(),
+                            authorized_by: who,
+                            advisor,
+                        },
+                    };
+                    let data = serde_json::to_string(&selected).map_err(fail)?;
+                    settings.set_binding(&requester.session_id, Some(&data)).map_err(fail)?;
+                    Ok(json!({"binding": selected, "advisor_enabled": true}))
+                }
+                Configure::Clear { requester } => {
+                    let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
+                    let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
+                    let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
+                    settings.set_binding(&requester.session_id, None).map_err(fail)?;
+                    Ok(json!({"binding": null, "advisor_enabled": false}))
+                }
+                _ => unreachable!(),
+            }
         }),
     }
 }
@@ -444,8 +453,21 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
 /// Verify one advisor reference against this computer and return its identity
 /// as verified now. The machine bound, when the reference names one, must be
 /// this computer; the advisor is a session on the owning computer.
-fn resolve_advisor(here: &str, reference: &str) -> Result<Advisor> {
-    let mut parsed = crate::session_reference::Reference::parse(reference).map_err(fail)?;
+fn resolve_advisor(config: &Config, here: &str, reference: &str) -> Result<Advisor> {
+    let mut parsed = if crate::state::session_id::canonical(reference) {
+        crate::session_reference::Reference {
+            machine: here.to_owned(),
+            host: config.host().into(),
+            session: reference.to_owned(),
+            name: String::new(),
+            conversation: String::new(),
+            run: String::new(),
+            archive: String::new(),
+            agent: String::new(),
+        }
+    } else {
+        crate::session_reference::Reference::parse(reference).map_err(fail)?
+    };
     if !parsed.machine.is_empty() && parsed.machine != here {
         return Err(fail(
             "The advisor must be a session on this computer; the reference names another.",
@@ -616,19 +638,24 @@ pub(crate) fn reservation_evidence(
     if summary.chars().count() > SUMMARY_CHARS {
         return Err(fail("the consultation summary exceeds 8,000 characters"));
     }
-    let bound = binding(config)?.ok_or_else(|| fail(
-        "this computer has no advisor binding; an advisor reservation names the selected advisor",
-    ))?;
     let requester = crate::state::session_graph::send_origin()
         .filter(|caller| caller["endpoint"] == owner["endpoint"] && caller["run_id"] == owner["run_id"])
         .ok_or_else(|| fail("The requester must reserve an Advisor consultation from its own session."))?;
+    let caller = crate::state::session_graph::caller_record()
+        .ok_or_else(|| fail("The requester has no verified session."))?;
+    let (requester_reference, _) = crate::session_reference::from_record(config, &caller).map_err(fail)?;
+    let requester_id = caller["session_id"].as_str().unwrap_or_default();
+    let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
+    let bound = binding(&settings, requester_id)?
+        .filter(|binding| binding.machine == requester_reference.machine)
+        .ok_or_else(|| fail("This session has no selected advisor."))?;
+    if !settings.is_advisor(&bound.advisor.session_id).map_err(fail)? {
+        return Err(fail("The selected session is no longer marked as an advisor."));
+    }
     let who = actor(&bound.machine, &[], false)?;
     let Actor::Agent(own) = &who else {
         return Err(fail("The requester must be the managed task's current executor."));
     };
-    let caller = crate::state::session_graph::caller_record()
-        .ok_or_else(|| fail("The requester has no verified session."))?;
-    let (requester_reference, _) = crate::session_reference::from_record(config, &caller).map_err(fail)?;
     let name = requester["name"].as_str().unwrap_or_default();
     let (project_id, _) = crate::swarm::session_project(config, name)
         .map_err(fail)?

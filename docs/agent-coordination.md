@@ -119,10 +119,16 @@ receipts. Settlement never sends, resumes or retries a native conversation.
 
 ## Consult a configured Advisor
 
-The advisory pilot runs on the requester's computer. The owner selects an
-existing session in **Settings → Advisor**. The requester can use it once at
-the `before-report-attempt` checkpoint of a managed task. The consultation
-does not accept its task or hold the report.
+The advisory pilot runs on the requester's computer. In the proposed advisor's
+session, open **Details → Advisor** and choose **Mark as advisor**. In the
+requester's session, choose **Choose an advisor** and pick a marked session or
+enter its durable session ID. Each requester has its own assignment. The
+session list shows an icon when a requester has an advisor.
+
+The requester can read its assignment with `hgs task advisor-binding --json`
+and `{"op":"status"}` on stdin from its own session. It can consult once at the
+`before-report-attempt` checkpoint of a managed task. The consultation does
+not accept its task or hold the report.
 
 1. In the requesting session, run `hgs wait begin --json` with a fresh
    `request_id`, the selected advisor's current `producer_reference`, the
