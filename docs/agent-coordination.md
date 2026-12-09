@@ -117,6 +117,39 @@ acknowledgements cannot reopen completed waits; cancelled waits reject late
 results. Operation UUIDs bind exact payloads and produce transactional idempotent
 receipts. Settlement never sends, resumes or retries a native conversation.
 
+## Consult a configured Advisor
+
+The advisory pilot runs on the requester's computer. The owner selects an
+existing session in **Settings → Advisor**. The requester can use it once at
+the `before-report-attempt` checkpoint of a managed task. The consultation
+does not accept its task or hold the report.
+
+1. In the requesting session, run `hgs wait begin --json` with a fresh
+   `request_id`, the selected advisor's current `producer_reference`, the
+   label `advisor T-xxxxxx ATTEMPT_UUID before-report-attempt`, and
+   `consultation_summary` of up to 8,000 characters. Pass the returned
+   `advisor_request` unchanged to `hgs send ADVISOR --json`. It contains the
+   selected excerpt and reply ticket. Acknowledgement verifies this delivery.
+2. The advisor acknowledges the ticket. For its result, it uses the ticket's
+   `result_request_id` as the **send** `request_id`. It finishes the wait with
+   the original ticket and a fresh **finish** `request_id`. The journal checks
+   the reserved delivery UUID, the advisor run and the requester run against
+   the send receipt. It judges the 30-minute deadline by the recorded
+   submission time.
+3. Before reporting the task, run
+   `hgs task advisor PROJECT/T-xxxxxx --attempt ATTEMPT_UUID --json`.
+   Pass `checkpoint`, the same `summary`, the `wait_id`, the outcome
+   `consulted`, and the reply's `delivery_request_id` on stdin. The task
+   history and Activity show both identities and the recorded outcome.
+4. If the consultation is abandoned, cancel its wait and record `cancelled`
+   with the same summary and wait ID. After cancelling, the requester can
+   record `unavailable` instead. A verified reply after the earlier of
+   the deadline and cancellation can be recorded as `late` against its
+   original cancelled consultation, with its original attempt and
+   `delivery_request_id`. The original requester can record the late reply
+   after a new attempt starts. It also records the cancellation if the task
+   history lacks it. Preserve the original receipts when delivery is uncertain.
+
 ## Check a missing result
 
 The waiting session can check one acknowledged dependency with a producer on

@@ -152,6 +152,9 @@ pub struct LogEntry {
     pub quick_review: Option<crate::quick_review::Decision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub technical_review: Option<crate::technical_review::Audit>,
+    /// One advisor consultation's durable metadata (advisory, not a verdict).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_consultation: Option<crate::advisor::Consultation>,
 }
 
 /// A task message's durable outbox reservation. Submission is not consumption.

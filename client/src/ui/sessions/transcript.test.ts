@@ -296,6 +296,42 @@ it("displays a typed child policy advisory as a system notice", () => {
     .toBe("Провайдер заблокировал запрос в сеансе " + child + ".");
 });
 
+it("displays a typed advisor consultation as a system notice naming both sides", () => {
+  const requester = "claude/zerus-work-a5495212/advisor";
+  const name = "codex/zerus-work-a5495212/advisor-review";
+  // The production notice constructor's wire format, asserted in Rust
+  // (the_notice_constructor_writes_the_wire_format_the_transcript_reads): a
+  // seconds `at`, a bare outcome word, and both sides' exact identity. The
+  // fixture mirrors those bytes so a wire-format regression cannot hide here.
+  const notice: ActivityEvent = {
+    seq: 1, type: "Notification", source: "zerus_advisor", origin: "task_notification",
+    detail: "Advisor consultation consulted by " + requester + " with " + name + " (codex) at checkpoint before-report-attempt.",
+    at: 11,
+    advisor_consultation: {
+      outcome: "consulted", requester_name: requester,
+      requester_reference: "zerus://session?machine=m1&name=claude%2Fexample%2Frequester&conversation=q1&run=rq1",
+      advisor_name: name, advisor_agent: "codex",
+      advisor_account: "advisor@example.invalid", checkpoint: "before-report-attempt", wait_id: "wa1",
+    },
+  };
+  const [item] = buildTranscript([notice]) as ActivityItem[];
+  expect(item.kind).toBe("system");
+  expect(item.sender).toBe("Advisor consultation");
+  const body = item.body ?? "";
+  expect(body).toContain("consulted");
+  // Both sides with their exact identity: the advisor and the requesting session.
+  expect(body).toContain("with " + name + " (codex)");
+  expect(body).toContain("Requested by " + requester);
+  expect(body).toContain("Account advisor@example.invalid");
+  expect(body).toContain("Checkpoint before-report-attempt; wait wa1");
+  // A different event type is never this notice.
+  expect(buildTranscript([{ type: "UserPromptSubmit", detail: notice.detail, at: 11 }]))
+    .toMatchObject([{ kind: "user" }]);
+  expect(translateWithCatalog(catalog, "ru", "Advisor consultation")).toBe("Консультация советника");
+  expect(translateWithCatalog(catalog, "ru", "consulted")).toBe("консультация состоялась");
+  expect(translateWithCatalog(catalog, "ru", "Requested by %1", requester)).toBe("Запрошено сессией " + requester);
+});
+
 describe("OpenCode inbox messages (ActivityView.cpp:1036-1038, 1072-1087; zerus-5wmh.13.6)", () => {
   const row = (delivery: string, message_id = "msg_queued01"): ActivityEvent =>
     ({ type: "UserPromptSubmit", at: 10, detail: "later", source: "opencode_native", message_id, delivery_state: delivery });

@@ -416,6 +416,125 @@ export async function sessionReference(target: Target, archiveId: string | null)
   return invoke<string>("session_reference", { target, archiveId });
 }
 
+/** The advisor identity as verified when a computer's binding was selected. */
+export interface AdvisorIdentity {
+  name: string;
+  session_id: string;
+  agent: string;
+  account: string;
+  run: string;
+  conversation: string;
+  /** The `zerus://session?...` reference of this exact binding. */
+  reference: string;
+}
+
+/** The per-computer advisor binding: the one owner-selected advisor session. */
+export interface AdvisorBinding {
+  id: string;
+  machine: string;
+  at: number;
+  authorized_by: unknown;
+  advisor: AdvisorIdentity;
+}
+
+/** The advisor resolution: its verified identity plus its live state. */
+export interface AdvisorResolution {
+  advisor: AdvisorIdentity;
+  process_state: string;
+  activity: string;
+}
+
+/** The per-computer advisor binding, or null when none is set. */
+export async function advisorBinding(computer: string): Promise<AdvisorBinding | null> {
+  if (!inTauri()) return null;
+  return invoke<AdvisorBinding | null>("advisor_binding", { computer });
+}
+
+/** Verify an advisor reference for a computer: its identity with live state. */
+export async function resolveAdvisor(computer: string, reference: string): Promise<AdvisorResolution> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  return invoke<AdvisorResolution>("resolve_advisor", { computer, reference });
+}
+
+/** One open wait of a waiter: the in-flight consultation evidence. */
+export interface AdvisorWaitEvidence {
+  wait_id: string;
+  state: string;
+  acknowledged: boolean;
+  label: string;
+  /** The task reference the reservation names, parsed from the label. */
+  task_ref?: string;
+  /** The pinned attempt the reservation names, parsed from the label. */
+  attempt?: string;
+  /** The task's exact current managed attempt, when this read resolved it. */
+  current_attempt?: string;
+  /**
+   * The reservation's attempt is the task's exact current attempt. A
+   * superseded attempt, or a task this read could not resolve, is false: the
+   * wait is stale evidence and never consulting.
+   */
+  binds_current_attempt: boolean;
+  created: number;
+  overdue: boolean;
+  /** The wait's label follows the advisor reservation convention. */
+  advisor_wait: boolean;
+  /** The wait's producer is the bound advisor at its bound run. */
+  producer_match: boolean;
+  /** The wait's producer run as the journal holds it. */
+  producer_run: string;
+}
+
+/** The in-flight consultation evidence of a computer: the bounded open waits
+ * of one exact waiter. Consulting comes from this, never from a generic
+ * acknowledgement or a busy flag alone. */
+export async function advisorConsulting(
+  computer: string,
+  run: string,
+  conversation: string,
+): Promise<AdvisorWaitEvidence[]> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  const value = await invoke<{ waits: AdvisorWaitEvidence[] }>("advisor_consulting", {
+    computer,
+    waiterRun: run,
+    waiterConversation: conversation,
+  });
+  return value.waits ?? [];
+}
+
+/** Select the advisor for a computer: verify the reference and bind it. */
+export async function selectAdvisor(computer: string, reference: string): Promise<AdvisorBinding | null> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  return invoke<AdvisorBinding | null>("select_advisor", { computer, reference });
+}
+
+/** Clear the advisor binding of a computer. */
+export async function clearAdvisor(computer: string): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<null>("clear_advisor", { computer });
+}
+
+/**
+ * Cancel one exact open wait of one exact waiter: the advisor pilot's
+ * manual-continuation path. A deliberate owner operation on that one
+ * dependency; it changes no other wait and needs no producer ticket.
+ */
+export async function waitCancel(
+  computer: string,
+  machineId: string,
+  waitId: string,
+  run: string,
+  conversation: string,
+): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<null>("wait_cancel", {
+    computer,
+    machineId,
+    waitId,
+    run,
+    conversation,
+  });
+}
+
 /** The command that opens the session in a terminal, written for this computer's shell. */
 export async function copyCommand(computer: string, name: string, archiveId: string | null): Promise<string> {
   if (!inTauri()) throw "Actions need the desktop app.";

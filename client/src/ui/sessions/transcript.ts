@@ -8,6 +8,7 @@ import { tr, trNoop } from "../../i18n";
 import { ownMessageText, ownMessageTruncated, restoreOwnMessages } from "./full-own-text";
 import { CODEX_QUEUE_RECEIPT, CODEX_QUEUE_SOURCE, mergeCodexQueueReceipts, type QueueReceiptEvent } from "./codex-queue-receipts";
 import { earlierInputRefusal } from "./send-error";
+import { advisorOutcomeLabel } from "./advisor-view";
 
 // A Symbol cannot arrive from a provider's JSON. Only our own local send
 // supplies these immutable-cache preview paths and oriented dimensions.
@@ -919,6 +920,25 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       if (e.type === "Notification" && e.source === "zerus_child_policy" && typeof child === "string" && child) {
         items.push({ id, kind: "system", at, sender: tr("Child provider refusal"),
           body: tr("The provider blocked a request in %1.", child) });
+        i++; continue;
+      }
+      const advisor = e.advisor_consultation;
+      if (e.type === "Notification" && e.source === "zerus_advisor" && advisor && typeof advisor.advisor_name === "string" && advisor.advisor_name) {
+        // The session Activity projection of one consultation record: the
+        // outcome and both sides' exact identity — the requesting session and
+        // the advisor session — named the way the task history names them.
+        // Advisory metadata only: it changes no stage and settles no wait.
+        const requester =
+          typeof advisor.requester_name === "string" && advisor.requester_name
+            ? tr("Requested by %1", advisor.requester_name)
+            : undefined;
+        items.push({ id, kind: "system", at, sender: tr("Advisor consultation"),
+          body: [
+            `${advisorOutcomeLabel(advisor.outcome)} — ${tr("with %1 (%2)", advisor.advisor_name, advisor.advisor_agent)}`,
+            ...(requester ? [requester] : []),
+            tr("Account %1", advisor.advisor_account || tr("Not reported")),
+            tr("Checkpoint %1; wait %2", advisor.checkpoint, advisor.wait_id),
+          ].join("  \n") });
         i++; continue;
       }
       const report = typeof e.report === "string" ? e.report : "";

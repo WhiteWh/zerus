@@ -721,11 +721,11 @@ class DeliveryFixture(Fixture):
         """`hgs task ARGS` run by the scripted agent of `self.name`, as its shell would."""
         return self.run_as_agent(self.root, self.name, self.run_id, args, text, ok)
 
-    def run_as_agent(self, folder, name, run, args, text, ok):
+    def run_as_agent(self, folder, name, run, args, text, ok, *, command="task"):
         job = str(uuid.uuid4())
         env = dict(self.env, HGS_SESSION=name, HGS_RUN_ID=run)
         request = folder / "commands" / (job + ".tmp")
-        request.write_text(json.dumps(dict(argv=[str(HGS), "task", *args], stdin=text or "", env=env)))
+        request.write_text(json.dumps(dict(argv=[str(HGS), command, *args], stdin=text or "", env=env)))
         request.rename(folder / "commands" / (job + ".json"))
         result = folder / "results" / (job + ".json")
         for _ in range(1500):
@@ -2433,6 +2433,177 @@ class AgentAnswers(DeliveryFixture):
         self.assertNotIn("stdin", refusal)
 
 
+
+
+@unittest.skipUnless(TMUX and HGS.is_file(), "needs the CLI and isolated tmux fixture")
+class AdvisorConsultation(DeliveryFixture):
+    def test_scoped_reply_reaches_the_managed_task_and_activity(self):
+        advisor = "codex/advisor-fixture/consultant"
+        advisor_id = str(uuid.uuid4())
+        selection_run = str(uuid.uuid4())
+        advisor_folder = self.root / "advisor"
+        (advisor_folder / "commands").mkdir(parents=True)
+        (advisor_folder / "results").mkdir()
+        self.tmux("new-session", "-d", "-s", advisor, "-x", "100", "-y", "30",
+                  "env", f"TASK_FIXTURE={advisor_folder}", "python3", str(self.root / "agent.py"))
+        for _ in range(250):
+            pid_path = advisor_folder / "agent-pid"
+            if pid_path.exists() and pid_path.read_text().strip():
+                break
+            time.sleep(.02)
+        advisor_pid = int(pid_path.read_text())
+        pane = self.tmux("display-message", "-p", "-t", "=" + advisor + ":", "#{pane_id}").strip()
+        self.tmux("set-option", "-t", "=" + advisor + ":", "@hgs_run", selection_run)
+        path = agent_record(self.state, self.env, advisor, selection_run,
+                            pid=advisor_pid, pane=pane, session_id=advisor_id)
+
+        def cli(*args, body=None):
+            result = subprocess.run([str(HGS), *args], input=json.dumps(body) if body else None,
+                                    env=self.env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        reference = cli("reference", advisor, "--json")["uri"]
+        binding = cli("task", "advisor-binding", "--json",
+                      body=dict(op="select", reference=reference))["binding"]
+        self.assertEqual(binding["advisor"]["run"], selection_run)
+        self.assertEqual(binding["advisor"]["account"], "native-codex")
+
+        task = self.add("Consult on a fixture decision", "--target", self.name)
+        active = self.hgs("send", task["ref"], "--json")["task"]
+        attempt = active["execution"]["current"]["id"]
+        self.as_agent("start", task["ref"])
+        self.confirm()
+
+        join(self.env, "project-1", self.name)
+        # Model a resume between selection and reservation.
+        original = json.loads(path.read_text())
+        advisor_run = str(uuid.uuid4())
+        self.tmux("set-option", "-t", "=" + advisor + ":", "@hgs_run", advisor_run)
+        agent_record(self.state, self.env, advisor, advisor_run, pid=advisor_pid, pane=pane,
+                     session_id=advisor_id, conversation_id=original["conversation_id"])
+        record = json.loads(path.read_text())
+        reference = cli("reference", advisor, "--json")["uri"]
+
+        def from_advisor(command, *args, body, ok=True):
+            result = self.run_as_agent(advisor_folder, advisor, advisor_run, args,
+                                       json.dumps(body), ok, command=command)
+            return json.loads(result) if ok else result
+
+        def from_requester(command, *args, body, ok=True):
+            result = self.run_as_agent(self.root, self.name, self.run_id, args,
+                                       json.dumps(body), ok, command=command)
+            return json.loads(result) if ok else result
+
+        requester = json.loads(self.record_path.read_text())
+        # json.dumps encodes these scalars as surrogate pairs on CLI stdin.
+        summary = "💡" * 8000
+        checkpoint = "before-report-attempt"
+        declaration = dict(
+            request_id=str(uuid.uuid4()), producer_reference=reference,
+            label=f"advisor {task['id']} {attempt} {checkpoint}", consultation_summary=summary,
+        )
+        self.assertIn("8,000 characters", from_requester(
+            "wait", "begin", "--json", body=dict(declaration, consultation_summary=summary + "💡"), ok=False,
+        ))
+        wait = from_requester("wait", "begin", "--json", body=declaration)
+        repeated = from_requester("wait", "begin", "--json",
+                                  body=dict(declaration, request_id=str(uuid.uuid4())), ok=False)
+        self.assertIn("already reserved", repeated)
+        ticket = wait["reply_ticket"]
+        self.assertEqual(wait["wait"]["producer"]["run_id"], record["run_id"])
+        ack = dict(ticket, request_id=str(uuid.uuid4()))
+        from_advisor("wait", "ack", "--json", body=ack, ok=False)
+        sent = from_requester("send", advisor, "--json", body=wait["advisor_request"])
+        self.assertEqual(sent["status"], "submitted")
+        self.assertEqual(from_advisor("wait", "ack", "--json", body=ack)["state"], "awaiting_result")
+        status = cli("task", "advisor-binding", "--json",
+                     body=dict(op="consulting", run=requester["run_id"],
+                               conversation=requester["conversation_id"]))
+        self.assertTrue(status["waits"][0]["binds_current_attempt"])
+        self.assertTrue(status["waits"][0]["producer_match"])
+
+        reply = from_advisor("send", self.name, "--json", body=dict(
+            request_id=ticket["result_request_id"], text="One pass is enough for the fixture.",
+            expected_run_id=requester["run_id"], expected_conversation_id=requester["conversation_id"],
+        ))
+        self.assertEqual(reply["sender"]["run_id"], record["run_id"])
+        self.wait_received("One pass is enough for the fixture.")
+        finished = from_advisor("wait", "finish", "--json", body=dict(ticket, request_id=str(uuid.uuid4())))
+        self.assertEqual(finished["state"], "completed")
+
+        evidence = dict(checkpoint=checkpoint, summary=summary, wait_id=wait["wait"]["id"],
+                        outcome="consulted", delivery_request_id=reply["request_id"])
+        arguments = ("advisor", task["ref"], "--attempt", attempt, "--json")
+        self.assertIn("8,000 characters", self.as_agent(
+            *arguments, text=json.dumps(dict(evidence, summary=summary + "💡")), ok=False,
+        ))
+        result = json.loads(self.as_agent(*arguments, text=json.dumps(evidence)))
+        consultation = result["consultation"]
+        self.assertEqual(consultation["advisor_run"], record["run_id"])
+        self.assertEqual(consultation["delivery_request_id"], ticket["result_request_id"])
+        self.assertEqual(consultation["outcome"], "consulted")
+        self.as_agent(*arguments, text=json.dumps(evidence))
+        saved = self.hgs("get", task["ref"])["task"]
+        self.assertEqual(saved["stage"], "active")
+        self.assertEqual([row["advisor_consultation"] for row in saved["log"]
+                          if "advisor_consultation" in row], [consultation])
+        inspected = cli("inspect", self.name)
+        notices = [event for event in inspected["events"] if event.get("source") == "zerus_advisor"]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["advisor_consultation"]["advisor_name"], advisor)
+
+        def next_attempt(previous):
+            self.confirm()
+            self.as_agent("report-attempt", task["ref"], "--attempt", previous, text="Fixture result.")
+            self.hgs("stage", task["ref"], "todo")
+            next_task = self.hgs("send", task["ref"], "--json")["task"]
+            self.as_agent("start", task["ref"])
+            self.confirm()
+            return next_task["execution"]["current"]["id"]
+
+        # A desktop cancel settles the transport without writing a task fact.
+        # The original requester can record that cancellation and the late
+        # reply together, even once the task has a newer attempt.
+        second = next_attempt(attempt)
+        advisor_record = json.loads(path.read_text())
+        advisor_record["input_seen_at"] = advisor_record.get("input_pending_at", time.time()) + 1
+        path.write_text(json.dumps(advisor_record))
+        cancelled_wait = from_requester("wait", "begin", "--json", body=dict(
+            declaration, request_id=str(uuid.uuid4()), label=f"advisor {task['id']} {second} {checkpoint}",
+        ))
+        cancelled_ticket = cancelled_wait["reply_ticket"]
+        from_requester("send", advisor, "--json", body=cancelled_wait["advisor_request"])
+        from_advisor("wait", "ack", "--json", body=dict(cancelled_ticket, request_id=str(uuid.uuid4())))
+        cancellation = {k: v for k, v in cancelled_ticket.items() if k != "reply_token"}
+        self.assertEqual(from_requester("wait", "cancel", "--json",
+                                        body=dict(cancellation, request_id=str(uuid.uuid4())))["state"],
+                         "cancelled")
+        late = from_advisor("send", self.name, "--json", body=dict(
+            request_id=cancelled_ticket["result_request_id"], text="Late fixture advice.",
+            expected_run_id=requester["run_id"], expected_conversation_id=requester["conversation_id"],
+        ))
+        self.wait_received("Late fixture advice.")
+        third = next_attempt(second)
+        late_evidence = dict(checkpoint=checkpoint, wait_id=cancelled_wait["wait"]["id"],
+                             outcome="late", delivery_request_id=late["request_id"])
+        historical_args = ("advisor", task["ref"], "--attempt", second, "--json")
+        for _ in range(2):
+            outcome = json.loads(self.as_agent(*historical_args, text=json.dumps(late_evidence)))
+            self.assertEqual(outcome["consultation"]["outcome"], "late")
+        conflicting = dict(checkpoint=checkpoint, wait_id=late_evidence["wait_id"],
+                           outcome="unavailable", summary=summary)
+        refused = self.as_agent(*historical_args, text=json.dumps(conflicting), ok=False)
+        self.assertIn("different recorded outcome", refused)
+        saved = self.hgs("get", task["ref"])["task"]
+        self.assertEqual(saved["execution"]["current"]["id"], third)
+        facts = [row["advisor_consultation"]["outcome"] for row in saved["log"] if "advisor_consultation" in row]
+        self.assertEqual(facts, ["consulted", "cancelled", "late"])
+        self.as_agent("report-attempt", task["ref"], "--attempt", third, text="This attempt never consulted.")
+        rejected = from_requester("wait", "begin", "--json", body=dict(
+            declaration, request_id=str(uuid.uuid4()), label=f"advisor {task['id']} {third} {checkpoint}",
+        ), ok=False)
+        self.assertIn("current running managed attempt", rejected)
 
 
 @unittest.skipUnless(TMUX and HGS.is_file(), "needs the CLI and isolated tmux fixture")

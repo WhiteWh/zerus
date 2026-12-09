@@ -1181,6 +1181,10 @@ mod tests {
             "    #[cfg(any(test, debug_assertions))]\n    session_graph::receipt_pause();\n";
         assert_eq!(original.matches(pause).count(), 1);
         original = original.replacen(pause, "", 1);
+        // Advisor attribution adds receipt metadata after the input guards.
+        let sender_identity = "    delivery::bind_sender(&mut receipt);\n";
+        assert_eq!(original.matches(sender_identity).count(), 1);
+        original = original.replacen(sender_identity, "", 1);
         assert_eq!(
             format!("{:x}", Sha256::digest(original.as_bytes())),
             "59613e90dd2487deb1c88ce9820f0194714dcbab6ea0f7b580cf9f50598f36bd"

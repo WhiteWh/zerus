@@ -447,6 +447,20 @@ export interface ActivityEvent {
     child: { name: string; session_id: string; run_id: string; conversation_id: string };
     event: { kind: "provider_policy"; source: string; event_id: string; turn_id: string; at: number };
   };
+  /** The session Activity projection of one advisor consultation record: the
+   * outcome fact and both sides' exact identity — the requesting session and
+   * the advisor session — so Activity names the consultation the same way the
+   * task history does. Advisory metadata only. */
+  advisor_consultation?: {
+    outcome: string;
+    requester_name: string;
+    requester_reference: string;
+    advisor_name: string;
+    advisor_agent: string;
+    advisor_account: string;
+    checkpoint: string;
+    wait_id: string;
+  };
   /** OpenCode's inbox: a waiting message is `queued`, and after Stop it stays `not_delivered` until it is sent or removed. */
   delivery_state?: string;
   /** Creation time of an exact current OpenCode inbox entry. */
