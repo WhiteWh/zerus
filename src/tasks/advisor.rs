@@ -46,6 +46,8 @@ const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 #[serde(deny_unknown_fields)]
 struct Advisor {
     name: String,
+    #[serde(skip)]
+    journal_name: String,
     session_id: String,
     agent: String,
     account: String,
@@ -134,10 +136,14 @@ fn binding(settings: &advisor_settings::Store, requester: &str) -> Result<Option
     let Some(value) = settings.binding(require_session_id(requester)?).map_err(fail)? else {
         return Ok(None);
     };
+    parse_binding(&value).map(Some)
+}
+
+fn parse_binding(value: &str) -> Result<Binding> {
     if value.len() as u64 > LIMIT {
         return Err(fail("The advisor binding exceeds its byte limit."));
     }
-    let parsed: Binding = serde_json::from_str(&value).map_err(fail)?;
+    let parsed: Binding = serde_json::from_str(value).map_err(fail)?;
     if !zerus_replica::ids::is_uuid(&parsed.id)
         || !zerus_replica::ids::is_uuid(&parsed.machine)
         || parsed.at <= 0
@@ -147,7 +153,7 @@ fn binding(settings: &advisor_settings::Store, requester: &str) -> Result<Option
     {
         return Err(fail("Invalid advisor binding."));
     }
-    Ok(Some(parsed))
+    Ok(parsed)
 }
 
 fn with_lock<T>(config: &Config, action: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -258,9 +264,46 @@ fn saved_binding(root: &Path, requester: &str) -> Option<Binding> {
 
 /// Safe to emit on the native prompt path. The indexed settings lookup does
 /// not inspect the advisor's history or take the project/catalog writer lock.
-pub(crate) fn turn_context(root: &Path, record: &Value) -> Option<String> {
-    let bound = saved_binding(root, record["session_id"].as_str()?)?;
-    Some(format!("Zerus Advisor is assigned for this session. {ASK_WHEN_USEFUL} For this turn, start with `hgs guide advisor` and use binding {}. If the advisor is unavailable or the short consultation expires, continue the work independently.", bound.id))
+pub(crate) struct AdvisorContext {
+    pub text: String,
+    pub marker: Value,
+}
+
+pub(crate) fn turn_context(root: &Path, record: &Value) -> Option<AdvisorContext> {
+    let requester = require_session_id(record["session_id"].as_str()?).ok()?;
+    let snapshot = advisor_settings::Store::open(root, false).ok()?.snapshot(requester).ok()?;
+    context_from_snapshot(record, snapshot)
+}
+
+fn context_from_snapshot(record: &Value, snapshot: advisor_settings::Snapshot) -> Option<AdvisorContext> {
+    let bound = snapshot.binding.as_deref().map(parse_binding).transpose().ok()?;
+    let version = snapshot.version;
+    let scope = json!({"run_id":record["run_id"],"conversation_id":record["conversation_id"],
+        "version":version,"binding":bound.as_ref().map(|binding| &binding.id)});
+    if scope == record["advisor_context"] || (bound.is_none() && version == 0) {
+        return None;
+    }
+    let context = match bound {
+        Some(bound) => {
+            let advisor = json!(bound.advisor.name);
+            format!("Zerus Advisor setting, version {version}. The selected session is {advisor}. The latest setting supersedes earlier versions. {ASK_WHEN_USEFUL} For a managed task or an eligible composer turn, read `hgs guide advisor` and verify the current selection with prepare before using binding {}. Continue independently if a consultation is unavailable.", bound.id)
+        }
+        None => format!("Zerus Advisor setting, version {version}. This session has no assigned Advisor. The latest setting supersedes earlier versions. Read the current setting with `hgs task advisor-binding --json` and op `status` if needed."),
+    };
+    Some(AdvisorContext { text: context, marker: scope })
+}
+
+fn assignment_notice(requester: &Advisor, previous: Option<&Binding>, next: Option<&Binding>) -> Value {
+    let (change, name, detail) = match (previous, next) {
+        (None, Some(bound)) => ("assigned", &bound.advisor.name, format!("Advisor assigned to {}", bound.advisor.name)),
+        (Some(_), Some(bound)) => ("changed", &bound.advisor.name, format!("Advisor changed to {}", bound.advisor.name)),
+        (Some(bound), None) => ("removed", &bound.advisor.name, format!("Advisor removed from this session ({})", bound.advisor.name)),
+        (None, None) => unreachable!("an unchanged assignment has no notice"),
+    };
+    json!({"type":"Notification","source":"zerus_advisor","origin":"task_notification",
+        "message_id":format!("advisor-setting-{}", uuid::Uuid::new_v4()), "at":now_secs(),
+        "agent_id":"", "run_id":requester.run,"detail":detail,
+        "advisor_assignment":{"change":change,"advisor_name":name}})
 }
 
 pub(super) fn started_context(config: &Config, who: &Actor, out: &Value) -> Option<String> {
@@ -446,48 +489,59 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 .collect::<Vec<_>>();
             Ok(json!({"binding": bound, "waits": waits}))
         }
-        Configure::Select { .. } | Configure::Clear { .. } => with_lock(config, || {
-            let who = actor(&here, &[], false)?;
-            let request = person_request_for(
-                &who,
-                "Only the person, or an agent at the person's own request, can change Advisor settings.",
-            )?;
-            match req {
-                Configure::Select { requester, reference } => {
-                    let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
-                    let advisor = resolve_advisor(config, &here, &reference)?;
-                    if requester.session_id == advisor.session_id {
-                        return Err(fail("A session cannot be its own advisor."));
-                    }
-                    let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
-                    let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
-                    let selected = match binding(&settings, &requester.session_id)? {
-                        Some(previous) if previous.machine == here
-                            && previous.advisor.session_id == advisor.session_id
-                            && previous.advisor.conversation == advisor.conversation
-                            && previous.advisor.account == advisor.account => previous,
-                        _ => Binding {
+        Configure::Select { .. } | Configure::Clear { .. } => {
+            let (response, requester) = with_lock(config, || {
+                let who = actor(&here, &[], false)?;
+                let request = person_request_for(
+                    &who,
+                    "Only the person, or an agent at the person's own request, can change Advisor settings.",
+                )?;
+                match req {
+                    Configure::Select { requester, reference } => {
+                        let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
+                        let advisor = resolve_advisor(config, &here, &reference)?;
+                        if requester.session_id == advisor.session_id {
+                            return Err(fail("A session cannot be its own advisor."));
+                        }
+                        let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
+                        let mut settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
+                        let previous = binding(&settings, &requester.session_id)?;
+                        if let Some(previous) = previous.as_ref().filter(|previous| previous.machine == here
+                                && previous.advisor.session_id == advisor.session_id
+                                && previous.advisor.conversation == advisor.conversation
+                                && previous.advisor.account == advisor.account) {
+                            return Ok((json!({"binding": previous}), requester.session_id));
+                        }
+                        let selected = Binding {
                             id: uuid::Uuid::new_v4().to_string(),
                             machine: here.clone(),
                             at: now(),
                             authorized_by: who,
                             advisor,
-                        },
-                    };
-                    let data = serde_json::to_string(&selected).map_err(fail)?;
-                    settings.set_binding(&requester.session_id, Some(&data)).map_err(fail)?;
-                    Ok(json!({"binding": selected}))
+                        };
+                        let data = serde_json::to_string(&selected).map_err(fail)?;
+                        let event = assignment_notice(&requester, previous.as_ref(), Some(&selected));
+                        settings.set_binding(&requester.session_id, Some(&data), &requester.journal_name,
+                            &requester.conversation, &event).map_err(fail)?;
+                        Ok((json!({"binding": selected}), requester.session_id))
+                    }
+                    Configure::Clear { requester } => {
+                        let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
+                        let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
+                        let mut settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
+                        if let Some(previous) = binding(&settings, &requester.session_id)? {
+                            let event = assignment_notice(&requester, Some(&previous), None);
+                            settings.set_binding(&requester.session_id, None, &requester.journal_name,
+                                &requester.conversation, &event).map_err(fail)?;
+                        }
+                        Ok((json!({"binding": null}), requester.session_id))
+                    }
+                    _ => unreachable!(),
                 }
-                Configure::Clear { requester } => {
-                    let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
-                    let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
-                    let settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
-                    settings.set_binding(&requester.session_id, None).map_err(fail)?;
-                    Ok(json!({"binding": null}))
-                }
-                _ => unreachable!(),
-            }
-        }),
+            })?;
+            let _ = advisor_settings::Store::project(&config.state, &requester);
+            Ok(response)
+        }
     }
 }
 
@@ -529,6 +583,7 @@ fn resolve_advisor(config: &Config, here: &str, reference: &str) -> Result<Advis
     parsed.conversation = identity.conversation.clone();
     Ok(Advisor {
         name: identity.name,
+        journal_name: identity.journal_name,
         session_id: identity.session_id,
         agent: identity.agent,
         account: identity.account,
@@ -1328,6 +1383,35 @@ pub(super) fn consult(config: &Config, args: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_advances_only_to_the_version_it_rendered() {
+        let state = tempfile::tempdir().unwrap();
+        let mut settings = advisor_settings::Store::open(state.path(), true).unwrap();
+        let requester = "3f2a9c1d-0b4e-4d6a-9c1d-2e3f4a5b6c7d";
+        let mut record = json!({"session_id":requester,"run_id":"run-one","conversation_id":"conversation-one"});
+        let binding = json!({"id":"a4af022c-5027-48aa-b9ab-f58b572ff8fe",
+            "machine":"69f0801a-ae80-4c61-8bda-8a271b27399b","at":1,"authorized_by":{"kind":"person"},
+            "advisor":{"name":"codex/example/advisor","session_id":"ce9a3225-fa50-489c-abf6-c9c1376d586b",
+                "agent":"codex","account":"native-codex","run":"advisor-run","conversation":"advisor-conversation"}});
+        settings.set_binding(requester, Some(&binding.to_string()), "codex/example/requester", "conversation-one", &json!({})).unwrap();
+        let captured = settings.snapshot(requester).unwrap();
+        let old_version = captured.version;
+        settings.set_binding(requester, None, "codex/example/requester", "conversation-one", &json!({})).unwrap();
+        drop(settings);
+
+        let emitted = context_from_snapshot(&record, captured).unwrap();
+        assert!(emitted.text.contains("codex/example/advisor"));
+        record["advisor_context"] = emitted.marker;
+        assert_eq!(record["advisor_context"]["version"], old_version);
+        let removal = turn_context(state.path(), &record).unwrap();
+        assert!(removal.text.contains("no assigned Advisor"));
+        // Rendering alone, like a hook that failed before stdout, does not consume it.
+        assert_eq!(turn_context(state.path(), &record).unwrap().marker, removal.marker);
+        record["advisor_context"] = removal.marker;
+        assert!(record["advisor_context"]["version"].as_i64().unwrap() > old_version);
+        assert!(turn_context(state.path(), &record).is_none());
+    }
 
     fn args(tail: &[&str]) -> Vec<String> {
         tail.iter().map(|s| (*s).to_owned()).collect()

@@ -332,6 +332,20 @@ it("displays a typed advisor consultation as a system notice naming both sides",
   expect(translateWithCatalog(catalog, "ru", "Requested by %1", requester)).toBe("Запрошено сессией " + requester);
 });
 
+it("displays Advisor assignment changes as system notices", () => {
+  const name = "codex/example/advisor";
+  const notices = (["assigned", "changed", "removed"] as const).map((change, seq): ActivityEvent => ({
+    seq, at: seq + 1, type: "Notification", source: "zerus_advisor", origin: "task_notification",
+    detail: `Advisor ${change} ${name}`,
+    advisor_assignment: { change, advisor_name: name },
+  }));
+  expect(buildTranscript(notices)).toMatchObject([
+    { kind: "system", sender: "Advisor", body: `Assigned ${name}` },
+    { kind: "system", sender: "Advisor", body: `Changed to ${name}` },
+    { kind: "system", sender: "Advisor", body: `Removed advisor ${name}` },
+  ]);
+});
+
 describe("OpenCode inbox messages (ActivityView.cpp:1036-1038, 1072-1087; zerus-5wmh.13.6)", () => {
   const row = (delivery: string, message_id = "msg_queued01"): ActivityEvent =>
     ({ type: "UserPromptSubmit", at: 10, detail: "later", source: "opencode_native", message_id, delivery_state: delivery });

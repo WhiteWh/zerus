@@ -462,6 +462,10 @@ export interface ActivityEvent {
     checkpoint: string;
     wait_id: string;
   };
+  advisor_assignment?: {
+    change: "assigned" | "changed" | "removed";
+    advisor_name: string;
+  };
   /** OpenCode's inbox: a waiting message is `queued`, and after Stop it stays `not_delivered` until it is sent or removed. */
   delivery_state?: string;
   /** Creation time of an exact current OpenCode inbox entry. */

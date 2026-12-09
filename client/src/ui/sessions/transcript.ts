@@ -922,6 +922,15 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
           body: tr("The provider blocked a request in %1.", child) });
         i++; continue;
       }
+      const assignment = e.advisor_assignment;
+      if (e.type === "Notification" && e.source === "zerus_advisor" && assignment?.advisor_name) {
+        const name = assignment.advisor_name;
+        const body = assignment.change === "assigned" ? tr("Assigned %1", name)
+          : assignment.change === "changed" ? tr("Changed to %1", name)
+          : tr("Removed advisor %1", name);
+        items.push({ id, kind: "system", at, sender: tr("Advisor"), body });
+        i++; continue;
+      }
       const advisor = e.advisor_consultation;
       if (e.type === "Notification" && e.source === "zerus_advisor" && advisor && typeof advisor.advisor_name === "string" && advisor.advisor_name) {
         // The session Activity projection of one consultation record: the

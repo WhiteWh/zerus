@@ -314,6 +314,21 @@ pub(super) fn activity_notice(parent: &Value, event: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A durable settings change can be projected again after either database's
+/// writer was busy or after a restart between projection and acknowledgement.
+pub(super) fn advisor_assignment_notice(name: &str, conversation: &str, event: &str) -> Result<()> {
+    let db = event_db_with_timeout(&root(), std::time::Duration::from_millis(100))?;
+    db.execute("INSERT OR IGNORE INTO events(name,conversation,payload) VALUES (?1,?2,?3)",
+        params![name, conversation, event]).map(|_| ()).map_err(|error| error.to_string())
+}
+
+fn retry_advisor_assignment_notices(record: &Value) {
+    let id = string(record, "session_id");
+    if session_id::canonical(id) && string(record, "archive_id").is_empty() {
+        let _ = advisor_settings::Store::project(&root(), id);
+    }
+}
+
 /// The bound on the Zerus-side notices one native provider session's Activity
 /// read merges: the newest notices, the window size the generic inspection's
 /// first page uses.
@@ -322,6 +337,7 @@ const NATIVE_NOTICE_BOUND: usize = 100;
 /// Merge a bounded page of Zerus notices into a native provider's timeline.
 /// Both lists keep their own identity and native events keep provider order.
 pub(super) fn merge_zerus_notices(record: &Value, events: Vec<Value>) -> Vec<Value> {
+    retry_advisor_assignment_notices(record);
     let load = || -> Result<Vec<Value>> {
         let db = event_db()?;
         let mut query = db.prepare(
@@ -626,6 +642,8 @@ fn event_db_with_timeout(root: &Path, timeout: std::time::Duration) -> Result<Co
         CREATE INDEX IF NOT EXISTS events_session ON events(name, conversation, seq);
         CREATE INDEX IF NOT EXISTS events_zerus_notices ON events(name, conversation, seq)
         WHERE json_extract(payload,'$.source') IN ('zerus_advisor','zerus_child_policy');
+        CREATE UNIQUE INDEX IF NOT EXISTS events_advisor_assignment ON events(name, conversation, json_extract(payload,'$.message_id'))
+        WHERE json_extract(payload,'$.source')='zerus_advisor' AND json_type(payload,'$.advisor_assignment')='object';
         CREATE INDEX IF NOT EXISTS events_subagent_activity ON events(name, conversation,
             json_extract(payload, '$.agent_id'), seq);
         CREATE INDEX IF NOT EXISTS events_kimi_completions ON events(name, conversation,
@@ -1743,6 +1761,9 @@ pub(super) fn inspection_with(
         output["kimi_turns"] = json!([]);
         output["kimi_turns_complete"] = json!(false);
         output["cache_hint"] = Value::Null;
+    }
+    if archive_id.is_none() {
+        retry_advisor_assignment_notices(&record);
     }
     let db = event_db()?;
     // A fork recorded before its lineage finds its source once (zerus-b4qk),

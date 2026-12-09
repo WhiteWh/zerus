@@ -124,13 +124,25 @@ session, open **Details → Advisor** and click the current value. Pick another
 saved agent session or enter its native session ID, durable Zerus session ID,
 or full session reference. The choice assigns an advisor to that requester
 without sending any input. The session list shows an icon when a requester
-has an advisor.
+has an advisor. Activity in an established conversation shows assignment,
+replacement and removal as Zerus notices. Retries reuse the same version and
+notice. Activity also retries a projection held up by a busy journal.
 
 The requester can read its assignment with `hgs task advisor-binding --json`
 and `{"op":"status"}` on stdin. The start acknowledgement for a managed task
-and a tracked Linux Codex composer turn with a verified person mark supply conditional
-Advisor instructions when the requester has a binding. The agent can choose to
-consult when a second opinion could change a consequential decision. It shares
+supplies conditional Advisor instructions when the requester has a binding.
+Tracked main Codex sessions on Linux and macOS receive the current setting at
+`SessionStart`, `UserPromptSubmit` or `PostToolUse`. The first supported hook
+after a change can update a working session's model context. A waiting session
+receives it on its next native boundary. The hook reads a single saved version
+and records the version after emitting it, including a removal. Repeated hooks
+in the same conversation omit that version. Rapid changes yield the latest
+snapshot. The hook reads the owner-authorized setting on both terminal and
+composer input. An ordinary Linux Codex consultation proves its marked
+composer turn when opening the wait.
+
+The agent can choose to consult when a second opinion could change a
+consequential decision. It shares
 only a focused question and the minimum relevant excerpt. The receiving agent
 is asked to advise only, without executing changes or starting another consultation.
 

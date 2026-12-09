@@ -2471,6 +2471,70 @@ class AdvisorConsultation(DeliveryFixture):
     # Native hook admission recognizes the original Codex process by argv.
     agent_script = "codex"
 
+    def test_assignment_context_and_activity_follow_owner_changes(self):
+        record = json.loads(self.record_path.read_text())
+        requester = str(uuid.uuid4())
+        record.update(session_id=requester, journal_name="codex/test/previous-name")
+        self.record_path.write_text(json.dumps(record))
+        candidates = ["codex/example/first-advisor", "codex/example/second-advisor"]
+        ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+        for name, sid in zip(candidates, ids):
+            self.script_session(name, sid)
+
+        def hook(kind):
+            text = self.run_as_agent(self.root, self.name, self.run_id, ("hook",), json.dumps(dict(
+                hook_event_name=kind, session_id=record["conversation_id"], prompt="A terminal prompt",
+                turn_id=str(uuid.uuid4()), tool_name="Bash", tool_use_id="fixture-tool",
+            )), True, command="__state")
+            return json.loads(text)["hookSpecificOutput"] if text else None
+
+        def setting(op, **fields):
+            return self.hgs("advisor-binding", "--json", text=json.dumps(dict(op=op, requester=requester, **fields)))
+
+        self.assertIsNone(hook("UserPromptSubmit"))
+        setting("select", reference=ids[0])
+        first = hook("UserPromptSubmit")
+        self.assertEqual(first["hookEventName"], "UserPromptSubmit")
+        self.assertIn(candidates[0], first["additionalContext"])
+        self.assertIsNone(hook("PostToolUse"))
+
+        # A settings write succeeds even with a busy Activity journal; the
+        # next Activity read projects the same committed notice once.
+        with sqlite3.connect(self.state / "events.sqlite3") as busy:
+            busy.execute("BEGIN IMMEDIATE")
+            second = setting("select", reference=ids[1])["binding"]
+        inspection = subprocess.check_output([str(HGS), "inspect", self.name], env=self.env, text=True, timeout=20)
+        self.assertIn(candidates[1], [event["advisor_assignment"]["advisor_name"]
+            for event in json.loads(inspection)["events"] if "advisor_assignment" in event])
+        self.assertEqual(setting("select", reference=ids[1])["binding"], second)
+        changed = hook("PostToolUse")
+        self.assertEqual(changed["hookEventName"], "PostToolUse")
+        self.assertIn(candidates[1], changed["additionalContext"])
+        self.assertIsNone(hook("PostToolUse"))
+
+        # The newest committed setting wins even when both mutations precede
+        # the same hook. Removal reaches the model once and has no terminal input.
+        setting("select", reference=ids[0])
+        setting("clear")
+        setting("clear")
+        removed = hook("PostToolUse")
+        self.assertIn("no assigned Advisor", removed["additionalContext"])
+        self.assertNotIn(candidates[0], removed["additionalContext"])
+        self.assertIsNone(hook("UserPromptSubmit"))
+        self.assertEqual(self.received(), "")
+
+        inspection = subprocess.check_output([str(HGS), "inspect", self.name], env=self.env, text=True, timeout=20)
+        notices = [event["advisor_assignment"] for event in json.loads(inspection)["events"] if "advisor_assignment" in event]
+        self.assertEqual([(notice["change"], notice["advisor_name"]) for notice in notices], [
+            ("assigned", candidates[0]), ("changed", candidates[1]),
+            ("changed", candidates[0]), ("removed", candidates[0]),
+        ])
+
+    def script_session(self, name, sid):
+        path = self.state / (hashlib.sha256(name.encode()).hexdigest() + ".json")
+        path.write_text(json.dumps(dict(version=1, name=name, agent="codex", session_id=sid,
+            conversation_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()), paused=True, created=time.time())))
+
     def test_scoped_replies_reach_the_managed_task_and_composer_turn(self):
         requester = json.loads(self.record_path.read_text())
         requester_id = str(uuid.uuid4())
@@ -2602,7 +2666,7 @@ class AdvisorConsultation(DeliveryFixture):
         self.assertEqual([row["advisor_consultation"] for row in saved["log"]
                           if "advisor_consultation" in row], [consultation])
         inspected = cli("inspect", self.name)
-        notices = [event for event in inspected["events"] if event.get("source") == "zerus_advisor"]
+        notices = [event for event in inspected["events"] if "advisor_consultation" in event]
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0]["advisor_consultation"]["advisor_name"], advisor)
 
@@ -2691,7 +2755,7 @@ class AdvisorConsultation(DeliveryFixture):
                              body=dict(turn_ticket, request_id=str(uuid.uuid4())))["state"], "completed")
         self.wait_received("The ordinary turn can proceed.")
         notices = [event["advisor_consultation"] for event in cli("inspect", self.name)["events"]
-                   if event.get("source") == "zerus_advisor"
+                   if "advisor_consultation" in event
                    and event["advisor_consultation"]["checkpoint"] == "session-turn"]
         self.assertEqual([(notice["outcome"], notice["advisor_name"]) for notice in notices], [("consulted", advisor)])
 

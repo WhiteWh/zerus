@@ -1981,7 +1981,6 @@ mod windows {
 struct StartOutput {
     context: String,
     agent: String,
-    advisor_turn: bool,
 }
 
 fn format_agent(record: &str, environment: Option<String>) -> String {
@@ -2002,21 +2001,17 @@ pub(super) fn hook() -> Result<i32> {
     let code = track(name, token, event, &mut output)?;
     if code == 0 && !output.context.is_empty() {
         let stdout = io::stdout();
-        if output.advisor_turn {
-            agent_hint::output_event(&mut stdout.lock(), &output.context, "UserPromptSubmit")?;
-        } else {
-            agent_hint::output_for(
-                &format_agent(&output.agent, nonempty_env("HGS_AGENT")),
-                &mut stdout.lock(),
-                &output.context,
-            )?;
-        }
+        agent_hint::output_for(
+            &format_agent(&output.agent, nonempty_env("HGS_AGENT")),
+            &mut stdout.lock(),
+            &output.context,
+        )?;
     }
     Ok(code)
 }
 
 /// Records one hook event of the session `name`'s run `token`; output is
-/// collected only for an admitted start of that run's own conversation.
+/// collected only from supported boundaries of that run's own conversation.
 fn track(name: String, token: String, mut event: Value, output: &mut StartOutput) -> Result<i32> {
     if nonempty_env("HGS_AGENT").as_deref() == Some("claude") {
         if let std::borrow::Cow::Owned(prompt) = journal::pasted_text(string(&event, "prompt")) {
@@ -2278,18 +2273,21 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
         None
     };
     let task_text = tasks.as_ref().and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str());
-    let chunks: Vec<_> = hint.into_iter().chain(task_text).collect();
-    output.context = chunks.join("\n\n");
-    if cfg!(target_os = "linux") && output.context.is_empty() && main_codex && !background && kind == "UserPromptSubmit"
-        && acceptance_allowed && event["keep_warm"].is_null()
-        && input::acceptance::codex_turn(&event).as_ref() == record[person_turn::FIELD].get("native_turn")
-        && record[person_turn::FIELD].is_object()
-    {
-        if let Some(context) = crate::tasks::advisor::turn_context(&root(), &record) {
-            output.context = context;
-            output.advisor_turn = true;
+    let advisor_event = if cfg!(any(target_os = "linux", target_os = "macos"))
+        && main_codex && !background && string(&event, "agent_id").is_empty() && event["keep_warm"].is_null() {
+        if kind == "PostCompact" || (kind == "SessionStart" && matches!(string(&event, "source"), "compact" | "clear")) {
+            record.as_object_mut().unwrap().remove("advisor_context");
         }
-    }
+        match kind {
+            "SessionStart" => Some("SessionStart"),
+            "UserPromptSubmit" if acceptance_allowed => Some("UserPromptSubmit"),
+            "PostToolUse" => Some("PostToolUse"),
+            _ => None,
+        }
+    } else { None };
+    let advisor = advisor_event.and_then(|_| crate::tasks::advisor::turn_context(&root(), &record));
+    let chunks: Vec<_> = hint.into_iter().chain(task_text).chain(advisor.as_ref().map(|value| value.text.as_str())).collect();
+    output.context = chunks.join("\n\n");
     if !output.context.is_empty() {
         // This records generation. The native process still owns ingestion.
         record["generated_context"] = json!({"run_id":record["run_id"],
@@ -2305,6 +2303,14 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
             let _ = clear_context::send::settle_fresh_receipt(&record);
         }
         archive::confirm_restore(&mut record)?;
+    }
+    if let Some((advisor, event)) = advisor.zip(advisor_event) {
+        // The run lock serializes output with other tracking hooks. A failed
+        // output leaves the exact rendered revision available at a later hook.
+        agent_hint::output_event(&mut io::stdout().lock(), &output.context, event)?;
+        record["advisor_context"] = advisor.marker;
+        let _ = write(&mut record);
+        output.context.clear();
     }
     output.agent = string(&record, "agent").to_owned();
     Ok(0)

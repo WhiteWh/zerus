@@ -1352,6 +1352,7 @@ pub(crate) fn resolve_advisor_reference(
     }
     Ok(AdvisorIdentity {
         name: string(first, "name").to_owned(),
+        journal_name: journal::journal_name(first).to_owned(),
         session_id: string(first, "session_id").to_owned(),
         agent: string(first, "agent").to_owned(),
         account: string(&account_binding(first), "id").to_owned(),
@@ -1373,6 +1374,7 @@ pub(crate) fn resolve_advisor_reference(
 /// The verified advisor identity of one binding (advisor pilot).
 pub(crate) struct AdvisorIdentity {
     pub name: String,
+    pub journal_name: String,
     pub session_id: String,
     pub agent: String,
     pub account: String,
