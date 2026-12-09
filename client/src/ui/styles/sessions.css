@@ -73,6 +73,7 @@
   .layout-right .sp-resize { right: auto; left: -5px; }
 
   /* Virtual rows: absolutely placed, moved with transforms only. */
+  .sp-scroll.keep-scroll, .strip-scroll.keep-scroll { overflow-anchor: none; }
   .vrow { position: absolute; top: 0; left: 0; right: 0; contain: layout style; }
   .rowhit { position: absolute; inset: 0; cursor: default; }
   .rowhit, .group-band { user-select: none; -webkit-user-select: none; }

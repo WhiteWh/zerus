@@ -196,13 +196,15 @@ function Details() {
           bindingId: row.advisorBindingId }
       : undefined;
   });
+  // These reads update only the Advisor card. Even the initial pending read
+  // must leave the inspector visible inside its lazy import's Suspense.
   const [advisorSettings, { refetch: refetchAdvisor }] = createResource(advisorScope, async (scope) => {
     if (!scope?.online) return undefined;
     const data = await bridge.advisorBinding(scope.computer, scope.requester).catch(() => undefined);
     return { scope, data };
-  });
+  }, { initialValue: undefined });
   const advisorRead = () => {
-    const answer = advisorSettings();
+    const answer = advisorSettings.latest;
     const scope = advisorScope();
     if (answer?.scope.requester === scope?.requester && answer?.scope.computer === scope?.computer) return answer?.data;
   };
@@ -214,15 +216,15 @@ function Details() {
       .advisorConsulting(scope.computer, scope.requester, scope.run, scope.conversation)
       .then((waits) => ({ scope, waits, failed: false }))
       .catch(() => ({ scope, waits: [], failed: true }));
-  });
+  }, { initialValue: undefined });
   // The wait journal is durable local state that changes as waits are
   // acknowledged and settled: a bounded refetch tick keeps the field's
   // evidence current between selections, and a cancel refetches immediately.
   const waitTick = useNow(30_000);
   createEffect(on(waitTick, () => {
     const scope = advisorScope();
-    if (scope?.online && advisorWaits.state !== "unresolved") void refetch();
-  }));
+    if (scope?.online && scope.run && scope.conversation) void refetch();
+  }, { defer: true }));
   const advisor = createMemo<AdvisorField | undefined>(() => {
     const scope = advisorScope();
     if (!scope?.online) return undefined;
@@ -241,7 +243,7 @@ function Details() {
     );
     const row = rowId === undefined ? undefined : catalog.rows[rowId];
     if (!row) return advisorFieldOf(binding, null, now());
-    const result = advisorWaits();
+    const result = advisorWaits.latest;
     const journal = result?.scope === scope ? result : undefined;
     return advisorFieldOf(binding, {
       identity: { name: row.name, agent: row.cmd, account: row.accountId || "" },
