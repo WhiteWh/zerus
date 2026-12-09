@@ -10,7 +10,7 @@ Session names look like provider/project/tag. [@h] marks an optional @alias.
   hgs inspect 'zerus://session?...'   resolve a pasted session reference
   hgs guide send              message another session and read its reply
   hgs guide wait              wait for a result another session owes you
-  hgs guide advisor           ask your assigned Advisor for a second opinion
+  hgs guide advisor           consult your assigned Advisor
   hgs guide launch            start a session, here or on a peer
   hgs guide stop              interrupt, pause, kill or archive
   hgs guide tasks             the project's task list: file, report, send
@@ -20,10 +20,9 @@ Session names look like provider/project/tag. [@h] marks an optional @alias.
   hgs guide team-rework       explicit corrections and retained acceptance gates
 
 Rules
-- Plain ls --json includes at most 50 recent archives. Its archive_page gives
-  the range/query and next_cursor for hgs archives --json --bounded; follow
-  that cursor to enumerate older archives. --no-archives omits the preview.
-- Use inspect --summary for status. For history, select fields from ordinary inspect.
+- Plain ls --json previews at most 50 archives. Use archive_page and its
+  next_cursor with hgs archives --json --bounded. --no-archives omits it.
+- Use inspect --summary for status and ordinary inspect for history.
 - A message arrives as ordinary user input. Begin it with who you are and
   your hgs self reference so the recipient can reply.
 - After an uncertain send, inspect the session; never resend automatically.
