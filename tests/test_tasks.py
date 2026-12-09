@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -678,14 +680,16 @@ class AgentIdentity(Fixture):
 class DeliveryFixture(Fixture):
     """A scripted agent of `self.name` on a private tmux socket, which records
     what is pasted and runs the commands handed to it."""
+    agent_script = "agent.py"
+
     def setUp(self):
         super().setUp()
-        (self.root / "agent.py").write_text(AGENT)
+        (self.root / self.agent_script).write_text(AGENT)
         (self.root / "commands").mkdir()
         (self.root / "results").mkdir()
         self.name = "codex/task-test"
         self.run_id = str(uuid.uuid4())
-        self.tmux("new-session", "-d", "-s", self.name, "-x", "100", "-y", "30", "python3", str(self.root / "agent.py"))
+        self.tmux("new-session", "-d", "-s", self.name, "-x", "100", "-y", "30", "python3", str(self.root / self.agent_script))
         self.addCleanup(self.stop)
         for _ in range(200):
             pid_file = self.root / "agent-pid"
@@ -2464,7 +2468,10 @@ class AdvisorSettings(Fixture):
 
 
 class AdvisorConsultation(DeliveryFixture):
-    def test_scoped_reply_reaches_the_managed_task_and_activity(self):
+    # Native hook admission recognizes the original Codex process by argv.
+    agent_script = "codex"
+
+    def test_scoped_replies_reach_the_managed_task_and_composer_turn(self):
         requester = json.loads(self.record_path.read_text())
         requester_id = str(uuid.uuid4())
         requester["session_id"] = requester_id
@@ -2476,7 +2483,7 @@ class AdvisorConsultation(DeliveryFixture):
         (advisor_folder / "commands").mkdir(parents=True)
         (advisor_folder / "results").mkdir()
         self.tmux("new-session", "-d", "-s", advisor, "-x", "100", "-y", "30",
-                  "env", f"TASK_FIXTURE={advisor_folder}", "python3", str(self.root / "agent.py"))
+                  "env", f"TASK_FIXTURE={advisor_folder}", "python3", str(self.root / self.agent_script))
         for _ in range(250):
             pid_path = advisor_folder / "agent-pid"
             if pid_path.exists() and pid_path.read_text().strip():
@@ -2509,7 +2516,8 @@ class AdvisorConsultation(DeliveryFixture):
         task = self.add("Consult on a fixture decision", "--target", self.name)
         active = self.hgs("send", task["ref"], "--json")["task"]
         attempt = active["execution"]["current"]["id"]
-        self.as_agent("start", task["ref"])
+        started = json.loads(self.as_agent("start", task["ref"], "--json"))
+        self.assertIn(binding["id"], started["advisor_instruction"])
         self.confirm()
 
         join(self.env, "project-1", self.name)
@@ -2532,16 +2540,24 @@ class AdvisorConsultation(DeliveryFixture):
                                        json.dumps(body), ok, command=command)
             return json.loads(result) if ok else result
 
+        ready = from_requester("task", "advisor-binding", "--json", body={"op": "prepare"})
+        self.assertEqual((ready["status"], ready["advisor"], ready["advisor_binding_id"]),
+                         ("ready", advisor, binding["id"]))
+        self.assertEqual(cli("inspect", ready["producer_reference"], "--summary")["run_id"], advisor_run)
         requester = json.loads(self.record_path.read_text())
         # json.dumps encodes these scalars as surrogate pairs on CLI stdin.
         summary = "💡" * 8000
         checkpoint = "before-report-attempt"
         declaration = dict(
-            request_id=str(uuid.uuid4()), producer_reference=reference,
+            request_id=str(uuid.uuid4()), producer_reference=ready["producer_reference"],
+            advisor_binding_id=ready["advisor_binding_id"],
             label=f"advisor {task['id']} {attempt} {checkpoint}", consultation_summary=summary,
         )
         self.assertIn("8,000 characters", from_requester(
             "wait", "begin", "--json", body=dict(declaration, consultation_summary=summary + "💡"), ok=False,
+        ))
+        self.assertIn("selection changed", from_requester(
+            "wait", "begin", "--json", body=dict(declaration, advisor_binding_id=str(uuid.uuid4())), ok=False,
         ))
         wait = from_requester("wait", "begin", "--json", body=declaration)
         repeated = from_requester("wait", "begin", "--json",
@@ -2641,6 +2657,90 @@ class AdvisorConsultation(DeliveryFixture):
             declaration, request_id=str(uuid.uuid4()), label=f"advisor {task['id']} {third} {checkpoint}",
         ), ok=False)
         self.assertIn("current running managed attempt", rejected)
+
+        if not sys.platform.startswith("linux"):
+            return
+        ordinary = dict(declaration, request_id=str(uuid.uuid4()), label="advisor session-turn",
+                        consultation_summary="Is the fixture ready for review?")
+        self.assertIn("confirmed Codex turn", from_requester("wait", "begin", "--json", body=ordinary, ok=False))
+        self.confirm()
+        self.admit_composer_turn(cli, from_requester, binding["id"])
+        turn_wait = from_requester("wait", "begin", "--json", body=ordinary)
+        self.assertIn("Do not execute changes", turn_wait["advisor_request"]["text"])
+        self.assertEqual(from_requester("wait", "begin", "--json", body=ordinary)["advisor_request"],
+                         turn_wait["advisor_request"])
+        self.assertIn("already reserved", from_requester(
+            "wait", "begin", "--json", body=dict(ordinary, request_id=str(uuid.uuid4())), ok=False,
+        ))
+        current = json.loads(path.read_text())
+        current["input_seen_at"] = current.get("input_pending_at", time.time()) + 1
+        path.write_text(json.dumps(current))
+        from_requester("send", advisor, "--json", body=turn_wait["advisor_request"])
+        turn_ticket = turn_wait["reply_ticket"]
+        from_advisor("wait", "ack", "--json", body=dict(turn_ticket, request_id=str(uuid.uuid4())))
+        consulting = configure(op="consulting", requester=requester_id, run=requester["run_id"],
+                               conversation=requester["conversation_id"])["waits"][0]
+        self.assertTrue(consulting["binds_current_turn"])
+        self.assertEqual(consulting["deadline"] - consulting["created"], 120)
+        from_advisor("send", self.name, "--json", body=dict(
+            request_id=turn_ticket["result_request_id"], text="The ordinary turn can proceed.",
+            expected_run_id=requester["run_id"], expected_conversation_id=requester["conversation_id"],
+        ))
+        for _ in range(2):
+            self.assertEqual(from_advisor("wait", "finish", "--json",
+                             body=dict(turn_ticket, request_id=str(uuid.uuid4())))["state"], "completed")
+        self.wait_received("The ordinary turn can proceed.")
+        notices = [event["advisor_consultation"] for event in cli("inspect", self.name)["events"]
+                   if event.get("source") == "zerus_advisor"
+                   and event["advisor_consultation"]["checkpoint"] == "session-turn"]
+        self.assertEqual([(notice["outcome"], notice["advisor_name"]) for notice in notices], [("consulted", advisor)])
+
+    def admit_composer_turn(self, cli, from_requester, binding):
+        """Supply the window's mark and exercise the real prompt hook entry."""
+        record = json.loads(self.record_path.read_text())
+        conversation = record["conversation_id"]
+        request = str(uuid.uuid4())
+        admitted_at = int(time.time() * 1000)
+        receipt = cli("send", self.name, "--json", body=dict(
+            request_id=request, expected_run_id=self.run_id, expected_conversation_id=conversation,
+            text="Review an ordinary composer question.",
+        ))
+        self.assertEqual(receipt["status"], "submitted")
+        self.state.chmod(0o700)
+        # This fixture needs a read-only mark, not a running desktop service.
+        # Avoid opening a Unix socket under potentially long fixture paths.
+        status = cli("desktop", "status", "--json")
+        folder = self.state / "desktop"
+        folder.mkdir(mode=0o700)
+        database = folder / "state.sqlite3"
+        database.touch(mode=0o600)
+        with sqlite3.connect(database) as db:
+            db.execute("PRAGMA user_version=43")
+            db.execute("CREATE TABLE service (id INTEGER PRIMARY KEY, configuration TEXT)")
+            db.execute("INSERT INTO service VALUES (1,?)", (status["configuration"],))
+            db.execute("CREATE TABLE desktop_person_marks (request_id TEXT PRIMARY KEY, session TEXT, run_id TEXT,"
+                       "conversation_id TEXT, origin TEXT, input_sha256 TEXT, at INTEGER)")
+            db.execute("INSERT INTO desktop_person_marks VALUES (?,?,?,?,?,?,?)",
+                       (request, self.name, self.run_id, conversation, "desktop", receipt["digest"], admitted_at))
+
+        record = json.loads(self.record_path.read_text())
+        turn = str(uuid.uuid4())
+        transcript = self.root / "advisor-turn.jsonl"
+        timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        transcript.write_text("\n".join(json.dumps(row) for row in [
+            dict(type="session_meta", payload=dict(id=conversation)),
+            dict(type="event_msg", timestamp=timestamp, payload=dict(type="task_started", turn_id=turn)),
+            dict(type="response_item", timestamp=timestamp, payload=dict(type="message", role="user", content=[
+                dict(type="input_text", text=receipt["submitted_text"]),
+            ])),
+        ]) + "\n")
+        record.update(transcript=str(transcript), input_seen_at=0)
+        self.record_path.write_text(json.dumps(record))
+        hook = from_requester("__state", "hook", body=dict(hook_event_name="UserPromptSubmit",
+                              session_id=conversation, transcript_path=str(transcript), turn_id=turn,
+                              prompt=receipt["submitted_text"]))["hookSpecificOutput"]
+        self.assertEqual(hook["hookEventName"], "UserPromptSubmit")
+        self.assertIn(binding, hook["additionalContext"])
 
 
 @unittest.skipUnless(TMUX and HGS.is_file(), "needs the CLI and isolated tmux fixture")

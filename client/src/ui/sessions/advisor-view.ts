@@ -89,7 +89,7 @@ export const ADVISOR_DEADLINE_SECS = 30 * 60;
  * Computed from the wait's own creation time, so the deadline crossing is
  * live on the application clock, never waiting for the next journal read. */
 export function advisorOverdue(wait: AdvisorWaitEvidence, now: number): boolean {
-  return wait.created > 0 && wait.created + ADVISOR_DEADLINE_SECS < now;
+  return wait.created > 0 && (wait.deadline ?? (wait.created + ADVISOR_DEADLINE_SECS)) < now;
 }
 
 /** One page of the settings picker's bounded candidate scan. */
@@ -178,17 +178,18 @@ export function advisorFieldOf(
   const key = live?.key || undefined;
   if (!live) return { state: "unresolved", identity, reference };
   // The open wait this field reports: the acknowledged advisor reservation
-  // whose attempt is the task's exact current attempt, preferred over any wait
-  // of a superseded attempt. When none binds the current attempt, the most
+  // whose scope is the current task attempt or composer turn, preferred over
+  // superseded waits. When neither binds the current scope, the most
   // recent acknowledged advisor wait is still surfaced — as the unknown one,
   // never as consulting. Recovery is by exact consultation and live binding:
   // the wait's producer must carry the reservation's frozen advisor evidence
   // and a frozen run (the journal's own check), the live advisor must still
   // run at that same frozen run, the reservation must bind the exact current
-  // attempt, and the pilot's deadline must not have passed.
+  // attempt or turn, and its deadline must not have passed.
+  const current = (wait: AdvisorWaitEvidence) => wait.binds_current_attempt || wait.binds_current_turn;
   const openWait =
     live.waits.find(
-      (wait) => wait.acknowledged && wait.advisor_wait && wait.binds_current_attempt,
+      (wait) => wait.acknowledged && wait.advisor_wait && current(wait),
     ) ?? live.waits.find((wait) => wait.acknowledged && wait.advisor_wait);
   const alive = live.processState === "running";
   if (openWait) {
@@ -215,7 +216,7 @@ export function advisorFieldOf(
     // continuation path: the state returns to assigned and the open wait stays
     // explicitly unknown, never stuck at consulting and never replayed.
     if (
-      !openWait.binds_current_attempt ||
+      !current(openWait) ||
       openWait.overdue ||
       advisorOverdue(openWait, now)
     ) {

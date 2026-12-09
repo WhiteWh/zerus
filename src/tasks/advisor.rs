@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
     io::Read,
+    path::Path,
 };
 use zerus_replica::advisor::{consultation_message, Consultation, Outcome};
 use zerus_replica::execution::{CurrentAttempt, ManagedIdentity, Phase};
@@ -31,6 +32,9 @@ const NAME_BOUND: usize = 128;
 /// journal's own settlement (`hgs wait finish`) enforces it: a result after the
 /// deadline is a late fact, never a clean settlement.
 pub(crate) const CONSULTING_DEADLINE_SECS: f64 = 30.0 * 60.0;
+pub(crate) const TURN_LABEL: &str = "advisor session-turn";
+pub(crate) const TURN_DEADLINE_SECS: f64 = 120.0;
+const ASK_WHEN_USEFUL: &str = "Seek an independent opinion for a consequential decision, genuine uncertainty, or a review that could change the result. Skip routine work and any request for advice received from another session. Share only a short question and the minimum relevant context, without credentials or raw transcripts. Review the reply critically and keep ownership of the work.";
 /// The bound on one waiter's open-wait read.
 const CONSULTING_BOUND: i64 = 32;
 const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
@@ -68,6 +72,7 @@ struct Binding {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Configure {
     Status { requester: Option<String> },
+    Prepare,
     /// Read-only: verify a reference and report the advisor identity with its
     /// live state, without writing the binding. The bounded resolution the
     /// interface uses on selection and on display.
@@ -247,6 +252,26 @@ fn eligible_attempt(task: ManagedIdentity) -> Option<CurrentAttempt> {
         .filter(|attempt| !attempt.legacy && attempt.phase == Phase::Running)
 }
 
+fn saved_binding(root: &Path, requester: &str) -> Option<Binding> {
+    binding(&advisor_settings::Store::open(root, false).ok()?, requester).ok()?
+}
+
+/// Safe to emit on the native prompt path. The indexed settings lookup does
+/// not inspect the advisor's history or take the project/catalog writer lock.
+pub(crate) fn turn_context(root: &Path, record: &Value) -> Option<String> {
+    let bound = saved_binding(root, record["session_id"].as_str()?)?;
+    Some(format!("Zerus Advisor is assigned for this session. {ASK_WHEN_USEFUL} For this turn, start with `hgs guide advisor` and use binding {}. If the advisor is unavailable or the short consultation expires, continue the work independently.", bound.id))
+}
+
+pub(super) fn started_context(config: &Config, who: &Actor, out: &Value) -> Option<String> {
+    if !matches!(who, Actor::Agent(_)) || out["reporting"] != "attempt" {
+        return None;
+    }
+    let caller = crate::state::session_graph::caller_record()?;
+    let bound = saved_binding(&config.state, caller["session_id"].as_str()?)?;
+    Some(format!("Zerus Advisor is assigned for this managed attempt. {ASK_WHEN_USEFUL} Use `hgs guide advisor` and binding {} for the original attempt. Continue independently if the advisor is unavailable or the consultation would hold up the report.", bound.id))
+}
+
 /// `hgs task advisor-binding --json`: local per-session assignments.
 /// A selection resolves a durable UUID or a Zerus session reference, and
 /// persists the exact identity verified at that moment.
@@ -273,6 +298,34 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
             let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
             Ok(json!({"binding": binding(&settings, &requester)?}))
         }
+        Configure::Prepare => {
+            let caller = crate::state::session_graph::caller_record()
+                .ok_or_else(|| fail("Run Advisor prepare from your own live session."))?;
+            let requester = caller["session_id"].as_str().unwrap_or_default();
+            let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
+            let Some(bound) = binding(&settings, requester)?.filter(|bound| bound.machine == here) else {
+                return Ok(json!({"status":"not_configured"}));
+            };
+            let candidate = (|| -> Result<Advisor> {
+                let advisor = resolve_advisor(config, &here, &bound.advisor.session_id)?;
+                if advisor.conversation.is_empty() || advisor.conversation != bound.advisor.conversation
+                    || advisor.account != bound.advisor.account {
+                    return Err(fail("The selected Advisor conversation or account changed. Select it again to share a consultation."));
+                }
+                let live = crate::state::reference_details(&advisor.name, "", "").map_err(fail)?;
+                verify_live_identity(&advisor.session_id, &advisor.conversation, &live)?;
+                if advisor.run.is_empty() || live["run_id"] != advisor.run
+                    || live["process_state"] != "running" || live["activity"] != "idle" {
+                    return Err(fail("The selected Advisor is not available for a new consultation."));
+                }
+                Ok(advisor)
+            })();
+            Ok(match candidate {
+                Ok(advisor) => json!({"status":"ready", "advisor":advisor.name,
+                    "producer_reference":advisor.reference,"advisor_binding_id":bound.id}),
+                Err(reason) => json!({"status":"unavailable","reason":reason.to_string()}),
+            })
+        }
         Configure::Resolve { reference } => {
             let advisor = resolve_advisor(config, &here, &reference)?;
             let details =
@@ -295,8 +348,9 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 return Ok(json!({"waits": []}));
             };
             let now = now_secs();
-            let waits = crate::state::waits::open_waits(&run, &conversation, CONSULTING_BOUND)
+            let waits = crate::state::waits::open_waits(&run, &conversation, &bound.id, CONSULTING_BOUND)
                 .map_err(fail)?;
+            let current_turn = std::cell::OnceCell::new();
             let current_attempt = |reserved: &Value| -> Option<String> {
                 let project = store(config, reserved["project"].as_str()?).ok()?;
                 let task = project.load(reserved["task"].as_str()?).ok()?.managed_identity().ok()?;
@@ -314,7 +368,8 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     // is parsed into its structured parts, not merely tested.
                     let label = wait["label"].as_str().unwrap_or_default();
                     let parsed = parse_consultation_label(label);
-                    let reserved = parsed.is_some();
+                    let turn = label == TURN_LABEL && wait["advisor_turn"]["turn"].is_string();
+                    let scope = if turn { &wait["advisor_turn"] } else { &wait["advisor_task"] };
                     // The producer is the bound advisor, verified against the
                     // reservation's own frozen evidence: the wait must carry the
                     // advisor binding the reservation persisted, and its
@@ -327,8 +382,8 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     // live re-verification of that run against the advisor's
                     // current instance happens in the interface, which holds the
                     // live row's own run.
-                    let advisor_wait = reserved
-                        && wait["advisor_task"]["session_id"].as_str() == Some(requester.as_str())
+                    let advisor_wait = (parsed.is_some() || turn)
+                        && scope["session_id"].as_str() == Some(requester.as_str())
                         && wait["advisor_binding"]["id"].as_str() == Some(bound.id.as_str())
                         && wait["producer"]["conversation_id"]
                             .as_str()
@@ -339,6 +394,10 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                             });
                     let producer_match = advisor_wait
                         && wait["producer"]["run_id"].as_str().is_some_and(|run| !run.is_empty());
+                    let binds_current_turn = turn && producer_match && wait["acknowledged"] == true
+                        && current_turn.get_or_init(|| {
+                            crate::state::current_advisor_turn(&requester, wait["waiter_name"].as_str()?, &run, &conversation)
+                        }).as_ref() == Some(&scope["turn"]);
                     // The reservation's attempt is the task's exact current
                     // managed attempt: a superseded attempt is a stale wait, and
                     // a task this read cannot resolve is unknown — neither is
@@ -361,6 +420,7 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                             None => (None, None, None, false),
                         };
                     let created = wait["created"].as_f64().unwrap_or_default();
+                    let deadline = wait["deadline"].as_f64().unwrap_or(created + CONSULTING_DEADLINE_SECS);
                     let producer_run = wait["producer"]["run_id"]
                         .as_str()
                         .unwrap_or_default()
@@ -374,9 +434,10 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                         "attempt": attempt,
                         "current_attempt": current,
                         "binds_current_attempt": binds_current_attempt,
+                        "binds_current_turn": binds_current_turn,
                         "created": created,
-                        "overdue": created > 0.0
-                            && created + CONSULTING_DEADLINE_SECS < now,
+                        "deadline": deadline,
+                        "overdue": created > 0.0 && deadline < now,
                         "advisor_wait": advisor_wait,
                         "producer_match": producer_match,
                         "producer_run": producer_run,
@@ -586,14 +647,18 @@ fn advisor_binding_identity(bound: &Binding) -> Value {
 /// these pinned facts and never resolves the producer's current metadata at
 /// audit time — an audit can then only bind the advisor the owner selected,
 /// and the digest is evidence of the input the reservation committed to.
-#[derive(Clone)]
 pub(crate) struct ReservationEvidence {
     /// The advisor identity as verified when the binding was selected, in the
     /// shape [`advisor_binding_identity`] builds.
     pub advisor_binding: Value,
     /// The digest of the consultation summary the reservation commits to.
     pub input_digest: String,
-    pub task: Value,
+    pub scope: ReservationScope,
+}
+
+pub(crate) enum ReservationScope {
+    Task(Value),
+    Turn(Value),
 }
 
 /// The evidence one `wait begin` persists with an advisor reservation. When
@@ -608,12 +673,11 @@ pub(crate) fn reservation_evidence(
     label: &str,
     producer_reference: &str,
     summary: &str,
+    expected_binding: Option<&str>,
 ) -> Result<Option<ReservationEvidence>> {
-    let Some((task_ref, attempt, checkpoint)) = parse_consultation_label(label) else {
+    let managed = parse_consultation_label(label);
+    if managed.is_none() && label != TURN_LABEL {
         return Ok(None);
-    };
-    if checkpoint != "before-report-attempt" {
-        return Err(fail("The Advisor pilot supports the before-report-attempt checkpoint."));
     }
     if summary.chars().count() > SUMMARY_CHARS {
         return Err(fail("the consultation summary exceeds 8,000 characters"));
@@ -629,20 +693,36 @@ pub(crate) fn reservation_evidence(
     let bound = binding(&settings, requester_id)?
         .filter(|binding| binding.machine == requester_reference.machine)
         .ok_or_else(|| fail("This session has no selected advisor."))?;
-    let who = actor(&bound.machine, &[], false)?;
-    let Actor::Agent(own) = &who else {
-        return Err(fail("The requester must be the managed task's current executor."));
-    };
-    let name = requester["name"].as_str().unwrap_or_default();
-    let (project_id, _) = crate::swarm::session_project(config, name)
-        .map_err(fail)?
-        .ok_or_else(|| fail("The requesting session has no project."))?;
-    let project = store(config, &project_id)?;
-    let task = find(&project, task_ref)?;
-    let current = eligible_attempt(task.managed_identity().map_err(fail)?);
-    if !current.is_some_and(|current| current.id == attempt && current.executor.as_ref() == Some(own)) {
-        return Err(fail("The requester must own the task's current running managed attempt."));
+    if expected_binding.is_some_and(|id| id != bound.id) || label == TURN_LABEL && expected_binding.is_none() {
+        return Err(fail("The Advisor selection changed or is missing. Refresh the selection before preparing a consultation."));
     }
+    let scope = if let Some((task_ref, attempt, checkpoint)) = managed {
+        if checkpoint != "before-report-attempt" {
+            return Err(fail("The Advisor pilot supports the before-report-attempt checkpoint."));
+        }
+        let Actor::Agent(own) = actor(&bound.machine, &[], false)? else {
+            return Err(fail("The requester must be the managed task's current executor."));
+        };
+        let name = requester["name"].as_str().unwrap_or_default();
+        let (project_id, _) = crate::swarm::session_project(config, name)
+            .map_err(fail)?
+            .ok_or_else(|| fail("The requesting session has no project."))?;
+        let project = store(config, &project_id)?;
+        let task = find(&project, task_ref)?;
+        let current = eligible_attempt(task.managed_identity().map_err(fail)?);
+        if !current.is_some_and(|current| current.id == attempt && current.executor.as_ref() == Some(&own)) {
+            return Err(fail("The requester must own the task's current running managed attempt."));
+        }
+        ReservationScope::Task(json!({
+            "project": project_id, "task": task.uuid(), "attempt": attempt, "executor": own,
+            "session_id": caller["session_id"], "requester_reference": requester_reference.uri(),
+        }))
+    } else {
+        let turn = crate::state::advisor_turn(config, &caller)
+            .ok_or_else(|| fail("Advisor consultation requires the current confirmed Codex turn from the Zerus composer."))?;
+        ReservationScope::Turn(json!({"turn":turn,"session_id":requester_id,
+            "requester_reference":requester_reference.uri(),"journal_name":caller["journal_name"]}))
+    };
     let mut producer =
         crate::session_reference::Reference::parse(producer_reference).map_err(fail)?;
     if !producer.archive.is_empty() {
@@ -707,10 +787,7 @@ pub(crate) fn reservation_evidence(
     Ok(Some(ReservationEvidence {
         advisor_binding: advisor_binding_identity(&bound),
         input_digest: input_digest(summary),
-        task: json!({
-            "project": project_id, "task": task.uuid(), "attempt": attempt, "executor": own,
-            "session_id": caller["session_id"], "requester_reference": requester_reference.uri(),
-        }),
+        scope,
     }))
 }
 

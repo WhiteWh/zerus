@@ -632,6 +632,10 @@ fn with_answer(who: &Actor, action: &str, mut out: Value, place: usize, destinat
             if out["reporting"] == "legacy" { answer.push_str(" This is a legacy execution; no attempt UUID was created."); }
             answer.push_str(&format!(" Report with `{command}`."));
         }
+        if let Some(advisor) = out["advisor_instruction"].as_str() {
+            answer.push(' ');
+            answer.push_str(advisor);
+        }
         out["answer"] = json!(answer);
     }
     out
@@ -2028,6 +2032,9 @@ fn change_guarded(
     }
     if action == "start" {
         reports::started(&mut out, &task, project_name)?;
+        if let Some(instruction) = advisor::started_context(config, &who, &out) {
+            out["advisor_instruction"] = json!(instruction);
+        }
     }
     let out = with_answer(
         &who,

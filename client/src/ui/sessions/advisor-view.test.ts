@@ -72,6 +72,15 @@ function wait(over: Partial<AdvisorWaitEvidence> = {}): AdvisorWaitEvidence {
 }
 
 describe("advisorFieldOf", () => {
+  it("shows a confirmed composer consultation until its own deadline", () => {
+    const created = 1700000000;
+    const turn = wait({ label: "advisor session-turn", binds_current_attempt: false,
+      binds_current_turn: true, created, deadline: created + 120 });
+    const advisor = live({}, "running", "busy", [turn]);
+    expect(advisorFieldOf(binding(), advisor, created + 119).state).toBe("consulting");
+    expect(advisorFieldOf(binding(), advisor, created + 121).state).toBe("assigned");
+  });
+
   it("shows the explicit none for an unset binding", () => {
     expect(advisorFieldOf(null)).toEqual({ state: "none" });
     expect(advisorFieldOf(undefined)).toEqual({ state: "none" });

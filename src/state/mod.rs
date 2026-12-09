@@ -1391,6 +1391,25 @@ pub(crate) fn advisor_consultation_notice(record: &Value, event: &Value) -> Resu
     journal::activity_notice(record, event)
 }
 
+pub(crate) fn advisor_turn(config: &crate::config::Config, record: &Value) -> Option<Value> {
+    person_turn::advisor_scope(config, record)
+}
+
+/// Bounded presentation only. The request's admission independently proved
+/// its native turn; a poll checks that it is still the session's current turn.
+pub(crate) fn current_advisor_turn(id: &str, name: &str, run: &str, conversation: &str) -> Option<Value> {
+    let path = storage::id_record_path(id)?;
+    let record = if path.exists() { storage::read_id(id) }
+        else { storage::read_selected_metadata(name) }.ok()?;
+    if record["session_id"] != id || record["run_id"] != run || record["conversation_id"] != conversation
+        || record["main_done"] != false || record["agent"] != "codex" {
+        return None;
+    }
+    let turn = &record[person_turn::FIELD];
+    (turn["run_id"] == run && turn["conversation_id"] == conversation && turn["native_turn"].is_string())
+        .then(|| turn["native_turn"].clone())
+}
+
 /// The one person-authority serialization point (zerus-46l1q, review D3):
 /// the state Root lock. Every revocation of a person turn writes its session
 /// record under it (an answer, any input receipt, a prompt hook, a run or

@@ -1981,6 +1981,7 @@ mod windows {
 struct StartOutput {
     context: String,
     agent: String,
+    advisor_turn: bool,
 }
 
 fn format_agent(record: &str, environment: Option<String>) -> String {
@@ -2001,11 +2002,15 @@ pub(super) fn hook() -> Result<i32> {
     let code = track(name, token, event, &mut output)?;
     if code == 0 && !output.context.is_empty() {
         let stdout = io::stdout();
-        agent_hint::output_for(
-            &format_agent(&output.agent, nonempty_env("HGS_AGENT")),
-            &mut stdout.lock(),
-            &output.context,
-        )?;
+        if output.advisor_turn {
+            agent_hint::output_event(&mut stdout.lock(), &output.context, "UserPromptSubmit")?;
+        } else {
+            agent_hint::output_for(
+                &format_agent(&output.agent, nonempty_env("HGS_AGENT")),
+                &mut stdout.lock(),
+                &output.context,
+            )?;
+        }
     }
     Ok(code)
 }
@@ -2275,6 +2280,16 @@ fn track(name: String, token: String, mut event: Value, output: &mut StartOutput
     let task_text = tasks.as_ref().and_then(|value| value["hookSpecificOutput"]["additionalContext"].as_str());
     let chunks: Vec<_> = hint.into_iter().chain(task_text).collect();
     output.context = chunks.join("\n\n");
+    if cfg!(target_os = "linux") && output.context.is_empty() && main_codex && !background && kind == "UserPromptSubmit"
+        && acceptance_allowed && event["keep_warm"].is_null()
+        && input::acceptance::codex_turn(&event).as_ref() == record[person_turn::FIELD].get("native_turn")
+        && record[person_turn::FIELD].is_object()
+    {
+        if let Some(context) = crate::tasks::advisor::turn_context(&root(), &record) {
+            output.context = context;
+            output.advisor_turn = true;
+        }
+    }
     if !output.context.is_empty() {
         // This records generation. The native process still owns ingestion.
         record["generated_context"] = json!({"run_id":record["run_id"],

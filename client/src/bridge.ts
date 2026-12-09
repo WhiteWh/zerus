@@ -460,7 +460,9 @@ export interface AdvisorWaitEvidence {
    * wait is stale evidence and never consulting.
    */
   binds_current_attempt: boolean;
+  binds_current_turn?: boolean;
   created: number;
+  deadline?: number;
   overdue: boolean;
   /** The wait's label follows the advisor reservation convention. */
   advisor_wait: boolean;

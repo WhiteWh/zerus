@@ -127,9 +127,26 @@ without sending any input. The session list shows an icon when a requester
 has an advisor.
 
 The requester can read its assignment with `hgs task advisor-binding --json`
-and `{"op":"status"}` on stdin from its own session. It can consult once at the
-`before-report-attempt` checkpoint of a managed task. The consultation does
-not accept its task or hold the report.
+and `{"op":"status"}` on stdin. The start acknowledgement for a managed task
+and a tracked Linux Codex composer turn with a verified person mark supply conditional
+Advisor instructions when the requester has a binding. The agent can choose to
+consult when a second opinion could change a consequential decision. It shares
+only a focused question and the minimum relevant excerpt. The receiving agent
+is asked to advise only, without executing changes or starting another consultation.
+
+Run `hgs guide advisor` for both sides of the exchange. Its read-only `prepare`
+operation resolves the selected conversation's current run and checks whether it
+is available. A failed preflight sends nothing and the requester continues.
+The binding ID pins the selection the requester prepared. An ordinary Linux Codex
+consultation uses `advisor session-turn`, and the CLI verifies the active native
+turn against the marked composer message before reserving it. Only one reservation
+is allowed for that turn. Its two-minute window and its exact, guarded delivery
+receipts are recorded in the wait journal, with settlement shown in Activity.
+An expired turn wait stops appearing in current wait previews. The requester can
+still cancel it or the advisor can settle an on-time delivery.
+
+A managed task can consult once at `before-report-attempt`. Consultation leaves
+the task's approval and report under the requester's control.
 
 1. In the requesting session, run `hgs wait begin --json` with a fresh
    `request_id`, the selected advisor's current `producer_reference`, the

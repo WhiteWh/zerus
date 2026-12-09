@@ -10,6 +10,7 @@ Session names look like provider/project/tag. [@h] marks an optional @alias.
   hgs inspect 'zerus://session?...'   resolve a pasted session reference
   hgs guide send              message another session and read its reply
   hgs guide wait              wait for a result another session owes you
+  hgs guide advisor           ask your assigned Advisor for a second opinion
   hgs guide launch            start a session, here or on a peer
   hgs guide stop              interrupt, pause, kill or archive
   hgs guide tasks             the project's task list: file, report, send
