@@ -11,6 +11,7 @@ import type { Session } from "./types";
 const fixture = vi.hoisted(() => ({ rows: () => [] as Row[], pointerDrag: false }));
 vi.mock("../../bridge", async (original) => ({
   ...await original<object>(),
+  advisorBinding: vi.fn(),
   gitRows: vi.fn().mockResolvedValue(undefined),
   moveToProject: vi.fn().mockResolvedValue({ outcome: "done", conflicts: 0 }),
 }));
@@ -28,10 +29,10 @@ vi.mock("@tanstack/solid-virtual", () => ({
 import { SessionList } from "./SessionList";
 import { applyBatch, catalog } from "../../store/catalog";
 import { emptyBatch } from "../../types";
-import { menu, setMenu, setPage, setPeek, setStripMode } from "../../store/ui";
+import { menu, selectedKey, setMenu, setPage, setPeek, setSelectedKey, setStripMode } from "../../store/ui";
 import { dragItem, setDragItem } from "./organize";
 import { receive } from "../../store/session";
-import { moveToProject } from "../../bridge";
+import { advisorBinding, moveToProject } from "../../bridge";
 
 const KEY = "\nrun:tile";
 let dispose: (() => void) | undefined;
@@ -58,6 +59,8 @@ beforeEach(() => {
 afterEach(() => {
   dispose?.(); dispose = undefined; document.body.replaceChildren();
   fixture.pointerDrag = false; vi.mocked(moveToProject).mockClear();
+  vi.mocked(advisorBinding).mockReset();
+  setSelectedKey(undefined);
   setStripMode(false); setPeek(false); setMenu(undefined); setDragItem(undefined); vi.unstubAllGlobals();
 });
 
@@ -71,6 +74,36 @@ describe("collapsed session list tiles", () => {
     dispose?.(); host.replaceChildren();
     expect(await frame({ reviewLater: false, unreadReply: false })).toBe("neutral");
   });
+});
+
+it.each(["regular", "compact", "strip"] as const)("opens the exact Advisor from the %s row", async (layout) => {
+  const requester = "requester-id";
+  const advisor = "advisor-id";
+  const bindingId = "advisor-binding";
+  applyBatch({ ...emptyBatch(), replaces: [{ computer: "", rows: [
+    { computer: "", key: "run:tile", row: { name: "codex/fixture/tile", agent: "codex", status: "ready",
+      state: "running", session_id: requester, advisor_binding_id: bindingId, run_id: "tile" } },
+    { computer: "", key: "run:advisor", row: { name: "codex/fixture/advisor", agent: "codex", status: "ready",
+      state: "running", session_id: advisor, run_id: "advisor" } },
+    { computer: "", key: "run:namesake", row: { name: "codex/fixture/advisor", agent: "codex", status: "ready",
+      state: "running", session_id: "other-session", run_id: "namesake" } },
+  ] }] });
+  vi.mocked(advisorBinding).mockResolvedValue({ binding: {
+    id: bindingId, machine: "fixture", at: 1, authorized_by: null,
+    advisor: { name: "codex/fixture/advisor", session_id: advisor, agent: "codex", account: "",
+      run: "advisor", conversation: "", reference: "" },
+  } });
+  setSelectedKey("\nrun:namesake");
+  setStripMode(layout === "strip");
+  fixture.rows = () => [{ ...tile({}), compactRow: layout === "compact" } as Row];
+  dispose = render(() => createComponent(SessionList, {}), host);
+  await settle();
+  const badge = host.querySelector<HTMLButtonElement>("button.sc-advisor")!;
+  expect(badge.parentElement?.closest("button")).toBeNull();
+  expect(advisorBinding).not.toHaveBeenCalled();
+  badge.click();
+  await vi.waitFor(() => expect(selectedKey()).toBe("\nrun:advisor"));
+  expect(advisorBinding).toHaveBeenCalledExactlyOnceWith("", requester);
 });
 
 const header = (project: string): Row => ({
