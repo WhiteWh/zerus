@@ -344,12 +344,17 @@ class ClearContext(unittest.TestCase):
   self.hook(dict(hook_event_name='UserPromptSubmit', session_id=self.conversation_id,
                  prompt='Old transcript observation'))
   self.assertEqual(json.loads(receipt_path.read_text()), original)
+  self.assertNotIn('codex_clear_submitted_request_id', self.inspect())
   start = dict(hook_event_name='SessionStart', session_id=successor, source='clear',
                transcript_path=self.usage_history(successor, 32, 8))
   self.hook(start, from_agent=True)
   committed = receipt_path.read_bytes()
   self.assertEqual(json.loads(committed)['conversation_id'], successor)
   self.assertEqual(json.loads(committed)['status'], 'submitted')
+  self.assertEqual(self.inspect()['codex_clear_submitted_request_id'], request_id)
+  receipt_path.write_text(json.dumps({**json.loads(committed), 'fresh_clear_entered': False}))
+  self.assertNotIn('codex_clear_submitted_request_id', self.inspect())
+  receipt_path.write_bytes(committed)
   self.hook(start, from_agent=True)
   self.assertEqual(receipt_path.read_bytes(), committed)
   self.assertEqual(self.received(), b'')

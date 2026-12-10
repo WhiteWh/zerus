@@ -1676,6 +1676,10 @@ pub(super) fn inspection_with(
         output["codex_clear_send_pending"] = json!(clear_context::send::pending(&record));
         if let Some(clear) = clear_context::send::proof(&record) {
             output["codex_clear_send"] = clear.clone();
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(request) = clear_context::send::submitted_request(&record, clear) {
+                output["codex_clear_submitted_request_id"] = request;
+            }
         }
     }
     output["clear_context_request"] = record["clear_context_request"].clone();
