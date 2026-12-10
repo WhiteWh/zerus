@@ -5026,6 +5026,7 @@
   "Turn on background mode to let Zerus run your sessions through the background service on this computer.": "Включите фоновый режим, чтобы Zerus работал с сессиями через фоновый сервис на этом компьютере.",
   "Turn on in Settings": "Включить в настройках",
   "Turn started": "Ход начат",
+  "Turn stopped for %1.": "Ход остановлен в сессии %1.",
   "Turning on background mode": "Включение фонового режима",
   "Turning on background mode…": "Включение фонового режима…",
   "Type": "Тип",
