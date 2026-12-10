@@ -26,10 +26,11 @@ const page = (start: number, count = 100): ActivityEvent[] => Array.from({ lengt
 const [target, setTarget] = createSignal({ id: "first" });
 const [events, setEvents] = createSignal(page(1));
 const [loaded, setLoaded] = createSignal(true);
+const [summary, setSummary] = createSignal<Record<string, unknown>>();
 const [loadingOlder, setLoadingOlder] = createSignal(false);
 let reads = 0, olderRows = true;
 const source: ActivitySource = {
-  target, events, loaded, loadingOlder, summary: () => undefined,
+  target, events, loaded, loadingOlder, summary,
   olderDone: () => false, ended: () => false, error: () => undefined,
   loadOlder: after => {
     reads++; setLoadingOlder(true);
@@ -52,14 +53,19 @@ async function run() {
     }
     await sleep(300);
   };
-  const visitRows = async (id: string, rows: ActivityEvent[], steady?: { label: string; key?: string }) => {
+  const visitRows = async (id: string, rows: ActivityEvent[], steady?: { label: string; key?: string }, earlyReceipts?: Record<string, unknown>) => {
     if (steady) markerStyle.textContent = steady.key
       ? `#${steady.key} { background: #ff00ff !important; }`
       : ".act-virtual-flow > .act-virtual-row:last-child > [id^='item-'] { background: #00ffff !important; }";
-    batch(() => { setTarget({ id }); setEvents([]); setLoaded(false); });
+    batch(() => { setTarget({ id }); setEvents([]); setLoaded(false); setSummary(undefined); });
     const painted = steady ? { label: steady.label, at: Date.now(), through: 0, marker: steady.key ? "M" : "C" } : undefined;
     if (painted) switches.push(painted);
     await sleep(60);
+    if (earlyReceipts) {
+      setSummary(earlyReceipts);
+      await sleep(220);
+      check(getComputedStyle(scroller()).visibility === "hidden", "Receipts revealed the scrolling viewport before the journal page");
+    }
     batch(() => { setEvents(rows); setLoaded(true); });
     await placed();
     if (painted) painted.through = Date.now();
@@ -130,6 +136,16 @@ async function run() {
   check(atLatest(), "warm short history did not return to Latest");
   await visitRows("steady-long", page(6001), { label: "warm long reading anchor", key: steadyAnchor.key });
   verify("warm long reading anchor", steadyAnchor);
+  const scope = { run_id: "delayed-run", conversation_id: "delayed-conversation" };
+  const receipts = Array.from({ length: 5 }, (_, i) => {
+    const request = `00000001-2222-4444-8888-${String(i + 1).padStart(12, "0")}`;
+    return { ...scope, type: "CodexQueueReceipt", source: "hgs_delivery", transport: "codex_queue", status: "submitted",
+      request_id: request, message_id: request, native_queued_message_id: `00000002${request.slice(8)}`,
+      at: 1793007100 + i, detail: `Early receipt ${i + 1}`, attachments: [] };
+  });
+  await visitRows("staggered", page(7001), { label: "receipts before a delayed journal page" }, { ...scope, codex_queued_messages: receipts });
+  check(atLatest(), "The delayed journal opened away from Latest");
+  check(scroller().textContent?.includes("Early receipt 5"), "The placed journal lost early receipts");
   dispose();
   return { failures, cases, reads, switches };
 }
