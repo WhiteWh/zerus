@@ -3495,8 +3495,10 @@ mod tests {
         assert_eq!(local.request_id, None);
         // A peer: the SSH alias is prepended exactly once and the argument
         // casing behind it is the same.
-        let peer =
-            advisor_invocation("studio", json!({"op": "resolve", "reference": "zerus://session?name=x"}));
+        let peer = advisor_invocation(
+            "studio",
+            json!({"op": "resolve", "reference": "zerus://session?name=x"}),
+        );
         assert_eq!(peer.args.first().map(String::as_str), Some("@studio"));
         assert_eq!(peer.args.len(), local.args.len() + 1);
         assert_eq!(&peer.args[1..], local.args.as_slice());
