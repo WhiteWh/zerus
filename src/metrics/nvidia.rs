@@ -10,6 +10,7 @@ use zerus_client_core::machine::GpuMetrics;
 
 const MAX_GPUS: u32 = 16;
 const CACHE_SECONDS: f64 = 5.;
+const CONTENDED_CACHE_SECONDS: f64 = 2. * CACHE_SECONDS;
 const CACHE_MAX_BYTES: u64 = 8_192;
 
 struct Library(HMODULE);
@@ -172,11 +173,14 @@ fn refresh(root: &Path, uptime: f64) -> std::io::Result<Vec<GpuMetrics>> {
         .write(true)
         .open(directory.join("gpu.lock"))?;
     if let Err(error) = lock.try_lock_exclusive() {
-        // Another listing is already sampling; never hold up this listing for GPU data.
+        // A concurrent sampler is refreshing the five-second cache. Reuse a
+        // recent sample so a listing does not temporarily lose its GPU cards.
         if crate::platform::lock_contended(&error) {
             return Ok(read_cache(&path)
-                .filter(is_fresh)
-                .map(|s| s.gpus)
+                .filter(|sample| {
+                    (0.0..CONTENDED_CACHE_SECONDS).contains(&(uptime - sample.uptime))
+                })
+                .map(|sample| sample.gpus)
                 .unwrap_or_default());
         }
         return Err(error);
