@@ -280,6 +280,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   }
 
   function apply(next: ComposerView | undefined) {
+    let rebaseEdit = false;
     batch(() => {
       if (!next) {
         timer?.();
@@ -292,7 +293,8 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
         dropDialog();
         return;
       }
-      if (next.handle !== view()?.handle) {
+      const previous = view();
+      if (next.handle !== previous?.handle) {
         epoch = 0;
         rev = next.rev;
         dirty = false;
@@ -305,18 +307,22 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       }
       setView(next);
       if (next.text_epoch > epoch) {
+        rebaseEdit = next.confirmed_send_epoch === next.text_epoch && rev > next.rev && text() !== previous?.text;
         epoch = next.text_epoch;
         setHandBack(undefined);
         setStarting(false);
         rev = Math.max(rev, next.rev);
-        dirty = false;
-        setText(next.text);
-        setSelection({ start: next.anchor, end: next.position });
+        dirty = rebaseEdit;
+        if (!rebaseEdit) {
+          setText(next.text);
+          setSelection({ start: next.anchor, end: next.position });
+        }
         setError(undefined);
       }
       if (next.sending || next.waiting) setStarting(false);
       takeOffer(next);
     });
+    if (rebaseEdit) void flush();
   }
 
   /**

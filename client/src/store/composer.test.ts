@@ -246,6 +246,23 @@ describe("composer store", () => {
     });
   });
 
+  it("keeps typing whose saved edit races a late Send confirmation", async () => {
+    const f = fakes();
+    const original = held<void>();
+    const edit = vi.fn<ComposerPort["edit"]>().mockImplementationOnce(() => original.call()).mockResolvedValue(undefined);
+    await createRoot(async () => {
+      const c = createComposer({ ...f.port, edit }, f.timers);
+      c.apply(view({ text: "delivered", uncertain: true }));
+      c.input("new draft", 9, 9);
+      expect(edit).toHaveBeenCalledWith(1, 1, 1, "new draft", 9, 9);
+      c.apply(view({ text_epoch: 2, confirmed_send_epoch: 2 }));
+      expect(c.text()).toBe("new draft");
+      expect(edit).toHaveBeenLastCalledWith(1, 1, 2, "new draft", 9, 9);
+      original.answer();
+      await tick();
+    });
+  });
+
   it.each(["busy", "blocked"] as const)("a %s push waits for its text hand-back and then unlocks", async (kind) => {
     const f = fakes(kind === "busy" ? { kind } : { kind, reason: "Wait for the session update to finish." });
     await createRoot(async () => {

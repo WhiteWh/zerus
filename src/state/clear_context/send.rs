@@ -137,6 +137,43 @@ pub(in crate::state) fn reserved<'a>(record: &'a Value, clear_id: &str) -> Optio
         .filter(|id| !id.is_empty())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn entered_receipt(root: &Path, record: &Value, clear: &Value) -> Result<Option<(PathBuf, Value)>> {
+    let clear_id = string(clear, "id");
+    let Some(request) = reserved(record, clear_id)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
+    else {
+        return Ok(None);
+    };
+    let path = root.join("input_receipts").join(format!("{request}.json"));
+    let Some(bytes) = labels::read_file(&path, 4 << 20).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    let receipt: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if receipt["request_id"] != request
+        || receipt["fresh_clear_id"] != clear_id
+        || receipt["name"] != record["name"]
+        || receipt["run_id"] != record["run_id"]
+        || receipt["transport"] != "terminal"
+        || receipt["fresh_clear_entered"] != true
+    {
+        return Ok(None);
+    }
+    Ok(Some((path, receipt)))
+}
+
+/// A point read of this reset's original receipt. This lets the desktop
+/// settle a held draft even when the Send helper returned before SessionStart.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(in crate::state) fn submitted_request(record: &Value, clear: &Value) -> Option<Value> {
+    if clear["successor"] != record["conversation_id"] {
+        return None;
+    }
+    let (_, receipt) = entered_receipt(&absolute_root().ok()?, record, clear).ok()??;
+    (receipt["status"] == "submitted" && receipt["conversation_id"] == clear["successor"])
+        .then(|| receipt["request_id"].clone())
+}
+
 /// Root is held and the accepted SessionStart is durable. An entered receipt
 /// can bind to that successor here or in its still-running original helper.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -145,26 +182,10 @@ pub(in crate::state) fn settle_fresh_receipt(record: &Value) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let clear_id = string(clear, "id");
-    let Some(request) = reserved(record, clear_id)
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
-    else {
-        return Ok(false);
-    };
     let root = absolute_root()?;
-    let path = root.join("input_receipts").join(format!("{request}.json"));
-    let Some(bytes) = labels::read_file(&path, 4 << 20).map_err(|error| error.to_string())? else {
+    let Some((path, mut receipt)) = entered_receipt(&root, record, clear)? else {
         return Ok(false);
     };
-    let mut receipt: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if receipt["request_id"] != request
-        || receipt["fresh_clear_id"] != clear_id
-        || receipt["name"] != record["name"]
-        || receipt["run_id"] != record["run_id"]
-        || receipt["fresh_clear_entered"] != true
-    {
-        return Ok(false);
-    }
     if receipt["status"] == "submitted" {
         return Ok(receipt["conversation_id"] == record["conversation_id"]);
     }

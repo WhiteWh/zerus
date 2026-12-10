@@ -1041,6 +1041,7 @@ export interface TerminalOutboxReceipt {
 
 export interface ComposerView {
   handle: number; key: string; subagent?: { agent_id: string; send_supported: boolean; hint: string } | null; loaded: boolean; rev: number; text_epoch: number; text: string; position: number; anchor: number;
+  confirmed_send_epoch?: number;
   attachments: AttachmentView[]; removed: string | null; attaching: boolean; sending: boolean; recording?: boolean; waiting: string | null; uncertain: boolean;
   /** The desktop service still sends this draft's message: no Allow retry, and its status is not an error. */
   delivery_pending?: boolean;
