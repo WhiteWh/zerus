@@ -27,3 +27,29 @@ it("Plan queue navigation refuses stale selection/identity and cancels an unpain
     expect(reveal).toHaveBeenCalledTimes(1);
   } finally { dispose(); }
 });
+
+it("opens an original from an earlier run only while its target is still the same", () => {
+  let dispose!: () => void;
+  const selection: QueueSelection = { sessionKey: "local\nrun:current", draftKey: "local\nid:fixture", handle: 5, runId: "current", conversationId: "current-conversation" };
+  const [rows, setRows] = createSignal([{
+    request_id: "old-message", preview: "old", state: "waiting" as const,
+    run_id: "earlier", conversation_id: "earlier-conversation", target_changed: true,
+  }]);
+  const original = { ...selection, requestId: "old-message",
+    previousTarget: { runId: "earlier", conversationId: "earlier-conversation" } };
+  const reveal = vi.fn(() => vi.fn());
+  createRoot(stop => {
+    dispose = stop;
+    createQueuedOriginalNavigation({ selection: () => selection, originals: rows, ready: () => true, reveal });
+  });
+  try {
+    requestQueuedOriginalJump({ ...selection, requestId: original.requestId }, () => true);
+    expect(reveal).not.toHaveBeenCalled();
+    requestQueuedOriginalJump(original, () => true);
+    expect(reveal).toHaveBeenCalledExactlyOnceWith("local-old-message", expect.any(Function));
+    setRows([{ ...rows()[0], conversation_id: "other-conversation" }]);
+    expect(reveal.mock.results[0].value).toHaveBeenCalledTimes(1);
+    requestQueuedOriginalJump(original, () => true);
+    expect(reveal).toHaveBeenCalledTimes(1);
+  } finally { dispose(); }
+});

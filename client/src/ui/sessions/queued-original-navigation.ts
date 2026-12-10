@@ -10,7 +10,11 @@ export interface QueueSelection {
   runId: string;
   conversationId: string;
 }
-export interface QueuedOriginal extends QueueSelection { requestId: string }
+export interface QueuedOriginal extends QueueSelection {
+  requestId: string;
+  /** An earlier delivery target, under the current session's visible composer. */
+  previousTarget?: { runId: string; conversationId: string };
+}
 export const sameQueueSelection = (a: QueueSelection | undefined, b: QueueSelection) => !!a
   && a.sessionKey === b.sessionKey && a.draftKey === b.draftKey && a.handle === b.handle
   && a.runId === b.runId && a.conversationId === b.conversationId;
@@ -27,7 +31,8 @@ export function requestQueuedOriginalJump(original: QueuedOriginal, current: () 
   pending()?.cancel();
   const [cancelled, setCancelled] = createSignal(false);
   const request: QueuedOriginalJump = {
-    original: { ...original }, current: () => !cancelled() && current(),
+    original: { ...original, previousTarget: original.previousTarget && { ...original.previousTarget } },
+    current: () => !cancelled() && current(),
     cancel: () => { setCancelled(true); if (pending() === request) setPending(undefined); },
   };
   setPending(request);
@@ -44,8 +49,11 @@ export function createQueuedOriginalNavigation(port: {
   let active: { request: QueuedOriginalJump; cancel: () => void } | undefined;
   const contains = (request: QueuedOriginalJump, rows: readonly WaitingMessage[]) => {
     const matches = rows.slice(0, QUEUED_ORIGINAL_LIMIT).filter(row => row.request_id === request.original.requestId);
-    return matches.length === 1 && !matches[0].target_changed
-      && matches[0].run_id === request.original.runId && matches[0].conversation_id === request.original.conversationId;
+    if (matches.length !== 1) return false;
+    const row = matches[0], previous = request.original.previousTarget;
+    const target = previous ?? request.original;
+    return !!row.target_changed === !!previous
+      && row.run_id === target.runId && row.conversation_id === target.conversationId;
   };
   createEffect(() => {
     const request = pending(), selection = port.selection(), rows = port.originals();

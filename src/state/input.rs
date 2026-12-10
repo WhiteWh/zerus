@@ -1529,6 +1529,14 @@ fn composer_empty_for_model(agent: &str, screen: &str, cursor_x: usize, cursor_y
         .iter()
         .skip(cursor_x)
         .any(|(ch, dim)| !ch.is_whitespace() && *dim);
+    if agent == "codex" && placeholder {
+        let text: String = prompt_cells.iter().skip(cursor_x).map(|(ch, _)| ch).collect();
+        if matches!(text.trim_end(), "Ask Codex to do anything" | "Ask a follow-up question")
+            && codex_framed_footer(previous, &lines[cursor_y + 1..], model)
+        {
+            return true;
+        }
+    }
     let mut style = TerminalStyle::default();
     let mut input_background = false;
     for (index, row) in lines.iter().enumerate().take(cursor_y + 1) {
@@ -1630,6 +1638,36 @@ fn composer_empty_for_model(agent: &str, screen: &str, cursor_x: usize, cursor_y
         return false;
     }
     !boxed_kimi
+}
+
+/// Some Codex layouts bound the input with horizontal rules. Both rules
+/// and the complete native footer must be present around the dim placeholder.
+fn codex_framed_footer(previous: &str, following: &[&str], model: Option<&str>) -> bool {
+    let [bottom, status, shortcuts, rest @ ..] = following else {
+        return false;
+    };
+    let top = settle::plain(previous);
+    if top.chars().count() < 12
+        || !top.chars().all(|ch| ch == '─')
+        || settle::plain(bottom) != top
+        || !rest.iter().all(|row| settle::plain(row).trim().is_empty())
+    {
+        return false;
+    }
+    let mut style = TerminalStyle::default();
+    let status = styled_cells(status, &mut style);
+    let shortcuts = styled_cells(shortcuts, &mut style);
+    if status.iter().chain(shortcuts.iter()).any(|(ch, cell)| {
+        !ch.is_whitespace() && (cell.background || cell.inverse)
+    }) {
+        return false;
+    }
+    let status: String = status.iter().map(|(ch, _)| ch).collect();
+    let shortcuts: String = shortcuts.iter().map(|(ch, _)| ch).collect();
+    let shortcuts = shortcuts.trim();
+    codex_status_row(&status, model)
+        && (shortcuts == "? for shortcuts"
+            || (!shortcuts.starts_with("? for shortcuts") && codex_shortcuts_footer(shortcuts)))
 }
 
 pub(super) fn checked_terminal(record: &Value, empty: bool) -> Result<()> {
@@ -4746,6 +4784,28 @@ and then stop"));
             2
         ));
     }
+    #[test]
+    fn codex_recognizes_a_framed_empty_composer() {
+        let rule = "─".repeat(200);
+        let prompt = "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m";
+        let status = "  GPT-6.2-Astra high · D:\\fixture\\project · Sample task · Main [default]";
+        let footer = "  ← for agents · ? for shortcuts                  ⚠ 5 warnings · f2 to view";
+        let screen = format!("{rule}\n{prompt}\n{rule}\n{status}\n{footer}\n");
+        assert!(composer_empty("codex", &screen, 2, 1));
+        assert!(!composer_empty("codex", &screen, 3, 1));
+        for changed in [
+            screen.replace(prompt, "› Ask Codex to do anything"),
+            screen.replace(prompt, "› \x1b[2mretained text\x1b[0m"),
+            screen.replacen(&rule, &"─".repeat(199), 1),
+            screen.replacen(&rule, "", 1),
+            screen.replace(footer, "  Approve command?"),
+            screen.replace(footer, "  ? for shortcuts · enter to approve"),
+            format!("{screen}  Approve command?\n"),
+        ] {
+            assert!(!composer_empty("codex", &changed, 2, 1), "{changed}");
+        }
+    }
+
     #[test]
     fn codex_0167_agents_shortcuts_footer_preserves_the_empty_composer_boundary() {
         let screen = "\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1-Sol default · /fixture\n  ← for agents · ? for shortcuts                  ⚠ 4 warnings · f2 to view";
