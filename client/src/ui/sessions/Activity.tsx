@@ -1081,6 +1081,10 @@ export function ActivityView(props: { source?: ActivitySource }) {
   // Stay at the bottom while it is in view; keep the reading position when an older page lands above.
   /** The newest event's seq the view has seen, for the count of new ones. */
   let newest: number | undefined;
+  // The composer can restore local receipts before Watch delivers the first
+  // page. They can be measured, but they do not finish opening the transcript.
+  const canPlaceLatest = () => !placed() && !restoring() && view.loaded && markdownReady()
+    && !measuring().length && (!view.items.length || virtualItems().length > 0);
   const end = createActivityEnd(
     () => ({ top: scroller.scrollTop, height: scroller.scrollHeight, viewport: scroller.clientHeight }),
     () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: "instant" }),
@@ -1088,10 +1092,16 @@ export function ActivityView(props: { source?: ActivitySource }) {
     () => !motion.active() && !selectionInside(),
     // Wait for final Markdown and the virtual sizer before revealing keyed rows.
     () => {
-      if (!markdownReady() || measuring().length || (!view.loaded && !view.items.length) || (view.items.length && !virtualItems().length)) return;
-      const target = source().target()?.id;
+      if (!canPlaceLatest()) return;
+      const target = displayTarget();
       requestAnimationFrame(() => {
-        if (target === source().target()?.id && !placed() && markdownReady() && !measuring().length && (view.loaded || view.items.length)) setPlaced(true);
+        if (target !== displayTarget() || !canPlaceLatest()) return;
+        const bottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (Math.abs(scroller.scrollTop - bottom) > 1) {
+          end.changed();
+          return;
+        }
+        setPlaced(true);
       });
     },
   );
@@ -1477,7 +1487,7 @@ export function ActivityView(props: { source?: ActivitySource }) {
           {/* Placement waits for a first page, which a shell session and a
               stalled read never have: their states show here, above the
               hidden column and its scroller, and take clicks (zerus-soudn). */}
-          <Show when={!states().archived && !view.loaded && !view.items.length} fallback={<div class="act-older hint">{tr("Reading activity…")}</div>}>
+          <Show when={!states().archived && !view.loaded} fallback={<div class="act-older hint">{tr("Reading activity…")}</div>}>
             <div style={{ "pointer-events": "auto" }}><ActivityPending source={source()} session={s()} /></div>
           </Show>
         </div>
@@ -1485,7 +1495,7 @@ export function ActivityView(props: { source?: ActivitySource }) {
       <LocalDeleteDialog />
       <RemoveQueuedDialog scope={inboxScope} />
       <LazyBoundary floating><SessionFileDialog /></LazyBoundary>
-      <div class="act-scroll" ref={scroller} tabindex="-1" onContextMenu={activityMenu} onScroll={onScroll} style={{ "overflow-anchor": "none" }}
+      <div class="act-scroll" ref={scroller} tabindex="-1" aria-busy={!placed()} onContextMenu={activityMenu} onScroll={onScroll} style={{ "overflow-anchor": "none" }}
         onWheel={scrollIntent}
         onKeyDown={(e) => {
           if (e.defaultPrevented || (e.target as HTMLElement).closest("input,textarea,select,[contenteditable=true]")) return;
