@@ -13,7 +13,7 @@ use std::{
 pub(crate) struct RawChild(Child);
 
 impl RawChild {
-    pub(crate) fn start(outside: &Path, checkout: &Path, count: usize) -> Self {
+    pub(crate) fn start(cwd: &Path, thread_cwd: Option<&Path>, count: usize) -> Self {
         assert!(matches!(count, 1 | 2));
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
@@ -25,10 +25,14 @@ impl RawChild {
                 "--test-threads=1",
             ])
             .env("HGS_TEST_RAW_THREAD_COUNT", count.to_string())
-            .env("HGS_TEST_RAW_THREAD_CWD", checkout)
-            .current_dir(outside)
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if let Some(path) = thread_cwd {
+            command.env("HGS_TEST_RAW_THREAD_CWD", path);
+        } else {
+            command.env_remove("HGS_TEST_RAW_THREAD_CWD");
+        }
         let mut child = Self(crate::platform::spawn_in_turn(&mut command).unwrap());
         super::echo_ready(&mut child.0);
         child
@@ -184,13 +188,8 @@ fn child() {
         .parse()
         .unwrap();
     assert!(matches!(count, 1 | 2));
-    let path = CString::new(
-        std::env::var_os("HGS_TEST_RAW_THREAD_CWD")
-            .unwrap()
-            .as_bytes(),
-    )
-    .unwrap()
-    .into_raw();
+    let path = std::env::var_os("HGS_TEST_RAW_THREAD_CWD")
+        .map(|value| CString::new(value.as_bytes()).unwrap());
     let mut pipe = [0; 2];
     // A private held-open pipe parks the raw threads. Stdin remains owned
     // by the ordinary main thread so that EOF ends the whole process.
@@ -198,7 +197,10 @@ fn child() {
     if count == 2 {
         start_raw(std::ptr::null(), pipe[0]);
     }
-    start_raw(path, pipe[0]);
+    start_raw(
+        path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+        pipe[0],
+    );
     std::io::copy(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()).unwrap();
     std::io::stdout().flush().unwrap();
     // SAFETY: owned child only; all raw-thread storage has process lifetime.

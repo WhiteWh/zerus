@@ -5251,10 +5251,13 @@ permission denials are omitted only from this explicit-Remove discovery; a
 readable cwd or open file still establishes membership. The existing generic
 worktree review and background cleanup keep their conservative process policy.
 
-On macOS these reads include each thread's own working directory, not just
-the process directory. The native thread-path API selects by user TSD value
-(`cthread_self`), not a stable thread ID, and returns the first match. Every
-unique value, including zero, is read. Any repeated value, zero or nonzero,
+On macOS these reads include each thread's own working directory. When the
+kernel's short BSD process record reports a clear `PROC_FLAG_THCWD`, the
+census can skip thread enumeration for that process. The process directory and
+open files are still checked. A set flag or an unavailable flag read requires
+the bounded thread inspection. The native thread-path API selects the first
+match for a user TSD value (`cthread_self`). Every unique value, including
+zero, is read. Any repeated value, zero or nonzero,
 leaves the observation unsettled: at most four attempts within the existing
 deadline, then incomplete coverage, never an empty census. Raw Mach threads
 can share zero while holding different working directories; the thread-ID64
