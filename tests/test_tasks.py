@@ -2726,7 +2726,7 @@ class AdvisorConsultation(DeliveryFixture):
             return
         ordinary = dict(declaration, request_id=str(uuid.uuid4()), label="advisor session-turn",
                         consultation_summary="Is the fixture ready for review?")
-        self.assertIn("confirmed Codex turn", from_requester("wait", "begin", "--json", body=ordinary, ok=False))
+        self.assertIn("confirmed current turn", from_requester("wait", "begin", "--json", body=ordinary, ok=False))
         self.confirm()
         self.admit_composer_turn(cli, from_requester, binding["id"])
         turn_wait = from_requester("wait", "begin", "--json", body=ordinary)

@@ -131,15 +131,20 @@ notice. Activity also retries a projection held up by a busy journal.
 The requester can read its assignment with `hgs task advisor-binding --json`
 and `{"op":"status"}` on stdin. The start acknowledgement for a managed task
 supplies conditional Advisor instructions when the requester has a binding.
-Tracked main Codex sessions on Linux and macOS receive the current setting at
-`SessionStart`, `UserPromptSubmit` or `PostToolUse`. The first supported hook
-after a change can update a working session's model context. A waiting session
-receives it on its next native boundary. The hook reads a single saved version
-and records the version after emitting it, including a removal. Repeated hooks
-in the same conversation omit that version. Rapid changes yield the latest
-snapshot. The hook reads the owner-authorized setting on both terminal and
-composer input. An ordinary Linux Codex consultation proves its marked
-composer turn when opening the wait.
+On Linux and macOS, tracked main Codex and Claude Code sessions receive the
+current setting at `SessionStart`, `UserPromptSubmit` or `PostToolUse`. Kimi Code
+receives it at `UserPromptSubmit`. Each hook emits the latest saved version,
+including a removal, once per conversation context. The first supported hook
+after a change can update a working session's model context. These hooks run
+for terminal and composer prompts.
+
+OpenCode 2.4.2 and newer can read the setting on each model request through
+Zerus's service plugin. This includes changes and removals, and works when the
+optional coordination hint is disabled. The service loads the plugin on its
+next normal start. Open an existing Zerus session again if its saved binding
+predates the plugin's route index. Selecting an Advisor in Details records the
+assignment in Activity immediately. Native context arrives at the provider
+boundary described above.
 
 The agent can choose to consult when a second opinion could change a
 consequential decision. It shares
@@ -149,11 +154,12 @@ is asked to advise only, without executing changes or starting another consultat
 Run `hgs guide advisor` for both sides of the exchange. Its read-only `prepare`
 operation resolves the selected conversation's current run and checks whether it
 is available. A failed preflight sends nothing and the requester continues.
-The binding ID pins the selection the requester prepared. An ordinary Linux Codex
-consultation uses `advisor session-turn`, and the CLI verifies the active native
-turn against the marked composer message before reserving it. Only one reservation
-is allowed for that turn. Its two-minute window and its exact, guarded delivery
-receipts are recorded in the wait journal, with settlement shown in Activity.
+The binding ID pins the selection the requester prepared. An ordinary composer
+consultation uses `advisor session-turn`. Zerus verifies the active native turn
+against the marked composer message before reserving it. OpenCode uses the
+`zerus_advisor` tool for scoped prepare, wait and guarded send operations in both
+roles. Only one reservation is allowed for each turn. The wait journal records
+the two-minute window and guarded delivery receipts. Settlement appears in Activity.
 An expired turn wait stops appearing in current wait previews. The requester can
 still cancel it or the advisor can settle an on-time delivery.
 

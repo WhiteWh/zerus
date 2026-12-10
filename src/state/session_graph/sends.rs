@@ -199,6 +199,10 @@ pub(crate) fn has_proven_send_origin() -> Result<bool> {
 /// Its name may be a rename shadow's: hooks and agents keep the environment
 /// they started with.
 fn owned_record() -> Option<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(record) = super::super::opencode::advisor_tool::caller() {
+        return Some(record);
+    }
     token_record().or_else(super::super::continuations::background_session)
 }
 

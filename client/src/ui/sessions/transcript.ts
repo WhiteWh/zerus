@@ -1413,7 +1413,7 @@ function placeOriginals(positions: Map<string, OriginalRow>, items: readonly Tra
     }
   }
   const indexOf = new Map(ordinary.map((item, index) => [item.id, index]));
-  const slots = new Map<number, TranscriptItem[]>();
+  const slots = new Map<number, { at: number; rows: TranscriptItem[] }[]>();
   for (const [id, original] of positions) {
     let item = projected.get(id);
     if (!item && original.item.local?.error && !active.has(id)) {
@@ -1441,28 +1441,39 @@ function placeOriginals(positions: Map<string, OriginalRow>, items: readonly Tra
     }
     const anchor = original.anchors.find(key => indexOf.has(key));
     let index = anchor === undefined ? Math.min(original.index, ordinary.length) : indexOf.get(anchor)! + 1;
-    // History can fill in after settlement or arrive on a later page.
+    const queued = originals.get(id)?.outbox || item.outbox;
+    // History can fill in or replace the old window. A saved index may now
+    // point into newer traffic. Bound dated receipts by the journal while
+    // the composer remains authoritative for the order of its pending queue.
     if (original.at > 0) {
       const observed = journalTimes.get(id) ?? 0;
       if (observed > 0) original.at = Math.min(original.at, observed);
-      const prior = ordinary.findLastIndex(row => {
+      const newer = queued ? -1 : ordinary.findIndex(row => (journalTimes.get(row.id) ?? 0) > original.at);
+      const limit = newer < 0 ? ordinary.length : newer;
+      const prior = ordinary.findLastIndex((row, atIndex) => {
         const time = journalTimes.get(row.id) ?? 0;
-        return time > 0 && time < original.at;
+        return atIndex < limit && time > 0 && time < original.at;
       });
       const forkMarker = ordinary[prior + 1]?.id.startsWith("forked-") ? 1 : 0;
-      index = Math.max(index, prior + 1 + forkMarker);
+      index = Math.min(limit, Math.max(index, prior + 1 + forkMarker));
     }
     original.index = index;
     const settled = item.receipt && !item.receiptUnconfirmed && evidenceOrder(item) === 2;
     const evidence = receipts.get(id)?.filter(row => !settled || !separateReceipts.get(row.id)?.duplicate) ?? [];
-    const rows = [item, ...evidence];
+    const entry = { at: queued ? 0 : original.at, rows: [item, ...evidence] };
     const slot = slots.get(index);
-    if (slot) slot.push(...rows); else slots.set(index, rows);
+    if (slot) slot.push(entry); else slots.set(index, [entry]);
   }
   const result: TranscriptItem[] = [];
   for (let index = 0; index <= ordinary.length; index++) {
     const slot = slots.get(index);
-    if (slot) result.push(...slot);
+    if (slot) {
+      // Receipts may reach the same slot out of order. Sort dated receipts
+      // in their slots and leave pending or undated entries in place.
+      const dated = slot.filter(entry => entry.at > 0).sort((a, b) => a.at - b.at);
+      let nextDated = 0;
+      for (const entry of slot) result.push(...(entry.at > 0 ? dated[nextDated++] : entry).rows);
+    }
     if (index < ordinary.length) result.push(ordinary[index]);
   }
   return result;

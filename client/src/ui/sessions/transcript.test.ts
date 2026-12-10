@@ -1231,6 +1231,28 @@ it("retires only the native message whose removal returned a confirmed receipt",
   expect(projection.build([event], scope, [], [], [], { removed: ["remove"], removedNative: ["msg_Removable"] })).toEqual([]);
 });
 
+it("keeps submitted receipts chronological when their earlier Activity window is replaced", () => {
+  const projection = createTranscriptProjection();
+  const scope = { run_id: "run", conversation_id: "conversation" };
+  const receipt = (id: string, queued_at: number) => ({
+    ...scope, request_id: id, preview: id, queued_at, attachments: [],
+  });
+  const terminalOnly = [receipt("second", 130), receipt("first", 110)];
+  const reply = (seq: number, at: number): ActivityEvent => ({ ...scope, type: "AgentMessage", seq, at, detail: `Reply ${seq}` });
+  const rows = (events: ActivityEvent[]) => projection.build(events, scope, [], [], [], { terminalOnly });
+
+  expect(rows([reply(1, 90), reply(2, 100), reply(3, 120)]).map(row => row.id))
+    .toEqual(["s1", "s2", "local-first", "s3", "local-second"]);
+  rows([reply(4, 140), reply(5, 150)]);
+  expect(rows([reply(4, 140), reply(5, 150), reply(6, 160)])).toMatchObject([
+    { id: "local-first", receipt: "Submitted to terminal" },
+    { id: "local-second", receipt: "Submitted to terminal" },
+    { id: "s4" }, { id: "s5" }, { id: "s6" },
+  ]);
+  expect(rows([reply(3, 120), reply(4, 140), reply(5, 150), reply(6, 160)]).map(row => row.id))
+    .toEqual(["local-first", "s3", "local-second", "s4", "s5", "s6"]);
+});
+
 it.each(["newer reply", "recorded context"] as const)("inserts the restored queue before later traffic starting with %s", start => {
   const projection = createTranscriptProjection();
   const scope = { run_id: "run", conversation_id: "conversation", ...(start === "recorded context" ? { prompt: "Recorded" } : {}) };

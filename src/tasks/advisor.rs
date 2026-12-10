@@ -270,23 +270,33 @@ pub(crate) struct AdvisorContext {
 }
 
 pub(crate) fn turn_context(root: &Path, record: &Value) -> Option<AdvisorContext> {
-    let requester = require_session_id(record["session_id"].as_str()?).ok()?;
-    let snapshot = advisor_settings::Store::open(root, false).ok()?.snapshot(requester).ok()?;
-    context_from_snapshot(record, snapshot)
+    context_from_snapshot(record, context_snapshot(root, record)?, false)
 }
 
-fn context_from_snapshot(record: &Value, snapshot: advisor_settings::Snapshot) -> Option<AdvisorContext> {
+fn context_snapshot(root: &Path, record: &Value) -> Option<advisor_settings::Snapshot> {
+    let requester = require_session_id(record["session_id"].as_str()?).ok()?;
+    advisor_settings::Store::open(root, false).ok()?.snapshot(requester).ok()
+}
+
+/// OpenCode rebuilds the system context for each model request. The live
+/// snapshot includes removals, and never needs a hook delivery cursor.
+pub(crate) fn opencode_context(root: &Path, record: &Value) -> Option<String> {
+    context_from_snapshot(record, context_snapshot(root, record)?, true).map(|context| context.text)
+}
+
+fn context_from_snapshot(record: &Value, snapshot: advisor_settings::Snapshot, opencode: bool) -> Option<AdvisorContext> {
     let bound = snapshot.binding.as_deref().map(parse_binding).transpose().ok()?;
     let version = snapshot.version;
     let scope = json!({"run_id":record["run_id"],"conversation_id":record["conversation_id"],
         "version":version,"binding":bound.as_ref().map(|binding| &binding.id)});
-    if scope == record["advisor_context"] || (bound.is_none() && version == 0) {
+    if !opencode && scope == record["advisor_context"] || bound.is_none() && version == 0 {
         return None;
     }
     let context = match bound {
         Some(bound) => {
             let advisor = json!(bound.advisor.name);
-            format!("Zerus Advisor setting, version {version}. The selected session is {advisor}. The latest setting supersedes earlier versions. {ASK_WHEN_USEFUL} For a managed task or an eligible composer turn, read `hgs guide advisor` and verify the current selection with prepare before using binding {}. Continue independently if a consultation is unavailable.", bound.id)
+            let prepare = if opencode { "`zerus_advisor` with operation `prepare`" } else { "prepare" };
+            format!("Zerus Advisor setting, version {version}. The selected session is {advisor}. The latest setting supersedes earlier versions. {ASK_WHEN_USEFUL} For an eligible consultation, read `hgs guide advisor` and verify the current selection with {prepare} before using binding {}. Continue independently if a consultation is unavailable.", bound.id)
         }
         None => format!("Zerus Advisor setting, version {version}. This session has no assigned Advisor. The latest setting supersedes earlier versions. Read the current setting with `hgs task advisor-binding --json` and op `status` if needed."),
     };
@@ -315,6 +325,43 @@ pub(super) fn started_context(config: &Config, who: &Actor, out: &Value) -> Opti
     Some(format!("Zerus Advisor is assigned for this managed attempt. {ASK_WHEN_USEFUL} Use `hgs guide advisor` and binding {} for the original attempt. Continue independently if the advisor is unavailable or the consultation would hold up the report.", bound.id))
 }
 
+pub(crate) fn prepare(config: &Config, here: &str) -> Result<Value> {
+    let caller = crate::state::session_graph::caller_record()
+        .ok_or_else(|| fail("Run Advisor prepare from your own live session."))?;
+    let requester = caller["session_id"].as_str().unwrap_or_default();
+    let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
+    let Some(bound) = binding(&settings, requester)?.filter(|bound| bound.machine == here) else {
+        return Ok(json!({"status":"not_configured"}));
+    };
+    let candidate = (|| -> Result<Advisor> {
+        let advisor = resolve_advisor(config, here, &bound.advisor.session_id)?;
+        if advisor.conversation.is_empty() || advisor.conversation != bound.advisor.conversation
+            || advisor.account != bound.advisor.account {
+            return Err(fail("The selected Advisor conversation or account changed. Select it again to share a consultation."));
+        }
+        let live = crate::state::reference_details(&advisor.name, "", "").map_err(fail)?;
+        verify_live_identity(&advisor.session_id, &advisor.conversation, &live)?;
+        if advisor.run.is_empty() || live["run_id"] != advisor.run
+            || live["process_state"] != "running" || live["activity"] != "idle" {
+            return Err(fail("The selected Advisor is not available for a new consultation."));
+        }
+        check_producer(&advisor.agent, &advisor.name, &advisor.run, &advisor.conversation)?;
+        Ok(advisor)
+    })();
+    Ok(match candidate {
+        Ok(advisor) => json!({"status":"ready", "advisor":advisor.name,
+            "producer_reference":advisor.reference,"advisor_binding_id":bound.id}),
+        Err(reason) => json!({"status":"unavailable","reason":reason.to_string()}),
+    })
+}
+
+fn check_producer(agent: &str, name: &str, run: &str, conversation: &str) -> Result<()> {
+    if !crate::state::advisor_producer_ready(agent, name, run, conversation) {
+        return Err(fail("The selected Advisor needs an OpenCode service with the Zerus Advisor tool and a verified session binding."));
+    }
+    Ok(())
+}
+
 /// `hgs task advisor-binding --json`: local per-session assignments.
 /// A selection resolves a durable UUID or a Zerus session reference, and
 /// persists the exact identity verified at that moment.
@@ -341,34 +388,7 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
             let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
             Ok(json!({"binding": binding(&settings, &requester)?}))
         }
-        Configure::Prepare => {
-            let caller = crate::state::session_graph::caller_record()
-                .ok_or_else(|| fail("Run Advisor prepare from your own live session."))?;
-            let requester = caller["session_id"].as_str().unwrap_or_default();
-            let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
-            let Some(bound) = binding(&settings, requester)?.filter(|bound| bound.machine == here) else {
-                return Ok(json!({"status":"not_configured"}));
-            };
-            let candidate = (|| -> Result<Advisor> {
-                let advisor = resolve_advisor(config, &here, &bound.advisor.session_id)?;
-                if advisor.conversation.is_empty() || advisor.conversation != bound.advisor.conversation
-                    || advisor.account != bound.advisor.account {
-                    return Err(fail("The selected Advisor conversation or account changed. Select it again to share a consultation."));
-                }
-                let live = crate::state::reference_details(&advisor.name, "", "").map_err(fail)?;
-                verify_live_identity(&advisor.session_id, &advisor.conversation, &live)?;
-                if advisor.run.is_empty() || live["run_id"] != advisor.run
-                    || live["process_state"] != "running" || live["activity"] != "idle" {
-                    return Err(fail("The selected Advisor is not available for a new consultation."));
-                }
-                Ok(advisor)
-            })();
-            Ok(match candidate {
-                Ok(advisor) => json!({"status":"ready", "advisor":advisor.name,
-                    "producer_reference":advisor.reference,"advisor_binding_id":bound.id}),
-                Err(reason) => json!({"status":"unavailable","reason":reason.to_string()}),
-            })
-        }
+        Configure::Prepare => prepare(config, &here),
         Configure::Resolve { reference } => {
             let advisor = resolve_advisor(config, &here, &reference)?;
             let details =
@@ -774,7 +794,7 @@ pub(crate) fn reservation_evidence(
         }))
     } else {
         let turn = crate::state::advisor_turn(config, &caller)
-            .ok_or_else(|| fail("Advisor consultation requires the current confirmed Codex turn from the Zerus composer."))?;
+            .ok_or_else(|| fail("Advisor consultation requires a supported, confirmed current turn from the Zerus composer."))?;
         ReservationScope::Turn(json!({"turn":turn,"session_id":requester_id,
             "requester_reference":requester_reference.uri(),"journal_name":caller["journal_name"]}))
     };
@@ -839,6 +859,7 @@ pub(crate) fn reservation_evidence(
     if live["account_id"].as_str() != Some(bound.advisor.account.as_str()) {
         return Err(fail("The advisor's account changed. Select the advisor again before sharing a consultation."));
     }
+    check_producer(&identity.agent, &identity.name, &identity.run, &identity.conversation)?;
     Ok(Some(ReservationEvidence {
         advisor_binding: advisor_binding_identity(&bound),
         input_digest: input_digest(summary),
@@ -1400,7 +1421,7 @@ mod tests {
         settings.set_binding(requester, None, "codex/example/requester", "conversation-one", &json!({})).unwrap();
         drop(settings);
 
-        let emitted = context_from_snapshot(&record, captured).unwrap();
+        let emitted = context_from_snapshot(&record, captured, false).unwrap();
         assert!(emitted.text.contains("codex/example/advisor"));
         record["advisor_context"] = emitted.marker;
         assert_eq!(record["advisor_context"]["version"], old_version);
@@ -1445,7 +1466,7 @@ mod tests {
         assert!(one_line("   ", "wait ID").is_err());
         assert!(one_line(&"x".repeat(NAME_BOUND + 1), "checkpoint").is_err());
         assert!(one_line("two\nlines", "checkpoint").is_err());
-        assert!(one_line(&"w\u{0301}ord", "checkpoint").is_ok());
+        assert!(one_line("w\u{0301}ord", "checkpoint").is_ok());
     }
 
     #[test]

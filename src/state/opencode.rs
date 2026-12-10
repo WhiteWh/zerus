@@ -16,7 +16,10 @@ mod context;
 mod context_hint;
 pub(super) mod archives;
 pub(crate) use context_hint::lookup as hint_context;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod advisor_tool;
 pub(super) fn note_hint(record: &Value) { context_hint::note(record); }
+pub(super) use context_hint::advisor_ready;
 pub(super) fn forget_hint(record: &Value) { context_hint::forget(record); }
 mod terminal;
 mod outbox;
@@ -500,6 +503,7 @@ pub(crate) fn launch(
             modernize(&mut record);
             save(&mut record)?;
         }
+        context_hint::note(&record);
         if empty_history(&service, &record).unwrap_or(false) {
             attach_hint(&service, &mut record);
         } else {
