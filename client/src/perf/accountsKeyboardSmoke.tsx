@@ -4,7 +4,9 @@
 //   --title "Zerus Accounts keyboard regression (synthetic)"
 // Add --accessibility to verify WebKit's native list/item/button tree too.
 import { render } from "solid-js/web";
-import { setAccountsPage, setRequestedProfile } from "../store/accounts";
+import { applySkin, skin } from "../skin/runtime";
+import { setAccountMachine, setAccountsPage, setRequestedProfile } from "../store/accounts";
+import { setSessionsWidth } from "../store/ui";
 import { emptyAccounts, emptyUsage, type Account, type Profile } from "../types";
 import "../ui/styles/base.css";
 import "../ui/styles/app.css";
@@ -12,7 +14,7 @@ import "../ui/styles/screens.css";
 import "../ui/styles/machines.css";
 
 const failures: string[] = [], calls: string[] = [];
-const startupReads = new Set(["pending_read_marks", "attention_marks", "cancel_content_search"]);
+const startupCalls = new Set(["pending_read_marks", "attention_marks", "cancel_content_search", "composer_visibility"]);
 const check = (value: unknown, message: string) => { if (!value) failures.push(message); };
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 const report = (value: unknown) => (window as unknown as { webkit: { messageHandlers: { result: { postMessage(text: string): void } } } }).webkit.messageHandlers.result.postMessage(JSON.stringify(value));
@@ -21,6 +23,7 @@ Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) =
   if (command === "pending_read_marks") return [];
   if (command === "attention_marks") return { marks: {}, replies: {} };
   if (command === "cancel_content_search") return null;
+  if (command === "composer_visibility") return null;
   throw Error(`Unexpected synthetic IPC: ${command}`);
 } } });
 
@@ -37,7 +40,75 @@ const members = Array.from({ length: 6 }, (_, index) => profile(index));
 const account: Account = { key: "example", label: "Example", provider: "claude", installed: true, machines: members.map((m) => m.machine), members, usage: emptyUsage("claude"), permission: { source: "Auto" }, identity_lines: [], identity_note: null };
 const single: Account = { ...account, key: "single", label: "Single profile", members: [profile(7)] };
 
+async function checkToolbar() {
+  const cached = { ...emptyAccounts(), snapshot: true, accounts: [account, single], loaded_machines: 2, hosts: [
+    { computer: "workstation-0", name: "This workstation", label: "This workstation", online: true },
+    { computer: "workstation-2", name: "Remote", label: "Remote development machine with a long name", online: true },
+  ] };
+  const toolbar = document.querySelector<HTMLElement>(".acct-toolbar")!;
+  const scroller = document.querySelector<HTMLElement>(".acct-scroll")!;
+  const add = toolbar.querySelector<HTMLButtonElement>(".acct-header-add")!;
+  const offline = { ...cached, hosts: cached.hosts.map((host) => ({ ...host, online: false })),
+    notices: Array.from({ length: 5 }, (_, i) => `Connection ${i}: ${"long-unbroken-diagnostic".repeat(16)}`) };
+
+  for (const width of [470, 270]) {
+    setSessionsWidth(width);
+    setAccountsPage(cached); await frame();
+    const listTop = scroller.getBoundingClientRect().top;
+    const filters = [...toolbar.querySelectorAll<HTMLElement>(".acct-filters > .dropdown-trigger")];
+    const bounds = toolbar.getBoundingClientRect();
+    check(filters.length === 3 && filters.every((filter) => {
+      const rect = filter.getBoundingClientRect();
+      return rect.width > 0 && rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1
+        && Math.abs(rect.top - filters[0].getBoundingClientRect().top) < 1;
+    }), `${width}: machine, agent and sort fit on one row (${filters.map((filter) => {
+      const { left, right, top } = filter.getBoundingClientRect(); return `${left}/${right}/${top}`;
+    }).join(", ")}; toolbar ${bounds.left}/${bounds.right})`);
+    check((getComputedStyle(add.querySelector("span")!).display === "none") === (width === 270), `${width}: Add adapts to pane width`);
+
+    setAccountsPage({ ...cached, busy: true, pending: 4 }); await frame();
+    check(toolbar.textContent?.includes("Updating…"), `${width}: refresh has one status`);
+    check(scroller.getBoundingClientRect().top === listTop, `${width}: refresh does not shift the list`);
+
+    setAccountsPage(offline); await frame();
+    check(add.disabled && document.querySelectorAll(".acct-row").length === 2, `${width}: offline retains cached rows and disables Add`);
+    const details = toolbar.querySelector<HTMLDetailsElement>(".acct-connection")!;
+    const summary = details.querySelector("summary")!;
+    const body = details.querySelector<HTMLElement>(".acct-connection-body")!;
+    check(summary.textContent === "Offline" && getComputedStyle(body).display === "none", `${width}: offline diagnostics start collapsed`);
+    check(scroller.getBoundingClientRect().top === listTop, `${width}: offline does not shift the list`);
+    summary.focus(); summary.click(); await frame();
+    check(details.open && body.scrollWidth <= body.clientWidth + 1, `${width}: long diagnostics wrap inside their disclosure`);
+    check(scroller.getBoundingClientRect().top === listTop, `${width}: opening the disclosure does not shift the list`);
+    summary.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await frame();
+    check(!details.open && document.activeElement === summary, `${width}: Escape closes the disclosure with focus on its trigger`);
+
+    setAccountsPage({ ...offline, accounts: [], snapshot: false, notices: [] }); await frame();
+    check(document.querySelector(".acct-main h3")?.textContent === "All machines are offline" && !document.querySelector(".acct-loading"), `${width}: no connection has an actionable empty state`);
+    check(scroller.getBoundingClientRect().top === listTop, `${width}: no connection preserves toolbar geometry`);
+  }
+
+  const providers = ["codex", "dsh", "kimi", "opencode"];
+  setAccountsPage({ ...cached, accounts: [...cached.accounts, ...providers.map((provider) => ({
+    ...single, key: provider, label: provider, provider,
+    members: [{ ...single.members[0], key: `${provider}-profile`, provider }], usage: emptyUsage(provider),
+  }))] });
+  const agent = toolbar.querySelector<HTMLButtonElement>(".acct-provider-filter")!;
+  agent.click(); await frame();
+  const menu = document.getElementById(agent.getAttribute("aria-controls")!)!;
+  const options = [...menu.querySelectorAll<HTMLElement>('[role="option"]')];
+  check(options.map((option) => option.getAttribute("aria-label")).join(", ") === "All agents, Claude, Codex, DeepSeek, Kimi, OpenCode", "provider options keep readable names");
+  check(options.every((option) => option.querySelector(".acct-filter-icon svg[aria-hidden='true']")), "provider options have decorative glyphs alongside their names");
+  const keyboard = () => document.activeElement ?? agent;
+  keyboard().dispatchEvent(new KeyboardEvent("keydown", { key: "k", bubbles: true, cancelable: true }));
+  keyboard().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); await frame();
+  check(agent.value === "kimi" && agent.textContent === "Kimi", "decorated provider choices support type-ahead and keyboard selection");
+  toolbar.querySelector<HTMLButtonElement>('[aria-label="Clear filters"]')!.click();
+  setAccountMachine("*"); setSessionsWidth(undefined);
+}
+
 async function run() {
+  applySkin(skin());
   const initialView = { ...emptyAccounts(), snapshot: true, accounts: [account, single] };
   setAccountsPage(initialView);
   const { AccountsScreen } = await import("../ui/screens/Accounts");
@@ -145,13 +216,15 @@ async function run() {
     setAccountsPage(initialView); await frame(); sameDetail();
     refreshedSearch()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     await frame(); check(document.activeElement === refreshMore && !refreshedSearch(), "refreshed Detail keeps its popover focus return");
-    check(calls.every((command) => startupReads.has(command)), `profile navigation submitted IPC: ${calls.filter((command) => !startupReads.has(command)).join(", ")}`);
+    await checkToolbar();
+    setAccountsPage(initialView); await frame();
+    check(calls.every((command) => startupCalls.has(command)), `profile navigation submitted IPC: ${calls.filter((command) => !startupCalls.has(command)).join(", ")}`);
   } catch (error) { dispose(); throw error; }
   // Keep the screen mounted until the harness finishes its native accessibility
   // read and closes the fixture window (which owns this render's lifetime).
   const card_geometry = [...document.querySelectorAll<HTMLElement>(".acct-row")].map((row) => {
     const { x, y, width, height } = row.getBoundingClientRect(); return { x, y, width, height };
   });
-  report({ failures, card_geometry, accessibility_lists: [{ name: "Agent accounts", buttons: ["Example", "Single profile"] }], cases: ["roving Tab entry", "arrows wrap and Home/End", "exact profile and offline selection", "separate default action", "hidden profile and account reset", "popover search and focus return", "truncated count", "seeded/fresh/unknown timestamps", "same-key snapshot preserves Detail", "no management IPC"] });
+  report({ failures, card_geometry, accessibility_lists: [{ name: "Agent accounts", buttons: ["Example", "Single profile"] }], cases: ["roving Tab entry", "arrows wrap and Home/End", "exact profile and offline selection", "separate default action", "hidden profile and account reset", "popover search and focus return", "truncated count", "seeded/fresh/unknown timestamps", "same-key snapshot preserves Detail", "toolbar at 270 and 470 px", "busy and offline keep list geometry", "provider glyphs and type-ahead", "no management IPC"] });
 }
 void run().catch((error) => report({ failures: [String(error)] }));

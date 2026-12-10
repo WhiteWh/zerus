@@ -329,17 +329,17 @@
    border.) The rule names the scroll containers, so a popup restyles only them,
    not the whole document; popups.test.ts keeps both lists complete. */
 @layer variants {
-  :root[data-platform="linux"]:has(:is(.menu, .att-pop, .archive-pop, .acct-more, .ns-choice-list, .tk-tip, .goto-scrim, dialog.ns-model-pop[open], .phase-metric-warnings[open], :popover-open))
+  :root[data-platform="linux"]:has(:is(.menu, .att-pop, .archive-pop, .acct-more, .acct-connection[open], .ns-choice-list, .tk-tip, .goto-scrim, dialog.ns-model-pop[open], .phase-metric-warnings[open], :popover-open))
     :is(.cat-list, .cat-form, .dlg-body, .set-scroll, .perf-host, .content-search-list, .act-scroll, .act-table-wrap, .act-code, .act-queue-text,
       .insp-scroll, .insp-tabs, .proc-list, .proc-output, .draft-list, .draft-preview, .qcard-scroll, .fb-list, .goto-list,
-      .shortcut-help-list, .mach-page, .mach-log, .acct-scroll, .acct-main-scroll, .acct-more-list, .atm-list, .atm-results,
+      .shortcut-help-list, .mach-page, .mach-log, .acct-scroll, .acct-main-scroll, .acct-more-list, .acct-connection-body, .atm-list, .atm-results,
       .ns-accounts, .wt-tree, .ocm-list, .wtp-tree, .parent-choices, .advisor-picker-results, .su-page, .proj-list, .su-tablewrap, .ip-summary, .ip-body, .ip-diff,
       .bc-details, .sp-scroll, .strip-scroll, .set-nav, .set-table-wrap, .voice-list, .an-detail, .an-json, .sw-clist,
       .sw-review, .tasks-list, .tasks-detail, .tk-scroll, .tk-damaged-review, .tv-scroll, .tk-assign-list, .wtl-panel, .wto-tree, .term-host--codex, .xterm-viewport,
       .nt-body, .nt-blocker, .newteam-page, .catalog-page, .nt-lead-pane, .nt-template-list, .nt-intro, .nt-phases, .team-canvas,
       .team-drawer, .team-drawer-rows, .team-members-list, .team-proposals, .lead-proposals, .team-waiting-list, .team-waiting-output,
       .team-questions, .team-findings-list, .team-plan-scroll, .team-board, .team-lane-body, .team-members, .team-task-detail-body, .team-body, .phase-layers, .phase-editor-list, .phase-metric-findings, .newteam-page-dialog, .waiting-page, .teams-screen, .clear-input-text):not(
-      :is(.menu, .att-pop, .archive-pop, .acct-more, .ns-choice-list, .tk-tip, .goto-scrim, dialog.ns-model-pop[open], .phase-metric-warnings[open], :popover-open) *) {
+      :is(.menu, .att-pop, .archive-pop, .acct-more, .acct-connection[open], .ns-choice-list, .tk-tip, .goto-scrim, dialog.ns-model-pop[open], .phase-metric-warnings[open], :popover-open) *) {
     scrollbar-width: none;
   }
 }
