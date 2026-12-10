@@ -104,8 +104,20 @@ class NativeClaudeInput(unittest.TestCase):
         def turn(text):
             before = len(self.native_requests)
             self.send(self.payload(text=text))
-            request = self.wait_for(lambda: next((body for body in self.native_requests[before:]
-                                                  if text in json.dumps(body.get('messages'))), None))
+
+            def composer_request():
+                for body in self.native_requests[before:]:
+                    # The background title request also quotes the prompt, inside <session>.
+                    user = next((message for message in reversed(body.get('messages', []))
+                                 if message.get('role') == 'user'), {})
+                    content = user.get('content', [])
+                    if isinstance(content, str):
+                        if content == text:
+                            return body
+                    elif any(part.get('type') == 'text' and part.get('text') == text for part in content):
+                        return body
+
+            request = self.wait_for(composer_request)
             self.wait_for(lambda: re.search(r'^❯\s*$', self.screen(), re.M))
             return json.dumps(request)
 
