@@ -123,7 +123,7 @@ fn settle(store: &mut Store, team_id: &str, original: &StarvedDelivery, delivere
             mark_notified(team, events, &original.members, original.attempted_at, true);
         } else {
             let delay = if original.first_refusal { FIRST_RETRY } else { LATER_RETRY };
-            team.starved_retry = Some(StarvedRetry { recipient: original.recipient.clone(), at: now + delay });
+            team.starved_retry = Some(Box::new(StarvedRetry { recipient: original.recipient.clone(), at: now + delay }));
         }
         Ok(())
     })
@@ -185,7 +185,7 @@ pub(super) fn tell_lead_starved(store: &mut Store, team: &Team, members: &[Strin
             "Starved notification changed before send");
         let mut pending = original.clone();
         pending.receipt = identity.clone().map(|identity| receipt_query(identity, recipient, &original.request_id, prompt));
-        stored.starved_delivery = Some(pending);
+        stored.starved_delivery = Some(Box::new(pending));
         Ok(())
     };
     let outcome = doorbell::post_with_reservation(store, &team.id, &team.lead, recipient, &original.request_id,

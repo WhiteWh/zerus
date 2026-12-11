@@ -3346,10 +3346,13 @@ pub(crate) struct Team {
     /// digest; at most one an hour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starved_digest_at: Option<f64>,
+    // Boxed: a Team is held by value in many frames, and the debug `hgs
+    // team` dispatch must fit the main thread's stack
+    // (team_reads_and_changes_fit_the_main_threads_stack).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub starved_retry: Option<StarvedRetry>,
+    pub starved_retry: Option<Box<StarvedRetry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub starved_delivery: Option<StarvedDelivery>,
+    pub starved_delivery: Option<Box<StarvedDelivery>>,
     /// Task #464 (owner, 2026-11-09): the accepted tasks the landing merger was
     /// already woken for, newest last (bounded): a new accept wakes it again,
     /// an old one never does.
