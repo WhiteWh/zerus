@@ -24,7 +24,9 @@ const STUBS: Record<string, string> = {
   "src/ui/sessions/newsession-view": `export const newSessionFromWorktree = () => {};`,
   "src/ui/sessions/worktree-dialogs": `export const catalogStatus = () => ""; export const catalogRoots = () => [];`,
   "src/store/worktreeCleanup": `export const openWorktreeReview = () => {}; export const worktreeReviewDialog = () => undefined;`,
-  "src/store/catalog": `export const computerOffline = () => false; export const orderedRows = () => []; export const agentKind = (agent) => agent || "claude";`,
+  "src/store/catalog": `export const computerOffline = () => false; export const orderedRows = () => []; export const agentKind = (agent) => agent || "claude";
+    export const catalog = { rows: {} }; export const sessionRowId = () => new Map();`,
+  "src/ui/sessions/AdvisorPicker": `export const AdvisorPicker = () => null;`,
   "src/store/organization": `export const INBOX = "\\u0000inbox"; export const groupOf = () => "orbit"; export const grouping = () => ({ headers: [{ id: "orbit", name: "Orbit" }] });`,
   "src/ui/sessions/actions-ui": `export const sessionIdentity = (s) => ({ title: "Session ID", caption: "Copy session ID", value: s.conversationId }); export const snapshotOf = (s) => s;`,
   "src/store/tasks": `export const tasks = { project: () => undefined, total: () => 0, loaded: () => false };`,

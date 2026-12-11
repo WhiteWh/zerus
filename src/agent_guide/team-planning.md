@@ -1,8 +1,9 @@
 Team planning (hgs guide team-planning)
 
-Person writes require native confirmation in the Zerus window. Person CLI
-writes, including @host, return person_gesture_required. Independently bound
-lead/member drafting and service facts keep their existing scope.
+The person acts in the Zerus window or their own local terminal. A session
+can take a person planning action when the person asked it directly and
+Zerus proves the live request in this conversation. @host remains refused.
+Lead and member drafting and service observations keep their own scope.
 
 Read the goal and the pinned routes before drafting:
 
@@ -39,6 +40,7 @@ includes the person's comment; editing makes a new review generation.
 
 Drafts create no task documents or member worktrees. Do not create planned
 tasks with hgs task add. Approval freezes the draft; wait for confirmed
-publication and phase acceptance. Never approve yourself or recreate an
-uncertain task. The service applies Auto policy, not the lead. Phase 0 remains
-the intake queue. Your queue and report duties are in hgs guide team-lead.
+publication and phase acceptance. Approval requires the person's authority.
+Keep an uncertain task on its original receipt. The service applies Auto
+policy. Phase 0 remains the intake queue. See hgs guide team-lead for your
+queue and report duties.

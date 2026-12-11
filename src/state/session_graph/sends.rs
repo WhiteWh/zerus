@@ -199,6 +199,10 @@ pub(crate) fn has_proven_send_origin() -> Result<bool> {
 /// Its name may be a rename shadow's: hooks and agents keep the environment
 /// they started with.
 fn owned_record() -> Option<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(record) = super::super::opencode::advisor_tool::caller() {
+        return Some(record);
+    }
     token_record().or_else(super::super::continuations::background_session)
 }
 
@@ -385,6 +389,11 @@ pub(super) fn open(read_only: bool) -> anyhow::Result<Connection> {
     }
     if !read_only {
         private_dir(path.parent().unwrap()).map_err(anyhow::Error::msg)?;
+        #[cfg(unix)]
+        if !path.exists() {
+            crate::sqlite_file::create(&path)?;
+        }
+        #[cfg(not(unix))]
         if !path.exists() {
             crate::platform::private_open(fs::OpenOptions::new().write(true).create_new(true))
                 .open(&path)?;
@@ -492,7 +501,7 @@ fn confirm(id: &str, mut event: Value, bytes: &[u8]) -> anyhow::Result<()> {
 /// Deliver in a child without attributing the same send twice, preserving
 /// every native delivery guard and exact exit status. Only metadata capture is bounded;
 /// stdout is streamed byte-for-byte, and errors retain the normal stderr route.
-pub(crate) fn forward_send(route: &str, args: &[String], origin: Value) -> crate::cli::Result<i32> {
+pub(crate) fn forward_send(route: &str, local: bool, args: &[String], origin: Value) -> crate::cli::Result<i32> {
     let executable = crate::self_exec::current()?;
     let mut input = Vec::new();
     std::io::stdin()
@@ -525,17 +534,18 @@ pub(crate) fn forward_send(route: &str, args: &[String], origin: Value) -> crate
     file.write_all(&input)?;
     file.rewind()?;
     let mut command = Command::new(executable);
-    if !route.is_empty() {
+    if !local {
         command.arg(format!("@{route}"));
     }
     // This endpoint came from send_origin's native caller proof, never from
     // stdin. A hosted caller's child remains under its host: clearing that
     // proof would make main's found-host gate correctly refuse the child.
-    // Keep the call context and use the existing native state entry so this
-    // already-enveloped send cannot enter attribution recursively. Remote
-    // routing still rechecks the live hosted proof before its SSH hop.
+    // For a local delivery the original ancestry remains provable in the
+    // child. Keep it so the receiving transport can record the sender in its
+    // receipt. The native state entry avoids attributing the envelope twice.
+    // Remote routing still rechecks hosted proof before its SSH hop.
     let hosted = origin["endpoint"]["provider"] == "dsh";
-    if hosted {
+    if hosted || local {
         command.arg("__state");
     } else {
         command

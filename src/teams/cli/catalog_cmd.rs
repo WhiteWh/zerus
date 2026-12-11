@@ -8,7 +8,8 @@ use super::input::{self, Options};
 use super::{request_input, storage};
 use crate::config::Config;
 use crate::teams::catalog;
-use crate::teams::store::{Guard, Store};
+use crate::teams::person::{self, CliPerson};
+use crate::teams::store::Guard;
 use serde_json::{json, Value};
 use zerus_team_plan::catalog::{Catalog, Template, TemplateBundle};
 use zerus_team_plan::problem::code;
@@ -22,6 +23,9 @@ fn reply(actor: &Value, fields: Value) -> Result<Value, Problem> {
     };
     object.insert("ok".into(), json!(true));
     object.insert("actor".into(), actor.clone());
+    if object.get("catalog_request_id") == Some(&Value::Null) {
+        object.remove("catalog_request_id");
+    }
     Ok(Value::Object(object))
 }
 
@@ -31,20 +35,36 @@ pub(super) fn run(
     group: &str,
     args: &[String],
     provided: Option<&str>,
+    person: Option<&CliPerson>,
 ) -> Result<Value, Problem> {
-    let store = Store::open(&config.state)?;
-    let identity = actor::resolve(&store, caller)?;
+    let store = actor::open(config, person)?;
+    let identity = actor::resolve_admitted(&store, caller, person)?;
     actor::person_only(&identity, group)?;
     let actor = actor::view(&identity.actor);
     let (command, rest) = args
         .split_first()
         .ok_or_else(|| input::usage(format!("{group} needs a command")))?;
-    let _writer = if matches!(command.as_str(), "import" | "save" | "remove") {
+    let mutation = super::mutation(&[group, command.as_str()]);
+    // Read and bound stdin before taking either writer lock.
+    let buffered = if mutation && matches!(command.as_str(), "import" | "save") {
+        Some(request_input(provided)?)
+    } else {
+        None
+    };
+    let provided = buffered.as_deref().or(provided);
+    let deadline = person::deadline();
+    let _writer = if mutation {
         Some(catalog::editor::writer(&config.dir)?)
     } else {
         None
     };
-    match (group, command.as_str()) {
+    let edit = CatalogWriter {
+        config,
+        actor: &actor,
+        proof: person,
+        deadline,
+    };
+    let result = match (group, command.as_str()) {
         ("catalog", "snapshot") => {
             words(rest)?.nothing_else("catalog snapshot")?;
             reply(&actor, catalog::editor::snapshot(&config.dir)?)
@@ -61,15 +81,21 @@ pub(super) fn run(
         }
         ("catalog", "show") => catalog_show(&actor, &catalog::load(&config.dir)?),
         ("catalog", "export") => catalog_of(&actor, &catalog::person(&config.dir)?),
-        ("catalog", "import") => import_catalog(&actor, config, provided),
+        ("catalog", "import") => import_catalog(&edit, provided),
         ("template", "list") => templates(&actor, config, rest),
         ("template", "show") => show(&actor, config, rest),
-        ("template", "save") => save(&actor, config, provided),
-        ("template", "import") => import_bundle(&actor, config, provided),
+        ("template", "save") => save(&edit, provided),
+        ("template", "import") => import_bundle(&edit, provided),
         ("template", "export") => export(&actor, config, rest),
-        ("template", "remove") => remove(&actor, config, rest),
+        ("template", "remove") => remove(&edit, rest),
         _ => Err(super::unknown(&format!("{group} {command}"))),
+    }?;
+    if !mutation {
+        if let Some(proof) = person {
+            proof.recheck()?;
+        }
     }
+    Ok(result)
 }
 
 fn catalog_show(actor: &Value, catalog: &Catalog) -> Result<Value, Problem> {
@@ -150,10 +176,10 @@ fn export(actor: &Value, config: &Config, args: &[String]) -> Result<Value, Prob
     )
 }
 
-fn remove(actor: &Value, config: &Config, args: &[String]) -> Result<Value, Problem> {
+fn remove(writer: &CatalogWriter<'_>, args: &[String]) -> Result<Value, Problem> {
     let options = words(args)?;
     let id = options.required("a template ID")?;
-    let mut person = catalog::person(&config.dir)?;
+    let mut person = catalog::person(&writer.config.dir)?;
     let Some(index) = person
         .templates
         .iter()
@@ -166,19 +192,22 @@ fn remove(actor: &Value, config: &Config, args: &[String]) -> Result<Value, Prob
         .with_refs([id]));
     };
     person.templates.remove(index);
-    catalog::save(&config.dir, &person)?;
-    let built_in = catalog::load(&config.dir)?
+    let receipt = writer.save(person)?;
+    let built_in = catalog::load(&writer.config.dir)?
         .templates
         .iter()
         .any(|template| template.id == id);
-    reply(actor, json!({"removed": id, "still_available": built_in}))
+    reply(
+        writer.actor,
+        json!({"removed": id, "still_available": built_in, "catalog_request_id": receipt}),
+    )
 }
 
-fn save(actor: &Value, config: &Config, provided: Option<&str>) -> Result<Value, Problem> {
+fn save(writer: &CatalogWriter<'_>, provided: Option<&str>) -> Result<Value, Problem> {
     let value = without_read_only(input::value(&request_input(provided)?, "template")?);
     let template: Template =
         serde_json::from_value(value).map_err(|error| input::serde_problem(error.to_string()))?;
-    let mut person = catalog::person(&config.dir)?;
+    let mut person = catalog::person(&writer.config.dir)?;
     match person
         .templates
         .iter()
@@ -187,32 +216,71 @@ fn save(actor: &Value, config: &Config, provided: Option<&str>) -> Result<Value,
         Some(index) => person.templates[index] = template.clone(),
         None => person.templates.push(template.clone()),
     }
-    catalog::save(&config.dir, &person)?;
-    reply(actor, json!({"saved": template.id}))
+    let receipt = writer.save(person)?;
+    reply(
+        writer.actor,
+        json!({"saved": template.id, "catalog_request_id": receipt}),
+    )
 }
 
-fn import_bundle(actor: &Value, config: &Config, provided: Option<&str>) -> Result<Value, Problem> {
+fn import_bundle(writer: &CatalogWriter<'_>, provided: Option<&str>) -> Result<Value, Problem> {
     let bundle: TemplateBundle = parsed(&request_input(provided)?, "template bundle")?;
-    catalog::import_bundle(&config.dir, &bundle)?;
-    reply(actor, json!({"imported": bundle.template.id}))
+    let receipt = if writer.proof.is_some_and(CliPerson::delegated) {
+        writer.save(catalog::merge_bundle(&writer.config.dir, &bundle)?)?
+    } else {
+        catalog::import_bundle(&writer.config.dir, &bundle)?;
+        None
+    };
+    reply(
+        writer.actor,
+        json!({"imported": bundle.template.id, "catalog_request_id": receipt}),
+    )
 }
 
-fn import_catalog(
-    actor: &Value,
-    config: &Config,
-    provided: Option<&str>,
-) -> Result<Value, Problem> {
+fn import_catalog(writer: &CatalogWriter<'_>, provided: Option<&str>) -> Result<Value, Problem> {
     let value = input::value(&request_input(provided)?, "catalog")?;
     if value.get("schema").is_some() {
         let edit: catalog::editor::Edit = serde_json::from_value(value)
             .map_err(|error| input::serde_problem(error.to_string()))?;
-        return catalog::editor::import(&config.dir, edit, actor);
+        return catalog::editor::import(&writer.config.dir, edit, writer.actor, |id| {
+            writer.admit(id)
+        });
     }
     let value = without_read_only(value);
     let catalog: Catalog =
         serde_json::from_value(value).map_err(|error| input::serde_problem(error.to_string()))?;
-    catalog::save(&config.dir, &catalog)?;
-    reply(actor, json!({"saved": true}))
+    let receipt = writer.save(catalog)?;
+    reply(
+        writer.actor,
+        json!({"saved": true, "catalog_request_id": receipt}),
+    )
+}
+
+struct CatalogWriter<'a> {
+    config: &'a Config,
+    actor: &'a Value,
+    proof: Option<&'a CliPerson>,
+    deadline: std::time::Instant,
+}
+
+impl CatalogWriter<'_> {
+    fn admit(&self, id: &str) -> Result<Option<crate::state::PersonAuthority>, Problem> {
+        self.proof
+            .map(|proof| proof.hold(&self.config.state, self.deadline, id))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    fn save(&self, catalog: Catalog) -> Result<Option<String>, Problem> {
+        if self.proof.is_some_and(CliPerson::delegated) {
+            catalog::editor::save_for_request(&self.config.dir, catalog, self.actor, |id| {
+                self.admit(id)
+            })
+            .map(Some)
+        } else {
+            catalog::save(&self.config.dir, &catalog).map(|()| None)
+        }
+    }
 }
 
 /// A shown catalog row is a saveable row: `catalog show` adds the read-only

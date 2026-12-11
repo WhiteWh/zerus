@@ -19,6 +19,24 @@ pub const WINDOWS_PROBE: &str = r#"echo "hgs-remote-v2|%OS%|%SystemRoot%|$env:OS
 
 const PROBE_LIMIT: Duration = Duration::from_secs(6);
 
+#[cfg(target_os = "linux")]
+mod fleet_custody;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn fleet_ssh_child() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_none_or(|word| word != fleet_custody::ENTRY) {
+        return false;
+    }
+    if let Err(error) = fleet_custody::run(args.collect()) {
+        eprintln!("{error}");
+        std::process::exit(error.code);
+    }
+    true
+}
+
+pub(crate) const FLEET_CLEANUP_UNVERIFIED: i32 = 125;
+
 #[cfg(test)]
 thread_local! {
     // One scoped SSH stand-in covers both planning and the subsequent operation.
@@ -106,6 +124,9 @@ enum Sharing {
     /// Every ordinary remote operation: the configured ControlMaster and
     /// ControlPath apply exactly as before.
     Configured,
+    /// Fleet reads may borrow a configured multiplex socket. They never
+    /// create a persistent master of their own.
+    Fleet,
     /// Only adoption's original call: `-o ControlPath=none` precedes the
     /// configured connection options, exactly as on the adoption ssh itself,
     /// so the probe can neither start nor join a background mux master.
@@ -177,6 +198,15 @@ pub(crate) fn hgs_within<S: AsRef<str>>(
     deadline: Instant,
 ) -> Result<String> {
     plan_within(config, peer, words, deadline, Sharing::Configured)
+}
+
+pub(crate) fn listing_within<S: AsRef<str>>(
+    config: &Config,
+    peer: &str,
+    words: &[S],
+    deadline: Instant,
+) -> Result<String> {
+    plan_within(config, peer, words, deadline, Sharing::Fleet)
 }
 
 /// [`hgs_within`] for adoption's original call only: an uncached discovery
@@ -341,8 +371,10 @@ fn probe_args<'a>(
     sharing: Sharing,
 ) -> Vec<std::borrow::Cow<'a, str>> {
     let mut args: Vec<std::borrow::Cow<str>> = Vec::new();
-    if sharing == Sharing::Unshared {
-        args.extend(["-o", "ControlPath=none"].map(Into::into));
+    match sharing {
+        Sharing::Configured => {}
+        Sharing::Unshared => args.extend(["-o", "ControlPath=none"].map(Into::into)),
+        Sharing::Fleet => args.extend(FLEET_SSH_OPTIONS.map(Into::into)),
     }
     args.extend(
         crate::machines::ssh_options(config, peer)
@@ -379,7 +411,6 @@ fn read_with(
     if peer.is_empty() || peer.starts_with('-') || peer.chars().any(char::is_whitespace) {
         return Err(Error::new(1, "invalid SSH host alias"));
     }
-    const LIMIT: u64 = 256 * 1024;
     #[cfg(test)]
     let mut cmd = match TEST_SSH.with(|program| program.borrow().clone()) {
         Some(program) => std::process::Command::new(program),
@@ -393,23 +424,68 @@ fn read_with(
             .map(AsRef::<str>::as_ref),
     )
     .stdin(Stdio::null());
+    let limit = Some(256 * 1024);
+    if sharing == Sharing::Fleet {
+        listing_command(&mut cmd, deadline, limit)
+    } else {
+        read_command_within(&mut cmd, deadline, limit, false)
+    }
+}
+
+pub(crate) const FLEET_SSH_OPTIONS: [&str; 2] = ["-o", "ControlMaster=no"];
+
+/// Read a peer listing through the same bounded SSH custody as discovery.
+/// The listing keeps its existing body contract, including larger responses.
+pub(crate) fn listing_output(
+    cmd: &mut std::process::Command,
+    deadline: Instant,
+) -> Result<std::process::Output> {
+    listing_command(cmd, deadline, None)
+}
+
+#[cfg(target_os = "linux")]
+fn listing_command(cmd: &mut std::process::Command, deadline: Instant, limit: Option<u64>) -> Result<std::process::Output> {
     available(deadline)?;
-    let mut child = platform::spawn_ssh(platform::own_process_group(&mut cmd), false, true, true)?;
+    fleet_custody::output(cmd, deadline, limit)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn listing_command(cmd: &mut std::process::Command, deadline: Instant, limit: Option<u64>) -> Result<std::process::Output> {
+    let limit = limit.map_or(usize::MAX, |limit| limit as usize);
+    let (status, stdout, stderr) = platform::run_bounded(cmd, [limit; 2], deadline, &|| false)
+        .map_err(|error| Error::new(3, format!("SSH listing failed: {error:?}")))?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+#[cfg(not(unix))]
+fn listing_command(cmd: &mut std::process::Command, deadline: Instant, limit: Option<u64>) -> Result<std::process::Output> {
+    read_command_within(cmd, deadline, limit, true)
+}
+
+fn read_command_within(
+    cmd: &mut std::process::Command,
+    deadline: Instant,
+    limit: Option<u64>,
+    join_readers: bool,
+) -> Result<std::process::Output> {
+    available(deadline)?;
+    let mut child = platform::spawn_ssh(platform::own_process_group(cmd), false, true, true)?;
     let (tx, rx) = mpsc::channel();
+    let mut readers = Vec::new();
     for (index, pipe) in [child.stdout.take(), child.stderr.take()]
         .into_iter()
         .enumerate()
     {
         let tx = tx.clone();
-        thread::spawn(move || {
+        readers.push(thread::spawn(move || {
             let mut bytes = Vec::new();
             let value = pipe
                 .unwrap()
-                .take(LIMIT + 1)
+                .take(limit.map_or(u64::MAX, |limit| limit + 1))
                 .read_to_end(&mut bytes)
                 .map(|_| bytes);
             let _ = tx.send((index, value));
-        });
+        }));
     }
     drop(tx);
     let result = (|| {
@@ -418,11 +494,7 @@ fn read_with(
             while let Ok((index, value)) = rx.try_recv() {
                 streams[index] = Some(value?);
             }
-            if streams
-                .iter()
-                .flatten()
-                .any(|bytes| bytes.len() as u64 > LIMIT)
-            {
+            if limit.is_some_and(|limit| streams.iter().flatten().any(|bytes| bytes.len() as u64 > limit)) {
                 return Err(Error::new(3, "Remote shell discovery exceeded its output or time bound; no operation was sent"));
             }
             available(deadline)?;
@@ -436,12 +508,26 @@ fn read_with(
                     });
                 }
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
         }
     })();
     if result.is_err() {
         platform::kill_process_group(&mut child.child);
         let _ = child.child.wait();
+    }
+    if join_readers {
+        // On Windows dropping the job stops descendants and closes their pipe
+        // ends before we join the overlapped-pipe readers.
+        #[cfg(windows)]
+        let settled = child._job.settle(Duration::from_millis(150));
+        drop(child);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        #[cfg(windows)]
+        settled.map_err(|error| {
+            Error::new(FLEET_CLEANUP_UNVERIFIED, format!("SSH helper cleanup unverified: {error}"))
+        })?;
     }
     result
 }

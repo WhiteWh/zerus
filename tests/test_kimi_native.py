@@ -556,6 +556,9 @@ class Model(http.server.BaseHTTPRequestHandler):
         hold = getattr(self.server, 'hold', None)
         if hold is not None and len(self.server.requests) == 1:
             hold.wait(120)
+        probe = getattr(self.server, 'advisor_probe', None)
+        if probe and probe[0] in json.dumps(body.get('messages')):
+            probe[1].wait(15)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -712,6 +715,14 @@ class NativeKimi(lifecycle.Harness):
                 answered.append(self.answer(name, cards[0], 0))
                 self.assertEqual(answered[0]['status'], 'answered')
                 return None
+            if self._testMethodName == 'test_hint_reaches_model_through_real_hgs_hook' and not answered:
+                # This test exercises hooks. Confirm the new native project
+                # trust dialog in its own fixture terminal when Zerus presents it read-only.
+                screen = self.screen(name)
+                if ('Trust this project?' in screen and '❯ Trust and continue' in screen
+                        and str(self.project) in screen):
+                    self.t('send-keys', '-t', '=' + name + ':', 'Enter')
+                    answered.append({'status': 'native'})
             return state if state.get('first_message_can_send') else None
         self.until(ready, name)
         self.assertEqual(len(answered), 1)
@@ -983,7 +994,8 @@ class NativeKimi(lifecycle.Harness):
         else:
             failure = request('send', rejected)
         self.assertNotEqual(failure.returncode, 0)
-        self.assertIn('settings change not confirmed', failure.stderr)
+        self.assertIn('settings change not confirmed: Kimi is waiting for your effort choice in Terminal',
+                      failure.stderr)
         self.assertIn('Switch effort from max to high?', self.screen(name))
         receipt = Path(self.env['HGS_STATE_DIR']) / 'settings_receipts' / (pending['request_id'] + '.json')
         original = receipt.read_bytes()
@@ -1426,6 +1438,47 @@ class NativeKimi(lifecycle.Harness):
         self.until(lambda: self.held(text), name)
         self.until(lambda: self.settled(name, receipt), name)
 
+    def assert_advisor_model_context(self, name, record):
+        from advisor_fixture import mark_composer, setting
+
+        state = Path(self.env['HGS_STATE_DIR'])
+        candidate = 'codex/fixture/kimi-advisor'
+        binding = setting(state, record, candidate)
+
+        def turn(text, marked=False):
+            before = len(self.requests)
+            request = self.payload(name, text)
+            if marked:
+                request['only_when_idle'] = True
+                configuration = json.loads(self.hgs('desktop', 'status', '--json'))['configuration']
+                mark_composer(state, record, request, configuration)
+                gate = threading.Event()
+                self.model_server.advisor_probe = (text, gate)
+                try:
+                    result = subprocess.run([str(lifecycle.HGS), 'send', name, '--when-native-accepts', '--json'],
+                                            env=self.env, input=json.dumps(request), text=True, capture_output=True,
+                                            timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    receipt = json.loads(result.stdout)
+                    self.assertEqual((receipt['status'], receipt['kimi_outbox']), ('submitted', True), receipt)
+                    turn = self.until(lambda: self.binding(name).get('person_turn'), name, seconds=8)
+                    self.assertEqual(turn['request_id'], request['request_id'])
+                    self.assertIsInstance(turn['native_turn'], int)
+                finally:
+                    gate.set()
+                    del self.model_server.advisor_probe
+            else:
+                receipt = self.send(name, request)
+            self.until(lambda: self.settled(name, receipt), name)
+            [request] = [body for body in self.requests[before:] if text in json.dumps(body.get('messages'))]
+            return json.dumps(request)
+
+        context = turn('Check the assigned Kimi advisor.', marked=True)
+        self.assertIn(candidate, context)
+        self.assertIn(binding['id'], context)
+        setting(state, record, None)
+        self.assertIn('This session has no assigned Advisor', turn('Check the cleared Kimi advisor.'))
+
     def test_hint_reaches_model_through_real_hgs_hook(self):
         name = self.launch()
         record = self.binding(name)
@@ -1485,6 +1538,7 @@ class NativeKimi(lifecycle.Harness):
         self.assertEqual(copies, [1, 1, 1, 1, 1])
         record = self.binding(name)
         self.assertEqual(record.get('agent_hint'), {'conversation_id': record['conversation_id'], 'revision': 1})
+        self.assert_advisor_model_context(name, record)
         destination = os.environ.get('HGS_KIMI_EVIDENCE_DIR')
         if destination:
             path = Path(destination)

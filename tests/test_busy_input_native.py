@@ -550,6 +550,42 @@ class NativeHookedImagesClaude(NativeBusyClaude):
             settings['hooks']['Stop'] = [{'hooks': [{'type': 'command', 'command': hook, 'timeout': 60}]}]
         return settings
 
+    def test_direct_attachments_project_the_original_native_prompt_on_refresh(self):
+        body = 'Inspect the private fixtures [Image #1] and [File #2].'
+        image, note = screenshot_png(1, 64, 48), b'private attachment fixture\n'
+        files = [
+            dict(name='fixture.png', mime='image/png', reference='[Image #1]', data_base64=base64.b64encode(image).decode()),
+            dict(name='fixture.txt', mime='text/plain', reference='[File #2]', data_base64=base64.b64encode(note).decode()),
+        ]
+        receipt = self.send(self.payload(text=body, attachments=files))
+        self.assertEqual((receipt['status'], receipt['native']), ('submitted', 'transcript'))
+        self.assertFalse(receipt.get('claude_outbox'))
+        native = receipt['native_input']
+        row, = [row for row in self.rows() if row.get('uuid') == native['uuid']]
+        self.assertEqual(row['promptId'], native['prompt_id'])
+
+        hgs = str(claude.fixtures.HGS)
+        def read(*args):
+            return json.loads(subprocess.run([hgs, *args], env=self.env, check=True,
+                                             capture_output=True, timeout=10).stdout)
+
+        inspected = read('inspect', self.name)
+        projected, = inspected['attachment_messages']
+        self.assertEqual(projected['message_id'], receipt['request_id'])
+        self.assertEqual((projected.get('run_id'), projected.get('conversation_id')),
+                         (self.run_id, self.conversation_id))
+        self.assertTrue(projected['claude_terminal'])
+        self.assertEqual(projected['claude_native_input'], native)
+        self.assertFalse(projected.get('claude_outbox'))
+        hooks = [event for event in inspected['events'] if event.get('claude_prompt_id') == native['prompt_id']]
+        self.assertEqual([event['run_id'] for event in hooks], [self.run_id])
+        self.assertEqual([(file['request_id'], file['index']) for file in projected['attachments']],
+                         [(receipt['request_id'], 0), (receipt['request_id'], 1)])
+        for index, content in enumerate((image, note)):
+            fetched = read('attachment', self.name, '--request', receipt['request_id'],
+                           '--index', str(index), '--conversation', self.conversation_id, '--json')
+            self.assertEqual(base64.b64decode(fetched['data_base64']), content)
+
     def pending_images(self, *, after_turn=False, attached=False):
         import native_effort_id as identity
         if after_turn:

@@ -1646,8 +1646,8 @@ mod tests {
                 // And for hooks and scoped recovery, which select by their
                 // request: stale, never an ambiguity report.
                 let refused = session_id::refused();
-                let stale = select_by(label, "run-nobody", "").unwrap_err();
-                assert!(stale.contains("refresh and retry"), "{stale}");
+                let stale = select_by_or(label, "run-nobody", "", "stale command target").unwrap_err();
+                assert_eq!(stale, "stale command target");
                 assert_eq!(session_id::refused().map(|report| report.0), refused.map(|report| report.0));
                 assert!(read(label).is_err());
                 session_id::clear();

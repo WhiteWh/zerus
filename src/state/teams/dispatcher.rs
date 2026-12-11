@@ -13720,7 +13720,8 @@ fn listing_inputs() -> Option<ListingInputs> {
     let root = crate::state::watch_source::state_root();
     let mut extra = vec![root.join("builds")];
     extra.extend(super::store::files(&super::store::path()));
-    let stamps = crate::watch::stamps::digest(&root) ^ crate::watch::stamps::files(&extra).rotate_left(1);
+    let config_dir = crate::config::config_dir(&crate::platform::home()?);
+    let stamps = crate::watch::stamps::digest(&root, &config_dir) ^ crate::watch::stamps::files(&extra).rotate_left(1);
     let journal = {
         let mut held = JOURNAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if held.is_none() {

@@ -1,5 +1,8 @@
 //! Small, read-only host telemetry for the dashboard. No external processes or agent input.
 //! The CLI is short lived: persist CPU counters between polls instead of sleeping to sample.
+#[cfg(windows)]
+mod nvidia;
+
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -294,7 +297,7 @@ pub fn snapshot(root: &Path) -> Value {
     let (total, used) = memory
         .map(|(total, used)| (Some(total), Some(used)))
         .unwrap_or((None, None));
-    json!({
+    let metrics = json!({
         "sampled_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
         "platform": std::env::consts::OS,
         "cpu_percent":percent, "cpu_interval_seconds":interval, "cpu_state":cpu_state,
@@ -304,7 +307,19 @@ pub fn snapshot(root: &Path) -> Value {
         "load_15":if loaded > 2 { Some(load[2]) } else { None },
         "memory_total_bytes":total, "memory_used_bytes":used,
         "memory_available_bytes":memory.map(|(total,used)|total-used), "uptime_seconds":uptime,
-    })
+    });
+    #[cfg(windows)]
+    let metrics = {
+        let mut metrics = metrics;
+        if let Some(uptime) = uptime {
+            let gpus = nvidia::cached(root, uptime);
+            if !gpus.is_empty() {
+                metrics["gpus"] = json!(gpus);
+            }
+        }
+        metrics
+    };
+    metrics
 }
 
 #[cfg(test)]

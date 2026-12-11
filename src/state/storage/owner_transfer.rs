@@ -1,8 +1,7 @@
 //! One legacy record and its original jobs, never a native request replay.
 //!
-//! This remains dormant. The future constructor must establish its original
-//! native/helper/run-writer floor and retain the same writer through this
-//! call. Recovery is per SID, never a scan or a global composer fence.
+//! The stopped-session Rename path checks the session-label writer gate and
+//! retains the actual Root writer. Recovery requires the selected original SID.
 use super::*;
 use crate::state::{keep_warm, repositories::directory::Directory};
 use serde::{Deserialize, Serialize};
@@ -10,6 +9,8 @@ use std::{io::Read, os::unix::fs::MetadataExt, time::Instant};
 
 const DIRECTORY: &str = "session-layout-transitions";
 const MARKER: &str = "layout_transition";
+const TRANSFER_PENDING: &str =
+    "The original session layout transition is unfinished; recover it by session ID before changing this session";
 const JOB_BYTES: usize = 64 << 10;
 const JOURNAL_BYTES: usize = (18 << 20) + (1 << 10);
 
@@ -136,6 +137,8 @@ fn valid_record(r: &Value) -> Result<()> {
         || !(r["conversation_id"].is_null() || r["conversation_id"].is_string())
         || r.get(MARKER).is_some()
         || r.get("legacy_shadow").is_some()
+        || !string(r, "archive_id").is_empty()
+        || r["state"] == "archived"
         || r["rename_shadow"] == true
         || encoded(r)?.len() > ID_RECORD_BYTES as usize
     {
@@ -587,6 +590,15 @@ pub(in crate::state) fn begin(writer: &Guard, original: &Value, until: Instant) 
 /// Original SID only, with the same immutable before-image. This executes no
 /// provider, request, input, signal, terminal or helper operation.
 pub(in crate::state) fn recover(writer: &Guard, sid: &str, until: Instant) -> Result<Value> {
+    recover_original(writer, sid, None, until)
+}
+
+fn recover_original(
+    writer: &Guard,
+    sid: &str,
+    selected: Option<&Value>,
+    until: Instant,
+) -> Result<Value> {
     let held = Held::acquire(writer, sid, until, false)?;
     let bytes = read(&held.transaction, "before.json", JOURNAL_BYTES)?
         .ok_or("Missing original transition journal")?;
@@ -598,6 +610,16 @@ pub(in crate::state) fn recover(writer: &Guard, sid: &str, until: Instant) -> Re
     let hash = digest(&bytes);
     preflight_record_bounds(&before, &hash)?;
     let expected = published(&before, &hash);
+    if let Some(selected) = selected {
+        // The command selected a pending original, including its raw
+        // conversation and run. The journal must be that original's before-image.
+        if selected != &expected
+            && selected != &marked(&before, &hash)
+            && selected != &protected(&before, &hash)
+        {
+            return Err("The selected pending transition changed".into());
+        }
+    }
     let proof = Complete {
         version: 1,
         session_id: sid.into(),
@@ -626,6 +648,36 @@ pub(in crate::state) fn recover(writer: &Guard, sid: &str, until: Instant) -> Re
             .prepare(&current)?,
     };
     commit(&held, &before, &hash, &mut domain, protection.as_ref())
+}
+
+/// A guarded rename may prepare a stopped legacy original for its new
+/// label. Re-entry is explicit and uses the selected SID's original journal.
+/// It performs no native operation and never makes a new attempt on error.
+pub(in crate::state) fn for_rename(
+    writer: &Guard,
+    selected: &Value,
+    snapshot: &Snapshot,
+    recover_sid: Option<&str>,
+    until: Instant,
+) -> Result<Value> {
+    let name = string(selected, "name");
+    if lifecycle::already_live(selected, snapshot)?
+        || !attempts::identities_gone(selected)
+        || processes::any_live(selected, None)
+    {
+        return Err(format!(
+            "{name}: stop and settle the original session before moving its layout"
+        ));
+    }
+    if blocked(selected) {
+        let sid = string(selected, "session_id");
+        if recover_sid != Some(sid) {
+            return Err(TRANSFER_PENDING.into());
+        }
+        recover_original(writer, sid, Some(selected), until)
+    } else {
+        begin(writer, selected, until)
+    }
 }
 
 fn commit(
@@ -714,6 +766,14 @@ fn commit(
     Ok(after)
 }
 
+/// Admission for a source used by the new writer floor.
+pub(in crate::state) fn refuse_pending(record: &Value) -> Result<()> {
+    if blocked(record) {
+        return Err(TRANSFER_PENDING.into());
+    }
+    Ok(())
+}
+
 /// Negative per-record fence only. Records without this marker require no
 /// directory read, so an unrelated damaged transaction cannot block them.
 pub(in crate::state) fn blocked(record: &Value) -> bool {
@@ -727,6 +787,7 @@ pub(in crate::state) fn blocked(record: &Value) -> bool {
             || marker["version"] != 1
             || hash.len() != 64
             || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+            || *marker != json!({"version":1,"before_sha256":hash})
             || !in_id_layout(record)
         {
             return Ok(true);

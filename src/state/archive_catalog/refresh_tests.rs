@@ -32,6 +32,11 @@ fn a_cold_catalog_leaves_archive_body_reads_to_background_work() {
 }
 
 #[test]
+fn a_schema_less_catalog_file_reads_as_incomplete_coverage() {
+    probe("cold-schema");
+}
+
+#[test]
 fn a_replacement_archive_is_read_once_for_search_and_reference_metadata() {
     probe("replacement");
 }
@@ -53,6 +58,7 @@ controls! {
     a_page_keeps_one_cache_revision_while_a_worker_commits => "page-snapshot",
     a_configured_root_alias_reads_the_same_ready_catalog => "root-alias-read",
     a_configured_root_alias_allows_the_original_catalog_worker => "root-alias-worker",
+    a_reader_waits_out_a_brief_exclusive_lock_but_not_past_its_budget => "reader-lock-wait",
     a_root_replaced_between_open_checks_refuses_the_catalog => "root-swap-open",
     a_catalog_symlink_below_the_selected_root_stays_refused => "root-child-catalog",
     an_archive_symlink_below_the_selected_root_stays_refused => "root-child-archives",
@@ -482,6 +488,26 @@ fn isolated_catalog_probe() {
         fs::rename(&retained, &path).unwrap();
         assert!(refused, "a descendant symlink was followed: {case}");
         assert!(linked, "a descendant symlink was removed: {case}");
+    } else if case == "cold-schema" {
+        // The catalog file exists before the worker created its schema: the
+        // reader reaches meta() and must report incomplete coverage, not
+        // "no such table".
+        let path = root().join("archive-catalog-v1.sqlite3");
+        fs::write(&path, b"").unwrap();
+        let result = catalog();
+        assert_eq!(
+            work(),
+            (0, 0),
+            "a schema-less cold request rebuilt the archive catalog inline"
+        );
+        let error = match result {
+            Ok(_) => panic!("a schema-less cold read succeeded"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.starts_with(refresh::INCOMPLETE),
+            "a schema-less cold read surfaced a hard error: {error}"
+        );
     } else if case == "cold" {
         let result = catalog();
         assert_eq!(
@@ -489,16 +515,26 @@ fn isolated_catalog_probe() {
             (0, 0),
             "a request rebuilt the archive catalog inline"
         );
-        if let Ok(db) = result {
-            let missing = json!({"name":"codex/example/missing","run_id":"missing","conversation_id":"missing"});
-            assert!(
-                contains(&db, &missing).is_err(),
-                "partial coverage became absence"
-            );
-            assert!(
-                find(&db, &missing).is_err(),
-                "partial coverage became absence"
-            );
+        match result {
+            Ok(db) => {
+                let missing = json!({"name":"codex/example/missing","run_id":"missing","conversation_id":"missing"});
+                assert!(
+                    contains(&db, &missing).is_err(),
+                    "partial coverage became absence"
+                );
+                assert!(
+                    find(&db, &missing).is_err(),
+                    "partial coverage became absence"
+                );
+            }
+            Err(error) => {
+                // A read that arrives before the worker creates the schema must
+                // report incomplete coverage, never a hard schema error.
+                assert!(
+                    error.starts_with(refresh::INCOMPLETE),
+                    "a cold read surfaced a hard error: {error}"
+                );
+            }
         }
     } else if case == "replacement" {
         drop(reconciled());
@@ -728,6 +764,85 @@ fn isolated_catalog_probe() {
             archive_references::visit_metadata(until, |_| Ok(())).is_err(),
             "search completeness authorized an incomplete folder proof"
         );
+    } else if case == "reader-lock-wait" {
+        drop(reconciled());
+        let path = root().join("archive-catalog-v1.sqlite3");
+        let hold_lock = |mode: &str, hold: Duration| {
+            let path = path.clone();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let locked = barrier.clone();
+            let mode = mode.to_owned();
+            let holder = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
+                .unwrap();
+                conn.execute_batch(&format!("BEGIN {mode}")).unwrap();
+                locked.wait();
+                std::thread::sleep(hold);
+                let _ = conn.execute_batch("ROLLBACK");
+            });
+            barrier.wait();
+            holder
+        };
+        // A brief exclusive window is waited out, without a hot spin.
+        let holder = hold_lock("EXCLUSIVE", Duration::from_millis(150));
+        let started = Instant::now();
+        let brief = catalog();
+        holder.join().unwrap();
+        assert!(
+            brief.is_ok(),
+            "the reader did not wait out a brief exclusive lock: {:?}",
+            brief.err()
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the reader returned before the brief lock released"
+        );
+        assert!(
+            refresh::reader_busy_calls() < 200,
+            "the reader hot-spun through too many busy ticks: {}",
+            refresh::reader_busy_calls()
+        );
+        drop(brief);
+        // A hold past the budget refuses the reader within that single budget.
+        let holder = hold_lock("EXCLUSIVE", Duration::from_secs(3));
+        let started = Instant::now();
+        let long = catalog();
+        let waited = started.elapsed();
+        holder.join().unwrap();
+        assert!(
+            long.is_err(),
+            "a hold past the budget must refuse the reader"
+        );
+        assert!(
+            waited < Duration::from_secs(3),
+            "the reader waited past its cumulative budget: {:?}",
+            waited
+        );
+        drop(long);
+        // The writer fails fast under either exclusive or immediate hold: its
+        // pre-check now passes a zero-wait deadline and open(true) keeps
+        // busy_timeout(0).
+        for mode in ["EXCLUSIVE", "IMMEDIATE"] {
+            let holder = hold_lock(mode, Duration::from_secs(5));
+            let started = Instant::now();
+            let writer = writer_catalog();
+            let waited = started.elapsed();
+            holder.join().unwrap();
+            assert!(
+                writer.is_err(),
+                "the writer must fail under a BEGIN {mode} hold"
+            );
+            assert!(
+                waited < Duration::from_millis(200),
+                "the writer blocked under BEGIN {mode}: {:?}",
+                waited
+            );
+        }
     } else {
         panic!("unknown private catalog probe");
     }

@@ -74,12 +74,17 @@ pub struct Snapshot {
     /// Native-client transfer state, attached locally; never a service writer grant.
     pub pending_read_import: Option<Value>,
     pub connected: bool,
+    /// Local presentation from the client catalog walker, independent of transport.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub local_catalog_delayed: bool,
     #[serde(default)]
     pub reconnecting: bool,
     pub epoch: Option<String>,
     pub generation: Option<u64>,
     #[serde(default)]
     pub verified_send_supported: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_fresh_send_supported: bool,
     pub background: BTreeMap<String, Component>,
     /// Bounded connection presentation, including configured ungreeted peers.
     /// This contains no source generations or writer authority.
@@ -238,10 +243,12 @@ impl Default for Snapshot {
             notification_ownership: None,
             pending_read_import: None,
             connected: false,
+            local_catalog_delayed: false,
             reconnecting: false,
             epoch: None,
             generation: None,
             verified_send_supported: false,
+            verified_fresh_send_supported: false,
             background: BTreeMap::new(),
             fleet_computers: None,
             fleet_retry_delays: None,
@@ -380,6 +387,7 @@ impl State {
             notification_ownership: None,
             notification_preferences: None,
             connected: true,
+            local_catalog_delayed: false,
             reconnecting: false,
             pending_read_import: None,
             epoch: Some(epoch.into()),
@@ -387,6 +395,9 @@ impl State {
             verified_send_supported: value["native_readiness"]["version"]
                 == super::verified_send::VERSION
                 && value["native_readiness"]["send"] == true,
+            verified_fresh_send_supported: value["native_readiness"]["version"]
+                == super::verified_send::VERSION
+                && value["native_readiness"]["fresh_send"] == true,
             background,
             fleet_computers: checked_connections(&value["background_runtime"], epoch),
             fleet_retry_delays: checked_retry_delays(&value["background_runtime"]["retry_delays"]),

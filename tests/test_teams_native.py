@@ -1689,15 +1689,21 @@ class TeamsFixtureDiagnostics(unittest.TestCase):
 
 class TeamsPersonSteps(unittest.TestCase):
     """The person's native Team actions (zerus-63rru.182) without an agent: the fixture
-    proves the shipped hgs still refuses the person's create, then performs create, stop
+    proves the shipped hgs refuses a create from an unproved session, then performs create, stop
     and task intake by the contract entry of the hgs unit-test executable, only on its
     marked private root; the step shapes are the ones the entry reads."""
 
     STEPS = Path(__file__).resolve().parent / 'fixtures/teams-contract-person-steps.json'
+    UNPROVED_CREATE = dict(ok=False, error=dict(
+        code='invalid_state', message="Cannot read or verify the claimed agent's process ownership."))
 
     def offline(self, split_codex_accounts=False):
-        """A fixture object with its identity set and no root, process or agent."""
+        """A fixture object with private state and no process or agent."""
+        directory = tempfile.TemporaryDirectory(prefix='hgs-person-offline-')
+        self.addCleanup(directory.cleanup)
         fx = fixture.TeamFixture.__new__(fixture.TeamFixture)
+        fx.root = Path(directory.name).resolve()
+        (fx.root / 'state/teams').mkdir(parents=True)
         fx.agent, fx.count, fx.pinned = 'codex', 1, None
         fx.split_codex_accounts = split_codex_accounts
         fx.team, fx.machine, fx.commit = None, 'machine-fixture', 'c' * 40
@@ -1706,13 +1712,14 @@ class TeamsPersonSteps(unittest.TestCase):
         return fx
 
     def cli(self, refusal):
-        """The shipped hgs's replies, with `refusal` as its answer to the person's create."""
-        def json_(*argv, stdin=None, ok=True):
+        """The shipped hgs's replies, with `refusal` as its answer to the unproved session's create."""
+        def json_(*argv, stdin=None, ok=True, markers=None):
             if argv[:2] == ('team', 'preview'):
                 return dict(ok=True)
             if argv[:3] == ('team', 'template', 'import'):
                 return dict(ok=True)
             if argv[:2] == ('team', 'create'):
+                self.assertTrue(markers and markers.get('HGS_SESSION') and markers.get('HGS_RUN_ID'))
                 return refusal
             if argv[:3] == ('team', 'catalog', 'show'):
                 return dict(catalog=dict(templates=[dict(id='zt-codex', digest='d' * 64)]))
@@ -1768,8 +1775,9 @@ class TeamsPersonSteps(unittest.TestCase):
         self.assertEqual(bundle['template']['lead']['account'], dict(mode='named', account='zt-codex'))
         self.assertEqual(bundle['roles'][0]['account'], dict(mode='named', account='zt-codex-member'))
 
-    def test_the_person_create_needs_the_shipped_refusal_first(self):
-        for refusal in (dict(ok=True), dict(ok=False, error=dict(code='stale_revision')), dict(ok=False)):
+    def test_the_create_refuses_an_unproved_session_before_the_native_action(self):
+        for refusal in (dict(ok=True), dict(ok=False, error=dict(code='stale_revision')), dict(ok=False),
+                        dict(ok=False, error=dict(code='invalid_state', message='Unrelated refusal'))):
             fx = self.offline()
             fx.json = self.cli(refusal)
             fx.person_step = mock.Mock(return_value=dict(ok=True))
@@ -1777,10 +1785,11 @@ class TeamsPersonSteps(unittest.TestCase):
                 fx.create_team()
             fx.person_step.assert_not_called()
         fx = self.offline()
-        fx.json = self.cli(dict(ok=False, error=dict(code='person_gesture_required')))
+        fx.json = self.cli(self.UNPROVED_CREATE)
         fx.person_step = mock.Mock(return_value=dict(ok=False, code='team_person_action_evidence_unavailable'))
         with self.assertRaises(AssertionError):
             fx.create_team()
+        fx.person_step.assert_called_once()
 
     def test_a_task_is_added_by_the_person_then_sent_by_the_native_intake(self):
         fx = self.offline()
@@ -1799,7 +1808,7 @@ class TeamsPersonSteps(unittest.TestCase):
         """The fixture's create, stop and intake steps, as it builds them, are the committed
         shapes the Rust contract tests run (src/desktop/teams/person_actions/contract)."""
         fx = self.offline()
-        fx.json = self.cli(dict(ok=False, error=dict(code='person_gesture_required')))
+        fx.json = self.cli(self.UNPROVED_CREATE)
         captured = []
         fx.person_step = lambda action: captured.append(action) or dict(ok=True, team=dict(queued=True))
         fx.create_team()

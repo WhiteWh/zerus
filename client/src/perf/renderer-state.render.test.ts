@@ -12,6 +12,7 @@ it("distinguishes the requested renderer from native policy and unavailable obse
     requested: { renderer: "dmabuf", reason: "requested DMA-BUF" },
     observed: { hardware_acceleration_policy: "never", composited_layers: "unavailable", buffer_transport: "unavailable" },
     overrides: [{ name: "WEBKIT_DISABLE_DMABUF_RENDERER", value: "0" }],
+    gpu_memory: [{ index: 0, used_mib: 23888, total_mib: 24564 }],
   });
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => createComponent(Diagnostics, {
@@ -27,6 +28,9 @@ it("distinguishes the requested renderer from native policy and unavailable obse
   expect(observed.textContent?.match(/Unavailable/g)).toHaveLength(2);
   expect(host.textContent).toContain("The public WebKitGTK API does not expose the layer tree or selected buffer transport.");
   expect(host.textContent).toContain("WEBKIT_DISABLE_DMABUF_RENDERER");
+  const memory = host.querySelector('[aria-label="NVIDIA GPU memory at capture"]')!;
+  expect(memory.textContent).toContain("GPU 0");
+  expect(memory.textContent).toContain("23888 of 24564 MiB used");
   expect(renderer).toHaveBeenCalledTimes(1);
 });
 

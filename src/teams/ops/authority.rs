@@ -41,7 +41,9 @@ pub fn authority(actor: &Actor, op: &Operation, team: &Team) -> Result<()> {
         | Operation::ReconcilePhase { .. } => service,
         Operation::RejectPhase { .. } | Operation::UndoRejectPhase { .. } => person,
         Operation::LeadAddMember { .. } => lead,
-        Operation::Verdict { .. } => member,
+        Operation::Verdict { .. }
+        | Operation::RecordLand { .. }
+        | Operation::LandVerdict { .. } => member,
         Operation::CloseCard { .. } => service,
         Operation::RecordTimingFact { .. }
         | Operation::ObserveTask { .. }

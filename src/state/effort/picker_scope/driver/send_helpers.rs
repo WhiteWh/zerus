@@ -165,7 +165,9 @@ fn invoke(owner: &Arc<owner::Owner>, form: Form, progress: Arc<send::Progress>) 
         Form::Paste => {
             // The original marker binds the send, and native typing can still
             // change the composer after that marker was committed.
-            input::checked_send_terminal(&owner.snapshot()?.0)?;
+            let record = owner.snapshot()?.0;
+            clear_context::send::check(&record)?;
+            input::checked_send_terminal(&record)?;
         }
     }
     let bytes = if matches!(form, Form::Stage) {

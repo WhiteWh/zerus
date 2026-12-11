@@ -245,11 +245,17 @@ pub fn validate(
     })
 }
 
-/// Resolve a protected bearer only after the configuration marker is fully
+/// The workspace and gateway authenticated by the private configuration.
+pub struct WorkspaceIdentity {
+    pub workspace: String,
+    pub gateway: zerus_mobile_crypto::DevicePublic,
+}
+
+/// Resolve the protected bearer only after the configuration marker is fully
 /// validated. Shared by startup and the strictly read-only support report.
-pub fn bind_workspace(config: &mut Config, path: &Path) -> Result<()> {
+pub fn bind_workspace(config: &mut Config, path: &Path) -> Result<Option<WorkspaceIdentity>> {
     let Some(private_dir) = &config.encrypted_workspace else {
-        return Ok(());
+        return Ok(None);
     };
     if path.parent().map(|p| p.join("workspace-private")).as_ref() != Some(private_dir) {
         return Err(ConnectorError::new(
@@ -267,7 +273,10 @@ pub fn bind_workspace(config: &mut Config, path: &Path) -> Result<()> {
         "encrypted-workspace-v1\0{}\0{}\0{}",
         config.identity_url, profile.membership.workspace_id, profile.identity.device.device_id
     ));
-    Ok(())
+    Ok(Some(WorkspaceIdentity {
+        workspace: profile.membership.workspace_id,
+        gateway: profile.identity.device.clone(),
+    }))
 }
 
 /// `config.get("state_dir") or <default>`, then `Path(state).expanduser()`.

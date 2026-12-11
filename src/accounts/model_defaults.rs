@@ -257,6 +257,8 @@ pub(super) fn set(config: &Config, args: &[String], dry: bool) -> Result<Value> 
         let selected=selected_model(&models, model)
             .ok_or_else(||Error::new(1,if profile.provider=="dsh" {
                 "The model is unavailable in the running DeepSeek host's catalog. Start or resume a DeepSeek session and refresh."
+            } else if profile.provider == "claude" && models["catalog_unavailable"] == true {
+                "The Claude model list is unavailable. Open Terminal, run /model in Claude, then refresh."
             } else {
                 "The model is unavailable in this account's native catalog. Open the agent once and refresh."
             }))?;

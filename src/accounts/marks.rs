@@ -9,7 +9,7 @@
 use super::*;
 use std::io::Read as _;
 
-const FILE: &str = "account-marks.json";
+pub(crate) const FILE: &str = "account-marks.json";
 const LIMIT: u64 = 64 * 1024;
 /// An emoji grapheme as the desktop accepts it: at most 32 UTF-16 units.
 const MAX_EMOJI_UNITS: usize = 32;

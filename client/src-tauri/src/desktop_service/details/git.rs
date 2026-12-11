@@ -11,23 +11,35 @@ pub(super) struct Binding {
 }
 
 impl Hub {
-    pub(super) fn git_current(&self, key: &Key, pump: &crate::pump::Pump) -> bool {
+    fn git_binding_current(&self, key: &Key, b: &Binding, pump: &crate::pump::Pump) -> bool {
         let Some(source) = self.sources.get(&key.computer).filter(|s| s.online) else {
             return false;
         };
-        self.git_bindings.get(key).is_some_and(|bindings| {
-            bindings.iter().any(|b| {
-                b.serial == source.serial
-                    && b.source.2 == source.generation
-                    && self
-                        .lease
-                        .as_ref()
-                        .is_some_and(|lease| lease.epoch == b.source.0)
-                    && pump.git_scope(&key.computer, &b.row).is_some_and(|row| {
-                        row.source.as_ref() == Some(&b.source) && row.path == key.key
-                    })
+        b.serial == source.serial
+            && b.source.2 == source.generation
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.epoch == b.source.0)
+            && pump.git_scope(&key.computer, &b.row).is_some_and(|row| {
+                row.source.as_ref() == Some(&b.source) && row.path == key.key
             })
+    }
+
+    pub(super) fn git_current(&self, key: &Key, pump: &crate::pump::Pump) -> bool {
+        self.git_bindings.get(key).is_some_and(|bindings| {
+            bindings
+                .iter()
+                .any(|b| self.git_binding_current(key, b, pump))
         })
+    }
+}
+
+pub(super) fn unavailable(key: &Key, code: &str) -> Change {
+    Change::Git {
+        computer: ComputerId(key.computer.clone()),
+        key: key.key.clone(),
+        update: zerus_client_core::GitUpdate::Unavailable { code: code.into() },
     }
 }
 
@@ -66,17 +78,16 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
         wanted
             .iter()
             .filter_map(|row| {
-                // A cached/staging baseline is not current checkout evidence.
-                if !dirty.progress.contains_key(&row.computer) {
-                    return None;
-                }
                 let source = dirty.sources.get(&row.computer).filter(|s| s.online)?;
                 Some((
                     row.computer.clone(),
                     (
-                        snapshot.epoch.clone()?,
-                        source.incarnation,
-                        source.generation,
+                        (
+                            snapshot.epoch.clone()?,
+                            source.incarnation,
+                            source.generation,
+                        ),
+                        dirty.progress.contains_key(&row.computer),
                     ),
                 ))
             })
@@ -92,7 +103,8 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
     let mut desired = BTreeMap::<Key, Vec<Binding>>::new();
     let mut per_computer = BTreeMap::<String, usize>::new();
     for interest in &wanted {
-        let Some(scope) = scopes.get(&interest.computer) else {
+        // A cached or staging baseline cannot open a Git route.
+        let Some((scope, true)) = scopes.get(&interest.computer) else {
             continue;
         };
         let Some(source) = hub
@@ -134,20 +146,44 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
         });
     }
     let removals = hub
-        .routes
+        .git_bindings
         .keys()
+        .chain(hub.routes.keys())
         .filter(|key| key.topic == topic::GIT && !desired.contains_key(*key))
         .cloned()
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
+    let mut suspended = BTreeMap::new();
     for key in removals {
+        // Retire the route as before. Keep a display binding only when a
+        // refused local walk left this exact subscribed row and source in place.
+        let pending: Vec<_> = match (
+            key.computer.is_empty(),
+            scopes.get(&key.computer),
+            hub.git_bindings.get(&key),
+        ) {
+            (true, Some((scope, false)), Some(bindings)) => bindings
+                .iter()
+                .filter(|binding| {
+                    &binding.source == scope
+                        && wanted.iter().any(|row| {
+                            row.computer == key.computer && row.key == binding.row
+                        })
+                        && hub.git_binding_current(&key, binding, &shared.pump)
+                })
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let had_route = hub.routes.contains_key(&key);
         hub.unfollow(&key);
-        shared.pump.push(Change::Git {
-            computer: ComputerId(key.computer),
-            key: key.key,
-            update: zerus_client_core::GitUpdate::Unavailable {
-                code: "git_interest_retired".into(),
-            },
-        });
+        if pending.is_empty() {
+            shared.pump.push(unavailable(&key, "git_interest_retired"));
+        } else {
+            if had_route {
+                shared.pump.push(unavailable(&key, "git_catalog_pending"));
+            }
+            suspended.insert(key, pending);
+        }
     }
     let replaced = desired
         .iter()
@@ -155,15 +191,17 @@ pub(super) fn reconcile(shared: &Arc<Shared>) {
             hub.git_bindings.get(*key).is_some_and(|old| {
                 old.first()
                     .zip(bindings.first())
-                    .is_some_and(|(a, b)| a.serial != b.serial)
+                    .is_some_and(|(a, b)| a.serial != b.serial || a.source != b.source)
             })
         })
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
     for key in replaced {
         hub.unfollow(&key);
+        shared.pump.push(unavailable(&key, "git_interest_retired"));
     }
     hub.git_bindings = desired.clone();
+    hub.git_bindings.extend(suspended);
     for key in desired.keys() {
         // A terminal refusal stays halted until the row leaves the interest
         // set or the original source is replaced. No automatic busy retry.
@@ -195,6 +233,30 @@ mod tests {
             lease: uuid::Uuid::new_v4().to_string(),
         }
     }
+
+    #[test]
+    fn a_disconnect_clears_a_checkout_whose_route_is_suspended() {
+        let mut hub = Hub::default();
+        let key = Key {
+            computer: String::new(),
+            topic: topic::GIT.into(),
+            key: "/fixture".into(),
+        };
+        hub.git_bindings.insert(
+            key.clone(),
+            vec![Binding {
+                row: "run:a".into(),
+                serial: 1,
+                source: ("fixture-epoch".into(), 1, 1),
+            }],
+        );
+        let changes = hub.disconnect();
+        assert!(matches!(&changes[..], [Change::Git {
+            computer, key: path, update: zerus_client_core::GitUpdate::Unavailable { code },
+        }] if computer.is_local() && path == &key.key && code == "service_unavailable"));
+        assert!(hub.git_bindings.is_empty());
+    }
+
     #[test]
     fn git_admission_needs_the_original_native_row_source_and_path() {
         let mut hub = Hub {

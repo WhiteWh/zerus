@@ -1140,6 +1140,27 @@ impl DraftStore {
         );
     }
 
+    pub fn resolve_cleared_waiting(
+        &self,
+        key: &str,
+        head: outbox::Entry,
+        remaining: Vec<outbox::Entry>,
+        draft: Option<StoredDraft>,
+        done: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) {
+        let (root, owned) = (self.root.clone(), key.to_owned());
+        self.writer.enqueue(
+            key,
+            false,
+            Box::new(move || {
+                done(match draft {
+                    Some(draft) => outbox::restore_waiting(&root, &owned, &head, &draft),
+                    None => outbox::remove_cleared_waiting(&root, &owned, &head, &remaining),
+                });
+            }),
+        );
+    }
+
     /// Visits one bounded portion of this store's saved queues on its writer.
     pub fn scan_outboxes(
         &self,
@@ -1163,7 +1184,10 @@ impl DraftStore {
         self.writer.enqueue(
             key,
             false,
-            Box::new(move || done(loaded(load_once(&root, &owned)))),
+            Box::new(move || {
+                let _ = outbox::recover_restore(&root, &owned);
+                done(loaded(load_once(&root, &owned)));
+            }),
         );
     }
 

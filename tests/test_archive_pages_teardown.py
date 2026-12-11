@@ -1,5 +1,6 @@
 """Fixture exit custody, including a real helper delayed before lease admission."""
 import errno
+import gc
 import os
 from pathlib import Path
 import shutil
@@ -10,7 +11,9 @@ import threading
 import time
 import unittest
 from unittest import mock
+import weakref
 import test_archive_pages as pages
+import helper_custody
 
 
 @unittest.skipUnless(os.name=='posix','Detached archive fixture helpers are Unix-only')
@@ -61,7 +64,7 @@ class ArchiveTeardown(unittest.TestCase):
         self.remove_stand_in_root(case)
     def test_lifetime_read_error_retains_the_root(self):
         case=self.case()
-        with mock.patch.object(pages.select,'select',side_effect=OSError(errno.EIO,'fixture lifetime read failed')):
+        with mock.patch.object(helper_custody.select,'select',side_effect=OSError(errno.EIO,'fixture lifetime read failed')):
             with self.assertRaisesRegex(AssertionError,'fixture lifetime read failed'):case.tearDown()
         case.doCleanups();self.assertTrue(case.root.exists())
         self.remove_stand_in_root(case)
@@ -101,10 +104,10 @@ class ArchiveTeardown(unittest.TestCase):
                     self.assertIn('coverage is incomplete',result.stderr)
                 os.close(ready_writer);ready_writer=None
                 os.close(release_reader);release_reader=None
-                self.assertTrue(pages.select.select([ready],[],[],10)[0],'Real helper never reached its pre-entry barrier')
+                self.assertTrue(helper_custody.select.select([ready],[],[],10)[0],'Real helper never reached its pre-entry barrier')
                 self.assertEqual(os.read(ready,1),b'R')
-                self.assertFalse(pages.select.select([case.custody.reader],[],[],0)[0])
-                native_select=pages.select.select
+                self.assertFalse(helper_custody.select.select([case.custody.reader],[],[],0)[0])
+                native_select=helper_custody.select.select
                 def observe_wait(readers,writers,errors,timeout):
                     if readers==[case.custody.reader]:
                         self.assertIsNone(case.custody.writer)
@@ -115,7 +118,7 @@ class ArchiveTeardown(unittest.TestCase):
                     try:case.tearDown()
                     except BaseException as error:errors.append(error)
                     finally:finished.set()
-                with mock.patch.object(pages.select,'select',side_effect=observe_wait):
+                with mock.patch.object(helper_custody.select,'select',side_effect=observe_wait):
                     thread=threading.Thread(target=teardown,daemon=True);thread.start()
                     self.assertTrue(waiting.wait(10),'Teardown never waited on real helper exit')
                     self.assertFalse(finished.is_set(),'Pre-entry helper was mistaken for a settled scope')
@@ -132,6 +135,76 @@ class ArchiveTeardown(unittest.TestCase):
                 for fd in (release,release_reader,ready_writer,ready):
                     if fd is not None:os.close(fd)
                 if thread is not None:thread.join(35)
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("tmux"), "Private Unix tmux fixtures are required")
+class ListingTeardown(unittest.TestCase):
+    def test_native_loops_borrowed_command_and_teardown_share_custody(self):
+        import test_claude_loops_native as loops
+        import test_pause as pause
+
+        with tempfile.TemporaryDirectory(prefix="borrowed-listing-") as parent:
+            with mock.patch.object(tempfile, "tempdir", parent):
+                case = loops.NativeClaudeLoops()
+                # The borrowed setup uses a scripted agent. This control does
+                # not start Claude or the native case's loopback model.
+                pause.Harness.setUp(case)
+            custody = case.custody
+            writer = custody.writer
+            commands = []
+            real_run = subprocess.run
+
+            def observe(argv, **kwargs):
+                if argv[0] == str(pause.HGS):
+                    commands.append((tuple(argv[1:]), kwargs.get("pass_fds")))
+                return real_run(argv, **kwargs)
+
+            try:
+                with mock.patch.object(subprocess, "run", side_effect=observe):
+                    self.assertIn("hgs", case.hgs("--version"))
+                    case.tearDown()
+                self.assertEqual(commands, [
+                    (("--version",), (writer,)),
+                    (("listing-index", "disable"), (writer,)),
+                ])
+                self.assertTrue(custody.settled)
+                self.assertFalse(case.root.exists())
+            finally:
+                custody.close()
+
+    def test_read_marks_timeout_preserves_root_after_fixture_release_and_closes_pipe(self):
+        import test_read_marks as marks
+
+        with tempfile.TemporaryDirectory(prefix="held-read-marks-") as parent:
+            with mock.patch.object(tempfile, "tempdir", parent):
+                case = marks.ReadMarks()
+                case.setUp()
+            root = case.root
+            custody = case.custody
+            reader, writer = custody.reader, custody.writer
+            held = os.dup(writer)
+            case.HELPER_TIMEOUT = .05
+            try:
+                try:
+                    with self.assertRaisesRegex(AssertionError, "did not exit before teardown"):
+                        case.tearDown()
+                finally:
+                    case.doCleanups()
+                released = weakref.ref(case)
+                del case
+                gc.collect()
+                self.assertIsNone(released())
+                os.fstat(held)
+                with self.subTest("fixture root"):
+                    self.assertTrue(root.is_dir())
+                for fd in (reader, writer):
+                    with self.subTest(fd=fd):
+                        with self.assertRaises(OSError) as closed:
+                            os.fstat(fd)
+                        self.assertEqual(closed.exception.errno, errno.EBADF)
+            finally:
+                os.close(held)
+                custody.close()
 
 
 if __name__=='__main__':unittest.main()

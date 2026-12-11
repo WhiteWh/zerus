@@ -140,7 +140,7 @@ struct MarkdownBlockView: View {
                 .foregroundStyle(checked ? Theme.mint : Theme.muted)
                 .accessibilityLabel(checked ? "Done" : "Not done")
         } else if let start {
-            Text("\(start + index).").monospacedDigit().foregroundStyle(Theme.muted)
+            Text("\(item.number ?? (start + index)).").monospacedDigit().foregroundStyle(Theme.muted)
         } else {
             Text("•").foregroundStyle(Theme.muted)
         }

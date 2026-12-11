@@ -25,6 +25,10 @@ import { NOTICE_MODES, type NoticeMode } from "./leadNotices";
 const encoder = new TextEncoder();
 const webgl = typeof navigator !== "undefined" && /Mac|Windows/.test(navigator.userAgent);
 const SCROLLBACK = 5000;
+// Below this size Codex can clip its composer. Scroll the tab while reserving
+// enough terminal cells for the composer and tmux's status bar.
+const CODEX_MIN_COLS = 28;
+const CODEX_MIN_ROWS = 8;
 
 function imagePasteFailure(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
@@ -44,6 +48,7 @@ function theme() {
 
 export function TerminalTab() {
   let host!: HTMLDivElement;
+  const isCodex = () => selected()?.agent === "codex";
   const [live, setLive] = createSignal<{ term: XTerm; measure: () => void } | undefined>();
   const [folds, setFolds] = createSignal<ReturnType<typeof mountTerminalNotices> | undefined>();
   const [imagePasteError, setImagePasteError] = createSignal("");
@@ -137,7 +142,17 @@ export function TerminalTab() {
       } catch { /* the DOM renderer stays */ }
     }
     if (gone) { term.dispose(); return; }
-    const measure = () => { if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit(); };
+    const measure = () => {
+      if (host.clientWidth <= 0 || host.clientHeight <= 0) return;
+      if (isCodex()) {
+        const fitted = fit.proposeDimensions();
+        if (fitted && (fitted.cols < CODEX_MIN_COLS || fitted.rows < CODEX_MIN_ROWS)) {
+          term.resize(Math.max(fitted.cols, CODEX_MIN_COLS), Math.max(fitted.rows, CODEX_MIN_ROWS));
+          return;
+        }
+      }
+      fit.fit();
+    };
     measure();
     const screen: Screen = {
       write: (bytes, done) => term.write(bytes, done), paste: (text) => term.paste(text), reset: () => term.reset(), size: () => ({ cols: term.cols, rows: term.rows }),
@@ -290,7 +305,7 @@ export function TerminalTab() {
           <button class="icon-btn small" aria-label={tr("Dismiss")} onClick={() => setImagePasteError("")}><Icon name="x" size={14} /></button>
         </div>
       </Show>
-      <div class="term-host" data-shortcut-context="terminal" ref={host} onContextMenu={onContextMenu} />
+      <div class="term-host" classList={{ "term-host--codex": isCodex() }} data-shortcut-context="terminal" ref={host} onContextMenu={onContextMenu} />
       <Show when={confirming()}>{(item) => <ClearInputConfirm text={item().text} origin={item().origin}
         cancel={() => setConfirming(undefined)} confirm={() => void confirmClear(item().key, item().text)} />}</Show>
       <Show when={reviewing()}>{(item) => <InputAcknowledgmentConfirm origin={item().origin}

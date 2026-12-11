@@ -444,12 +444,21 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertIn("'windows-tests': json.loads(os.environ['RUN_WINDOWS'])", job((ROOT / '.github/workflows/checks.yml').read_text(), 'gate'))
         self.assertIn("rustup toolchain install 1.100.1 --profile minimal --component clippy", windows)
         # The runner's stdin is a synchronous pipe that Windows OpenSSH never exits on.
-        for line in ("cargo test --locked </dev/null", "test_windows_client.py -v </dev/null",
+        for line in ("cargo test --locked -- --skip desktop::notifications::windows::native::tests </dev/null",
+                     "test_windows_client.py -v </dev/null",
                      "test_windows_lifecycle test_windows_hooks test_backend_contract </dev/null",
                      "test_windows_mobile_gateway.py -v </dev/null",
                      "--output artifacts/zerus-windows-x86_64.zip </dev/null",
                      "--run --selftest \\\n            </dev/null"):
             self.assertIn(line, unit if line.startswith('cargo test') else windows)
+        # The notification module is isolated in its own process so a 0xc0000005
+        # crash cannot drop the other ~4,700 results. The skip and the separate
+        # step stay paired: removing one without the other fails this guard.
+        self.assertIn("cargo test --locked --bin hgs desktop::notifications::windows::native::tests -- --nocapture </dev/null", unit)
+        self.assertIn("!cancelled() && steps.root-tests.conclusion != 'skipped'", unit)
+        self.assertIn('status=("${PIPESTATUS[@]}")', unit)
+        self.assertIn("NOTIFICATION_TESTS exit_code=$code tee_exit=$tee_code last_reported=", unit)
+        self.assertIn("desktop::notifications::windows::native::tests", unit)
         for line in ("name: windows-x86_64-${{ needs.source.outputs.commit }}",
                      "retention-days: ${{ github.event_name == 'schedule' && 3 || 7 }}",
                      "check-windows-portable.py artifacts/zerus-windows-x86_64.zip --run"):

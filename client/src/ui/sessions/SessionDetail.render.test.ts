@@ -18,7 +18,7 @@ vi.mock("../../i18n", async (original) => {
 });
 vi.mock("@tauri-apps/api/core", async (original) => {
   const core = await original<typeof import("@tauri-apps/api/core")>();
-  return { ...core, invoke: (command: string, args?: Record<string, unknown>) => {
+  return { ...core, convertFileSrc: (path: string, protocol = "asset") => `${protocol}://localhost/${path}`, invoke: (command: string, args?: Record<string, unknown>) => {
     if (transport.composer) return Promise.resolve(transport.composer(command, args));
     if (transport.enablesTeams && (command === "teams_hidden" || command === "teams_follow")) return Promise.resolve(undefined);
     return core.invoke(command, args);
@@ -48,6 +48,8 @@ vi.mock("../../bridge", async (original) => {
     activityPort: { follow: vi.fn(async () => {}), unfollow: vi.fn(async () => {}) },
     terminalStatus: vi.fn(async () => ({ supported: true, available: false, reason: "Private fixture", idle: "Fixture terminal", connecting: "Connecting", disconnected: "Disconnected" })),
     inspectSession: vi.fn(async () => null), composerOpen: vi.fn(async () => null),
+    attachmentFetch: vi.fn<typeof bridge.attachmentFetch>(),
+    attachmentOpen: vi.fn<typeof bridge.attachmentOpen>(),
     sessionFolderStatus: vi.fn(async () => undefined), followTasks: vi.fn(async () => {}),
     reportDetailInvariant: vi.fn(async () => {}),
     archivePage: vi.fn(async () => ({ rows: [], next_cursor: "", previous_cursor: null, total: 0, position: 0 })),
@@ -74,6 +76,7 @@ vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 import * as bridge from "../../bridge";
 import { App } from "../../App";
 import { receive, activity } from "../../store/session";
+import { composer } from "../../store/composer";
 import { selected, setSelectedKey, setDetailTab, detailTab, setSubagentOpen, setMenu, menu, setStateFilter, setSearch } from "../../store/ui";
 import { inspectorTab, type InspectorTab } from "../../store/inspector";
 import { settingsReady, setSetting, restoreSettings } from "../../store/settings";
@@ -214,17 +217,19 @@ it("ignores an outdated OpenCode terminal status for the same selected row", asy
 const queueDraftLabels = {
   en: { send: "Send", queue: "Send queued messages now", retry: "Retry this message", notSent: "Not sent",
     check: "Check Terminal", allow: "Allow retry", notConfirmed: "Delivery not confirmed",
-    wait: "Your draft is kept. Wait for the agent to accept the earlier message, or check Terminal.",
+    kept: "Your draft is kept.", noise: "Wait for the agent to accept the earlier message, or check Terminal.",
     cleared: "The earlier input is no longer pending. Your draft is kept.",
     unobserved: "Your draft is kept. Check Terminal. Send and Retry stay paused until this host confirms the earlier input cleared. Update hgs on older hosts.",
+    dialogUnobserved: "Check Terminal. Send and Retry stay paused until this host confirms the earlier input cleared. Update hgs on older hosts.",
     confirmSend: "Send anyway", confirmCompact: "Compact and send",
     origin: "Sender shown by agent: kimi/example/helper on fixture" },
   ru: { send: "Отправить", queue: "Отправить сообщения из очереди сейчас",
     retry: "Повторить отправку сообщения", notSent: "Не отправлено", check: "Проверить терминал",
     allow: "Разрешить повторную попытку", notConfirmed: "Доставка не подтверждена",
-    wait: "Черновик сохранён. Дождитесь, пока агент примет предыдущее сообщение, или проверьте терминал.",
+    kept: "Черновик сохранён.", noise: "Дождитесь, пока агент примет предыдущее сообщение, или проверьте терминал.",
     cleared: "Предыдущий ввод больше не ожидает подтверждения. Черновик сохранён.",
     unobserved: "Черновик сохранён. Проверьте терминал. Отправка и повтор недоступны, пока компьютер не подтвердит, что предыдущий ввод больше не ожидает подтверждения. На старых компьютерах обновите hgs.",
+    dialogUnobserved: "Проверьте терминал. Отправка и повтор недоступны, пока компьютер не подтвердит, что предыдущий ввод больше не ожидает подтверждения. На старых компьютерах обновите hgs.",
     confirmSend: "Всё равно отправить", confirmCompact: "Сжать и отправить",
     origin: "Агент показывает отправителя: kimi/example/helper на fixture" },
 };
@@ -334,7 +339,15 @@ it.each(["en", "ru"] as const)("keeps a synthetic manager's native queue and ref
   expect(host.querySelector(".act-queue-source")?.textContent).toBe(labels.origin);
   publish({ ...refusal, previous_message_pending: true });
   expect(host.textContent).toContain(labels.notSent);
-  expect(draftState()).toBe(labels.wait);
+  expect(draftState()).toBe(labels.kept);
+  expect(draftState()).not.toContain(labels.noise);
+  const draftStatus = host.querySelector<HTMLElement>(".cmp-draft-status")!;
+  const statusRect = vi.spyOn(draftStatus, "getBoundingClientRect").mockImplementation(() => {
+    const height = Math.max(1, Math.ceil((draftStatus.textContent?.length ?? 0) / 60)) * 20;
+    return { x: 0, y: 0, top: 0, left: 0, right: 600, bottom: height, width: 600, height, toJSON: () => ({}) } as DOMRect;
+  });
+  onTestFinished(() => statusRect.mockRestore());
+  expect(draftStatus.getBoundingClientRect().height).toBe(20);
   expect(editor().value).toBe(draft);
   expect(editor().readOnly).toBe(false);
   expect(draftSend().getAttribute("aria-label")).toBe(labels.send);
@@ -359,7 +372,9 @@ it.each(["en", "ru"] as const)("keeps a synthetic manager's native queue and ref
   publish({ ...refusal, previous_message_pending: true, queue: null });
   expect(button(labels.queue)).toBeUndefined();
   expect(draftSend().disabled).toBe(true);
-  expect(draftState()).toBe(labels.wait);
+  expect(draftState()).toBe(labels.kept);
+  expect(draftState()).not.toContain(labels.noise);
+  expect(draftStatus.getBoundingClientRect().height).toBe(20);
   publish({ ...refusal, previous_message_pending: undefined, queue: null });
   expect(draftState()).toBe(labels.unobserved);
   expect(draftSend().disabled).toBe(true);
@@ -396,7 +411,16 @@ it.each(["en", "ru"] as const)("keeps a synthetic manager's native queue and ref
   }
 
   await vi.waitFor(() => expect(button(labels.confirmSend)?.disabled).toBe(false));
+  publish({ ...refusal, previous_message_pending: true, queue: null });
+  expect(host.querySelector("#composer-dlg-body")?.parentElement?.textContent).not.toContain(labels.noise);
+  expect(button(labels.confirmSend)?.disabled).toBe(true);
+  expect(button(labels.confirmCompact)?.disabled).toBe(true);
+  button(labels.confirmSend)!.click();
+  button(labels.confirmCompact)!.click();
+  await flush();
+  expect(sentBy("send_answer")).toEqual([]);
   publish({ ...refusal, previous_message_pending: undefined, queue: null });
+  expect(host.querySelector("#composer-dlg-body")?.parentElement?.textContent).toContain(labels.dialogUnobserved);
   expect(button(labels.confirmSend)?.disabled).toBe(true);
   expect(button(labels.confirmCompact)?.disabled).toBe(true);
   button(labels.confirmSend)!.click();
@@ -421,6 +445,17 @@ it.each(["en", "ru"] as const)("keeps a synthetic manager's native queue and ref
   await vi.waitFor(() => expect(detailTab()).toBe("terminal"));
   setDetailTab("activity");
   await flush();
+  expect(editor().value).toBe(draft);
+
+  publish({ ...released, text_epoch: 4, uncertain: false, status: "", status_error: false, local: [] });
+  expect(host.querySelector(".cmp-status")).toBeNull();
+  expect(button(labels.allow)).toBeUndefined();
+  expect(draftSend().disabled).toBe(false);
+  expect(editor().value).toBe(draft);
+  publish({ ...released, text_epoch: 5, uncertain: true, status: unknown.error, status_error: true, local: [unknown] });
+  await vi.waitFor(() => expect(button(labels.allow)).toBeDefined());
+  expect(host.querySelector(".cmp-status")?.getAttribute("aria-label")).toBe(unknown.error);
+  expect(draftSend().disabled).toBe(true);
   expect(editor().value).toBe(draft);
 
   const submitted = nativeWire?.pending_zerus_submission ?? {
@@ -477,6 +512,35 @@ it.each(["en", "ru"] as const)("keeps a synthetic manager's native queue and ref
   showState(7);
   put(selectedRow);
   publish({ ...refusal, previous_message_pending: true });
+});
+
+it.each(["en", "ru"] as const)("shows complete queued text in Activity and the inspector in %s", async (lang) => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row = fixtureRow("Complete queued text");
+  const texts = [600, 6000].map(length => {
+    const prefix = lang === "ru" ? "Русский " : "English ";
+    return `${prefix}${(lang === "ru" ? "я" : "x").repeat(length - prefix.length)}`;
+  });
+  const waiting = texts.map((text, index) => ({ request_id: uuid(98900 + index),
+    run_id: row.run_id!, conversation_id: row.conversation_id!, state: "waiting" as const,
+    preview: `${text.slice(0, 240)}…`, text, attachments: [] }));
+  const initial = { ...sessionComposer(row), offers_outbox: true, previous_message_pending: true,
+    waiting_in_zerus: waiting };
+  vi.mocked(bridge.composerOpen).mockImplementation(async session => session?.name === row.name ? initial : null);
+  await open(row);
+  await vi.waitFor(() => {
+    expect(host.querySelectorAll(".act-outbox-preview")).toHaveLength(2);
+    expect(host.querySelectorAll("[data-queue-index] [data-queue-request] button")).toHaveLength(2);
+  });
+  expect([...host.querySelectorAll(".act-outbox-preview")].map(row => row.textContent)).toEqual(texts);
+  const buttons = [...host.querySelectorAll<HTMLButtonElement>("[data-queue-index] [data-queue-request] button")];
+  for (const [index, button] of buttons.entries()) {
+    expect(button.querySelector(".irow-val")?.textContent).toBe(texts[index]);
+    expect(button.querySelector(".irow-val")?.classList.contains("ell")).toBe(false);
+    expect(button.getAttribute("aria-label")).toContain(`: ${index + 1}: ${texts[index]}`);
+  }
 });
 
 it.each(["en", "ru"] as const)("uses the same single Send for click and Enter in %s", async (lang) => {
@@ -692,6 +756,54 @@ it.each(["en", "ru"] as const)("uses the same single Send for click and Enter in
   await vi.waitFor(() => expect(detailTab()).toBe("terminal"));
   expect(commands.filter(name => name === "send_message")).toHaveLength(3);
 
+});
+
+it("restores a cleared Waiting row into the current editor without sending", async () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row = fixtureRow("Cleared fixture");
+  const requestId = uuid(99101);
+  const initial = { ...sessionComposer(row), available: true, unavailable_reason: "", offers_outbox: true };
+  const binding: NonNullable<ComposerView["cleared_waiting"]> = {
+    handle: initial.handle, key: initial.key, request_id: requestId,
+    selection_epoch: 7, route_revision: 3, queue_revision: 9, editor_revision: 4,
+    clear: {
+      id: uuid(99102), name: row.name, session_id: row.session_id!, run_id: row.run_id!,
+      predecessor: "cleared-conversation", reset: true, successor: row.conversation_id!,
+    },
+  };
+  const original = {
+    ...initial,
+    text: "Existing editor",
+    cleared_waiting: binding,
+    waiting_in_zerus: [{
+      request_id: requestId, run_id: row.run_id!, conversation_id: binding.clear.predecessor,
+      state: "waiting" as const, text: "Original waiting message", preview: "Original waiting message",
+    }],
+  };
+  vi.mocked(bridge.composerOpen).mockImplementation(async session => session?.name === row.name ? original : null);
+  const calls: Array<{ name: string; args: unknown }> = [];
+  transport.composer = (name, args) => {
+    calls.push({ name, args });
+    if (name === "composer_remove_waiting") return {
+      ...initial, text_epoch: initial.text_epoch + 1,
+      text: "Existing editor\n\nOriginal waiting message", waiting_in_zerus: [],
+    };
+  };
+  await open(row);
+  const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>(".act-scroll button")]
+    .find(element => element.textContent?.trim() === label);
+  await vi.waitFor(() => expect(button("Review queued message…")).toBeDefined());
+  button("Review queued message…")!.click();
+  button("Restore as draft")!.click();
+  await vi.waitFor(() => expect(host.querySelector(".act-outbox")).toBeNull());
+  expect(host.querySelector<HTMLTextAreaElement>(".cmp-editor")?.value).toBe("Existing editor\n\nOriginal waiting message");
+  expect(calls.filter(call => call.name === "composer_remove_waiting")).toEqual([{
+    name: "composer_remove_waiting",
+    args: { handle: initial.handle, request_id: requestId, intent: { kind: "cleared", binding, restore: true } },
+  }]);
+  expect(calls.some(call => call.name === "send_message")).toBe(false);
 });
 
 const submissionLifecycleCases = [
@@ -1255,6 +1367,88 @@ function sessionComposer(row: ViewRow): ComposerView {
   };
 }
 
+it("keeps inherited Codex person rows and the current message in page context", async () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(500);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row = fixtureRow("Forked Activity");
+  const request = uuid(99117);
+  const current: LocalMessage = {
+    id: request, text: "Current request", status: "sent", attachments: [], run_id: row.run_id!, conversation_id: row.conversation_id!,
+    submitted_at: 200, error: "", uncertain: false, message_id: null, submitted_text: null, source: null, voice: null,
+  };
+  let draft = { ...sessionComposer(row), available: true, unavailable_reason: "", can_send: true, local: [current] };
+  vi.mocked(bridge.composerOpen).mockImplementation(async session => session?.name === row.name ? draft : null);
+  await open(row);
+  const inherited = [
+    { type: "UserPromptSubmit", source: "codex_transcript", inherited_from: "codex/example/parent", conversation_id: "parent", message_id: "msg_parent", detail: "Parent prompt", at: 100 },
+    { type: "UserPromptSubmit", source: "codex_transcript", inherited_from: "codex/example/parent", conversation_id: "parent", message_id: "event-parent", detail: "Parent prompt", at: 100.001 },
+    { type: "AgentMessage", source: "codex_transcript", inherited_from: "codex/example/parent", conversation_id: "parent", message_id: "reply-parent", detail: "Parent reply", at: 101 },
+  ];
+  draft = { ...draft, local: [] };
+  receive({ ...emptyBatch(), composer: draft, activity: [{ computer: "", key: `run:${row.run_id}`, kind: "state", payload: {
+    rev: 1, value: { run_id: row.run_id, conversation_id: row.conversation_id, inherited_history: inherited },
+  } }] });
+  await vi.waitFor(() => expect(host.textContent).toContain("Parent reply"));
+  const rows = [...host.querySelectorAll<HTMLElement>(".act-virtual-row")];
+  const rowId = (item: HTMLElement) => item.querySelector<HTMLElement>("[id]")?.id ?? item.id;
+  const parent = rows.filter(item => item.textContent?.includes("Parent prompt"));
+  expect(parent.map(rowId)).toEqual([
+    "item-pcodex_transcript:parent:UserPromptSubmit:msg_parent",
+    "item-pcodex_transcript:parent:UserPromptSubmit:event-parent",
+  ]);
+  const currentRow = rows.findIndex(item => rowId(item) === `item-local-${request}`);
+  const fork = rows.findIndex(item => item.textContent?.includes("Forked here"));
+  expect(fork).toBeGreaterThan(rows.findIndex(item => rowId(item) === rowId(parent[1])));
+  expect(currentRow).toBeGreaterThan(fork);
+});
+
+it("keeps Watch inherited prompts and places the current receipt in conversation order", async () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(500);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row = { ...fixtureRow("Forked Activity"), name: "codex/example/fork", agent: "codex" };
+  const request = uuid(99117);
+  const current: LocalMessage = {
+    id: request, text: "Current request", status: "sent", attachments: [], run_id: row.run_id!, conversation_id: row.conversation_id!,
+    submitted_at: 200, error: "", uncertain: false, message_id: null, submitted_text: null, source: null, voice: null,
+  };
+  let draft = { ...sessionComposer(row), available: true, unavailable_reason: "", can_send: true, local: [current] };
+  vi.mocked(bridge.composerOpen).mockImplementation(async session => session?.name === row.name ? draft : null);
+  await open(row);
+  const inherited = [
+    { type: "UserPromptSubmit", source: "codex_transcript", inherited_from: "codex/example/parent", conversation_id: "parent", message_id: "msg_parent", detail: "Parent prompt", at: 100 },
+    { type: "UserPromptSubmit", source: "codex_transcript", inherited_from: "codex/example/parent", conversation_id: "parent", message_id: "event-parent", detail: "Parent prompt", at: 100.001 },
+    { type: "AgentMessage", source: "codex_transcript", inherited_from: "codex/example/parent", conversation_id: "parent", message_id: "reply-parent", detail: "Parent reply", at: 101 },
+  ];
+  await vi.waitFor(() => expect(host.querySelector(`#item-local-${request}`)).not.toBeNull());
+  const scope = { run_id: row.run_id, conversation_id: row.conversation_id };
+  const receipt = { ...scope, type: "UserPromptSubmit", source: "hgs_delivery", seq: 10,
+    detail: current.text, message_id: request, at: 201 };
+  const reply = { ...scope, type: "AgentMessage", seq: 11, detail: "Child reply", at: 205 };
+  const provider_messages = inherited.map(({ type, ...event }) => ({ ...event, type: "Inherited", inherited_type: type }));
+  draft = { ...draft, local: [] };
+  const key = `run:${row.run_id}`;
+  receive({ ...emptyBatch(), composer: draft, activity: [
+    { computer: "", key, kind: "replace", payload: { events: [receipt, reply], cursor: 11 } },
+    { computer: "", key, kind: "state", payload: {
+      rev: 1, value: { ...scope, codex_inherited_history: true, provider_messages },
+    } },
+  ] });
+  await vi.waitFor(() => expect(host.textContent).toContain("Parent reply"));
+  const rows = [...host.querySelectorAll<HTMLElement>(".act-virtual-row")];
+  const rowId = (item: HTMLElement) => item.querySelector<HTMLElement>("[id]")?.id ?? item.id;
+  expect(rows.map(rowId)).toEqual([
+    "item-inherited-pcodex_transcript:parent:UserPromptSubmit:msg_parent",
+    "item-pcodex_transcript:parent:UserPromptSubmit:msg_parent",
+    "item-pcodex_transcript:parent:UserPromptSubmit:event-parent",
+    "item-pcodex_transcript:parent:AgentMessage:reply-parent",
+    `item-forked-local-${request}`,
+    `item-local-${request}`,
+    "item-s11",
+  ]);
+});
+
 it.each(["en", "ru"] as const)("dismisses a past Kimi compaction notice without using a delivery action in %s", async (lang) => {
   transport.language = lang;
   const labels = lang === "ru" ? {
@@ -1378,7 +1572,444 @@ it("shows terminal-only Send recovery in Activity and uses guarded local actions
 });
 
 
-it("shows a busy Codex text match and its native record without confirming delivery", async () => {
+it("reconciles direct Claude terminal receipts with exact native prompts in Activity", async () => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.matches(".act-scroll") ? 24_000 : 400;
+  });
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row: ViewRow = { ...fixtureRow("Direct Claude"), name: "claude/example/direct", agent: "claude" };
+  const scope = { run_id: row.run_id!, conversation_id: row.conversation_id! };
+  const detail = "Identical input in two distinct sends";
+  const direct = (index: number) => {
+    const request = uuid(99000 + index), prompt = uuid(99100 + index), native = uuid(99200 + index);
+    return {
+      local: { ...scope, id: request, text: detail, status: "sent", attachments: [],
+        submitted_at: 100, error: "", uncertain: false, message_id: request,
+        submitted_text: detail, source: null, voice: null,
+        claude_native_input: { uuid: native, prompt_id: prompt },
+      } as LocalMessage,
+      hook: { ...scope, seq: index, type: "UserPromptSubmit", at: 101, detail, claude_prompt_id: prompt, agent_id: "" },
+      body: { type: "UserMessageBody", source: "claude_transcript", at: 100.9, detail,
+        conversation_id: scope.conversation_id, message_id: native, claude_prompt_id: prompt },
+    };
+  };
+  const first = direct(1), second = direct(2);
+  const view = { ...sessionComposer(row), available: true, local: [] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  const key = (await open(row)).slice(1);
+  let rev = 1;
+  const frame = async (label: string, locals: LocalMessage[], hooks: (typeof first.hook)[], bodies: (typeof first.body)[], ids: string[]) => {
+    rev++;
+    receive({ ...emptyBatch(), composer: { ...view, local: locals, rev }, activity: [
+      { computer: "", key, kind: "replace", payload: { events: hooks, cursor: Math.max(0, ...hooks.map(hook => hook.seq)) } },
+      { computer: "", key, kind: "state", payload: { rev, value: { ...scope, user_message_bodies: bodies } } },
+    ] });
+    await vi.waitFor(() => {
+      const visible = [...host.querySelectorAll(".activity [id^=item-]")]
+        .filter(item => item.textContent?.includes(detail)).map(item => item.id).sort();
+      expect(visible, label).toEqual(ids.map(id => `item-${id}`).sort());
+    });
+  };
+  const localId = (local: LocalMessage) => `local-${local.id}`;
+  await frame("opening a saved conversation with only its native history", [], [first.hook], [first.body], ["s1"]);
+  await frame("hook exists before the native proof", [first.local], [first.hook], [], [localId(first.local), "s1"]);
+  await frame("the receipt's native prompt arrives", [first.local], [first.hook], [first.body], [localId(first.local)]);
+  expect(host.querySelector(`#item-${localId(first.local)} .act-receipt`)?.textContent).toBe("Sent");
+  const native = { ...first.hook, seq: 4, source: "claude_transcript", message_id: first.body.message_id };
+  await frame("a scoped native transcript event can stand on its own", [first.local], [native], [], [localId(first.local)]);
+  await frame("two displayed rows claim the same native input", [first.local], [first.hook, native], [first.body],
+    [localId(first.local), "s1", "s4"]);
+  await frame("two transcript bodies claim the same prompt", [first.local], [first.hook],
+    [first.body, { ...second.body, claude_prompt_id: first.body.claude_prompt_id }], [localId(first.local), "s1"]);
+  const conflictingBody = { ...first.body, claude_prompt_id: second.body.claude_prompt_id };
+  await frame("the conflicting claim arrives first", [first.local], [first.hook], [conflictingBody], [localId(first.local), "s1"]);
+  await frame("the exact pair cannot erase the conflicting native UUID", [first.local], [first.hook],
+    [conflictingBody, first.body], [localId(first.local), "s1"]);
+  await frame("a second hook claims the same prompt", [first.local],
+    [first.hook, { ...first.hook, seq: 3 }], [first.body], [localId(first.local), "s1", "s3"]);
+  await frame("a matching prompt from a previous run", [first.local], [{ ...first.hook, run_id: uuid(99301) }],
+    [first.body], [localId(first.local), "s1"]);
+  await frame("a competing prompt from a different run", [first.local],
+    [first.hook, { ...first.hook, seq: 3, run_id: uuid(99301) }], [first.body], [localId(first.local), "s1", "s3"]);
+  await frame("a matching receipt from another conversation", [{ ...first.local, conversation_id: uuid(99303) }],
+    [first.hook], [first.body], [localId(first.local), "s1"]);
+  await frame("a matching outbox hook cannot claim a direct send", [first.local],
+    [{ ...first.hook, claude_outbox_request_id: uuid(99302) } as typeof first.hook], [first.body], [localId(first.local), "s1"]);
+  const unknown = { ...first.local, status: "error", uncertain: true, error: "Delivery not confirmed" } as LocalMessage;
+  await frame("an ambiguous delivery remains separately visible", [unknown], [first.hook], [first.body], [localId(unknown), "s1"]);
+  expect(host.querySelector(`#item-${localId(unknown)} .act-stamp`)?.textContent).toBe("Delivery not confirmed");
+  await frame("equal but distinct native inputs", [first.local, second.local], [first.hook, second.hook],
+    [first.body, second.body], [localId(first.local), localId(second.local)]);
+  const rival = { ...first.local, id: uuid(99300) };
+  await frame("two receipts claim the same native input", [first.local, second.local, rival], [first.hook, second.hook],
+    [first.body, second.body], [localId(first.local), localId(rival), "s1", localId(second.local)]);
+});
+
+async function openStableClaudeSend(text: string, files: boolean, summaryOnly = false) {
+  const { loadMarkdown } = await import("./markdown"); await loadMarkdown();
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  const rects = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const height = this.matches(".act-scroll") ? 2_400 : this.matches(".act-virtual-row") ? 240 : 400;
+    return { x: 0, y: 0, top: 0, left: 0, right: 700, bottom: height, width: 700, height, toJSON: () => ({}) } as DOMRect;
+  });
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 0));
+  vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); rects.mockRestore(); vi.unstubAllGlobals(); });
+  const fixture = fixtureRow("Stable direct Claude send");
+  const row: ViewRow = { ...fixture, name: fixture.name.replace("codex/", "claude/"), agent: "claude" };
+  const scope = { run_id: row.run_id!, conversation_id: row.conversation_id! };
+  const identifier = 99_500 + serial * 10;
+  const request = uuid(identifier + 1), prompt = uuid(identifier + 2), native = uuid(identifier + 3);
+  const draftFiles: ComposerView["attachments"] = files
+    ? [{ name: "report.txt", mime: "text/plain", reference: "[File #1]", bytes: 12, path: "zerus-file://report.txt", excerpt: "report" }] : [];
+  const localFiles: LocalMessage["attachments"] = files
+    ? [{ name: "report.txt", mime: "text/plain", reference: "[File #1]", bytes: 12,
+      preview_path: `cache/${"a".repeat(64)}/report.txt`, image_size: { width: 80, height: 50 } }] : [];
+  const raw = files ? `${text} (Read the attached file at "/fixture/attachments/message-A1/01-report.txt")` : text;
+  const sending: LocalMessage = { ...scope, id: request, text, status: "sending", attachments: localFiles,
+    submitted_at: 100, error: "", uncertain: false, message_id: null, submitted_text: null, source: null, voice: null };
+  const sent: LocalMessage = { ...sending, status: "sent", message_id: request, submitted_text: raw,
+    claude_native_input: { uuid: native, prompt_id: prompt } };
+  const receiptFiles = files ? [{ request_id: request, index: 0, name: "report.txt", mime: "text/plain",
+    reference: "[File #1]", bytes: 12 }] : [];
+  const receipt = { ...scope, type: "UserPromptSubmit", source: "hgs_delivery", message_id: request,
+    claude_terminal: true, claude_native_input: { uuid: native, prompt_id: prompt }, at: 100,
+    detail: text, submitted_text: raw, attachments: receiptFiles };
+  const hook = { ...scope, seq: 1, at: 101, type: "UserPromptSubmit", detail: raw,
+    claude_prompt_id: prompt, agent_id: "" };
+  const body = { conversation_id: scope.conversation_id, source: "claude_transcript", type: "UserMessageBody",
+    at: 100.9, detail: text, message_id: native, claude_prompt_id: prompt };
+  const initial: ComposerView = { ...sessionComposer(row), handle: identifier,
+    available: true, can_send: true, unavailable_reason: "", attachments_available: true, text, attachments: draftFiles, local: [] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(initial);
+  const calls: string[] = [];
+  transport.composer = command => {
+    calls.push(command);
+    return command === "send_message" ? { kind: "accepted", waiting: false,
+      view: { ...initial, text: "", text_epoch: 2, rev: 2, local: [sending] } } : undefined;
+  };
+  const key = (await open(row)).slice(1);
+  const send = host.querySelector<HTMLButtonElement>(".cmp-actions .primary")!;
+  await vi.waitFor(() => expect(send.disabled).toBe(false));
+  send.click();
+  await vi.waitFor(() => expect(calls).toContain("send_message"));
+  const id = `item-local-${request}`;
+  const present = () => host.querySelector<HTMLElement>(`#${id}`);
+  await vi.waitFor(() => expect(present(), host.querySelector(".act-scroll")?.textContent).not.toBeNull());
+  await vi.waitFor(() => expect(present()?.querySelector(".act-stamp")?.textContent).toBe("Sending…"));
+  const more = [...present()!.querySelectorAll("button")].find(button => button.textContent === "Show more");
+  more?.click(); await flush();
+  const article = present()!, virtualRow = article.closest(".act-virtual-row")!;
+  const scroller = article.closest<HTMLElement>(".act-scroll")!;
+  const extent = () => scroller.querySelector<HTMLElement>(".act-virtual")!.style.minHeight;
+  await vi.waitFor(() => expect(extent()).toBe("240px"));
+  const initialRect = article.getBoundingClientRect();
+  const removed: Node[] = [];
+  const watcher = new MutationObserver(records => {
+    for (const record of records) for (const node of record.removedNodes) {
+      if (node === article || node === virtualRow || node.contains(article)) removed.push(node);
+    }
+  });
+  watcher.observe(scroller, { childList: true, subtree: true });
+  onTestFinished(() => watcher.disconnect());
+  let revision = 2;
+  const publish = (locals: LocalMessage[], events: unknown[], bodies: unknown[] = [body], evidence = receipt,
+    evidenceScope = scope, messageEvents: unknown[] = []) => {
+    revision++;
+    receive({ ...emptyBatch(), composer: { ...initial, text: "", local: locals, rev: revision }, activity: [
+      { computer: "", key, kind: "replace", payload: { events, cursor: 2 } },
+      { computer: "", key, kind: "state", payload: { rev: revision, value: { ...evidenceScope,
+        message_events: messageEvents, user_message_bodies: bodies, attachment_messages: files ? [evidence] : [] } } },
+    ] });
+  };
+  const stable = async (label: string, expectedExtent = "240px") => {
+    await vi.waitFor(() => expect(present(), label).toBe(article));
+    expect(present()?.closest(".act-virtual-row")).toBe(virtualRow);
+    expect(article.getBoundingClientRect()).toMatchObject({ width: initialRect.width, height: initialRect.height });
+    expect([...host.querySelectorAll(".act-msg.k-user")].map(row => row.id), label).toEqual([id]);
+    await vi.waitFor(() => expect(extent()).toBe(expectedExtent));
+    expect(article.textContent).toContain(text);
+  };
+  const persisted = summaryOnly ? [hook] : [hook, receipt];
+  const settle = async () => {
+    receive({ ...emptyBatch(), composer: { ...initial, text: "", text_epoch: 2, rev: 2, local: [sent] } });
+    await stable("settled composer row");
+    publish([sent], [hook]);
+    await stable("exact journal and native body");
+    publish([], persisted);
+    await stable("composer row retired");
+    expect(article.querySelector(".act-receipt")?.textContent).toBe("Sent");
+  };
+  const confirmFileTarget = async () => {
+    const file = article.querySelector<HTMLElement>(".att-card");
+    expect(file?.textContent).toContain("report.txt");
+    vi.mocked(bridge.attachmentOpen).mockResolvedValue(null);
+    vi.mocked(bridge.attachmentOpen).mockClear();
+    file!.click();
+    await vi.waitFor(() => expect(bridge.attachmentOpen).toHaveBeenCalledExactlyOnceWith("", {
+      name: row.name, request_id: request, index: 0, conversation_id: scope.conversation_id, archive_id: null, agent_id: null,
+    }));
+    return file;
+  };
+  return { row, request, native, scope, persisted, publish, settle, stable, confirmFileTarget,
+    hook, body, receipt, receiptFiles, article, virtualRow, present, extent, removed, watcher };
+}
+
+it.each([
+  { name: "ordinary text", text: "Keep this ordinary message visible", files: false },
+  { name: "long mixed-language text", text: `English ${"x".repeat(2400)}\nРусский ${"я".repeat(2400)}`, files: false },
+  { name: "attachments", text: "Review [File #1]", files: true },
+])("keeps one sent article through empty and restored body windows: $name", async ({ text, files }) => {
+  const view = await openStableClaudeSend(text, files);
+  await view.settle();
+  const start = view.virtualRow.getAttribute("data-start");
+  view.publish([], view.persisted, []);
+  await view.stable("empty body window");
+  view.publish([], view.persisted, [view.body]);
+  await view.stable("restored body window");
+  expect(view.virtualRow.getAttribute("data-start")).toBe(start);
+  if (files) await view.confirmFileTarget();
+  expect(view.removed).toHaveLength(0);
+  view.watcher.disconnect();
+
+  await open(fixtureRow("Other stable-send session"));
+  await open(view.row);
+  view.publish([], [view.hook]);
+  await vi.waitFor(() => expect(host.querySelectorAll(".act-msg.k-user")).toHaveLength(1));
+  const reopened = host.querySelector<HTMLElement>("#item-s1")!;
+  [...reopened.querySelectorAll("button")].find(button => button.textContent === "Show more")?.click();
+  await flush();
+  expect(reopened.textContent).toContain(text);
+  if (files) expect(reopened.querySelector(".att-card")?.textContent).toContain("report.txt");
+});
+
+it("keeps the settled attachment when its receipt lives only in the summary", async () => {
+  const view = await openStableClaudeSend("Review [File #1]", true, true);
+  await view.settle();
+  const start = view.virtualRow.getAttribute("data-start"), file = await view.confirmFileTarget();
+  for (const [label, bodies] of [["empty", []], ["restored", [view.body]]] as const) {
+    view.publish([], [view.hook], [...bodies]);
+    await view.stable(`summary-only receipt with ${label} bodies`);
+    expect(view.virtualRow.getAttribute("data-start")).toBe(start);
+    expect(await view.confirmFileTarget()).toBe(file);
+  }
+  expect(view.removed).toHaveLength(0);
+});
+
+it("keeps the settled attachment when its hook leaves and returns to both windows", async () => {
+  const view = await openStableClaudeSend("Review [File #1]", true, true);
+  await view.settle();
+  const tail = { ...view.scope, seq: 2, at: 120, type: "AgentMessage", detail: "Current reply" };
+  const full = [view.hook, tail];
+  const publish = (events: unknown[]) => view.publish([], events, [view.body], view.receipt, view.scope, events);
+  publish(full);
+  await view.stable("original and current reply", "490px");
+  const file = await view.confirmFileTarget(), start = view.virtualRow.getAttribute("data-start");
+  for (const [label, events] of [["hook outside both windows", [tail]], ["hook returned", full]] as const) {
+    publish([...events]);
+    await view.stable(label, "490px");
+    expect(view.virtualRow.getAttribute("data-start")).toBe(start);
+    expect(await view.confirmFileTarget()).toBe(file);
+  }
+  expect(view.removed).toHaveLength(0);
+});
+
+describe.each(["in-window", "out-of-window", "returning"] as const)("settled Claude attachment with hook %s", hook => {
+  it.each(["unchanged receipt", "different file", "different prompt", "different run", "earlier conflict"] as const)(
+    "preserves the article with %s", async claim => {
+      const view = await openStableClaudeSend("Review [File #1]", true, true);
+      await view.settle();
+      const tail = { ...view.scope, seq: 2, at: 120, type: "AgentMessage", detail: "Current reply" };
+      const full = [view.hook, tail];
+      const publish = (events: unknown[], receipt = view.receipt, bodies: unknown[] = [view.body]) =>
+        view.publish([], events, bodies, receipt, view.scope, events);
+      publish(full);
+      await view.stable("original and current reply", "490px");
+      const start = view.virtualRow.getAttribute("data-start"), rect = view.article.getBoundingClientRect();
+      const file = await view.confirmFileTarget(), text = view.article.textContent;
+      const changed = { ...view.receipt, attachments: [{ ...view.receiptFiles[0], name: "other.txt" }] };
+      const claims = {
+        "unchanged receipt": view.receipt,
+        "different file": changed,
+        "different prompt": { ...view.receipt, claude_native_input: { uuid: view.native, prompt_id: uuid(99611) } },
+        "different run": { ...view.receipt, run_id: uuid(99612) },
+        "earlier conflict": { ...changed, at: 99 },
+      };
+      const receipt = claims[claim], unchanged = receipt === view.receipt;
+      const verify = async (label: string) => {
+        await flush();
+        if (unchanged) await view.stable(label, "490px");
+        expect(view.present(), label).toBe(view.article);
+        expect(view.article.closest(".act-virtual-row"), label).toBe(view.virtualRow);
+        expect(view.article.textContent, label).toBe(text);
+        expect(view.article.querySelector(".att-card"), label).toBe(file);
+        expect(view.article.getBoundingClientRect(), label).toMatchObject({ width: rect.width, height: rect.height });
+        expect(view.virtualRow.getAttribute("data-start"), label).toBe(start);
+        const conflict = host.querySelector<HTMLElement>(`#item-r${view.request}`);
+        const expected = unchanged ? [view.article.id] : [view.article.id, `item-r${view.request}`];
+        expect([...host.querySelectorAll(".act-msg.k-user")].map(row => row.id), label).toEqual(expected);
+        if (conflict) {
+          expect(conflict.querySelector(".act-receipt")?.textContent).toBe("Submitted to terminal");
+          expect(conflict.querySelector(".att-card")?.textContent).toContain(receipt.attachments[0].name);
+        }
+        expect(await view.confirmFileTarget()).toBe(file);
+        return conflict;
+      };
+      if (hook === "in-window") {
+        publish(full, receipt);
+        await verify("hook stayed in both windows");
+        publish(full, receipt, []);
+        await verify("empty body window");
+        publish(full, receipt);
+        await verify("restored body window");
+      } else {
+        publish([tail], receipt);
+        const outside = await verify("hook outside both windows");
+        if (hook === "returning") {
+          publish(full, receipt);
+          expect(await verify("hook returned with the same receipt")).toBe(outside);
+        }
+      }
+      expect(view.removed).toHaveLength(0);
+    },
+  );
+});
+
+it.each([
+  { name: "different prompt ID", wrongRun: false, at: 100 },
+  { name: "different original run", wrongRun: true, at: 100 },
+  { name: "earlier receipt with a different prompt ID", wrongRun: false, at: 99 },
+  { name: "earlier receipt also delivered by Watch", wrongRun: false, at: 99, fromWatch: true },
+])("keeps the settled article ahead of conflicting attachment evidence: $name", async ({ wrongRun, at, fromWatch }) => {
+  const view = await openStableClaudeSend("Review [File #1]", true, true);
+  await view.settle();
+  const file = await view.confirmFileTarget();
+  const before = view.article.textContent, start = view.virtualRow.getAttribute("data-start");
+  const height = view.article.getBoundingClientRect().height;
+  const altered = { ...view.receipt, at,
+    run_id: wrongRun ? uuid(99505) : view.scope.run_id,
+    claude_native_input: { uuid: view.native, prompt_id: wrongRun ? view.receipt.claude_native_input.prompt_id : uuid(99504) },
+    detail: "conflicting evidence", submitted_text: "conflicting evidence",
+    attachments: [{ ...view.receiptFiles[0]!, name: "other.txt" }],
+  };
+  view.publish([], fromWatch ? [view.hook, altered] : [view.hook], [], altered, { ...view.scope, run_id: altered.run_id });
+  await flush();
+  expect(view.present()).toBe(view.article);
+  expect(view.article.textContent).toBe(before);
+  expect(view.article.querySelector(".att-card")).toBe(file);
+  expect(view.article.getBoundingClientRect().height).toBe(height);
+  const conflict = host.querySelector(`#item-r${view.request}`);
+  expect(conflict?.textContent).toContain("conflicting evidence");
+  await vi.waitFor(() => expect(view.virtualRow.getAttribute("data-start")).toBe(start));
+  expect([...host.querySelectorAll(".act-msg.k-user")].map(row => row.id)).toEqual([view.article.id, conflict!.id]);
+  expect(await view.confirmFileTarget()).toBe(file);
+  view.publish([], [view.hook], [view.body]);
+  await view.stable("original receipt and body return");
+  expect(view.removed).toHaveLength(0);
+});
+
+it.each([
+  { name: "older history with the exact receipt", steps: [[10, 11, 12]] },
+  { name: "older history on the next page", steps: [[11, 12], [10]] },
+  { name: "reply before older prompt and exact receipt", steps: [[12], [10], [11]] },
+  { name: "exact receipt after older prompt and reply", steps: [[10, 12], [11]] },
+])("keeps one settled article in total history order: $name", async ({ steps }) => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row: ViewRow = { ...fixtureRow("Settled history order"), name: "codex/example/history-order", agent: "codex" };
+  const scope = { run_id: row.run_id!, conversation_id: row.conversation_id! }, request = uuid(99601);
+  const queued = { ...scope, request_id: request, preview: "queued original", text: "queued original",
+    state: "waiting" as const, queued_at: 200, attachments: [] };
+  const initial = { ...sessionComposer(row), offers_outbox: true, waiting_in_zerus: [queued] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(initial);
+  const key = (await open(row)).slice(1), id = `item-local-${request}`;
+  const present = () => host.querySelector<HTMLElement>(`#${id}`);
+  await vi.waitFor(() => expect(present()).not.toBeNull());
+  const article = present()!, virtualRow = article.closest(".act-virtual-row")!;
+  const events: Record<number, unknown> = {
+    10: { ...scope, seq: 10, type: "UserPromptSubmit", detail: "older prompt", at: 150 },
+    11: { ...scope, seq: 11, type: "UserPromptSubmit", detail: queued.text, at: 210, codex_terminal_request_id: request },
+    12: { ...scope, seq: 12, type: "AgentMessage", detail: "newer reply", at: 225 },
+  };
+  const seen = new Set<number>();
+  for (const step of steps) {
+    for (const seq of step) seen.add(seq);
+    receive({ ...emptyBatch(), composer: { ...initial, waiting_in_zerus: [] }, activity: [
+      { computer: "", key, kind: "replace", payload: { events: [...seen].sort((a, b) => a - b).map(seq => events[seq]), cursor: Math.max(...seen) } },
+      { computer: "", key, kind: "state", payload: { rev: 1, value: scope } },
+    ] });
+    await flush();
+  }
+  const ids = () => [...host.querySelectorAll(".activity [id^=item-]")].map(row => row.id);
+  await vi.waitFor(() => expect(ids()).toEqual(["item-s10", id, "item-s12"]));
+  expect(present()).toBe(article);
+  expect(article.closest(".act-virtual-row")).toBe(virtualRow);
+  expect(article.textContent).toContain(queued.text);
+});
+
+it.each(["Resume", "Switch"])("keeps a proven Claude send reconciled across %s", async action => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row: ViewRow = { ...fixtureRow("Claude run handoff"), name: "claude/example/handoff", agent: "claude" };
+  const scope = { run_id: row.run_id!, conversation_id: row.conversation_id! };
+  const id = uuid(99401), prompt = uuid(99402), native = uuid(99403), detail = "One submission before the handoff";
+  const local: LocalMessage = { ...scope, id, text: detail, status: "sent", attachments: [],
+    submitted_at: 100, error: "", uncertain: false, message_id: id, submitted_text: detail,
+    source: null, voice: null, claude_native_input: { uuid: native, prompt_id: prompt },
+  };
+  const hook = { ...scope, seq: 1, at: 101, type: "UserPromptSubmit", detail, claude_prompt_id: prompt, agent_id: "" };
+  const body = { conversation_id: scope.conversation_id, source: "claude_transcript", type: "UserMessageBody",
+    at: 100.9, detail, message_id: native, claude_prompt_id: prompt };
+  const view = { ...sessionComposer(row), available: true, local: [local] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  const key = (await open(row)).slice(1);
+  receive({ ...emptyBatch(), activity: [
+    { computer: "", key, kind: "replace", payload: { events: [hook], cursor: 1 } },
+    { computer: "", key, kind: "state", payload: { rev: 2, value: { ...scope, user_message_bodies: [body] } } },
+  ] });
+  const matchingRows = () => [...host.querySelectorAll(".activity [id^=item-]")]
+    .filter(item => item.textContent?.includes(detail)).map(item => item.id);
+  await vi.waitFor(() => expect(matchingRows()).toEqual([`item-local-${id}`]));
+
+  if (action === "Resume") {
+    receive({ ...emptyBatch(), upserts: [{ computer: "", key, row: { ...row, state: "paused" } }] });
+    await flush();
+  }
+  const successor = { ...row, run_id: uuid(99404) };
+  const nextKey = `run:${successor.run_id}`;
+  const replacement = { computer: "", key: nextKey, row: successor };
+  // Resume can appear as a coalesced catalog, while Switch can explicitly
+  // replace the old run. Both keep the same selected conversation.
+  receive({ ...emptyBatch(), ...(action === "Resume"
+    ? { replaces: [{ computer: "", rows: [replacement] }] }
+    : { removes: [{ computer: "", key, reason: "replaced" as const }], upserts: [replacement] }),
+  });
+  await vi.waitFor(() => expect(activity.target()?.runId).toBe(successor.run_id));
+  expect.soft(matchingRows(), "during the handoff").toEqual([`item-local-${id}`]);
+  receive({ ...emptyBatch(), activity: [
+    { computer: "", key: nextKey, kind: "replace", payload: { events: [
+      { run_id: successor.run_id, seq: 2, at: 102, type: "SessionStart" },
+    ], cursor: 2 } },
+    { computer: "", key: nextKey, kind: "state", payload: { rev: 1, value: {
+      run_id: successor.run_id, conversation_id: scope.conversation_id, user_message_bodies: [body],
+    } } },
+  ] });
+  await vi.waitFor(() => expect(activity.transcriptSummary()?.run_id).toBe(successor.run_id));
+  expect(matchingRows(), "with the old journal prompt in the successor's conversation").toEqual([`item-local-${id}`]);
+  expect(host.querySelector(`#item-local-${id} .act-receipt`)?.textContent).toBe("Sent");
+
+  // The renderer can retain the local row after the composer has retired it.
+  receive({ ...emptyBatch(), composer: { ...view, rev: 3, local: [] } });
+  await flush();
+  expect(composer.view()?.local).toEqual([]);
+  expect(matchingRows()).toEqual([`item-local-${id}`]);
+});
+
+it("keeps busy Codex matching evidence behind the Activity header's details control", async () => {
   const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
     return this.matches(".act-scroll") ? 24_000 : 400;
   });
@@ -1400,8 +2031,7 @@ it("shows a busy Codex text match and its native record without confirming deliv
   const match = { request_id: request, native_seq: 7, submitted_at: 100, has_files: false };
   const originalRow = () => host.querySelector(`#item-local-${request}`);
   const nativeRow = () => host.querySelector("#item-s7");
-  const disclosures = () => [...host.querySelectorAll("button")].filter(
-    button => button.textContent?.trim() === "Matched by text in the same Codex turn");
+  const disclosures = () => [...host.querySelectorAll<HTMLButtonElement>('header button[aria-label="Details"]')];
   let rev = 1;
   const frame = async (label: string, fields: Partial<ComposerView>, hasNative: boolean, matched: boolean, grouped: boolean) => {
     rev++;
@@ -1414,6 +2044,7 @@ it("shows a busy Codex text match and its native record without confirming deliv
     await vi.waitFor(() => {
       expect(Number(!!nativeRow()) + disclosures().length, label).toBe(Number(hasNative));
       expect(disclosures(), label).toHaveLength(Number(grouped));
+      expect(originalRow()?.textContent ?? "", label).not.toContain("Matched by text in the same Codex turn");
     });
     if (hasNative && !grouped) expect(nativeRow()?.querySelector(".act-receipt")?.textContent, label).toBe("Sent");
   };
@@ -1500,6 +2131,8 @@ it("Plan queue production Activity reveals the unmounted exact original and canc
   const writes: string[] = [];
   transport.composer = command => { writes.push(command); return undefined; };
   await open(row);
+  // Watch confirms an empty history window before Activity reveals the queue.
+  activity.applyActivity([{ computer: "", key: `run:${row.run_id}`, kind: "replace", payload: { events: [], cursor: 0 } }]);
   const scroller = () => host.querySelector<HTMLElement>(".act-scroll")!;
   const original = () => host.querySelector<HTMLElement>(`#item-local-${one}`);
   const otherOriginal = () => host.querySelector<HTMLElement>(`#item-local-${duplicate}`);
@@ -1575,4 +2208,101 @@ it("Plan queue production Activity reveals the unmounted exact original and canc
   expect(index()).toBeNull();
   expect(writes).toEqual([]);
   console.log("PLAN_QUEUE_PRODUCTION_WITNESS=" + JSON.stringify({ before, revealed: `local-${one}`, duplicate: `local-${duplicate}`, exactAnchorTop: landedAnchorTop, staleJumpCancelled: true, matchingPreviewDisabled: previewDisabled, noDelayedPreviewReveal: true, previewEntryCancelledPendingJump: true, unrelatedPreviewPreserved, ipcWrites: writes.length }));
+});
+
+it.each(["live", "reopened"] as const)("opens the exact images for idle and busy Claude sends in %s Activity", async (mode) => {
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.matches(".act-scroll") ? 24_000 : 400;
+  });
+  const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(700);
+  onTestFinished(() => { height.mockRestore(); width.mockRestore(); });
+  const row: ViewRow = { ...fixtureRow("Claude attachment"), name: "claude/example/attachments", agent: "claude" };
+  const scope = { run_id: row.run_id!, conversation_id: row.conversation_id! };
+  const prompt = uuid(99401), body = "[Image #1] Check this image";
+  const message = (index: number, busy: boolean) => {
+    const request = uuid(99410 + index);
+    const file = { request_id: request, index: 0, name: "pasted-image.png", mime: "image/png", bytes: 68, reference: "[Image #1]" };
+    const raw = body.replace("[Image #1]", `[Image #1] (Inspect the attached image at "/example/attachments/message-N${index}/01-pasted-image.png")`);
+    return {
+      hook: { ...scope, type: "UserPromptSubmit", at: 100 + index, seq: index, detail: raw, message_text: raw,
+        claude_outbox_request_id: request, claude_prompt_id: prompt, agent_id: "" },
+      receipt: { ...scope, type: "UserPromptSubmit", at: 100 + index, source: "hgs_delivery",
+        message_id: request, detail: body, submitted_text: raw, attachments: [file],
+        claude_outbox: true, ...(busy ? { claude_queued_outbox: true } : { claude_prompt_id: prompt }) },
+      transport: { ...scope, request_id: request, queued_at: 100 + index, preview: body, attachments: [file] },
+      ref: { name: row.name, conversation_id: scope.conversation_id, request_id: request, index: 0,
+        archive_id: null, agent_id: null },
+    };
+  };
+  const messages = [message(1, false), message(2, true), message(3, true)];
+  vi.mocked(bridge.attachmentFetch).mockImplementation(async (_computer, file) => ({
+    name: "pasted-image.png", mime: "image/png", bytes: 68, thumbnail: true, path: `cache/${file.request_id}/pasted-image.png`,
+  }));
+  vi.mocked(bridge.attachmentOpen).mockResolvedValue(null);
+  const view = { ...sessionComposer(row), available: true, local: [] };
+  vi.mocked(bridge.composerOpen).mockResolvedValue(view);
+  const key = (await open(row)).slice(1);
+  if (mode === "live") {
+    receive({ ...emptyBatch(), composer: { ...view, rev: 2, terminal_only_outbox: messages.map(({ transport }) => transport) } });
+    await vi.waitFor(() => expect(host.querySelectorAll(".activity .att-card")).toHaveLength(3));
+  }
+  const native = messages.map(message => message.hook);
+  receive({ ...emptyBatch(), activity: [
+    { computer: "", key, kind: "replace", payload: { events: native, cursor: 3 } },
+    { computer: "", key, kind: "state", payload: { rev: 3, value: { ...scope,
+      attachment_messages: messages.map(({ receipt }) => receipt),
+    } } },
+  ] });
+  for (const { ref, hook } of messages) {
+    const id = mode === "live" ? `#item-local-${ref.request_id}` : `#item-s${hook.seq}`;
+    const item = () => host.querySelector(id);
+    await vi.waitFor(() => {
+      const card = item()?.querySelector<HTMLButtonElement>(".att-card");
+      expect(card?.getAttribute("aria-disabled")).toBe("false");
+      expect(item()?.textContent).toContain("Check this image");
+      expect(item()?.textContent).not.toContain("Inspect the attached image at");
+      expect(card?.querySelector("img")?.src).toContain(ref.request_id);
+    });
+    const card = item()!.querySelector<HTMLButtonElement>(".att-card")!;
+    const image = card.querySelector<HTMLImageElement>("img")!;
+    image.dispatchEvent(new Event("load"));
+    expect(image.style.display).not.toBe("none");
+    card.click();
+    await vi.waitFor(() => expect(bridge.attachmentOpen).toHaveBeenCalledWith("", ref));
+  }
+  expect(host.querySelectorAll(".activity .att-card")).toHaveLength(3);
+  expect(vi.mocked(bridge.attachmentFetch).mock.calls.every(([, ref]) =>
+    messages.some(message => ref.request_id === message.ref.request_id && ref.index === message.ref.index && ref.conversation_id === scope.conversation_id))).toBe(true);
+});
+
+it("keeps transient catalog delays silent and reports a prolonged delay or disconnect", async () => {
+  const row = { ...fixtureRow(), status: "working", activity: "busy" };
+  const key = await open(row);
+  const scheduled = put({ ...fixtureRow("Scheduled"), status: "scheduled" });
+  setStateFilter("active");
+  await flush();
+  const order = listRows().map((entry) => entry.id);
+  expect(order).toContain(scheduled);
+  const service = { connected: true, epoch: "fixture", generation: 1, background: {},
+    attention_counts: null, automatic_approvals: null, details_available: true, code: "" };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  for (const [revision, delayed] of [[1, false], [2, true], [3, false], [4, true], [5, false]] as const) {
+    receive({ ...emptyBatch(), desktop_service: { ...service, local_catalog_delayed: delayed },
+      upserts: [{ computer: "", key: key.slice(1), row: { ...row, summary: `Catalog write ${revision}` } }] });
+    await flush();
+    expect.soft(host.textContent).not.toContain("List update delayed");
+    expect.soft(listRows().map((entry) => entry.id)).toEqual(order);
+    expect.soft(selected()?.key).toBe(key);
+  }
+  receive({ ...emptyBatch(), desktop_service: { ...service, local_catalog_delayed: true } });
+  vi.advanceTimersByTime(14_999);
+  expect(host.textContent).not.toContain("List update delayed");
+  vi.advanceTimersByTime(1);
+  expect(host.textContent).toContain("List update delayed");
+  receive({ ...emptyBatch(), desktop_service: { ...service, connected: false },
+    computers: [{ computer: "", status: "reconnecting", attempt: 1 }] });
+  await flush();
+  expect(host.textContent).toContain("is offline.");
+  expect(host.textContent).not.toContain("List update delayed");
 });

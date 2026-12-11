@@ -66,11 +66,13 @@
   .ns-accounts:focus-visible { outline: 2px solid var(--z-color-focus); outline-offset: 1px; }
   .ns-accounts[aria-disabled="true"] { opacity: .6; }
   .ns-accounts li { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: var(--z-radius-sm); cursor: default; font-size: var(--fs-sm); }
-  .ns-accounts li:hover { background: var(--z-color-hover); }
+  .ns-accounts li:hover:not([aria-disabled="true"]) { background: var(--z-color-hover); }
   .ns-accounts li.on { background: var(--z-color-row-selected); }
+  .ns-accounts li[aria-disabled="true"] { opacity: .6; }
   .ns-acc-logo { display: grid; place-items: center; width: 34px; height: 34px; flex: none; color: var(--z-color-muted); }
   .ns-acc-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
   .ns-acc-text b { font-weight: 600; }
+  .ns-acc-mark { max-width: 40%; font-size: var(--fs-xs); color: var(--z-color-muted); text-align: end; white-space: pre-line; }
   .ns-usage { font-size: var(--fs-xs); color: var(--z-color-muted); white-space: pre; }
   .ns-usage.selected { color: var(--z-color-text); }
   .ns-usage.tone-warning { color: var(--z-list-usage-warning); }
@@ -79,6 +81,7 @@
   .ns-acc-status { margin-top: 6px; }
   .ns-perm { margin-top: 6px; font-size: var(--fs-sm); }
   .ns-status { font-size: var(--fs-sm); color: var(--z-color-text-2); min-width: 0; }
+  .form-row.switch-account-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
 
   /* OpenCode. */
   .ns-model-btn { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; padding: 0 8px; text-align: left; cursor: pointer; }

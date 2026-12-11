@@ -15,7 +15,10 @@ mod context;
 mod context_hint;
 pub(super) mod archives;
 pub(crate) use context_hint::lookup as hint_context;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod advisor_tool;
 pub(super) fn note_hint(record: &Value) { context_hint::note(record); }
+pub(super) use context_hint::advisor_ready;
 pub(super) fn forget_hint(record: &Value) { context_hint::forget(record); }
 mod terminal;
 mod outbox;
@@ -44,6 +47,8 @@ use std::time::{Duration, Instant};
 pub(super) fn opencode_command() -> std::io::Result<std::process::Command> {
     crate::platform::agent_command(&["opencode".to_owned()])
 }
+
+const REQUEST_TARGET_CHANGED: &str = "Session changed; refresh before trying again";
 
 fn binding_path(name: &str) -> PathBuf {
     PROVIDER.label_path(name)
@@ -499,6 +504,7 @@ pub(crate) fn launch(
             modernize(&mut record);
             save(&mut record)?;
         }
+        context_hint::note(&record);
         if empty_history(&service, &record).unwrap_or(false) {
             attach_hint(&service, &mut record);
         } else {
@@ -1289,6 +1295,16 @@ impl Inspector {
         }
     }
 }
+/// The Activity window of one full inspection: the provider's delivered and
+/// queued messages plus this session's Zerus-side journal notices, which the
+/// generic journal holds for the native provider sessions (advisor
+/// consultations, child-policy advisories). The notices keep their identity
+/// and are placed by timestamp among the native events.
+fn inspection_events(record: &Value, value: &Value) -> Value {
+    let events = value["events"].as_array().cloned().unwrap_or_default();
+    json!(journal::merge_zerus_notices(record, events))
+}
+
 pub(crate) fn inspect(name: &str, agent_id: Option<&str>) -> Result<Value> {
     let record = binding(name)?;
     if agent_id.is_some() {
@@ -1296,6 +1312,13 @@ pub(crate) fn inspect(name: &str, agent_id: Option<&str>) -> Result<Value> {
     }
     let mut inspector = Inspector::connect();
     let mut value = inspector.row(&record, Detail::Full);
+    // The full inspection is the session Activity read on this provider: it
+    // carries the provider's event window plus the Zerus-side journal notices
+    // merged after it. Actions and listings never carry the window and never
+    // pay the journal read.
+    if value.get("events").is_some() {
+        value["events"] = inspection_events(&record, &value);
+    }
     notifications::enrich(&mut value, notifications::load().as_ref(), journal::journal_name(&record));
     question_routing::enrich(&mut value, question_routing::load().as_ref());
     inspector.finish();
@@ -1437,7 +1460,7 @@ fn check_request_identity(record: &Value, request: &Value) -> Result<()> {
     if request["expected_run_id"] != record["run_id"]
         || request["expected_conversation_id"] != record["conversation_id"]
     {
-        return Err("Session changed; refresh before trying again".into());
+        return Err(REQUEST_TARGET_CHANGED.into());
     }
     Ok(())
 }
@@ -1905,6 +1928,7 @@ fn deliver_offer(
     let mut offer = json!({"id":new_id("msg_"),"text":text,"delivery":"queue"});
     let message_id = string(&offer, "id").to_owned();
     let mut receipt = json!({"request_id":request["request_id"],"name":record["name"],"run_id":record["run_id"],"conversation_id":record["conversation_id"],"digest":digest,"native_message_id":message_id,"text":text,"submitted_text":text,"submitted_at":now(),"at":now(),"status":"pending","attachments":[],"transport":"native_opencode"});
+    delivery::bind_sender(&mut receipt);
     if let Some(target) = graph_target {
         delivery::bind(&mut receipt, record, &target);
         receipt["graph_target"] = target;
@@ -5242,5 +5266,97 @@ mod tests {
                 NO_PROCESS
             );
         }
+    }
+    /// The advisor consultation notice reaches the OpenCode Activity window:
+    /// the full inspection merges the session's Zerus-side journal notices
+    /// after the provider's events, with their exact wire format from the
+    /// production constructor. The fixture runs in a child process with
+    /// private state, because the journal read is bound to HGS_STATE_DIR.
+    #[test]
+    fn advisor_notices_reach_the_provider_window() {
+        let state = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "state::opencode::tests::advisor_notice_window",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("HGS_STATE_DIR", state.path())
+            .env("ZERUS_OPENCODE_NOTICE_FIXTURE", "1")
+            .env_remove("TMUX")
+            .env_remove("HGS_SESSION")
+            .env_remove("HGS_SESSION_ID")
+            .env_remove("HGS_RUN_ID")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[test]
+    #[ignore = "run by advisor_notices_reach_the_provider_window"]
+    fn advisor_notice_window() {
+        if std::env::var_os("ZERUS_OPENCODE_NOTICE_FIXTURE").is_none() {
+            return;
+        }
+        use crate::tasks::advisor::consultation_notice;
+        use zerus_replica::advisor::{Consultation, Outcome};
+        std::fs::create_dir_all(root()).unwrap();
+        let record = json!({"name":"opencode/p/t","conversation_id":"ses_A","cwd":"/x"});
+        let consultation = Consultation {
+            checkpoint: "before-report-attempt".into(),
+            task_ref: "T-234567".into(),
+            attempt: "9d724474-4cf6-4be3-a00a-ae4b6feb064e".into(),
+            input_digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            wait_id: "wa1".into(),
+            outcome: Outcome::Consulted,
+            advisor_name: "codex/example/advisor".into(),
+            advisor_agent: "codex".into(),
+            advisor_account: "advisor@example.invalid".into(),
+            advisor_run: "advisor-run".into(),
+            advisor_conversation: "advisor-conv".into(),
+            advisor_reference:
+                "zerus://session?machine=m1&name=codex%2Fexample%2Fadvisor&conversation=advisor-conv&run=advisor-run"
+                    .into(),
+            requester_reference:
+                "zerus://session?machine=m1&name=opencode%2Fp%2Ft&conversation=ses_A&run=r1"
+                    .into(),
+            delivery_request_id: Some("55555555-5555-4555-8555-555555555555".into()),
+        };
+        let caller = json!({"name":"opencode/p/t","run_id":"r1","conversation_id":"ses_A"});
+        let notice = consultation_notice(&consultation, &caller, 1_733_700_000.5);
+        journal::activity_notice(&record, &notice).unwrap();
+        // OpenCode's delivered and later messages surround the notice.
+        let mut value = json!({"events":[{"type":"AgentMessage","detail":"hello","at":1_733_699_999.0,
+            "source":"opencode_native","agent_id":"","message_id":"msg_1","reply_id":null},
+            {"type":"AgentMessage","at":1_733_700_010.0,"source":"opencode_native","message_id":"msg_2"}]});
+        value["events"] = inspection_events(&record, &value);
+        let events = value["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2]["message_id"], "msg_2");
+        assert_eq!(events[0]["source"].as_str(), Some("opencode_native"));
+        let merged = &events[1];
+        // The notice keeps the production wire format: the seconds `at`, the
+        // bare outcome word, both sides with their exact identity, and the
+        // stable notice identity.
+        assert_eq!(merged["source"].as_str(), Some("zerus_advisor"));
+        assert_eq!(merged["at"].as_f64(), Some(1_733_700_000.5));
+        assert_eq!(merged["advisor_consultation"]["outcome"].as_str(), Some("consulted"));
+        assert_eq!(merged["advisor_consultation"]["requester_name"].as_str(), Some("opencode/p/t"));
+        assert_eq!(
+            merged["advisor_consultation"]["advisor_name"].as_str(),
+            Some("codex/example/advisor")
+        );
+        assert_eq!(merged["advisor_consultation"]["advisor_agent"].as_str(), Some("codex"));
+        assert_eq!(
+            merged["advisor_consultation"]["advisor_account"].as_str(),
+            Some("advisor@example.invalid")
+        );
+        assert_eq!(merged["message_id"], notice["message_id"]);
+        assert!(merged["seq"].is_null());
     }
 }

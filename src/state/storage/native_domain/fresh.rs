@@ -44,7 +44,7 @@ pub(in crate::state) struct Fresh {
 }
 
 impl Fresh {
-    /// Dormant publisher only. The actual Root writer is checked BEFORE any
+    /// New-identity publication only. The actual Root writer is checked BEFORE any
     /// input namespace write. One new SID lock and proof are retained forever,
     /// even if publication fails. A retry can never reuse this pair.
     pub(in crate::state) fn create_under(

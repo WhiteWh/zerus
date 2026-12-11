@@ -52,6 +52,23 @@ static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Slot>>> = OnceLock::new();
 pub(crate) struct Observed {
     required: bool,
 }
+
+/// A helper can understand launch IDs and still write a legacy label. Until
+/// the writer floor is advertised, only the running image proves the new
+/// creation recipe here. Its required argv also covers a later replacement.
+pub(crate) fn require_creation(executable: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let path = Path::new(executable);
+        let selected = image(path);
+        if selected.is_some() && same_running_image(path, selected) && image(path) == selected {
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Err("The selected hgs helper cannot confirm the new session layout; nothing was started".into())
+}
 impl Observed {
     /// Same-image answers stay cached, positive or negative. A busy cache,
     /// bound, timeout, unreadable response or replacement keeps legacy. No

@@ -64,7 +64,7 @@ pub struct DeferredRoute {
     pub check: Arc<CheckFn>,
 }
 
-type VerifiedSourceFn = dyn Fn(&(String, u64, u64)) -> bool + Send + Sync;
+type VerifiedSourceFn = dyn Fn(&(String, u64, u64), bool) -> bool + Send + Sync;
 type VerifiedSendFn = dyn Fn(&super::send::VerifiedTarget, &str, &Checkpoint, &[u8]) -> Outcome + Send + Sync;
 
 pub(crate) struct VerifiedRoute {
@@ -233,7 +233,7 @@ fn stdin(
 }
 
 impl Composers {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn set_verified_send(&self, route: VerifiedRoute) {
         *lock(&self.0.verified_send) = Some(Arc::new(route));
     }
@@ -244,7 +244,7 @@ impl Composers {
 
     pub(super) fn offer_verified_send(&self, delivery: &Delivery, target: &super::send::VerifiedTarget) -> Outcome {
         let refused = || Outcome::Failed { detail: "Session availability unverified".into() };
-        let Some(route) = self.verified_route().filter(|route| (route.current)(&target.source)) else {
+        let Some(route) = self.verified_route().filter(|route| (route.current)(&target.source, target.clear.is_some())) else {
             return refused();
         };
         let checkpoint = self.lock().composers.get(&delivery.key)

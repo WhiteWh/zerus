@@ -350,3 +350,36 @@ fn manual_opt_in_cannot_qualify_a_native_feed_or_namespace_durability() {
     );
     assert!(!root.path().join("listing-metadata/index.sqlite3").exists());
 }
+
+#[test]
+fn verification_rechecks_the_fresh_named_private_file() {
+    let root = fixture();
+    let root = Directory::open(&crate::platform::canonical(root.path()).unwrap()).unwrap();
+    let cache = root.child("listing-metadata").unwrap();
+    let original = cache
+        .write_new_file("index.sqlite3", b"verification fixture")
+        .unwrap();
+    let index = cache.path.join("index.sqlite3");
+    let alias = cache.path.join("linked.sqlite3");
+    let cache_path = cache.path.clone();
+    let before = crate::platform::FileIdentity::of(&original).unwrap();
+    drop(original);
+    drop(cache);
+    drop(root);
+    fs::hard_link(&index, &alias).unwrap();
+    let cache = Directory::open(&cache_path).unwrap();
+    assert!(store::verification_index_metadata(&cache).is_err());
+    drop(cache);
+    fs::remove_file(alias).unwrap();
+    let cache = Directory::open(&cache_path).unwrap();
+    let after = store::verification_index_metadata(&cache).unwrap();
+    assert_eq!((after.device, after.inode), (before.device, before.inode));
+    drop(cache);
+    fs::remove_file(index).unwrap();
+    let cache = Directory::open(&cache_path).unwrap();
+    assert!(
+        store::verification_index_metadata(&cache)
+            .unwrap_err()
+            .is::<PublicationPending>()
+    );
+}

@@ -2,6 +2,7 @@
 //! so that task intake uses the same one; this module only reads the persisted
 //! member bindings and refuses a command whose actor kind is wrong.
 use crate::teams::ops::{Actor, PersonOrigin};
+use crate::teams::person::CliPerson;
 use crate::teams::store::Store;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
@@ -19,6 +20,32 @@ pub(super) struct Identity {
     pub(super) actor: Actor,
     pub(super) team: Option<String>,
     pub(super) member: Option<String>,
+}
+
+pub(super) fn open(
+    config: &crate::config::Config,
+    person: Option<&CliPerson>,
+) -> Result<Store, Problem> {
+    if person.is_some_and(CliPerson::delegated) {
+        Store::open_for_person_request(&config.state)
+    } else {
+        Store::open(&config.state)
+    }
+}
+
+pub(super) fn resolve_admitted(
+    store: &Store,
+    caller: &Caller,
+    person: Option<&CliPerson>,
+) -> Result<Identity, Problem> {
+    let mut identity = resolve(store, caller)?;
+    if let Some(person) = person {
+        identity.actor = Actor::Person {
+            person: PERSON.into(),
+            origin: person.origin(),
+        };
+    }
+    Ok(identity)
 }
 
 /// The actor this caller acts as, after the team's persisted session bindings
@@ -96,11 +123,15 @@ pub(super) fn view(actor: &Actor) -> Value {
                 "origin": match origin {
                     PersonOrigin::DesktopUi => "desktop_ui",
                     PersonOrigin::CliInterim => "cli_interim",
+                    PersonOrigin::AgentRequest(_) => "agent_request",
                 },
                 "interim": matches!(origin, PersonOrigin::CliInterim),
             });
             if matches!(origin, PersonOrigin::CliInterim) {
                 view["note"] = json!(crate::teams::caller::limits());
+            }
+            if let PersonOrigin::AgentRequest(request) = origin {
+                view["person_request"] = json!(request);
             }
             view
         }

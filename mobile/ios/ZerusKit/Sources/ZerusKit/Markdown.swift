@@ -26,6 +26,7 @@ public indirect enum MarkdownBlock: Hashable, Sendable {
 public struct MarkdownListItem: Hashable, Sendable {
     public let blocks: [MarkdownBlock]
     public let checked: Bool?
+    public let number: Int?
 }
 
 public enum MarkdownAlignment: Hashable, Sendable { case left, center, right }
@@ -97,6 +98,7 @@ public struct MarkdownParser: Sendable {
         let kind: PresentationIntent.Kind?
         var children: [Node] = []
         var runs: [Run] = []
+        var number: Int?
         init(identity: Int, kind: PresentationIntent.Kind?) {
             self.identity = identity
             self.kind = kind
@@ -147,6 +149,17 @@ public struct MarkdownParser: Sendable {
                 current.runs.append(Run(text: text, inline: run.inlinePresentationIntent ?? [], link: run.link, image: run.imageURL != nil))
                 guard nodes <= maxNodes, cells <= maxTableCells else { throw Budget() }
             }
+            let markers = orderedMarkers(source)
+            var orderedItems: [Node] = []
+            func collect(_ node: Node, ordered: Bool) {
+                if ordered, case .listItem = node.kind { orderedItems.append(node) }
+                let nested = if case .orderedList = node.kind { true } else { false }
+                for child in node.children { collect(child, ordered: nested) }
+            }
+            collect(root, ordered: false)
+            if markers.count == orderedItems.count {
+                for (node, number) in zip(orderedItems, markers) { node.number = number }
+            }
             let blocks = try blocks(root.children)
             return MarkdownDocument(source: source, blocks: blocks, literalFallback: false, estimatedBytes: source.utf8.count * 4 + weight)
         } catch {
@@ -172,8 +185,12 @@ public struct MarkdownParser: Sendable {
             case .orderedList, .unorderedList:
                 var start: Int?
                 let items = try node.children.map { child -> MarkdownListItem in
-                    if case .listItem(let ordinal) = child.kind, case .orderedList = kind, start == nil { start = ordinal }
-                    return task(try blocks(child.children))
+                    var number: Int?
+                    if case .listItem(let ordinal) = child.kind, case .orderedList = kind {
+                        if start == nil { start = ordinal }
+                        number = child.number
+                    }
+                    return task(try blocks(child.children), number: number)
                 }
                 if case .orderedList = kind { return .items(start: start ?? 1, items: items) }
                 return .items(start: nil, items: items)
@@ -204,13 +221,86 @@ public struct MarkdownParser: Sendable {
     }
 
     /// GFM task markers that Foundation leaves as literal text.
-    func task(_ blocks: [MarkdownBlock]) -> MarkdownListItem {
-        guard case .paragraph(var content)? = blocks.first, case .text(let text)? = content.first else { return MarkdownListItem(blocks: blocks, checked: nil) }
+    func task(_ blocks: [MarkdownBlock], number: Int?) -> MarkdownListItem {
+        guard case .paragraph(var content)? = blocks.first, case .text(let text)? = content.first else { return MarkdownListItem(blocks: blocks, checked: nil, number: number) }
         let markers: [(String, Bool)] = [("[ ] ", false), ("[x] ", true), ("[X] ", true)]
-        guard let marker = markers.first(where: { text.hasPrefix($0.0) }) else { return MarkdownListItem(blocks: blocks, checked: nil) }
+        guard let marker = markers.first(where: { text.hasPrefix($0.0) }) else { return MarkdownListItem(blocks: blocks, checked: nil, number: number) }
         let rest = String(text.dropFirst(marker.0.count))
         if rest.isEmpty { content.removeFirst() } else { content[0] = .text(rest) }
-        return MarkdownListItem(blocks: [.paragraph(content)] + blocks.dropFirst(), checked: marker.1)
+        return MarkdownListItem(blocks: [.paragraph(content)] + blocks.dropFirst(), checked: marker.1, number: number)
+    }
+
+    func orderedMarkers(_ source: String) -> [Int] {
+        struct Level {
+            let quote: Int
+            let indent: Int
+            let content: Int
+        }
+        var markers: [Int] = []
+        var levels: [Level] = []
+        var fence: (byte: UInt8, count: Int)?
+        for line in source.split(separator: "\n", omittingEmptySubsequences: false) {
+            let bytes = Array(line.utf8)
+            var index = 0
+            var column = 0
+            var quote = 0
+            func spaces() {
+                while index < bytes.count {
+                    if bytes[index] == 32 { column += 1 } else if bytes[index] == 9 { column += 4 - column % 4 } else { break }
+                    index += 1
+                }
+            }
+            spaces()
+            while index < bytes.count && bytes[index] == 62 {
+                quote += 1
+                index += 1
+                column += 1
+                spaces()
+            }
+            spaces()
+            if index < bytes.count && bytes[index] == 96 || index < bytes.count && bytes[index] == 126 {
+                let byte = bytes[index]
+                var count = 0
+                while index < bytes.count && bytes[index] == byte {
+                    count += 1
+                    index += 1
+                }
+                if count >= 3 {
+                    if let current = fence, current.byte == byte, count >= current.count { fence = nil }
+                    else if fence == nil { fence = (byte, count) }
+                    continue
+                }
+            }
+            if fence != nil { continue }
+            let markerColumn = column
+            let digitStart = index
+            while index < bytes.count && bytes[index] >= 48 && bytes[index] <= 57 {
+                index += 1
+                column += 1
+            }
+            guard index > digitStart, index < bytes.count, bytes[index] == 46 || bytes[index] == 41,
+                  let number = Int(String(decoding: bytes[digitStart..<index], as: UTF8.self)) else {
+                if column == 0 && quote == 0 { levels.removeAll() }
+                continue
+            }
+            index += 1
+            column += 1
+            if index < bytes.count && bytes[index] != 32 && bytes[index] != 9 { continue }
+            spaces()
+            while let last = levels.last, quote < last.quote || quote == last.quote && markerColumn < last.indent {
+                levels.removeLast()
+            }
+            if levels.isEmpty && markerColumn >= 4 { continue }
+            if let last = levels.last, quote == last.quote && markerColumn >= last.content + 4 { continue }
+            markers.append(number)
+            let level = Level(quote: quote, indent: markerColumn, content: column)
+            if let last = levels.last, last.quote == quote && last.indent == markerColumn {
+                levels[levels.count - 1] = level
+            } else {
+                levels.append(level)
+            }
+        }
+        return markers
     }
 
     func codeLinesFit(_ text: String) -> Bool {

@@ -24,7 +24,7 @@ UPDATER = REPO / 'packaging/desktop/update-installed.py'
 # A GUI build: answers --build-info, holds the single-instance socket, records
 # activations, and (unless 'old') saves its queued draft when SIGTERM quits it.
 FAKE_GUI = r'''#!{python}
-import json, os, pathlib, signal, socket, sys
+import json, os, pathlib, signal, socket, sys, time
 VARIANT = {variant!r}
 root = pathlib.Path(os.environ['TRAY_FIXTURE'])
 if sys.argv[1:] == ['--build-info']:
@@ -53,6 +53,11 @@ def flush(*_):
     sys.exit(0)
 if VARIANT != 'old':
     signal.signal(signal.SIGTERM, flush)
+if (root / 'native-rename-waited').exists():
+    # The test's native process changes its name while this GUI starts.
+    (root / 'gui-starting').touch()
+    while not (root / 'native-renamed').exists():
+        time.sleep(0.01)
 path = os.path.join(os.environ['TMPDIR'], 'hgs-tray')
 server = socket.socket(socket.AF_UNIX)
 try:
@@ -68,6 +73,23 @@ while True:
     with (root / 'activations').open('a') as log:
         log.write(connection.recv(64).decode())
     connection.close()
+'''
+# One process of the updater's native census under two names, the way a tmux
+# server is "tmux: client" until it sets its title. It is born under the first
+# name and takes the second when the new GUI starts, between the updater's two
+# censuses; PID and start time do not change.
+NATIVE_RENAMER = r'''#!{python}
+import ctypes, os, pathlib, time
+root = pathlib.Path(os.environ['TRAY_FIXTURE'])
+def rename(value):
+    assert ctypes.CDLL(None).prctl(15, value.encode(), 0, 0, 0) == 0
+rename('tmux: client')
+(root / 'native-born').write_text(str(os.getpid()))
+while not (root / 'gui-starting').exists():
+    time.sleep(0.01)
+rename('tmux: server')
+(root / 'native-renamed').write_text('tmux: server')
+time.sleep(120)
 '''
 SYSTEMCTL = r'''#!{python}
 import os, pathlib, socket, sys, time
@@ -212,6 +234,24 @@ class TrayUpdate(unittest.TestCase):
         self.assertEqual([p.name for p in previous.parent.iterdir()], ['hgs-tray'])
         self.assertIn("'second'", previous.read_text())
         self.assertEqual([variant for variant, _ in self.running()], ['third'])
+
+    def test_a_native_process_that_changes_its_name_during_the_update_is_untouched(self):
+        # The census of before sees the process under the name it was born with
+        # and the census of after under its own name. It is one process, which
+        # the updater never signalled, so nothing is refused.
+        self.launch('first')
+        (self.root / 'native-rename-waited').write_text('')
+        native = self.bin / 'native'
+        self.script(native, NATIVE_RENAMER.format(python=sys.executable))
+        self.owned.start(native)
+        self.wait(lambda: (self.root / 'native-born').exists())
+        result = self.update(self.build('second'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / 'native-renamed').read_text(), 'tmux: server')
+        self.assertIn('native processes untouched', result.stdout)
+        record = json.loads((self.home / '.local/share/hgs/build-provenance.json').read_text())
+        self.assertGreaterEqual(record['nativeRetained'], 1)
+        self.assertEqual([variant for variant, _ in self.running()], ['second'])
 
     def test_unregistered_current_cli_next_update_never_installs_a_service(self):
         # Next GUI-only updates leave the backend registration untouched. A

@@ -226,6 +226,7 @@ async fn augmented(
         )),
         machine: RefCell::new(Some(machine.into())),
         published: RefCell::default(),
+        inventory: RefCell::default(),
         authorization: tokio::sync::Mutex::new(()),
         native_edits_slot: true,
     };

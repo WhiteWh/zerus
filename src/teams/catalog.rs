@@ -104,6 +104,10 @@ fn checked(catalog: &Catalog) -> Result<(), Problem> {
 /// Adds a bundle's template, roles and pipelines to the person's catalog.
 /// Writes nothing when the bundle is incomplete or over this computer's cap.
 pub fn import_bundle(config_dir: &Path, bundle: &TemplateBundle) -> Result<(), Problem> {
+    save(config_dir, &merge_bundle(config_dir, bundle)?)
+}
+
+pub(super) fn merge_bundle(config_dir: &Path, bundle: &TemplateBundle) -> Result<Catalog, Problem> {
     // The import is an admission (zerus-63rru.74 round 2).
     first_problem(validate_bundle(bundle, &Caps::default()))?;
     first_problem(zerus_team_plan::admission_problems(&Catalog {
@@ -123,7 +127,7 @@ pub fn import_bundle(config_dir: &Path, bundle: &TemplateBundle) -> Result<(), P
     person.pipelines = merge_by_id(&person.pipelines, &bundle.pipelines, |pipeline| {
         &pipeline.id
     });
-    save(config_dir, &person)
+    Ok(person)
 }
 
 /// One template with exactly the roles and pipelines it uses.

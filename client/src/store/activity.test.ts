@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createRoot } from "solid-js";
-import { FIRST_PAGE_MS, OLDER_PAGE, OLDER_PAGE_TIMEOUT_MS, createActivity, type FollowRequest } from "./activity";
+import { eventKey, FIRST_PAGE_MS, OLDER_PAGE, OLDER_PAGE_TIMEOUT_MS, createActivity, type FollowRequest } from "./activity";
 import { buildTranscript, mergeProvider } from "../ui/sessions/transcript";
 import type { ActivityEvent, ActivityOut } from "../types";
 
@@ -17,6 +17,26 @@ function setup() {
 }
 
 describe("activity store", () => {
+  it("retires a held inherited page when the selected run changes", async () => {
+    const selected = { ...target, runId: "a", conversationId: "child" };
+    let reply!: (value: Record<string, unknown>) => void;
+    const inheritedHistory = vi.fn(() => new Promise<Record<string, unknown>>(resolve => { reply = resolve; }));
+    const store = createActivity({ follow: async () => {}, unfollow: async () => {}, inheritedHistory });
+    store.follow(selected);
+    store.applyActivity([out("state", { value: { run_id: "a", conversation_id: "child", codex_inherited_history: true }, rev: 1 })]);
+    expect(store.hasEarlierNative()).toBe(true);
+    const pending = store.loadOlder();
+    expect(inheritedHistory).toHaveBeenCalledWith(selected, undefined);
+    store.follow({ ...target, id: "another", key: "run:b", runId: "b", conversationId: "unrelated" });
+    reply({ run_id: "a", conversation_id: "child", history_epoch: "first", events: [
+      { type: "Inherited", inherited_type: "AgentMessage", inherited_from: "parent", detail: "Before the switch" },
+    ] });
+    await pending;
+    expect(store.transcriptSummary()?.inherited_history).toBeUndefined();
+    expect(store.loadingOlder()).toBe(false);
+    store.follow(undefined);
+  });
+
   it("pages accepted messages by exact run and drops late pages after changing selection", async () => {
     const selected = { ...target, runId: "a", conversationId: "first" };
     const base = { run_id: "a", conversation_id: "first", codex_queued_messages: [{ request_id: "new" }],
@@ -309,6 +329,49 @@ describe("activity store", () => {
       store.applyActivity([out("events", { events: [ev(7), ev(9)], cursor: 9 }), out("events", { events: [ev(1)], cursor: 1 }, "run:other")]);
       expect(store.events().map((e) => e.seq)).toEqual([5, 7, 9]);
       expect(store.loaded()).toBe(true);
+      dispose();
+    });
+  });
+
+  it("keys a Zerus notice by its stable identity, never its renumbered seq", () => {
+    // The journal merges the Zerus-side notices with a synthetic seq that
+    // continues after the provider's newest maximum, so every new native
+    // event renumbers the notices' seq. Their own identity digest is stable
+    // for the exact fact, so the row key must not move with the seq.
+    const notice = { seq: 101, type: "Notification", source: "zerus_advisor", origin: "task_notification", message_id: "digest-1" };
+    const stable = eventKey(notice as ActivityEvent);
+    expect(eventKey({ ...notice, seq: 106 } as ActivityEvent)).toBe(stable);
+    // A different consultation fact is a different notice.
+    expect(eventKey({ ...notice, message_id: "digest-2" } as ActivityEvent)).not.toBe(stable);
+    // The stable key never collides with a native row's seq key.
+    expect(stable).not.toBe("s101");
+    // The same rule covers the other Zerus-sourced notice family.
+    expect(eventKey({ seq: 3, type: "Notification", source: "zerus_child_policy", message_id: "child-1" } as ActivityEvent))
+      .toBe("n:zerus_child_policy:child-1");
+    // Every other event keeps its existing keying.
+    expect(eventKey({ seq: 7, source: "claude_hooks", type: "PostToolUse" } as ActivityEvent)).toBe("s7");
+    expect(eventKey({ source: "hgs_voice", voice: { id: "voice-1" } } as ActivityEvent)).toBe("vvoice-1");
+    expect(eventKey({ source: "hgs_delivery", message_id: "req-1" } as ActivityEvent)).toBe("rreq-1");
+  });
+
+  it("keeps one notice row when the journal renumbers its seq as native events arrive", () => {
+    createRoot((dispose) => {
+      const { store } = setup();
+      store.follow(target);
+      const notice = { type: "Notification", source: "zerus_advisor", origin: "task_notification",
+        message_id: "digest-1", detail: "Advisor consultation consulted by claude/p/a", at: 1_793_000_010 };
+      // The journal merges the notice after the provider's newest maximum.
+      store.applyActivity([out("events", { events: [ev(1), ev(2), { ...notice, seq: 3 }] })]);
+      // A later read: the provider window grew past a gap and the notice is
+      // renumbered; nothing overwrites the row its old seq identified.
+      store.applyActivity([out("events", { events: [ev(1), ev(2), ev(10), { ...notice, seq: 11 }] })]);
+      const rows = store.events();
+      // One notice row, keyed by its own identity: the renumbered copy updated
+      // it instead of a second row appearing under a moved key, and the
+      // native rows keep their own seq identities.
+      expect(rows.filter((e) => e.source === "zerus_advisor")).toHaveLength(1);
+      expect(rows.map((e) => e.seq)).toEqual([1, 2, 10, 11]);
+      expect(rows.at(-1)?.message_id).toBe("digest-1");
       dispose();
     });
   });

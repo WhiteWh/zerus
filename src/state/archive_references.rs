@@ -192,12 +192,13 @@ pub(super) fn stamped_bytes(stamp: &str) -> Result<u64> {
 
 /// The search catalog is not cleanup coverage. These separate rows are verified
 /// against the complete native file roster and each exact current file version.
-pub(super) fn schema(db: &Connection) -> Result<bool> {
-    let existed: bool = db.query_row("SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('archive_references','archive_reference_paths')",[],|r|r.get(0)).map_err(fail)?;
+pub(super) fn schema(db: &Connection) -> archive_catalog::IndexResult<bool> {
+    let index_error = |error| archive_catalog::IndexError::Sqlite(INVALID.into(), error);
+    let existed: bool = db.query_row("SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('archive_references','archive_reference_paths')",[],|r|r.get(0)).map_err(index_error)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS archive_references(id TEXT PRIMARY KEY, stamp TEXT NOT NULL, metadata TEXT NOT NULL, digest TEXT NOT NULL, seen TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS archive_reference_paths(folder TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(folder,id));
-        CREATE INDEX IF NOT EXISTS archive_reference_by_id ON archive_reference_paths(id,folder);").map_err(fail)?;
-    let initialized: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE key='archive_references_v1' AND value='1')",[],|r|r.get(0)).map_err(fail)?;
+        CREATE INDEX IF NOT EXISTS archive_reference_by_id ON archive_reference_paths(id,folder);").map_err(index_error)?;
+    let initialized: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE key='archive_references_v1' AND value='1')",[],|r|r.get(0)).map_err(index_error)?;
     Ok(existed && initialized)
 }
 fn entry(db: &Connection, id: &str) -> Result<Option<(Version, Metadata, usize)>> {

@@ -351,6 +351,15 @@ class ProgramExecution(test_pause.Harness):
     def test_incomplete_relevant_reference_index_keeps_the_checkout_without_rebuilding_it(self):
         stop = self.original()
         historical = self.historical_archives(stop)
+        # The ready-page read schedules a detached archive worker even on
+        # success (refresh.rs request_worker). Hold the product's launch gate
+        # so that worker cannot start, rebuild the reference, and erase the
+        # injected fault below.
+        aux = self.root / 'state' / 'archive-catalog-v2'
+        aux.mkdir(mode=0o700, exist_ok=True)
+        gate = open(aux / 'launch.lock', 'a+b', opener=lambda path, flags: os.open(path, flags, 0o600))
+        self.addCleanup(gate.close)
+        fcntl.flock(gate, fcntl.LOCK_EX)
         self.warm_archive_references()
         database = self.root / 'state/archive-catalog-v1.sqlite3'
         with closing(sqlite3.connect(database)) as db, db:

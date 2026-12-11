@@ -33,7 +33,7 @@ beforeAll(async () => {
       },
       load(id) {
         if (id === stores) return `export const state = {online: true};
-          export const computerFresh = () => state.online, computerOffline = () => !state.online;
+          export const computerConnected = () => state.online, computerFresh = () => state.online, computerOffline = () => !state.online;
           export const now = () => 0, settings = {}, catalog = {rows: {}};`;
         if (id === marks) return `export const sessionMark = (s) => s.accountId === "claude-a1"
           ? {key: "work", label: "Work", letter: "W", emoji: "", glyph: "W", isEmoji: false, color: "#2b97ff", ink: "#10151b", provider: "claude", machine: "arch"}
@@ -381,7 +381,7 @@ describe("parent child-session counters", () => {
     const html = render(true, row(), true, team);
     expect(html).toContain("cc-team");
     expect(text(html)).toContain("3 of 8 working");
-    expect(text(html)).not.toContain("Needs you:");
+    expect(text(html)).not.toContain("Child attention:");
     expect(text(html)).toContain("Errors: 2");
     expect(text(html)).not.toContain("Asking");
     expect(html).toContain('aria-expanded="false"');
@@ -399,21 +399,31 @@ describe("parent child-session counters", () => {
       expect(asking).toContain("M10 10C10 7 15 7 15 10");
       expect(text(asking)).toBe("2");
       expect(needs).toContain('role="img"');
-      expect(needs).toContain('aria-label="Needs you: 1"');
-      expect(needs).toContain('title="Child sessions with a request only you can answer"');
+      expect(needs).toContain('aria-label="Child attention: 1"');
+      expect(needs).toContain('title="Child sessions needing your attention"');
       expect(needs).toContain("M6 10C6 3 18 3 18 10");
       expect(text(needs)).toBe("1");
       expect(text(html)).not.toContain("Asking:");
-      expect(text(html)).not.toContain("Needs you:");
+      expect(text(html)).not.toContain("Child attention:");
       if (compact) expect(text(html)).toContain("Errors: 2");
     }
+  });
+
+  it("names a stopped parent's attention bell without calling it person-only (zerus-sa9qn.58)", () => {
+    const html = render(true, row({ state: "stopped", status: "ended" }), true, { total: 4, working: 0, collapsed: true, needsYou: 3, asking: 0, errors: 1 });
+    const needs = badge(html, "team-needs");
+    expect(needs).toContain('aria-label="Child attention: 3"');
+    expect(needs).toContain('title="Child sessions needing your attention"');
+    expect(text(needs)).toBe("3");
+    expect(text(html)).not.toContain("Needs you:");
+    expect(text(html)).not.toContain("request only you can answer");
   });
 
   it("keeps the toggle and every count in words when the counters shorten (zerus-sa9qn.11)", () => {
     const html = render(true, row(), true, { total: 8, working: 3, collapsed: false, needsYou: 1, asking: 2, errors: 2 });
     const label = /class="cc-team[^"]*"[^>]*aria-label="([^"]*)"/.exec(html)?.[1] ?? /aria-label="([^"]*)"[^>]*class="cc-team/.exec(html)?.[1];
     expect(label).toBeDefined();
-    for (const words of ["Hide subagents and child sessions", "3 of 8 working", "Needs you: 1", "Asking: 2", "Errors: 2"]) expect(label).toContain(words);
+    for (const words of ["Hide subagents and child sessions", "3 of 8 working", "Child attention: 1", "Asking: 2", "Errors: 2"]) expect(label).toContain(words);
     expect(html).toContain('class="short" aria-hidden="true"');
     expect(html).toContain('class="cc-team-body"');
     expect(html.indexOf('class="chev"')).toBeGreaterThan(html.lastIndexOf('class="cc-team-body"'));

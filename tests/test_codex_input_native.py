@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Literal Codex message delivery against a keyless localhost Responses provider."""
+import hashlib
 import http.server
 import io
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -67,7 +69,7 @@ class NativeCodexInput(unittest.TestCase):
             'test_terminal_activity_does_not_bind_manual_prompt_after_missed_hook',
             'test_busy_terminal_activity_groups_first_matching_append',
             'test_busy_terminal_activity_keeps_concurrent_different_manual_input',
-            'test_busy_terminal_activity_keeps_two_rows_after_a_window_miss',
+            'test_busy_terminal_activity_groups_late_append_after_send_returns',
             'test_busy_terminal_activity_equal_manual_input_never_confirms_send',
         ):
             command = shlex.join(['env', f'HGS_SESSION={self.name}', f'HGS_RUN_ID={self.run_id}',
@@ -76,8 +78,12 @@ class NativeCodexInput(unittest.TestCase):
             handler = {'hooks': [{'type': 'command', 'command': command, 'timeout': 15}]}
             gate = self.root / 'drop-prompt-hook'
             slow = self.root / 'delay-prompt-hook'
+            arrived = self.root / 'delayed-prompt-entered'
+            release = self.root / 'delayed-prompt-release'
             prompt_handler = {'hooks': [{'type': 'command', 'timeout': 15,
-                'command': f'test ! -f {shlex.quote(str(slow))} || sleep 2.5; '
+                'command': f'if test -f {shlex.quote(str(slow))}; '
+                           f'then touch {shlex.quote(str(arrived))}; '
+                           f'while test ! -f {shlex.quote(str(release))}; do sleep .02; done; fi; '
                            f'test -f {shlex.quote(str(gate))} || exec {command}'}]}
             (self.native_home / 'hooks.json').write_text(json.dumps({'hooks': {
                 'UserPromptSubmit': [prompt_handler], 'Stop': [handler]}}))
@@ -280,7 +286,7 @@ class NativeCodexInput(unittest.TestCase):
     def test_busy_terminal_activity_keeps_concurrent_different_manual_input(self):
         self.held_tool_manual_send(ordered=False, earlier=False, activity_match='manual')
 
-    def test_busy_terminal_activity_keeps_two_rows_after_a_window_miss(self):
+    def test_busy_terminal_activity_groups_late_append_after_send_returns(self):
         self.held_tool_manual_send(ordered=False, earlier=False, activity_match='miss')
 
     def test_busy_terminal_activity_equal_manual_input_never_confirms_send(self):
@@ -400,6 +406,10 @@ class NativeCodexInput(unittest.TestCase):
                     self.tmux('send-keys', '-t', self.pane, 'Enter')
                 release_tool.touch()
                 receipt = pending.result(timeout=15)
+                if activity_match == 'miss':
+                    self.wait_for((self.root / 'delayed-prompt-entered').exists)
+                    self.assertNotIn(receipt['submitted_text'], Path(self.record['transcript']).read_text())
+                    (self.root / 'delayed-prompt-release').touch()
             self.assertEqual(receipt, submitted())
         else:
             receipt = send(request)
@@ -462,7 +472,7 @@ class NativeCodexInput(unittest.TestCase):
             self.assertNotIn('codex_terminal_request_id', sent[0])
             self.assertNotIn('codex_terminal_turn_id', receipt)
             matches = inspect().get('codex_busy_activity_matches', [])
-            expected = [] if activity_match == 'miss' else [dict(native_seq=sent[0]['seq'],
+            expected = [dict(native_seq=sent[0]['seq'],
                 request_id=request['request_id'], submitted_at=receipt['submitted_at'],
                 has_files=bool(receipt['attachments']))]
             self.assertEqual(matches, expected)
@@ -1028,6 +1038,17 @@ class NativeCodexStartup(StartupFixture):
         self.launch()
         self.deliver_first()
 
+    def test_first_native_turn_after_terminal_resize(self):
+        config = self.native_home / 'config.toml'
+        config.write_text(config.read_text() + '\n[tui]\nstatus_line=["current-dir"]\n')
+        self.launch()
+        self.until('Native composer before resizing', lambda: 'Ask Codex' in self.screen())
+        target = '=' + self.name + ':'
+        self.t('resize-window', '-t', target, '-x', '28', '-y', '12')
+        self.until('Native composer at its new height', lambda: len(self.screen().splitlines()) == 12
+                   and 'Ask Codex' in self.screen())
+        self.deliver_first()
+
     def test_explicit_native_hook_trust_then_first_turn(self):
         self.launch(trust=True)
         card = self.until('The native hook trust choice must stay explicit', lambda: next(
@@ -1238,3 +1259,527 @@ class NativeCodexStartup(StartupFixture):
             os.kill(record['pid'], 0)
         self.assertNotIn('projects', tomllib.loads((self.native_home / 'config.toml').read_text()))
         self.assertEqual(self.server.requests, [])
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'uses the Linux Codex Switch observer')
+class NativeCodexArchiveSwitch(StartupFixture):
+    def switch_source(self, name, source, tag, *, account='next'):
+        argv = [str(test_pause.HGS), 'switch', name, '--agent', 'codex', '--account', account, '-n', tag]
+        if source is not None:
+            argv += ['--expected-run-id', source['run_id'],
+                     '--expected-conversation-id', source['conversation_id']]
+        return subprocess.run(argv, env=self.env, text=True, capture_output=True, timeout=28)
+
+    def switch_journal(self):
+        directory = self.root / 'state/switch-handoffs'
+        [path] = list((directory / 'by-run').glob('*.json')) or list(directory.glob('*.json'))
+        return path
+
+    def legacy_switch_path(self, source):
+        identity = [source['name'], source['run_id'], source['conversation_id']]
+        key = hashlib.sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
+        return self.root / 'state/switch-handoffs' / (key + '.json')
+
+    def legacy_journal(self, attempt):
+        path = self.legacy_switch_path(attempt['source'])
+        path.write_text(json.dumps(attempt))
+        path.with_suffix('.lock').touch(mode=0o600)
+        return path
+
+    def take_switch_journal(self, renamed=None):
+        journal = self.switch_journal()
+        attempt = json.loads(journal.read_text())
+        journal.unlink()
+        source = attempt['source']
+        for name in (source['name'], renamed):
+            if name is not None:
+                legacy = self.legacy_switch_path(dict(source, name=name))
+                if legacy.is_symlink():
+                    legacy.unlink()
+        return journal, attempt
+
+    def gate_source_admission(self, switch_pid):
+        reached, proceed = self.root / 'switch-source-check', self.root / 'switch-source-release'
+        tmux = shlex.join([test_pause.TMUX, '-S', self.socket, '-f', '/dev/null'])
+        entered, release = shlex.quote(str(reached)), shlex.quote(str(proceed))
+        # The observer reads the staged pane directly. Its first inventory
+        # after launch is the source-side check, after Ready and before Pause.
+        self.script('tmux', f'''#!/bin/sh
+if [ "$PPID" = {switch_pid} ] && [ "$1" = list-panes ] && [ ! -e {release} ]; then
+    touch {entered}
+    for n in $(seq 1 200); do [ -e {release} ] && break; sleep .03; done
+    [ -e {release} ] || exit 1
+fi
+exec {tmux} "$@"
+''')
+        return reached, proceed
+
+    def crash_command(self, command, cut):
+        fixture = Path(__file__).parent / 'fixtures/switch-crash-cut.c'
+        library = self.root / 'switch-crash-cut.so'
+        subprocess.run(['cc', '-shared', '-fPIC', str(fixture), '-o', str(library)], check=True, timeout=15)
+        tmux = shlex.join([test_pause.TMUX, '-S', self.socket, '-f', '/dev/null'])
+        self.script('tmux', f'''#!/bin/sh
+if [ "$PPID" = "$SWITCH_CUT_PID" ] && [ "$1" = rename-session ]; then
+    case "$SWITCH_CUT" in
+        before-rename) kill -KILL "$PPID"; exit 0 ;;
+        after-rename) {tmux} "$@" && kill -KILL "$PPID"; exit $? ;;
+    esac
+fi
+exec {tmux} "$@"
+''')
+        env = dict(self.env, SWITCH_CUT=cut, LD_PRELOAD=str(library))
+        return ['sh', '-c', 'export SWITCH_CUT_PID=$$; exec "$@"', 'switch-cut', *command], env
+
+    def archive_switch(self, mode, tag=None, cut=None, retry_exit=False):
+        if mode == 'unknown':
+            NativeCodexStartup.test_explicit_native_hook_trust_then_first_turn(self)
+        else:
+            self.launch()
+            self.deliver_first()
+        source = self.binding(self.name)
+        transcript = Path(source['transcript'])
+        history, model_requests = transcript.read_bytes(), list(self.server.requests)
+        self.hgs('account', 'add', 'next', '--provider', 'codex')
+        profile = self.root / 'cfg/accounts/next'
+        config = (self.native_home / 'config.toml').read_text()
+        (profile / 'config.toml').write_text(config.replace('hooks=true', 'hooks=false') if mode != 'unknown' else config)
+        target = self.name if tag is None else 'codex/p/' + tag
+        marker, release = self.root / 'switch-start', self.root / 'switch-release'
+        retry = self.root / 'switch-retry'
+        native = Path(os.environ['HGS_CODEX_TEST_BIN']).resolve()
+        (self.bin / 'codex').unlink()
+        gate = (
+            'printf "%s\\n%s\\n" "$HGS_SESSION" "$HGS_RUN_ID" > ' + shlex.quote(str(marker)) + '\n'
+            'for n in $(seq 1 200); do [ -e ' + shlex.quote(str(release)) + ' ] && break; sleep .03; done\n'
+        )
+        if mode == 'exit':
+            gate += 'if [ ! -e ' + shlex.quote(str(retry)) + ' ]; then set -- "$@" --private-switch-invalid-option; fi\n'
+        self.script('codex', '#!/bin/sh\nif [ "$1" = fork ]; then\n' + gate + 'fi\nexec '
+                    + shlex.quote(str(native)) + ' "$@"\n')
+        if mode == 'failed':
+            copy = profile / 'sessions' / transcript.relative_to(self.native_home / 'sessions')
+            copy.parent.mkdir(parents=True)
+            tmux = self.bin / 'tmux'
+            inject = 'if [ "$1" = list-panes ]; then printf late > ' + shlex.quote(str(copy)) + '; fi\n'
+            tmux.write_text(tmux.read_text().replace('exec ', inject + 'exec ', 1))
+        fresh = [str(test_pause.HGS), 'switch', self.name, '--agent', 'codex', '--account', 'next']
+        if tag is not None:
+            fresh.extend(('-n', tag))
+        command = [*fresh, '--expected-run-id', source['run_id'],
+                   '--expected-conversation-id', source['conversation_id']]
+        argv, env = self.crash_command(command, cut) if cut else (command, self.env)
+        with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as process:
+            try:
+                if mode != 'failed':
+                    self.wait(lambda: marker.exists() and len(marker.read_text().splitlines()) == 2)
+                    staged, run = marker.read_text().splitlines()
+                    self.assertNotEqual(staged, self.name)
+                    self.assertEqual(self.binding(self.name), source)
+                    self.assertFalse(list((self.root / 'state/archives').glob('*.json')))
+                    self.assertIsNone(process.poll(), 'Switch finished before the target reached Ready')
+                    if mode in ('draft', 'history', 'lost-target'):
+                        reached, proceed = self.gate_source_admission(process.pid)
+                        release.touch()
+                        try:
+                            self.until('Switch must reach the source check after Ready', reached.exists)
+                            if mode == 'draft':
+                                draft = 'unsent source draft'
+                                self.t('send-keys', '-t', source['pane'], '-l', draft)
+                                self.until('Original Codex must show the draft', lambda: draft in self.screen())
+                            elif mode == 'history':
+                                event = dict(type='event_msg', payload=dict(type='user_message', message='Late history'))
+                                late = (json.dumps(event) + '\n').encode()
+                                with transcript.open('ab') as stream:
+                                    stream.write(late)
+                                history += late
+                            else:
+                                self.t('kill-session', '-t', '=' + staged)
+                        finally:
+                            proceed.touch()
+            finally:
+                release.touch()
+            stdout, stderr = process.communicate(timeout=28)
+        status = process.returncode
+        if retry_exit:
+            self.assertEqual(status, 1, stdout + stderr)
+            self.assertIn('exited before Codex was ready (exit code 2)', stderr)
+            self.assertEqual(self.binding(self.name), source)
+            self.assertFalse(list((self.root / 'state/archives').glob('*.json')))
+            self.wait(lambda: self.t('list-sessions', '-F', '#{session_name}').splitlines() == [self.name])
+            previous_run = run
+            retry.touch()
+            retry_command = fresh if tag is not None else command
+            replay = subprocess.run(retry_command, env=self.env, text=True, capture_output=True, timeout=28)
+            status, stdout, stderr = replay.returncode, replay.stdout, replay.stderr
+            self.assertEqual(status, 0, stdout + stderr)
+            staged, run = marker.read_text().splitlines()
+            self.assertNotEqual(run, previous_run)
+            mode = 'ready'
+        if cut:
+            self.assertEqual(status, -9, stdout + stderr)
+            before = list((self.root / 'state/archives').glob('*.json'))
+            self.assertEqual(len(before), 0 if cut in ('pause', 'pause-admit') else 1)
+            terminal = target if cut in ('after-rename', 'complete') else staged
+            expected_labels = [terminal, self.name] if cut == 'pause-admit' else [terminal]
+            self.assertCountEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(), expected_labels)
+            if cut == 'pause-admit':
+                pending = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=28)
+                self.assertEqual(pending.returncode, 1, pending.stdout + pending.stderr)
+                self.assertIn('Pause the original by hand, then recover', pending.stderr)
+                self.assertEqual(self.binding(self.name), source)
+                self.assertFalse(list((self.root / 'state/archives').glob('*.json')))
+                self.pause_settled_original()
+            if cut in ('pause', 'publish'):
+                self.assertEqual(self.binding(self.name)['run_id'], source['run_id'])
+            if cut == 'after-rename':
+                self.assertEqual(self.binding(staged)['run_id'], run)
+            replay = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=28)
+            status, stdout, stderr = replay.returncode, replay.stdout, replay.stderr
+            self.assertEqual(status, 0, stdout + stderr)
+            if before:
+                self.assertEqual(list((self.root / 'state/archives').glob('*.json')), before)
+        self.assertEqual(status, {'ready': 0, 'unknown': 75}.get(mode, 1), stdout + stderr)
+        archives = [json.loads(path.read_text()) for path in (self.root / 'state/archives').glob('*.json')]
+        if mode == 'ready':
+            self.assertIn(f'hgs: switched {self.name} to {target} with its conversation', stdout)
+            [archived] = archives
+            keys = ('name', 'run_id', 'session_id', 'conversation_id')
+            self.assertEqual(tuple(archived[key] for key in keys), tuple(source[key] for key in keys))
+            current = self.binding(target)
+            self.assertEqual((current['run_id'], current['account_id'], current['fork_parent_id']),
+                             (run, 'next', source['conversation_id']))
+            self.assertEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(), [target])
+            children = [json.loads(path.read_text().splitlines()[0])['payload']
+                        for path in (profile / 'sessions').rglob('rollout-*.jsonl')]
+            self.assertEqual(sum(row.get('forked_from_id') == source['conversation_id'] for row in children), 1)
+            if cut:
+                self.t('kill-session', '-t', '=' + target)
+                duplicate = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=28)
+                self.assertEqual(duplicate.returncode, 0, duplicate.stdout + duplicate.stderr)
+                self.assertEqual(duplicate.stdout, stdout)
+                self.assertEqual(self.binding(target)['run_id'], run)
+        else:
+            self.assertNotIn('hgs: switched', stdout)
+            self.assertEqual(self.binding(self.name), source)
+            self.assertEqual(archives, [])
+            if mode == 'exit':
+                self.assertIn('exited before Codex was ready (exit code 2)', stderr)
+            if mode == 'unknown':
+                self.assertIn('startup unconfirmed', stderr)
+                self.assertIn('Hooks need review', self.t('capture-pane', '-t', '=' + staged + ':', '-p'))
+                repeated = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=28)
+                self.assertEqual(repeated.returncode, 75, repeated.stdout + repeated.stderr)
+                self.assertIn('Nothing will be repeated automatically', repeated.stderr)
+                self.assertEqual(self.binding(staged)['run_id'], run)
+            if mode == 'failed':
+                self.assertIn('destination appeared after preflight', stderr)
+                self.assertFalse(marker.exists())
+            if mode in ('draft', 'history', 'lost-target'):
+                self.assertNotIn('hgs: paused', stdout)
+                self.assertEqual(self.t('display-message', '-p', '-t', '=' + self.name + ':', '#{pane_id}').strip(),
+                                 source['pane'])
+            if mode == 'draft':
+                self.assertIn('terminal has a draft', stderr)
+                self.assertIn(draft, self.screen())
+            if mode == 'history':
+                self.assertIn('original conversation changed after it was copied', stderr)
+            if mode == 'lost-target':
+                self.assertIn('staged Codex target is no longer verifiably ready', stderr)
+        self.assertEqual(transcript.read_bytes(), history)
+        self.assertEqual(self.server.requests, model_requests)
+
+    def test_archive_switch_waits_and_transfers_the_original_name(self):
+        self.archive_switch('ready')
+
+    def test_archive_switch_waits_and_uses_the_explicit_name(self):
+        self.archive_switch('ready', 'next-name')
+
+    def test_archive_switch_failed_copy_keeps_the_original(self):
+        self.archive_switch('failed', 'cannot-start')
+
+    def test_archive_switch_exited_target_keeps_the_original(self):
+        self.archive_switch('exit', 'early-exit')
+
+    def test_archive_switch_can_retry_a_confirmed_exit_with_the_original_name(self):
+        self.archive_switch('exit', retry_exit=True)
+
+    def test_archive_switch_can_retry_a_confirmed_exit_with_an_explicit_name(self):
+        self.archive_switch('exit', 'retry-exit', retry_exit=True)
+
+    def test_archive_switch_unknown_keeps_the_original(self):
+        self.archive_switch('unknown', 'review-needed')
+
+    def renamed_pending_switch(self):
+        self.archive_switch('unknown', 'review-needed')
+        source = self.binding(self.name)
+        staged = self.binding('codex/p/review-needed')
+        renamed = 'codex/p/renamed-original'
+        self.hgs('rename', self.name, renamed)
+        return renamed, source, staged
+
+    def assert_no_duplicate_switch(self, result, detail, renamed, source, staged):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(detail, result.stderr)
+        self.assertIn('Nothing will be repeated automatically', result.stderr)
+        self.assertCountEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(),
+                              [renamed, staged['name']])
+        self.assertEqual(self.binding(renamed)['run_id'], source['run_id'])
+        self.assertEqual(self.binding(staged['name'])['run_id'], staged['run_id'])
+        self.assertFalse(list((self.root / 'state/archives').glob('*.json')))
+
+    def test_pending_attempt_remains_bound_across_source_rename(self):
+        renamed, source, staged = self.renamed_pending_switch()
+        for scope in (source, None):
+            result = self.switch_source(renamed, scope, 'second-target')
+            self.assert_no_duplicate_switch(result, 'Switch pending for staged target ' + staged['name'],
+                                            renamed, source, staged)
+
+    def test_rename_without_attempt_ignores_a_regular_file_at_the_switch_journal(self):
+        NativeCodexStartup.test_explicit_native_hook_trust_then_first_turn(self)
+        source = self.binding(self.name)
+        journal = self.root / 'state/switch-handoffs'
+        journal.write_text('fixture occupying the journal path')
+        renamed = 'codex/p/renamed-original'
+        self.hgs('rename', self.name, renamed)
+        current = self.binding(renamed)
+        keys = ('run_id', 'conversation_id', 'session_id', 'pane')
+        self.assertEqual(tuple(current[key] for key in keys), tuple(source[key] for key in keys))
+        self.assertEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(), [renamed])
+        self.assertEqual(self.t('display-message', '-p', '-t', '=' + renamed + ':',
+                                '#{pane_id}').strip(), source['pane'])
+        self.assertEqual(journal.read_text(), 'fixture occupying the journal path')
+
+    def test_renamed_source_keeps_the_legacy_redirect(self):
+        import errno
+        import fcntl
+
+        self.archive_switch('unknown', 'review-needed')
+        source = self.binding(self.name)
+        staged = self.binding('codex/p/review-needed')
+        renamed = 'codex/p/renamed-original'
+        alias = self.legacy_switch_path(dict(source, name=renamed))
+        lock = alias.with_suffix('.lock')
+        lock.touch(mode=0o600)
+        with lock.open('rb') as exclusion:
+            fcntl.flock(exclusion, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = subprocess.run([str(test_pause.HGS), 'rename', self.name, renamed],
+                                    env=self.env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(self.binding(self.name), source)
+            self.assertCountEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(),
+                                  [self.name, staged['name']])
+        before_move = self.root / 'redirect-before-rename'
+        tmux = shlex.join([test_pause.TMUX, '-S', self.socket, '-f', '/dev/null'])
+        self.script('tmux', f'''#!/bin/sh
+if [ "$1" = rename-session ] && [ -L {shlex.quote(str(alias))} ]; then
+    touch {shlex.quote(str(before_move))}
+fi
+exec {tmux} "$@"
+''')
+        self.hgs('rename', self.name, renamed)
+        self.assertTrue(before_move.exists(), 'Rename must publish the redirect before moving tmux')
+        # #2863 reads this label-keyed path without following its final link.
+        with self.assertRaises(OSError) as refusal:
+            os.close(os.open(alias, os.O_RDONLY | os.O_NOFOLLOW))
+        self.assertEqual(refusal.exception.errno, errno.ELOOP)
+        self.assertEqual(alias.parent / alias.readlink(), self.switch_journal())
+        result = self.switch_source(renamed, source, 'second-target')
+        self.assert_no_duplicate_switch(result, 'Switch pending for staged target ' + staged['name'],
+                                        renamed, source, staged)
+
+    def test_rename_adopts_an_existing_legacy_switch_before_publishing_the_label(self):
+        self.archive_switch('unknown', 'review-needed')
+        source = self.binding(self.name)
+        staged = self.binding('codex/p/review-needed')
+        journal, attempt = self.take_switch_journal()
+        self.legacy_journal(attempt)
+        renamed = 'codex/p/renamed-original'
+        self.hgs('rename', self.name, renamed)
+        alias = self.legacy_switch_path(dict(source, name=renamed))
+        self.assertTrue(alias.is_symlink(), 'Rename must publish the legacy redirect')
+        self.assertEqual(alias.parent / alias.readlink(), journal)
+        self.assertEqual(json.loads(journal.read_text()), attempt)
+        result = self.switch_source(renamed, source, 'second-target')
+        self.assert_no_duplicate_switch(result, 'Switch pending for staged target ' + staged['name'],
+                                        renamed, source, staged)
+
+    def test_legacy_exact_attempt_is_adopted_before_refusing_a_renamed_source(self):
+        renamed, source, staged = self.renamed_pending_switch()
+        journal, attempt = self.take_switch_journal(renamed)
+        self.legacy_journal(attempt)
+        self.env['HGS_STATE_DIR'] = os.path.relpath(self.root / 'state')
+        result = self.switch_source(renamed, source, 'second-target')
+        self.assert_no_duplicate_switch(result, 'Switch pending for staged target ' + staged['name'],
+                                        renamed, source, staged)
+        self.assertEqual(json.loads(journal.read_text()), attempt)
+
+    def test_legacy_ambiguous_attempts_refuse_a_new_launch(self):
+        renamed, source, staged = self.renamed_pending_switch()
+        _, attempt = self.take_switch_journal(renamed)
+        self.legacy_journal(attempt)
+        attempt['source']['name'] = 'codex/p/another-original-label'
+        self.legacy_journal(attempt)
+        result = self.switch_source(renamed, source, 'second-target')
+        self.assert_no_duplicate_switch(result, 'legacy Switch attempt identity is ambiguous',
+                                        renamed, source, staged)
+        self.assertFalse(list((self.root / 'state/switch-handoffs/by-run').glob('*.json')))
+
+    def test_legacy_partial_identity_refuses_a_new_launch(self):
+        renamed, source, staged = self.renamed_pending_switch()
+        _, attempt = self.take_switch_journal(renamed)
+        attempt['source']['run_id'] = str(uuid.uuid4())
+        self.legacy_journal(attempt)
+        result = self.switch_source(renamed, source, 'second-target')
+        self.assert_no_duplicate_switch(result, 'legacy Switch attempt identity is ambiguous',
+                                        renamed, source, staged)
+
+    def test_legacy_lookup_timeout_refuses_a_new_launch(self):
+        import fcntl
+
+        renamed, source, staged = self.renamed_pending_switch()
+        _, attempt = self.take_switch_journal(renamed)
+        legacy = self.legacy_journal(attempt)
+        with legacy.with_suffix('.lock').open('rb') as exclusion:
+            fcntl.flock(exclusion, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.switch_source(renamed, source, 'second-target')
+        self.assert_no_duplicate_switch(result, 'legacy Switch attempt lookup timed out',
+                                        renamed, source, staged)
+
+    def test_legacy_writer_before_publication_refuses_a_new_launch(self):
+        import fcntl
+
+        NativeCodexStartup.test_explicit_native_hook_trust_then_first_turn(self)
+        source = self.binding(self.name)
+        for account in ('next', 'older'):
+            self.hgs('account', 'add', account, '--provider', 'codex')
+            (self.root / 'cfg/accounts' / account / 'config.toml').write_bytes(
+                (self.native_home / 'config.toml').read_bytes())
+        path = self.legacy_switch_path(source)
+        path.parent.mkdir()
+        lock = path.with_suffix('.lock')
+        lock.touch(mode=0o600)
+        # Older hgs holds this exclusion before it publishes any attempt.
+        with lock.open('rb') as exclusion:
+            fcntl.flock(exclusion, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(path.exists())
+            result = self.switch_source(self.name, source, 'second-target')
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('Switch pending: legacy Switch attempt lookup timed out', result.stderr)
+            self.assertEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(), [self.name])
+            self.assertFalse(list((path.parent / 'by-run').glob('*.json')))
+        result = self.switch_source(self.name, source, 'first-target', account='older')
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertCountEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(),
+                              [self.name, 'codex/p/first-target'])
+        self.assertEqual(self.binding(self.name), source)
+        self.assertFalse(list((self.root / 'state/archives').glob('*.json')))
+
+    def test_new_writer_before_publication_excludes_older_writer(self):
+        import errno
+        import fcntl
+
+        NativeCodexStartup.test_explicit_native_hook_trust_then_first_turn(self)
+        source = self.binding(self.name)
+        self.hgs('account', 'add', 'next', '--provider', 'codex')
+        (self.root / 'cfg/accounts/next/config.toml').write_bytes(
+            (self.native_home / 'config.toml').read_bytes())
+        legacy = self.legacy_switch_path(source)
+        key = hashlib.sha256(json.dumps([source['run_id'], source['conversation_id']],
+                                        separators=(',', ':')).encode()).hexdigest()
+        journal = legacy.parent / 'by-run' / (key + '.json')
+        reached, release = self.root / 'switch-before-record', self.root / 'switch-continue'
+        tmux = shlex.join([test_pause.TMUX, '-S', self.socket, '-f', '/dev/null'])
+        self.script('tmux', f'''#!/bin/sh
+if [ "$1" = list-panes ] && [ -e {shlex.quote(str(journal.with_suffix('.lock')))} ] && [ ! -e {shlex.quote(str(release))} ]; then
+    touch {shlex.quote(str(reached))}
+    for n in $(seq 1 800); do [ -e {shlex.quote(str(release))} ] && break; sleep .03; done
+    [ -e {shlex.quote(str(release))} ] || exit 1
+fi
+exec {tmux} "$@"
+''')
+        argv = [str(test_pause.HGS), 'switch', self.name, '--agent', 'codex', '--account', 'next',
+                '-n', 'first-target', '--expected-run-id', source['run_id'],
+                '--expected-conversation-id', source['conversation_id']]
+        with subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as writer:
+            try:
+                self.until('Switch must reach preflight before publishing its record', reached.exists)
+                self.assertFalse(journal.exists())
+                # The older CLI opens this exact lock, then reads its JSON.
+                with legacy.with_suffix('.lock').open('a+b') as contender:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                release.touch()
+            stdout, stderr = writer.communicate(timeout=28)
+        self.assertEqual(writer.returncode, 75, stdout + stderr)
+        with self.assertRaises(OSError) as refusal:
+            os.close(os.open(legacy, os.O_RDONLY | os.O_NOFOLLOW))
+        self.assertEqual(refusal.exception.errno, errno.ELOOP)
+        self.assertCountEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(),
+                              [self.name, 'codex/p/first-target'])
+        self.assertEqual(self.binding(self.name), source)
+        self.assertFalse(list((self.root / 'state/archives').glob('*.json')))
+        staged = self.binding('codex/p/first-target')
+        journal.unlink()
+        repeat = self.switch_source(self.name, source, 'second-target')
+        self.assert_no_duplicate_switch(repeat, 'legacy Switch redirect has no canonical attempt',
+                                        self.name, source, staged)
+
+    def test_retired_label_reuse_allows_a_fresh_switch_to_a_free_name(self):
+        self.archive_switch('exit', 'retired')
+        source = self.binding(self.name)
+        journal = self.switch_journal()
+        self.until('the original must be the only running session after target exit',
+                   lambda: self.t('list-sessions', '-F', '#{session_name}').splitlines() == [self.name])
+        if not json.loads(journal.read_text()).get('exit'):
+            # Settle the verified exit without admitting a second launch.
+            self.switch_source(self.name, source, 'invalid:tag')
+        retired = json.loads(journal.read_text())
+        self.assertTrue(retired.get('exit'))
+        self.hgs('codex', 'p', '-n', 'retired', '--new', '-d', '--account', 'native-codex', '--',
+                 '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust')
+        self.until('the replacement must publish its own session ID',
+                   lambda: self.binding('codex/p/retired').get('session_id'))
+        foreign = self.binding('codex/p/retired')
+        self.assertNotEqual(foreign['session_id'], retired['target']['session'])
+        (self.root / 'switch-retry').touch()
+        result = self.switch_source(self.name, source, 'free-tag')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertCountEqual(self.t('list-sessions', '-F', '#{session_name}').splitlines(),
+                              ['codex/p/retired', 'codex/p/free-tag'])
+        self.assertEqual(self.binding('codex/p/retired')['run_id'], foreign['run_id'])
+        target = self.binding('codex/p/free-tag')
+        self.assertEqual((target['account_id'], target['fork_parent_id']), ('next', source['conversation_id']))
+        self.assertNotEqual(target['run_id'], retired['target']['run'])
+        [archive] = (self.root / 'state/archives').glob('*.json')
+        self.assertEqual(json.loads(archive.read_text())['run_id'], source['run_id'])
+
+    def test_archive_switch_refuses_a_late_source_draft(self):
+        self.archive_switch('draft', 'draft-refusal')
+
+    def test_archive_switch_refuses_a_late_source_history_change(self):
+        self.archive_switch('history', 'history-refusal')
+
+    def test_archive_switch_refuses_loss_of_the_ready_target(self):
+        self.archive_switch('lost-target', 'lost-target-refusal')
+
+    def test_handoff_after_pause(self):
+        self.archive_switch('ready', cut='pause')
+
+    def test_handoff_with_admitted_pause_and_live_source_gives_recovery_instructions(self):
+        self.archive_switch('ready', cut='pause-admit')
+
+    def test_handoff_after_publish_before_source_release(self):
+        self.archive_switch('ready', cut='publish')
+
+    def test_handoff_after_archive_before_rename(self):
+        self.archive_switch('ready', cut='before-rename')
+
+    def test_handoff_after_rename_before_record_update(self):
+        self.archive_switch('ready', cut='after-rename')
+
+    def test_handoff_after_completion_before_reply(self):
+        self.archive_switch('ready', cut='complete')

@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 mod bootstrap;
 pub(super) mod codex_terminal;
+pub(in crate::state) use codex_terminal::{BusyAppend, DEFERRED_WINDOW};
 mod kimi_order;
 mod uncertainty;
 pub(in crate::state) use kimi_order::{
@@ -187,10 +188,32 @@ fn text<'a>(parts: &'a Value, kind: &str) -> Option<&'a str> {
         .flatten()
 }
 
-fn hook_text<'a>(agent: &str, event: &'a Value) -> Option<&'a str> {
+/// Kimi inserts UserPromptSubmit results as separate, prefixed native parts.
+/// The last text part is the submitted prompt. Ordinary extra text, images
+/// or malformed hook frames still make the input ambiguous.
+fn kimi_prompt_text(parts: &Value) -> Option<&str> {
+    let parts = parts.as_array()?.as_slice();
+    let (prompt, context) = parts.split_last()?;
+    let framed = |part: &Value| {
+        part["type"] == "text" && part["text"].as_str().is_some_and(|text| {
+            text.strip_prefix("<hook_result hook_event=\"UserPromptSubmit\">\n")
+                .is_some_and(|body| body.ends_with("\n</hook_result>"))
+        })
+    };
+    (parts.len() <= 64 && prompt["type"] == "text" && context.iter().all(framed))
+        .then(|| prompt["text"].as_str()).flatten()
+}
+
+pub(in crate::state) fn hook_text<'a>(agent: &str, event: &'a Value) -> Option<&'a str> {
     event["prompt"].as_str().or_else(|| {
         (agent == "kimi")
-            .then(|| text(&event["prompt"], "text"))
+            .then(|| {
+                if event["hook_event_name"] == "TurnStarted" {
+                    kimi_prompt_text(&event["prompt"])
+                } else {
+                    text(&event["prompt"], "text")
+                }
+            })
             .flatten()
     })
 }
@@ -268,7 +291,7 @@ fn scan(
             {
                 continue;
             }
-            let (Some(at), Some(input)) = (row["time"].as_f64(), text(&row["input"], "text"))
+            let (Some(at), Some(input)) = (row["time"].as_f64(), kimi_prompt_text(&row["input"]))
             else {
                 continue;
             };
@@ -860,6 +883,50 @@ pub(in crate::state) fn codex_turn(payload: &Value) -> Option<Value> {
     native_turn("codex", payload)
 }
 
+/// Verify that the marked composer message belongs to the currently active
+/// Codex turn. This evidence is scoped to an Advisor consultation.
+pub(in crate::state) fn advisor_codex_turn(record: &Value, receipt: &Value, turn: &Value) -> bool {
+    let Some(source) = source(Path::new(string(record, "transcript")), Some(string(record, "conversation_id")), false) else {
+        return false;
+    };
+    let latest_boundary = source.rows.iter().rev().find(|row| {
+        row["type"] == "event_msg" && matches!(string(&row["payload"], "type"),
+            "task_started" | "turn_started" | "task_complete" | "turn_complete" | "turn_aborted")
+    });
+    latest_boundary.is_some_and(|row| {
+        let payload = &row["payload"];
+        matches!(string(payload, "type"), "task_started" | "turn_started")
+            && codex_turn(payload).as_ref() == Some(turn)
+    }) && scan(&source.rows, "codex", record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY),
+        None, |input, native| native == Some(turn) && input == string(receipt, "submitted_text")).is_some()
+        && source.current()
+}
+
+/// A typed Kimi prompt and its latest main-turn boundary must agree in the
+/// same held wire, even when the hook's last Stop is delayed.
+pub(in crate::state) fn advisor_kimi_turn(record: &Value, receipt: &Value, turn: &Value) -> bool {
+    let Some(source) = kimi(record) else {
+        return false;
+    };
+    kimi_advisor_input(
+        &source.rows,
+        record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY),
+        string(receipt, "submitted_text"),
+        turn,
+    ) && source.current()
+}
+
+fn kimi_advisor_input(rows: &[Value], pending: f64, submitted: &str, turn: &Value) -> bool {
+    rows.iter().rev()
+        .find(|row| matches!(string(row, "type"), "turn.prompt" | "turn.ended")
+            && matches!(string(row, "agentId"), "main" | ""))
+        .is_some_and(|row| row["type"] == "turn.prompt" && row["agentId"] == "main"
+            && native_turn("kimi", row).as_ref() == Some(turn))
+        && scan(rows, "kimi", pending, None, |input, native| {
+            native == Some(turn) && input == submitted
+        }).is_some()
+}
+
 fn native_turn(agent: &str, payload: &Value) -> Option<Value> {
     if agent == "kimi" {
         return payload["turnId"]
@@ -882,6 +949,26 @@ fn native_turn(agent: &str, payload: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advisor_kimi_proof_requires_the_exact_latest_main_wire_input() {
+        let prompt = |id, agent, input| json!({"type":"turn.prompt", "turnId":id, "agentId":agent,
+            "time":11_000.0, "origin":{"kind":"user"}, "input":[{"type":"text","text":input}]});
+        let started = prompt(17, "main", "review this");
+        let child = prompt(18, "child", "different");
+        assert!(kimi_advisor_input(&[started.clone(), child], 10.0, "review this", &json!(17)));
+        let mut with_context = started.clone();
+        let parts = with_context["input"].as_array_mut().unwrap();
+        parts.insert(0, json!({"type":"text", "text":"<hook_result hook_event=\"UserPromptSubmit\">\nAdvisor settings\n</hook_result>"}));
+        assert!(kimi_advisor_input(std::slice::from_ref(&with_context), 10.0, "review this", &json!(17)));
+        with_context["input"][0]["text"] = json!("Unrecognised preamble");
+        assert!(!kimi_advisor_input(&[with_context], 10.0, "review this", &json!(17)));
+        assert!(!kimi_advisor_input(std::slice::from_ref(&started), 10.0, "another draft", &json!(17)));
+        assert!(!kimi_advisor_input(&[started.clone(), prompt(18, "main", "review this")], 10.0, "review this", &json!(17)));
+        let ended = json!({"type":"turn.ended", "turnId":17, "agentId":"main"});
+        assert!(!kimi_advisor_input(&[started, ended], 10.0, "review this", &json!(17)));
+    }
+
     fn consumed(rows: &[Value], agent: &str, pending: f64, text: &str) -> Option<f64> {
         super::consumed(rows, agent, pending, text, None).map(|(at, _)| at)
     }

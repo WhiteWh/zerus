@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import unittest
+import uuid
 
 import test_pause
 
@@ -38,7 +40,57 @@ AGENT = AGENT.replace('path.write_text(json.dumps({"session_id": sid}) + "\\n")'
 Base = type('ForkFixture', (unittest.TestCase,), {name:value for name,value in test_pause.Harness.__dict__.items()
     if name not in ('__dict__','__weakref__') and not name.startswith('test_')})
 
-class Forks(Base):
+class ProjectFixture:
+    def swarm(self, *args, request=None):
+        response = subprocess.run(
+            [str(test_pause.HGS), 'swarm', *args],
+            input=None if request is None else json.dumps(request),
+            env=self.env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        return json.loads(response.stdout)
+
+    def project_request(self, name, node):
+        record = self.binding(name)
+        return dict(request_id=str(uuid.uuid4()), name=name, session_id=record.get('session_id'),
+                    expected_run_id=record['run_id'], expected_conversation_id=record['conversation_id'],
+                    expected_machine_id=node)
+
+    def project_of(self, name, node):
+        return self.swarm('session-project', '--json', request=self.project_request(name, node))['current_project_id']
+
+    def assign_project(self, name, node, project):
+        request = self.project_request(name, node)
+        current = self.swarm('session-project', '--json', request=request)
+        self.assertEqual(current['status'], 'ok', current)
+        change = dict(request, request_id=str(uuid.uuid4()), swarm_id=current['swarm_id'],
+                      catalog_epoch=current['catalog_epoch'], membership_token=current['membership_token'],
+                      project_id=project)
+        assigned = self.swarm('assign-session', '--json', request=change)
+        self.assertEqual(assigned['status'], 'assigned', assigned)
+
+    def project_by_id(self, name, extra_projects=()):
+        node = self.swarm('hello')['node_id']
+        record = self.binding(name)
+        # The tracked folder points to another project, so folder inference
+        # cannot accidentally satisfy the inherited membership assertion.
+        self.swarm('initialize', request={'projects': [
+            dict(id='logical', name='Logical', color='#123456', folders=[], sessions=[]),
+            dict(id='physical', name='Physical', color='#654321', sessions=[],
+                 folders=[dict(id='folder', machine=node, path=record['launch_dir'], name='')]),
+            *extra_projects,
+        ]})
+        self.assign_project(name, node, 'logical')
+        renamed = name + '-renamed'
+        self.hgs('rename', name, '--session-id', record['session_id'], renamed)
+        self.assertEqual(self.project_of(renamed, node), 'logical')
+        raw = json.loads((self.root / 'cfg/swarm/catalog.json').read_text())
+        self.assertFalse(any(op['key'].get('session') == renamed
+                             for op in raw['catalog']['operations'].values()))
+        return renamed, node
+
+
+class Forks(Base, ProjectFixture):
     def setUp(self):
         original=test_pause.AGENT;test_pause.AGENT=AGENT
         try: super().setUp()
@@ -127,18 +179,19 @@ class Forks(Base):
         self.hgs('archive',reused['name'])
         self.assertEqual(self.binding(self.start('claude','reused'))['name'],'claude/p/reused')
 
-    def swarm(self,*args,request=None):
-        import subprocess
-        p=subprocess.run([str(test_pause.HGS),'swarm',*args],input=None if request is None else json.dumps(request),
-                         env=self.env,capture_output=True,text=True,timeout=20)
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr);return json.loads(p.stdout)
-
-    def project_of(self,name,node):
-        import uuid
-        record=self.binding(name)
-        return self.swarm('session-project','--json',request={'request_id':str(uuid.uuid4()),'name':name,
-            'expected_run_id':record['run_id'],'expected_conversation_id':record['conversation_id'],
-            'expected_machine_id':node})['current_project_id']
+    def test_a_fork_inherits_the_renamed_sources_durable_project(self):
+        name, node = self.project_by_id(self.start('codex', 'source'))
+        branch = self.fork(name, 'durable-project')
+        self.assertEqual(self.project_of(branch, node), 'logical')
+        self.hgs('pause', name)
+        self.hgs('archive', name)
+        [path] = (self.root / 'state/archives').glob('*.json')
+        archived = path.read_bytes()
+        archive_id = json.loads(archived)['archive_id']
+        self.hgs('fork', name, '-n', 'durable-archive', '-d', '--archive', archive_id)
+        self.wait(lambda: self.binding('codex/p/durable-archive').get('conversation_id'))
+        self.assertEqual(self.project_of('codex/p/durable-archive', node), 'logical')
+        self.assertEqual(path.read_bytes(), archived)
 
     # zerus-zjsj: a fork starts in its source session's project, live or
     # archived, written by the catalog owner when the fork's binding exists.

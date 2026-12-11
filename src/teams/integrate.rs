@@ -34,6 +34,7 @@ pub struct Reported {
 }
 
 mod base;
+pub(crate) mod land;
 mod member_refs;
 pub(crate) use base::{main_refs, validate_base_advance};
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
@@ -473,17 +474,36 @@ impl Git {
     }
 
     fn open(path: &Path, common_dir: bool) -> Result<Self, Problem> {
+        let program = {
+            #[cfg(test)]
+            {
+                tests::program()
+            }
+            #[cfg(not(test))]
+            {
+                PathBuf::from("git")
+            }
+        };
+        let deadline = Instant::now() + {
+            #[cfg(test)]
+            {
+                tests::budget()
+            }
+            #[cfg(not(test))]
+            {
+                GIT_BUDGET
+            }
+        };
+        Self::open_with_program(path, common_dir, program, deadline)
+    }
+    fn open_with_program(
+        path: &Path,
+        common_dir: bool,
+        program: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self, Problem> {
         let mut git = Self {
-            program: {
-                #[cfg(test)]
-                {
-                    tests::program()
-                }
-                #[cfg(not(test))]
-                {
-                    PathBuf::from("git")
-                }
-            },
+            program,
             // Not `canonicalize`: on Windows it returns a verbatim `\\?\` path,
             // where `/` is an ordinary character, and Git appends `/HEAD` and
             // `/objects` to `--git-dir`, so it finds no repository there
@@ -496,18 +516,8 @@ impl Git {
             overrides: Vec::new(),
             filters: BTreeSet::new(),
             repository_drivers: false,
-            // One deadline covers every command of this Git. Only a test
-            // fixture can lengthen it, for a deliberately huge case.
-            deadline: Instant::now() + {
-                #[cfg(test)]
-                {
-                    tests::budget()
-                }
-                #[cfg(not(test))]
-                {
-                    GIT_BUDGET
-                }
-            },
+            // One caller-owned deadline also spans both Land Git readers.
+            deadline,
             ref_budget: None,
         };
         if !supported_version(&git.read(&["--version"])?) {

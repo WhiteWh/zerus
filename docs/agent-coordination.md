@@ -117,6 +117,81 @@ acknowledgements cannot reopen completed waits; cancelled waits reject late
 results. Operation UUIDs bind exact payloads and produce transactional idempotent
 receipts. Settlement never sends, resumes or retries a native conversation.
 
+## Consult a configured Advisor
+
+The advisory pilot runs on the requester's computer. In the requesting
+session, open **Details → Advisor** and click the current value. Pick another
+saved agent session or enter its native session ID, durable Zerus session ID,
+or full session reference. The choice assigns an advisor to that requester
+without sending any input. The session list shows an icon when a requester
+has an advisor. Activity in an established conversation shows assignment,
+replacement and removal as Zerus notices. Retries reuse the same version and
+notice. Activity also retries a projection held up by a busy journal.
+
+The requester can read its assignment with `hgs task advisor-binding --json`
+and `{"op":"status"}` on stdin. The start acknowledgement for a managed task
+supplies conditional Advisor instructions when the requester has a binding.
+On Linux and macOS, tracked main Codex and Claude Code sessions receive the
+current setting at `SessionStart`, `UserPromptSubmit` or `PostToolUse`. Kimi Code
+receives it at `UserPromptSubmit`. Each hook emits the latest saved version,
+including a removal, once per conversation context. The first supported hook
+after a change can update a working session's model context. These hooks run
+for terminal and composer prompts.
+
+OpenCode 2.4.2 and newer can read the setting on each model request through
+Zerus's service plugin. This includes changes and removals, and works when the
+optional coordination hint is disabled. The service loads the plugin on its
+next normal start. Open an existing Zerus session again if its saved binding
+predates the plugin's route index. Selecting an Advisor in Details records the
+assignment in Activity immediately. Native context arrives at the provider
+boundary described above.
+
+The agent can choose to consult when a second opinion could change a
+consequential decision. It shares
+only a focused question and the minimum relevant excerpt. The receiving agent
+is asked to advise only, without executing changes or starting another consultation.
+
+Run `hgs guide advisor` for both sides of the exchange. Its read-only `prepare`
+operation resolves the selected conversation's current run and checks whether it
+is available. A failed preflight sends nothing and the requester continues.
+The binding ID pins the selection the requester prepared. An ordinary composer
+consultation uses `advisor session-turn`. Zerus verifies the active native turn
+against the marked composer message before reserving it. OpenCode uses the
+`zerus_advisor` tool for scoped prepare, wait and guarded send operations in both
+roles. Only one reservation is allowed for each turn. The wait journal records
+the two-minute window and guarded delivery receipts. Settlement appears in Activity.
+An expired turn wait stops appearing in current wait previews. The requester can
+still cancel it or the advisor can settle an on-time delivery.
+
+A managed task can consult once at `before-report-attempt`. Consultation leaves
+the task's approval and report under the requester's control.
+
+1. In the requesting session, run `hgs wait begin --json` with a fresh
+   `request_id`, the selected advisor's current `producer_reference`, the
+   label `advisor T-xxxxxx ATTEMPT_UUID before-report-attempt`, and
+   `consultation_summary` of up to 8,000 characters. Pass the returned
+   `advisor_request` unchanged to `hgs send ADVISOR --json`. It contains the
+   selected excerpt and reply ticket. Acknowledgement verifies this delivery.
+2. The advisor acknowledges the ticket. For its result, it uses the ticket's
+   `result_request_id` as the **send** `request_id`. It finishes the wait with
+   the original ticket and a fresh **finish** `request_id`. The journal checks
+   the reserved delivery UUID, the advisor run and the requester run against
+   the send receipt. It judges the 30-minute deadline by the recorded
+   submission time.
+3. Before reporting the task, run
+   `hgs task advisor PROJECT/T-xxxxxx --attempt ATTEMPT_UUID --json`.
+   Pass `checkpoint`, the same `summary`, the `wait_id`, the outcome
+   `consulted`, and the reply's `delivery_request_id` on stdin. The task
+   history and Activity show both identities and the recorded outcome.
+4. If the consultation is abandoned, cancel its wait and record `cancelled`
+   with the same summary and wait ID. After cancelling, the requester can
+   record `unavailable` instead. A verified reply after the earlier of
+   the deadline and cancellation can be recorded as `late` against its
+   original cancelled consultation, with its original attempt and
+   `delivery_request_id`. The original requester can record the late reply
+   after a new attempt starts. It also records the cancellation if the task
+   history lacks it. Preserve the original receipts when delivery is uncertain.
+
 ## Check a missing result
 
 The waiting session can check one acknowledged dependency with a producer on
@@ -215,3 +290,27 @@ Settled details expire after 30 days in bounded maintenance batches. Small
 declaration tombstones and operation receipts preserve UUID no-replay guarantees.
 Storage has a 1 GiB ceiling and fails explicitly at capacity. No GUI cache loads
 the full journal.
+
+## External results
+
+An active session can open a one-shot wait for an external build, CI run or
+Ops transition. Send a new `request_id` and a short `label` to
+`hgs wait begin-external --json` from that session. Keep `reply_ticket` private
+and give it to the process responsible for observing the result. The wait is
+already awaiting a result. The process can block in the CI command or watch
+for a meaningful state change while the native model turn ends.
+
+At the event, send the fields of the ticket and a `result` string (at most
+2048 bytes) to `hgs [@waiter] wait publish-external --json`. A successful
+guarded submission settles the wait. The result is delivered as an external
+event to the original run and conversation. A replay of the same result
+only reads the outcome. A different result requires its own wait.
+An unconfirmed delivery remains visible and is never offered again.
+A cancellation prevents a new admission. Once admitted, the original
+submission can already be in progress.
+
+For example, the CI worker can run `gh run watch RUN_ID --exit-status` in
+its own process, retain its log outside the prompt, and publish the run ID,
+exit status and a link when it finishes. An Ops watcher can publish the first
+threshold crossing from its existing read-only polling script. Short status
+updates belong in the external system until they require a decision.

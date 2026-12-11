@@ -123,7 +123,7 @@ it.each(["en", "ru"] as const)("omits retired Antigravity accounts in %s", lang 
   const host = showAccount({ key: "agy-account", label: profile.label, provider: "agy", installed: true, machines: ["arch"], members: [profile],
     usage, permission: { source: "" }, identity_lines: [], identity_note: null });
   expect(host.querySelector(".acct-row")).toBeNull();
-  expect(host.querySelector(".acct-detail")?.textContent).not.toContain("Google Antigravity");
+  expect(host.querySelector(".acct-detail")).toBeNull();
   expect(host.querySelector(".acct-add")).toBeNull();
   expect(host.querySelector(".acct-status button")).toBeNull();
 });

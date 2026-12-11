@@ -38,15 +38,19 @@ fn agent_pid(pid: u64) -> Result<u32> {
 }
 
 fn history_meta(path: &Path) -> Result<Value> {
+    read_history_meta(fs::File::open(path).map_err(|e| e.to_string())?)
+}
+
+pub(super) fn read_history_meta(file: fs::File) -> Result<Value> {
     let mut line = String::new();
-    BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?)
+    BufReader::new(file)
         .take(256 * 1024)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     serde_json::from_str(&line).map_err(|_| "Cannot verify native conversation history".into())
 }
 
-fn fork_directory(record: &Value) -> Result<PathBuf> {
+pub(super) fn fork_directory(record: &Value) -> Result<PathBuf> {
     let launch = Path::new(string(record, "launch_dir"));
     let mut cwd = launch.to_path_buf();
     let args = recipes::argv(record)?;

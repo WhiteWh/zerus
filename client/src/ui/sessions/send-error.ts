@@ -23,7 +23,6 @@ export function earlierInputRefusal(text: string): boolean {
 export function earlierInputDraftStatus(text: string, pending: boolean | undefined): string {
   if (!earlierInputRefusal(text)) return "";
   if (pending === false) return tr(EARLIER_INPUT_CLEARED);
-  if (pending === true) return tr("%1 %2", tr(DRAFT_KEPT), tr(EARLIER_INPUT_PENDING));
   return tr(DRAFT_KEPT);
 }
 

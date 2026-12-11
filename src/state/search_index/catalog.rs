@@ -244,18 +244,41 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    /// Called only for explicit search demand. Handles live within this call,
-    /// and filename batches are bounded independently of transcript ingestion.
-    /// G1 can call the same bounded operation on its future owned worker.
+    /// Explicit search discovery counts setup against the caller's deadline.
     pub fn discover(
         &self,
         state: &Path,
         budget: &DiscoveryBudget,
         cancel: &AtomicBool,
     ) -> Result<DiscoveryProgress> {
-        if budget.entries > 65_536
-            || budget.path_bytes > 8 << 20
-            || budget.deadline > Instant::now() + Duration::from_secs(2)
+        self.discover_bounded(
+            state,
+            budget.entries,
+            budget.path_bytes,
+            Some(budget.deadline),
+            cancel,
+        )
+    }
+
+    pub(super) fn discover_for_worker(
+        &self,
+        state: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<DiscoveryProgress> {
+        self.discover_bounded(state, 256, 1 << 20, None, cancel)
+    }
+
+    fn discover_bounded(
+        &self,
+        state: &Path,
+        entries: usize,
+        path_bytes: usize,
+        deadline: Option<Instant>,
+        cancel: &AtomicBool,
+    ) -> Result<DiscoveryProgress> {
+        if entries > 65_536
+            || path_bytes > 8 << 20
+            || deadline.is_some_and(|end| end > Instant::now() + Duration::from_secs(2))
         {
             return Err("Invalid catalog discovery budget".into());
         }
@@ -267,15 +290,15 @@ impl Store {
         }
         let mut progress = DiscoveryProgress::default();
         if cancel.load(Ordering::Relaxed)
-            || Instant::now() >= budget.deadline
-            || budget.entries == 0
+            || deadline.is_some_and(|end| Instant::now() >= end)
+            || entries == 0
         {
             return Ok(progress);
         }
         self.catalog_schema()?;
         // Setup is already committed if this pass expires here. The next pass
         // reuses it instead of repeating the initial schema/migration writes.
-        if cancel.load(Ordering::Relaxed) || Instant::now() >= budget.deadline {
+        if cancel.load(Ordering::Relaxed) || deadline.is_some_and(|end| Instant::now() >= end) {
             return Ok(progress);
         }
         let roots = roots(state);
@@ -338,10 +361,13 @@ impl Store {
         let generation = census.generation.clone();
         let mut batch = Vec::with_capacity(BATCH);
         let mut exhausted = true;
+        // SQLite commits and Windows path checks can spend the entire slice.
+        // A retained worker budgets enumeration after setup so its cursor advances.
+        let scan_until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(25));
         loop {
             if cancel.load(Ordering::Relaxed)
-                || Instant::now() >= budget.deadline
-                || progress.entries >= budget.entries
+                || Instant::now() >= scan_until
+                || progress.entries >= entries
             {
                 exhausted = false;
                 break;
@@ -373,7 +399,7 @@ impl Store {
             if path_text.len() > 16 << 10 {
                 return Err("Search catalog path exceeds its limit".into());
             }
-            if progress.path_bytes + path_text.len() > budget.path_bytes {
+            if progress.path_bytes + path_text.len() > path_bytes {
                 census.pending = Some((kind, path));
                 exhausted = false;
                 break;

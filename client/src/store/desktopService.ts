@@ -1,13 +1,36 @@
-import { createSignal } from "solid-js";
+import { batch, createEffect, createRoot, createSignal, on, untrack } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import type { DesktopService, NotificationOwnership, ModeReview, FirstChoiceOffer } from "../types";
 import { tr } from "../i18n";
 
+const LOCAL_CATALOG_NOTICE_MS = 15_000;
+
 /** Presence of this projection is the startup mode. It never grants writer authority. */
 export function createDesktopService() {
   const [state, setState] = createSignal<DesktopService>();
+  const [localCatalogDelayed, setLocalCatalogDelayed] = createSignal(false);
+  const [localCatalogStale, setLocalCatalogStale] = createSignal(false);
+  let catalogNotice: ReturnType<typeof setTimeout> | undefined;
   return {
-    state, apply: (next: DesktopService) => { setState(next); },
+    state, localCatalogDelayed, localCatalogStale,
+    apply: (next: DesktopService) => {
+      batch(() => {
+        setState(next);
+        const delayed = next.connected && next.local_catalog_delayed === true;
+        if (delayed === untrack(localCatalogDelayed)) return;
+        setLocalCatalogDelayed(delayed);
+        if (delayed) {
+          catalogNotice = setTimeout(() => {
+            catalogNotice = undefined;
+            setLocalCatalogStale(true);
+          }, LOCAL_CATALOG_NOTICE_MS);
+        } else {
+          clearTimeout(catalogNotice);
+          catalogNotice = undefined;
+          setLocalCatalogStale(false);
+        }
+      });
+    },
     enabled: () => state() !== undefined,
     ready: (component: string) => !!state()?.connected && state()?.background[component]?.ready === true,
   };
@@ -26,6 +49,11 @@ export function pendingReadNotice(state: DesktopService | undefined): string {
 
 /** One switch or category change; `categories` (complete set) only for a category change. */
 type ApprovalRequest = { id: string; enabled: boolean; categories?: string[] };
+type ApprovalAttempt = {
+  request: ApprovalRequest;
+  epoch: string | null | undefined;
+  phase: "saving" | "snapshot" | "unconfirmed";
+};
 const sameIds = (a: unknown, b: readonly string[]) => Array.isArray(a) && a.length === b.length && a.every((id, n) => id === b[n]);
 
 /** The switch is changed by the existing opt-in confirmation only; a category
@@ -35,13 +63,32 @@ export function createServiceApprovalIntent(
   send: (id: string, enabled: boolean, categories?: string[]) => Promise<unknown>,
   id: () => string = () => crypto.randomUUID(),
   read?: () => Promise<unknown>,
+  snapshot?: () => DesktopService | undefined,
 ) {
-  const [uncertain, setUncertain] = createSignal<ApprovalRequest>();
+  const [attempt, setAttempt] = createSignal<ApprovalAttempt>();
   const [checking, setChecking] = createSignal(false);
-  const settle = (result: Record<string, unknown>, request: ApprovalRequest) => {
+  let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+  const pending = () => {
+    const current = attempt();
+    return current?.phase === "unconfirmed" ? current.request : undefined;
+  };
+  const busy = () => attempt()?.phase === "saving" || attempt()?.phase === "snapshot";
+  const observe = (view: DesktopService | undefined) => {
+    const current = attempt();
+    if (current?.phase !== "snapshot") return;
+    if (!view?.connected || !current.epoch || view.epoch !== current.epoch) {
+      setAttempt({ ...current, phase: "unconfirmed" });
+    } else if (view.automatic_approvals === current.request.enabled) {
+      setAttempt(undefined);
+    } else {
+      return;
+    }
+    clearTimeout(snapshotTimer);
+  };
+  const settle = (result: Record<string, unknown>, request: ApprovalRequest, epoch: ApprovalAttempt["epoch"]) => {
     if (result?.request_id === request.id && result.op === "automatic_approvals"
       && result.accepted === false && result.durable === false && result.pending !== true) {
-      setUncertain(undefined);
+      setAttempt(undefined);
       if (result.code === "frontend_request_not_applied") throw Error(tr("The previous change was not applied."));
       if (result.code === "approval_policy_changed") throw Error(tr("Automatic approvals were turned on or off elsewhere. Check the switch, then change the categories again."));
       throw Error("Automatic approval settings are unavailable with this background service connection.");
@@ -51,49 +98,75 @@ export function createServiceApprovalIntent(
       || (request.categories && !sameIds(result.categories, request.categories))) {
       throw Error("The background service has not confirmed this approval setting.");
     }
-    setUncertain(undefined);
+    if (!snapshot || !epoch || request.categories) {
+      setAttempt(undefined);
+      return;
+    }
+    const waiting: ApprovalAttempt = { request, epoch, phase: "snapshot" };
+    setAttempt(waiting);
+    observe(snapshot());
+    if (attempt() === waiting) {
+      // An older service may only publish on its ten-second heartbeat.
+      snapshotTimer = setTimeout(() => {
+        if (attempt() === waiting) setAttempt({ ...waiting, phase: "unconfirmed" });
+      }, 15_000);
+    }
+  };
+  const submit = async (enabled: boolean, categories?: string[]) => {
+    if (checking() || attempt()) throw Error("The previous approval setting is unconfirmed. Check the background service before making another change.");
+    const request = { id: id(), enabled, ...(categories && { categories: [...categories] }) };
+    const saving: ApprovalAttempt = { request, epoch: snapshot?.()?.epoch, phase: "saving" };
+    setAttempt(saving);
+    try {
+      const result = await (request.categories
+        ? send(request.id, enabled, request.categories)
+        : send(request.id, enabled)) as Record<string, unknown>;
+      settle(result, request, saving.epoch);
+    } catch (error) {
+      if (attempt() === saving) setAttempt({ ...saving, phase: "unconfirmed" });
+      throw error;
+    }
   };
   return {
-    pending: uncertain, checking,
-    async submit(enabled: boolean) {
-      if (uncertain()) throw Error("The previous approval setting is unconfirmed. Check the background service before making another change.");
-      const request = { id: id(), enabled };
-      setUncertain(request);
-      const result = await send(request.id, enabled) as Record<string, unknown>;
-      settle(result, request);
-    },
+    pending, busy, checking, observe,
+    submit: (enabled: boolean) => submit(enabled),
     /** The complete category set, with the switch value the service has committed. */
-    async submitCategories(enabled: boolean, categories: string[]) {
-      if (uncertain()) throw Error("The previous approval setting is unconfirmed. Check the background service before making another change.");
-      const request = { id: id(), enabled, categories: [...categories] };
-      setUncertain(request);
-      const result = await send(request.id, enabled, request.categories) as Record<string, unknown>;
-      settle(result, request);
-    },
+    submitCategories: (enabled: boolean, categories: string[]) => submit(enabled, categories),
     async check() {
-      if (!read || checking()) return;
+      if (!read || checking() || busy()) return;
+      const retained = attempt();
       setChecking(true);
       try {
         const result = await read() as Record<string, unknown>;
-        let request = uncertain();
-        if (!request && result?.op === "automatic_approvals" && result.pending === false
-          && (result.request_id == null || result.accepted === false)) return;
-        if (!request && result?.op === "automatic_approvals" && typeof result.request_id === "string" && typeof result.enabled === "boolean") {
+        let request = retained?.request;
+        // On mount the native route can return its last completed receipt.
+        // Only an actual pending request restores a missing local attempt.
+        if (!request && result?.op === "automatic_approvals" && result.pending === false) return;
+        if (!request && result?.op === "automatic_approvals" && result.pending === true
+          && typeof result.request_id === "string" && typeof result.enabled === "boolean") {
           request = { id: result.request_id, enabled: result.enabled };
           if (Array.isArray(result.categories) && result.categories.every((c) => typeof c === "string")) request.categories = result.categories as string[];
-          setUncertain(request);
+          setAttempt({ request, epoch: undefined, phase: "unconfirmed" });
         }
         if (!request) throw Error("The background service has not confirmed this approval setting.");
-        settle(result, request);
+        // Only the original connection's snapshot can reflect this write.
+        const view = snapshot?.();
+        const epoch = view?.connected && view.epoch === retained?.epoch ? retained?.epoch : undefined;
+        settle(result, request, epoch);
       } finally { setChecking(false); }
     },
   };
 }
-export const serviceApprovalIntent = createServiceApprovalIntent(
-  (request_id, enabled, categories) => invoke("desktop_service_automatic_approvals", { request_id, enabled, categories: categories ?? null }),
-  () => crypto.randomUUID(),
-  () => invoke("desktop_service_frontend_result", { operation: "automatic_approvals" }),
-);
+export const serviceApprovalIntent = createRoot(() => {
+  const intent = createServiceApprovalIntent(
+    (request_id, enabled, categories) => invoke("desktop_service_automatic_approvals", { request_id, enabled, categories: categories ?? null }),
+    () => crypto.randomUUID(),
+    () => invoke("desktop_service_frontend_result", { operation: "automatic_approvals" }),
+    desktopService.state,
+  );
+  createEffect(on(desktopService.state, intent.observe));
+  return intent;
+});
 
 
 /** The native controller retains the original intent across connection changes.

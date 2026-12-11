@@ -23,6 +23,13 @@ describe("account-specific defaults",()=>{
     expect(accountModelView({...catalog,models:[]},"").hint).toBe("Open this account's agent once, then refresh to load its models.");
     expect(accountModelView({...catalog,models:[]},"","dsh").hint).toBe("Start or resume a DeepSeek session, then refresh to load its models.");
   });
+  it("offers Claude Terminal recovery only for an unavailable catalog",()=>{
+    for (const unavailable of [{...catalog,catalog_unavailable:true},{...catalog,models:[],catalog_unavailable:true}]) {
+      expect(accountModelView(unavailable,"other","claude").hint).toBe("Claude's model list is unavailable. Open Terminal, run /model in Claude, then refresh.");
+      expect(unavailable.defaults).toEqual(catalog.defaults);
+    }
+    expect(accountModelView(catalog,"other","claude").hint).toBe("This model is absent from the current account catalog. Choose another model or Provider settings.");
+  });
   it("offers DeepSeek routes with their native efforts (zerus-v7tqa)",()=>{
     const deepseek:AccountModelCatalog={models:[{id:"deepseek-official/deepseek-flash",label:"DeepSeek-V4.1-Flash (DeepSeek)",effort_options:["off","low","high","max"]}],
       defaults:{model:"deepseek-official/deepseek-flash",effort:"max"},provider_defaults:{model:"deepseek-official/deepseek-flash",effort:""},effort_supported:true};

@@ -2,7 +2,7 @@ use super::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -977,27 +977,107 @@ fn large_wal_deadline() {
         return;
     }
     let directory = large_wal_fixture();
-    let home = directory.path();
     let start = Instant::now();
-    let error =
-        rollout_paths(home, &[CHILD_ID.into()], start + Duration::from_millis(50)).unwrap_err();
+    let clock = TestDeadlineClock(TEST_DEADLINE_NOW.with(|now| now.replace(Some(start))));
+    println!("large_wal_clock=controlled");
+    let (at_copy, checked) =
+        observe_large_wal_deadline(directory.path(), start, |deadline, frames| {
+            require_full_wal_at_copy(Some(frames)).unwrap();
+            // Keep the real 50 ms floor while letting slow builds reach this boundary.
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            TEST_DEADLINE_NOW.with(|now| now.set(Some(deadline)));
+        });
+    drop(clock);
+    require_full_wal_at_copy(at_copy).unwrap();
+    assert_eq!(checked, LARGE_WAL_FRAMES);
+}
+
+#[test]
+fn an_early_wal_deadline_cannot_prove_post_validation_expiry() {
+    isolated("large_wal_early_deadline");
+}
+
+#[test]
+#[ignore = "process-isolated private state fixture"]
+fn large_wal_early_deadline() {
+    if std::env::var("ZERUS_CODEX_SQLITE_FIXTURE").as_deref() != Ok("1") {
+        return;
+    }
+    let directory = large_wal_fixture();
+    assert!(TEST_DEADLINE_NOW.with(Cell::get).is_none());
+    BEFORE_WAL_READ.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| {
+            std::thread::sleep(Duration::from_millis(80));
+            println!("large_wal_first_read_delay_ms=80");
+        }));
+    });
+    println!("large_wal_clock=real");
+    let (at_copy, checked) =
+        observe_large_wal_deadline(directory.path(), Instant::now(), |_, _| {});
+    BEFORE_WAL_READ.with(|hook| {
+        hook.borrow_mut().take();
+    });
+    assert_eq!(checked, 0);
+    let rejection = require_full_wal_at_copy(at_copy).unwrap_err();
+    assert_eq!(rejection, "pre-copy hook did not run");
+    println!("large_wal_full_proof_rejected={rejection}");
+}
+
+const LARGE_WAL_FRAMES: usize = 7_902;
+
+struct TestDeadlineClock(Option<Instant>);
+
+impl Drop for TestDeadlineClock {
+    fn drop(&mut self) {
+        TEST_DEADLINE_NOW.with(|now| now.set(self.0));
+    }
+}
+
+fn require_full_wal_at_copy(frames: Option<usize>) -> std::result::Result<(), &'static str> {
+    match frames {
+        Some(LARGE_WAL_FRAMES) => Ok(()),
+        Some(_) => Err("pre-copy hook ran before all WAL frames were validated"),
+        None => Err("pre-copy hook did not run"),
+    }
+}
+
+fn observe_large_wal_deadline(
+    home: &Path,
+    start: Instant,
+    mut at_pre_copy: impl FnMut(Instant, usize) + 'static,
+) -> (Option<usize>, usize) {
+    let budget = Duration::from_millis(50);
+    let deadline = start + budget;
+    let frames_at_copy = Rc::new(Cell::new(None));
+    let observed = Rc::clone(&frames_at_copy);
+    AFTER_DIRECTORY.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |_| {
+            let checked = WAL_PROGRESS.with(|work| work.get().0);
+            observed.set(Some(checked));
+            at_pre_copy(deadline, checked);
+        }));
+    });
+    let result = rollout_paths(home, &[CHILD_ID.into()], deadline);
     let elapsed = start.elapsed();
-    println!(
-        "large_wal_frames_checked={}",
-        WAL_PROGRESS.with(|work| work.get().0)
-    );
+    AFTER_DIRECTORY.with(|hook| {
+        hook.borrow_mut().take();
+    });
+    let checked = WAL_PROGRESS.with(|work| work.get().0);
+    let at_copy = frames_at_copy.get();
+    println!("large_wal_pre_copy_frames={at_copy:?}");
+    println!("large_wal_frames_checked={checked}");
     println!(
         "large_wal_deadline_elapsed_ms={}",
         elapsed.as_secs_f64() * 1000.0
     );
-    assert!(error.contains("deadline"), "{error}");
-    // The 50 ms owner deadline above must expire, but scheduler pauses also
-    // count toward elapsed wall time (155+ ms under local CPU contention).
-    // Keep a coarse watchdog; the deadline error, not throughput, is the contract.
+    assert_eq!(result.unwrap_err(), "Codex catalog read deadline expired");
+    assert!(elapsed >= budget, "{elapsed:?}");
+    // Allow scheduler pauses without making the deadline a throughput test.
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    (at_copy, checked)
 }
 
-// Both controls use native SQLite writes to generate the same valid 30 MiB WAL.
+// The controls use native SQLite writes to generate the same valid 30 MiB WAL.
 fn large_wal_fixture() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     let home = directory.path();
@@ -1026,11 +1106,9 @@ fn large_wal_fixture() -> tempfile::TempDir {
     let wal = fs::read(&wal_path).unwrap();
     assert!(wal.len() > 30 * 1024 * 1024 && wal.len() <= MAX_SOURCE as usize);
     let page = u32::from_be_bytes(wal[8..12].try_into().unwrap()) as usize;
-    println!(
-        "large_wal_bytes={} frames={}",
-        wal.len(),
-        (wal.len() - 32) / (page + 24)
-    );
+    let frames = (wal.len() - 32) / (page + 24);
+    assert_eq!(frames, LARGE_WAL_FRAMES);
+    println!("large_wal_bytes={} frames={frames}", wal.len());
     drop(db);
     fs::write(&database, main).unwrap();
     fs::write(&wal_path, wal).unwrap();

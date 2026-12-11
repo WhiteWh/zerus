@@ -40,7 +40,8 @@ if args[:1] == ['--expect-machine']:
     args = args[2:]
 else:
     machine = None
-offer_case = json.loads((root / 'fixture.json').read_text()).get('termination_offer_case')
+fixture = json.loads((root / 'fixture.json').read_text())
+offer_case = fixture.get('termination_offer_case')
 if args[:2] == ['desktop', 'status'] and offer_case == 'status':
     print(json.dumps(dict(abi='desktop-v1', running=True, configuration='b' * 64, epoch='00000000-0000-4000-8000-000000000001')))
     sys.exit(0)
@@ -53,6 +54,40 @@ if args == ['--help']:
     if offer_case != 'abi':
         print('Desktop termination outcome ABI: desktop-termination-outcome-v1')
     print('Desktop frontend request ABI: desktop-ui-request-v1')
+    if fixture.get('verified_fresh_send_fixture'):
+        print('Desktop verified fresh send ABI: desktop-verified-fresh-send-v1')
+elif args == ['desktop', 'verified-fresh-send', '--json'] and fixture.get('verified_fresh_send_fixture'):
+    import hashlib, socket
+    with (root / 'fresh-envelope').open('xb') as original:
+        body = sys.stdin.buffer.read((30 << 20) + 1)
+        assert len(body) <= 30 << 20
+        original.write(body)
+    envelope = json.loads(body)
+    request = envelope['request']
+    assert request['op'] == 'verified_send'
+    intent = request['intent']
+    send = intent['send']
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(2)
+        stream.connect(str(root / 'native-cache.sock'))
+        stream.sendall(('desktop-ui-request-v1 ' + envelope['attempt'] + '\n').encode())
+        evidence = json.loads(stream.makefile('rb').readline(8193))['request']
+    assert evidence['child_pid'] == os.getpid()
+    assert evidence['request_id'] == send['request_id']
+    assert evidence['ownership_mode'] == 'service'
+    fingerprint = hashlib.sha256(json.dumps(request, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+    assert evidence['fingerprint'] == fingerprint
+    if fixture.get('fresh_lost_reply'):
+        sys.exit(7)
+    start = json.loads((root / 'fresh-session-start').read_text())
+    clear = intent['clear']
+    assert start['hook_event_name'] == 'SessionStart' and start['source'] == 'clear'
+    assert start['clear_id'] == clear['id'] and start['run_id'] == clear['run_id']
+    assert start['predecessor'] == clear['predecessor'] and start['session_id'] != clear['predecessor']
+    (root / 'fresh-settlement').write_text(json.dumps(dict(request_id=send['request_id'], successor=start['session_id'])))
+    print(json.dumps(dict(request_id=send['request_id'], run_id=clear['run_id'],
+                          conversation_id=clear['predecessor'], outcome={'status': 'submitted'})))
+    sys.exit(0)
 elif args[:3] == ['__state', 'delivery', 'claude-outbox-status']:
     assert len(args) == 5 and args[3] == 'claude/example/original' and args[4] == '--json'
     query = json.load(sys.stdin)

@@ -154,6 +154,10 @@ pub(in crate::state) fn entry() -> Result<i32> {
         let mut compatibility = None;
         let mut reconciliation = reconcile::Reconcile::default();
         let mut last_state = String::new();
+        let mut cloned_rows = std::env::var_os("ZERUS_WATCH_PROFILE").map(|_| {
+            eprintln!(r#"ZERUS_LISTING_ACCOUNTING={{"cut":null,"cloned_rows":0}}"#);
+            0usize
+        });
         loop {
             checked(root.verify())?;
             checked(coverage.verify())?;
@@ -176,6 +180,14 @@ pub(in crate::state) fn entry() -> Result<i32> {
                             && stats.seed_bytes <= 512 << 10,
                         "Metadata worker step exceeded its bound"
                     );
+                    if let Some(total) = &mut cloned_rows {
+                        *total = total.saturating_add(stats.cloned_rows);
+                        // The cut comes back from the same successful commit
+                        // as this step's counts, including a zero-clone publish.
+                        if let Some(cut) = &stats.published_cut {
+                            eprintln!("ZERUS_LISTING_ACCOUNTING={}", serde_json::json!({"cut": cut, "cloned_rows": total}));
+                        }
+                    }
                     let state = if stats.complete {
                         "ready"
                     } else if stats.done {
@@ -206,14 +218,16 @@ pub(in crate::state) fn entry() -> Result<i32> {
                     }));
                 }
                 Err(error) => {
-                    let busy = sqlite_busy(&error);
-                    if last_state != "unavailable" || !busy {
-                        gap_at(&root.path, index);
+                    // The writer gate can clear after maintain_shared tried
+                    // it, leaving the first Certified step waiting on Shared.
+                    let pending = publication_pending(&error);
+                    if last_state != "unavailable" || !pending {
+                        let _ = gap_at(&root.path, index);
                         status(&root.path, index, "unavailable", &public_index_error(&error));
                     }
                     last_state = "unavailable".into();
                     work = None;
-                    thread::sleep(Duration::from_millis(if busy { 20 } else { 2000 }));
+                    thread::sleep(Duration::from_millis(if pending { 20 } else { 2000 }));
                 }
             }
         }

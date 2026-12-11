@@ -4,15 +4,28 @@ use super::*;
 use std::{
     io::{Read, Write},
     os::unix::{net::UnixListener, process::CommandExt},
+    path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
 };
 
 const FIXTURE: &str = "ZERUS_PROGRAM_LOAN_PEER_FIXTURE";
+const CHURN: &str = "ZERUS_PROGRAM_LOAN_CHURN_SOCKET";
 const TEST: &str =
     "platform::worktree_membership::objects::loan::peer::tests::original_helper_fixture";
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(3)
+}
+
+#[cfg(target_os = "linux")]
+fn park_task_after_plan(mut stream: UnixStream) {
+    crate::platform::worktree_membership::test_roster::on_plan(move || {
+        stream.write_all(b"P").unwrap();
+        let mut parked = [0];
+        stream.read_exact(&mut parked).unwrap();
+        assert_eq!(parked, *b"P");
+        park_task_after_plan(stream.try_clone().unwrap());
+    });
 }
 
 /// Only the gated SAME-image child calls this. Never exit libtest's leader
@@ -129,7 +142,7 @@ fn original_helper_fixture() {
                 Command::new("/bin/sleep").arg("300").exec()
             );
         }
-        if byte == *b"B" {
+        if matches!(byte[0], b'B' | b'U') {
             let mut size = [0; 4];
             std::io::stdin().read_exact(&mut size).unwrap();
             let size = u32::from_be_bytes(size) as usize;
@@ -151,12 +164,33 @@ fn original_helper_fixture() {
             let roster = crate::platform::worktree_membership::test_roster::owned(&[
                 std::os::unix::process::parent_id(),
             ]);
-            assert!(
-                borrowed.programs(&intent).unwrap().is_empty(),
-                "the verified holder root pin is not an occupant"
-            );
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            roster.assert_completed();
+            #[cfg(target_os = "linux")]
+            if let Some(path) = std::env::var_os(CHURN) {
+                let stream = UnixStream::connect(path).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                park_task_after_plan(stream);
+            }
+            let programs = borrowed.programs(&intent);
+            let report: &[u8] = if byte == *b"U" {
+                let error = programs.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(error.to_string(), "process path inventory exceeded its bound");
+                borrowed.current(&intent).unwrap();
+                b"unsettled lender refused"
+            } else {
+                assert!(
+                    programs.unwrap().is_empty(),
+                    "the verified holder root pin is not an occupant"
+                );
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                roster.assert_completed();
+                b"borrowed original native objects"
+            };
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             drop(roster);
             let mut changed = intent.clone();
@@ -164,7 +198,7 @@ fn original_helper_fixture() {
             assert!(borrowed.current(&changed).is_err());
             super::super::transport::send(
                 &socket,
-                b"borrowed original native objects",
+                report,
                 &[],
                 until(),
             )
@@ -238,13 +272,16 @@ pub(crate) struct Fixture {
 }
 impl Fixture {
     pub(crate) fn start(program: &str) -> Self {
-        Self::start_stdio(program, Stdio::null(), Stdio::inherit())
+        Self::start_stdio(program, Stdio::null(), Stdio::inherit(), None)
+    }
+    pub(crate) fn with_churn(path: &Path) -> Self {
+        Self::start_stdio("original", Stdio::null(), Stdio::inherit(), Some(path))
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn with_output(stdout: Stdio, stderr: Stdio) -> Self {
-        Self::start_stdio("original", stdout, stderr)
+        Self::start_stdio("original", stdout, stderr, None)
     }
-    fn start_stdio(program: &str, stdout: Stdio, stderr: Stdio) -> Self {
+    fn start_stdio(program: &str, stdout: Stdio, stderr: Stdio, churn: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("peer");
         let listener = UnixListener::bind(&path).unwrap();
@@ -254,7 +291,11 @@ impl Fixture {
             command = Command::new(std::env::current_exe().unwrap());
             command
                 .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-                .env(FIXTURE, &path);
+                .env(FIXTURE, &path)
+                .env_remove(CHURN);
+            if let Some(churn) = churn {
+                command.env(CHURN, churn);
+            }
         } else {
             command = Command::new("/usr/bin/python3");
             command.args(["-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); sys.stdin.buffer.read()"])

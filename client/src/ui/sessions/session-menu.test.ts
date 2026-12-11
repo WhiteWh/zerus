@@ -381,6 +381,20 @@ describe("external terminal availability", () => {
     expect(row.terminalSupported).toBe(false);
     expect(menuItem("Resume and open terminal", sessionMenu(row))).toMatchObject({ disabled: false });
   });
+  it.each(["paused", "stopped"])("resumes a %s row without opening its terminal", async (state) => {
+    vi.mocked(runAction).mockResolvedValue({ outcome: "done", receipt: null, cleanup: null } as never);
+    const raw = { name: `codex/context/plain-${state}`, agent: "codex", state, status: "ready", run_id: `run-plain-${state}`,
+      conversation_id: `conversation-plain-${state}`, session_id: `session-plain-${state}`, tracked: true, resumable: true, allowed_actions: ["resume", "archive", "forget"] } as ViewRow;
+    applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "live", attempt: 0 }], upserts: [{ computer: "", key: `run:plain-${state}`, row: raw }] });
+    const items = sessionMenu(toSession("", `run:plain-${state}`, raw));
+    const order = labels(items);
+    expect(order.indexOf("Resume session") + 1).toBe(order.indexOf("Resume and open terminal"));
+    const resume = menuItem("Resume session", items);
+    expect(resume).toMatchObject({ disabled: false, icon: "play" });
+    resume.action?.();
+    await vi.waitFor(() => expect(runAction).toHaveBeenCalledWith(expect.objectContaining({ name: `codex/context/plain-${state}` }), { kind: "resume" }));
+    expect(sessionTerminalOpen).not.toHaveBeenCalled();
+  });
   it("does not open a replacement run after the menu opened", () => {
     const [, target] = contextRows();
     const item = menuItem("Open terminal", sessionMenu(target));

@@ -2,7 +2,7 @@
 //! exact actor and receipt settlement are production code.
 use super::*;
 use std::{
-    io::Write,
+    io::{Seek, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
@@ -463,7 +463,7 @@ impl Fixture {
         extra: &[(&str, &str)],
     ) -> (Child, PathBuf) {
         let (mut cmd, reply) = self.command_with(mode, args, barrier, extra);
-        let mut child = cmd.spawn().unwrap();
+        let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
         child
             .stdin
             .take()
@@ -472,6 +472,7 @@ impl Fixture {
             .unwrap();
         (child, reply)
     }
+
     fn command_with(
         &self,
         mode: &str,
@@ -506,7 +507,6 @@ impl Fixture {
             serde_json::to_string(args).unwrap(),
         )
         .env("HGS_TEAM_DELIVER_REPLY", &reply)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         if mode == "agent" {
@@ -722,7 +722,13 @@ fn recovery_without_an_attempt_and_preview_off_never_submit() {
     assert_eq!(f.run("submitted", true)["reply"]["state"], "uncertain");
     assert_eq!(f.document().revision(), revision);
     std::fs::remove_file(f.config.state.join("teams/preview")).unwrap();
-    let (child, path) = f.spawn("submitted", &[], "not json", false);
+    // The preview check may finish before anyone could write to a pipe.
+    // Supply malformed input before spawn so either scheduling order is valid.
+    let mut input = tempfile::tempfile_in(f.h.temp.path()).unwrap();
+    input.write_all(b"not json").unwrap();
+    input.rewind().unwrap();
+    let (mut cmd, path) = f.command_with("submitted", &[], false, &[]);
+    let child = cmd.stdin(Stdio::from(input)).spawn().unwrap();
     let off = f.finish(child, path);
     assert!(off["error"].as_str().unwrap().contains("teams_inactive"));
     assert_eq!(f.count(), 0);

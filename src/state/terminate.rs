@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 pub(super) mod saved;
 
+pub(super) const SESSION_CHANGED: &str = "session changed before termination; refresh and try again";
+
 pub(super) fn dispatch(args: &[String], dry: bool) -> Result<i32> { dispatch_scoped(args,dry,None,false) }
 
 pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session_action::Scope>, forget: bool) -> Result<i32> {
@@ -23,7 +25,7 @@ pub(super) fn dispatch_scoped(args: &[String], dry: bool, scope: Option<&session
         }
         if let Some(scope)=scope {scope.check(&record)?;}
         if expected_run.is_some_and(|run| run != string(&record, "run_id")) {
-            return Err("session changed before termination; refresh and try again".into());
+            return Err(SESSION_CHANGED.into());
         }
         let snapshot = live()?;
         // The session's own terminal (P3b), never another under its label;

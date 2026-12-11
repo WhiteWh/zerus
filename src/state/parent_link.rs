@@ -557,7 +557,10 @@ fn apply(name: &str, request: Request) -> Result<Value> {
     {
         return Err(USAGE.into());
     }
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    let stale = || format!("{name} changed; refresh and retry");
+    if !expect_label(name, &request.expected_run_id, &request.expected_conversation_id)? {
+        return Err(stale());
+    }
     // Prove the caller before taking the writer lock: its own record is read.
     let caller = if request.action == "adopt" && request.parent.is_none() {
         Some(session_graph::caller_record().ok_or("hgs parent adopt: no live Zerus session owns this process")?)
@@ -604,7 +607,7 @@ fn apply(name: &str, request: Request) -> Result<Value> {
     if string(&record, "run_id") != request.expected_run_id
         || string(&record, "conversation_id") != request.expected_conversation_id
     {
-        return Err(format!("{name} changed; refresh and retry"));
+        return Err(stale());
     }
     if !string(&record, "archive_id").is_empty() || record["state"] == "archived" {
         return Err("Archived sessions keep their parent link; restore the session first".into());

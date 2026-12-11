@@ -4,6 +4,7 @@ mod analytics;
 mod approval_log;
 mod claude_app;
 mod caller;
+mod claude_gateway;
 mod cli;
 mod config;
 mod external_workstreams;
@@ -59,12 +60,32 @@ fn json_file_position(argv: &[String]) -> Option<usize> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if remote_shell::fleet_ssh_child() {
+        return;
+    }
+    // Capture and strip the internal test-only report variable before any
+    // descendant can inherit it; only the measured top-level process writes.
+    let io_report = std::env::var_os("HGS_TEST_IO_REPORT");
+    std::env::remove_var("HGS_TEST_IO_REPORT");
     // A native context callback is an optional bounded read, never ordinary
     // CLI dispatch (which can prepare managers, peers and live-session work).
     if std::env::args().nth(1).as_deref() == Some("--opencode-agent-hint") {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        println!("{}", serde_json::json!({"context":state::opencode::hint_context(&args)}));
+        let (context, advisor) = state::opencode::hint_context(&args);
+        println!("{}", serde_json::json!({"context":context,"advisor":advisor}));
         return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args().nth(1).as_deref() == Some("--opencode-advisor") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        match state::opencode::advisor_tool::dispatch(&args) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("hgs: {error}");
+                std::process::exit(1);
+            }
+        }
     }
     #[cfg(windows)]
     let entered = std::time::Instant::now();
@@ -205,8 +226,47 @@ fn main() {
             err.code
         }
     };
+    write_test_io_report(io_report.as_deref());
     std::process::exit(code);
 }
+
+// HGS_TEST_IO_REPORT is an internal test-only variable, not part of the
+// user-facing HGS_* surface. After the command returns, write this process's
+// own /proc/self/io counters (rchar, wchar, read_bytes) so tests can measure
+// a child's read volume without the parent reading /proc/PID/io, which hosted
+// runners deny with EACCES. No-op on non-Linux and when the variable is unset.
+#[cfg(target_os = "linux")]
+fn write_test_io_report(path: Option<&std::ffi::OsStr>) {
+    let Some(path) = path else {
+        return;
+    };
+    let Ok(io) = std::fs::read_to_string("/proc/self/io") else {
+        return;
+    };
+    let mut lines = Vec::new();
+    for line in io.lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            if matches!(key.trim(), "rchar" | "wchar" | "read_bytes") {
+                lines.push(format!("{} {}", key.trim(), value.trim()));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true); // O_CREAT|O_EXCL
+    crate::platform::private_open(&mut options);
+    crate::platform::refuse_link(&mut options); // O_NOFOLLOW
+    let content = lines.join("\n") + "\n";
+    let _ = options.open(path).and_then(|mut file| {
+        use std::io::Write;
+        file.write_all(content.as_bytes())
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_test_io_report(_path: Option<&std::ffi::OsStr>) {}
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,8 @@
 //! to this metadata gate.
 use super::*;
 
+pub(crate) const SESSION_PROJECT_CHANGED: &str = "Session identity changed; no replacement was selected";
+
 pub(crate) fn with_session_project_binding<T>(
     name: &str,
     id: Option<&str>,
@@ -38,7 +40,8 @@ pub(crate) fn with_session_project_binding<T>(
                 .join(legacy_record_path(name).file_name().unwrap()),
         })
     } else {
-        select_by(name, run, conversation).map_err(anyhow::Error::msg)?;
+        select_by_or(name, run, conversation, SESSION_PROJECT_CHANGED)
+            .map_err(anyhow::Error::msg)?;
         let selection = session_id::selected().filter(|selection| selection.name == name);
         let (id, by_id) = selection
             .map(|selection| (selection.session_id, selection.id_layout))
@@ -75,12 +78,32 @@ pub(crate) fn with_pinned_session_binding<T>(
     run_id: &str,
     conversation: &Value,
     deadline: std::time::Instant,
-    write: impl FnOnce() -> T,
+    write: impl FnOnce(&Value) -> T,
+) -> anyhow::Result<Pinned<T>> {
+    with_pinned_binding(name, None, run_id, conversation, deadline, write)
+}
+
+pub(crate) fn with_pinned_binding<T>(
+    name: &str,
+    session_id: Option<&str>,
+    run_id: &str,
+    conversation: &Value,
+    deadline: std::time::Instant,
+    write: impl FnOnce(&Value) -> T,
 ) -> anyhow::Result<Pinned<T>> {
     let Some(_writer) = super::storage::writer_until(deadline).map_err(anyhow::Error::msg)? else {
         return Ok(Pinned::Busy);
     };
-    let (provider, path) = binding_location(name);
+    let (provider, path) = if let Some(id) = session_id {
+        let Some(path) = storage::id_record_path(id)
+            .filter(|_| provider_binding::Provider::named(name).is_none())
+        else {
+            return Ok(Pinned::Changed);
+        };
+        (None, path)
+    } else {
+        binding_location(name)
+    };
     let _provider = match provider {
         Some(provider) => {
             let lock = root().join(provider).join("bindings.lock");
@@ -95,10 +118,13 @@ pub(crate) fn with_pinned_session_binding<T>(
     let Ok(record) = binding_metadata(&path, name, provider) else {
         return Ok(Pinned::Changed);
     };
-    if string(&record, "run_id") != run_id || record["conversation_id"] != *conversation {
+    if session_id.is_some_and(|id| id != string(&record, "session_id"))
+        || string(&record, "run_id") != run_id
+        || record["conversation_id"] != *conversation
+    {
         return Ok(Pinned::Changed);
     }
-    Ok(Pinned::Written(write()))
+    Ok(Pinned::Written(write(&record)))
 }
 /// A binding's provider (none for a terminal session) and its record path.
 fn binding_location(name: &str) -> (Option<&'static str>, PathBuf) {
@@ -217,6 +243,7 @@ pub(crate) fn update_iron_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn an_index_routes_metadata_but_never_substitutes_for_all_identity_checks() {
         let state = tempfile::tempdir().unwrap();
@@ -348,7 +375,7 @@ mod tests {
         }
         let soon = || Instant::now() + Duration::from_millis(300);
         let pinned = |name: &str, run: &str, conversation: &Value| {
-            with_pinned_session_binding(name, run, conversation, soon(), || "written").unwrap()
+            with_pinned_session_binding(name, run, conversation, soon(), |_| "written").unwrap()
         };
         let free = |lock: &std::path::Path| {
             super::super::storage::lock_until(lock, Instant::now()).unwrap().is_some()
@@ -369,7 +396,7 @@ mod tests {
         assert_eq!(pinned(terminal, "run-1", &Value::Null), Pinned::Written("written"));
         assert_eq!(pinned(deepseek, "run-2", &json!("session-2")), Pinned::Written("written"));
         // Both locks are held while `write` runs (Z6, Z7).
-        let held = with_pinned_session_binding(deepseek, "run-2", &json!("session-2"), soon(), || {
+        let held = with_pinned_session_binding(deepseek, "run-2", &json!("session-2"), soon(), |_| {
             (free(&writer), free(&provider))
         });
         assert_eq!(held.unwrap(), Pinned::Written((false, false)));
@@ -385,7 +412,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         // Lock order: waiting for the writer, it holds no provider lock (X4).
         let waiting = std::thread::spawn(|| {
-            with_pinned_session_binding(deepseek, "run-2", &json!("session-2"), Instant::now() + Duration::from_secs(5), || "written",
+            with_pinned_session_binding(deepseek, "run-2", &json!("session-2"), Instant::now() + Duration::from_secs(5), |_| "written",
             )
                 .unwrap()
         });
@@ -404,7 +431,7 @@ mod tests {
         // attempt waited for the writer writes nothing (PW, X6).
         let guard = super::super::storage::lock_until(&writer, soon()).unwrap().unwrap();
         let waiting = std::thread::spawn(|| {
-            with_pinned_session_binding(terminal, "run-1", &Value::Null, Instant::now() + Duration::from_secs(5), || "written",
+            with_pinned_session_binding(terminal, "run-1", &Value::Null, Instant::now() + Duration::from_secs(5), |_| "written",
             )
                 .unwrap()
         });

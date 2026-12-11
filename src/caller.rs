@@ -70,7 +70,9 @@ impl PersonRequest {
             && self.run_id == other.run_id
             && self.conversation_id == other.conversation_id
             && self.session == other.session
+            && self.session_id == other.session_id
             && self.machine == other.machine
+            && self.origin == other.origin
     }
 
     /// Whether this request may stand where an earlier guard of the same
@@ -198,5 +200,8 @@ mod tests {
         assert!(request("r1", "run-1").continues(Some(&first)));
         assert!(!request("r2", "run-1").continues(Some(&first)));
         assert!(!request("r1", "run-2").continues(Some(&first)));
+        let mut replacement = request("r1", "run-1");
+        replacement.session_id = "launch_id:replacement".into();
+        assert!(!replacement.continues(Some(&first)));
     }
 }

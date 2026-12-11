@@ -43,7 +43,7 @@ import { composer } from "../../store/composer";
 import { createSubagentIdentity } from "../../store/subagentIdentity";
 import { selectedTask } from "../../store/taskNavigation";
 import { followProjectTasks } from "../../store/taskContext";
-import { inspectorOpen, inspectorTab, setInspectorOpen, openInspector, inspectorHint } from "../../store/inspector";
+import { inspectorOpen, inspectorTab, inspectorWidth, panelGeometry, setInspectorOpen, openInspector, inspectorHint } from "../../store/inspector";
 import { sessionGoal } from "./inspector-data";
 import { PausedServiceDetail, servicePausedEmpty } from "../components/DesktopServiceStatus";
 
@@ -366,6 +366,7 @@ export function SessionDetail() {
   // A reply shown in Activity or Terminal for a second is read (Qt's checkViewedReply).
   followViewedReplies();
   const [available, setAvailable] = createSignal(900);
+  const inspectorGeometry = () => panelGeometry(available(), inspectorWidth());
   // One lifetime for the whole frame. Archive browsing has its own bounded
   // row store; every live detail must still belong to the current catalog.
   const shown = createMemo(() => {
@@ -465,7 +466,10 @@ export function SessionDetail() {
                 </Switch>
               </div>
             </div>
-          <Suspense><Inspector available={available()} /></Suspense>
+            <Suspense fallback={<Show when={inspectorOpen() && !inspectorGeometry().floating}>
+              {/* Activity measures its opening rows at the final width even while the inspector loads. */}
+              <div class="inspector-space" style={{ width: `${inspectorGeometry().width}px` }} aria-hidden="true" />
+            </Show>}><Inspector available={available()} /></Suspense>
           </div>
         </div>
       </Show>

@@ -2,7 +2,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-pub(super) const LIMIT: usize = 16;
+pub(crate) const LIMIT: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,10 +126,13 @@ impl Capture {
         Ok(())
     }
     pub(in crate::state) fn end_records(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            repair::directories_at(&self.directory()?)? == self.dirs,
-            "Session binding namespace changed during canonical display census"
-        );
+        #[cfg(test)]
+        super::watch::pause("legacy-census", None)?;
+        if repair::directories_at(&self.directory()?)? != self.dirs {
+            return Err(PublicationPending::Canonical(
+                "Session binding namespace changed during canonical display census",
+            ).into());
+        }
         self.census_verified = true;
         Ok(())
     }

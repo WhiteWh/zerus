@@ -114,7 +114,7 @@ fn established_identity(record: &Value) -> bool {
 /// Both originals must be running, local to our PID/user namespaces, and
 /// owned by our effective UID. process_identity also verifies the child still
 /// belongs to its original supervisor.
-fn live_birth(process: &Process) -> Option<platform::ProcessIdentity> {
+pub(super) fn live_birth(process: &Process) -> Option<platform::ProcessIdentity> {
     let Birth::Linux(ticks) = process.birth else {
         return None;
     };

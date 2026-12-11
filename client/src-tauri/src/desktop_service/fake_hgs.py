@@ -102,6 +102,8 @@ def status():
         sources.append(dict(sources[0], computer='studio', incarnation=2))
     generation = config.get('status_generation', 1)
     return {'abi': 'desktop-v1', 'configuration': 'a' * 64, 'epoch': epoch, 'generation': generation, 'host': 'caption-only',
+            **({'native_readiness': {'version': 1, 'fresh_send': True}}
+               if config.get('verified_fresh_send_fixture') else {}),
             'executable_upgrade': {'code': 'hgs_replaced', 'state': 'manual_refresh_required', 'new_admission': False}
             if config.get('manual_upgrade') or (root / 'manual-upgrade').exists() else None,
             'lifecycle': {'abi': 'desktop-lifecycle-v1', 'phase': 'serving', 'ipc_ready': True,
@@ -113,11 +115,15 @@ def status():
 
 
 def native_hello():
-    return {'machine_id': '00000000-0000-4000-8000-000000000009', 'host': 'untrusted-caption',
+    hello = {'machine_id': '00000000-0000-4000-8000-000000000009', 'host': 'untrusted-caption',
             'hgs_version': 'fixture', 'stream': epoch, 'heartbeat_ms': 10000, 'max_frame_bytes': 1048576,
             'topics': ['activity', 'processes', 'tasks', 'organization'],
             'limits': {'activity_subscriptions': 16, 'page_bytes': 1048576, 'queue_bytes': 1048576,
                        'activity_tail': 100, 'activity_read': 100, 'control_line_bytes': 8192}}
+    if config.get('catalog_git_delay'):
+        hello['topics'].append('git')
+        hello['limits']['git_subscriptions'] = 64
+    return hello
 
 
 def detail_follow():
@@ -154,6 +160,10 @@ def detail_follow():
     elif topic == 'processes':
         bodies.append({'t': 'state', 'topic': topic, 'key': key, 'rev': route['detail_seq'] + 1,
                        'value': {'processes': {'items': [], 'active_count': 0}, 'process_work': None}})
+    elif topic == 'git':
+        path_key = spec['path']
+        bodies.append({'t': 'state', 'topic': topic, 'key': path_key, 'rev': route['detail_seq'] + 1,
+                       'value': {'state': 'ok', 'root': path_key, 'branch': 'main', 'changed_files': 4}})
     elif topic == 'tasks':
         bodies.append({'t': 'snapshot', 'topic': topic, 'key': key, 'page': 0, 'last': True,
                        'cursor': 0, 'items': [{'id': 'task'}],
@@ -319,6 +329,13 @@ def desktop_request():
     elif op == 'catalog_page':
         number = counter('page-number')
         page = dict(common, start_revision='0', revision='0', items=[row('row')])
+        if config.get('local_catalog_failure'):
+            page['items'][0]['row'].update(run_id='run-before-walk', conversation_id='conversation-before-walk',
+                                           reply_id='reply-before-walk', runtime_state='live', process_state='running',
+                                           activity='idle', phase='idle', process_work={'count': 1})
+        if config.get('catalog_git_delay'):
+            page['items'][0]['row'].update(cwd='/fixture/repo', git_root='/fixture/repo', git_branch='main',
+                                           git_metadata_state='ok', activity_summary=f'catalog write {number}')
         if config.get('peer_choices') and value['computer'] == 'offline':
             page['start_revision'] = None
         if config.get('dirty_walk'):
@@ -333,6 +350,10 @@ def desktop_request():
             page.update(next_cursor=cursor)
         elif config.get('replace_projection') and (root / 'projection-replaced').exists():
             page.update(projection='b' * 32, items=[row('replacement')])
+        if config.get('local_catalog_failure') and number > 1:
+            (root / 'retry-catalog').touch()
+            wait(root / 'release-retry')
+            page.update(start_revision='1', revision='1')
         if config.get('failure') and number > 1:
             page.update(start_revision='5', revision='5', items=[row('recovered')])
         if config.get('offline') or config.get('coverage_offline'):
@@ -362,6 +383,13 @@ def desktop_request():
         print(json.dumps(page))
     elif op == 'catalog_changes':
         number = counter('delta-number')
+        if config.get('local_catalog_failure') and number == 2:
+            if config['local_catalog_failure'] == 'timeout':
+                time.sleep(5.4)
+                return
+            print(json.dumps({'request_id': request_id, 'accepted': False, 'durable': False,
+                              'code': 'catalog_changes_reset', 'reset_required': True}))
+            return
         if config.get('online_resync') and value['projection'] == projection and value['since_revision'] == '1':
             # The real service refuses changes until a staged snapshot completes.
             (root / 'changes-while-staging').touch()
@@ -767,6 +795,9 @@ elif args == ['desktop', 'watch', '--json']:
     if config.get('large'):
         wait(root / 'initial-complete')
         hint(1, '3')
+    if config.get('local_catalog_failure') and cycle == 1:
+        wait(root / 'fail-catalog')
+        hint(1, '1')
     if config.get('offline_hint'):
         wait(root / 'initial-complete')
         wait(root / 'release-offline')
@@ -800,9 +831,14 @@ elif args == ['desktop', 'watch', '--json']:
     # not a fresh default that could undo a generation/counts change.
     seq, seen = max(100, watch_seq), set()
     heartbeat = time.monotonic() + 1
+    git_catalog_failure_sent = False
     while not select.select([sys.stdin], [], [], .005 if config.get('details') else .1)[0]:
         if cycle == 1 and (root / 'restart-watch').exists():
             raise SystemExit(0)
+        if config.get('catalog_git_delay') and not git_catalog_failure_sent and (root / 'fail-catalog').exists():
+            git_catalog_failure_sent = True
+            seq += 1
+            hint(seq, '1')
         if config.get('details'):
             for path in sorted(root.glob('pending-*')):
                 if path.suffix == '.tmp' or path.name in seen:

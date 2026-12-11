@@ -329,18 +329,19 @@
    border.) The rule names the scroll containers, so a popup restyles only them,
    not the whole document; popups.test.ts keeps both lists complete. */
 @layer variants {
-  :root[data-platform="linux"]:has(:is(.menu, .att-pop, .archive-pop, .acct-more, .acct-switch-pop, .ns-choice-list, .tk-tip, .goto-scrim, .goto, .cat-confirm, .nt-confirm, .pm-lane-menu, .designer-model-menu, .term-menu, dialog.ns-model-pop[open], dialog.diff-dlg[open], :popover-open))
+  :root[data-platform="linux"]:has(:is(.menu, .att-pop, .archive-pop, .acct-more, .acct-connection[open], .acct-switch-pop, .ns-choice-list, .tk-tip, .goto-scrim, .goto, .cat-confirm, .nt-confirm, .pm-lane-menu, .designer-model-menu, .term-menu, dialog.ns-model-pop[open], dialog.diff-dlg[open], :popover-open))
     :is(.dlg-body, .set-scroll, .perf-host, .content-search-list, .act-scroll, .act-table-wrap, .act-code, .act-queue-text,
       .insp-scroll, .insp-tabs, .proc-list, .proc-output, .draft-list, .draft-preview, .qcard-scroll, .fb-list, .goto-list,
-      .shortcut-help-list, .mach-page, .mach-log, .acct-scroll, .acct-main-scroll, .acct-more-list, .atm-list, .atm-results,
-      .ns-accounts, .wt-tree, .ocm-list, .wtp-tree, .parent-choices, .su-page, .proj-list, .su-tablewrap, .ip-summary, .ip-body, .ip-diff,
+      .shortcut-help-list, .mach-page, .mach-log, .acct-scroll, .acct-main-scroll, .acct-more-list, .acct-connection-body, .atm-list, .atm-results,
+      .ns-accounts, .wt-tree, .ocm-list, .wtp-tree, .parent-choices, .advisor-picker-results, .su-page, .proj-list, .su-tablewrap, .ip-summary, .ip-body, .ip-diff,
       .bc-details, .sp-scroll, .strip-scroll, .set-nav, .set-table-wrap, .voice-list, .an-detail, .an-json, .sw-clist,
-      .sw-review, .tasks-list, .tasks-detail, .tk-scroll, .tk-damaged-review, .tv-scroll, .tk-assign-list, .wtl-panel, .wto-tree, .team-canvas, .team-members-list, .team-proposals, .lead-proposals, .team-waiting-list, .proj-session-list,
+      .sw-review, .tasks-list, .tasks-detail, .tk-scroll, .tk-damaged-review, .tv-scroll, .tk-assign-list, .wtl-panel, .wto-tree, .term-host--codex, .team-canvas, .team-members-list, .team-proposals, .lead-proposals, .team-waiting-list, .proj-session-list,
       .team-waiting-output, .team-questions, .ms-list, .ms-raw, .ms-logs, .cat-list, .cat-proposals, .nt-body, .pt-plan-scroll, .pt-phase-body, .pm-board-phase, .team-findings-list, .nt-lead-pane, .nt-template-list, .nt-intro, .nt-intro-lead, .tg-nav, .tg-article, .nt-phases, .qcard-subagents, .team-drawer-rows, .pt-detail,
       .cat-form, .cat-routing, .cat-rules, .designer-draft, .newteam-page, .catalog-page, .nsd-acc-list,
       .pm-board, .pm-column-body, .pm-layers, .pm-layer-body, .pm-lanes, .pm-profile, .pm-tests, .pm-profile-scroll, .tl-host, .cl-list, .diff-text,
-      .xterm-viewport, .clear-input-text, .wf, .wf-visits):not(
-      :is(.menu, .att-pop, .archive-pop, .acct-more, .acct-switch-pop, .ns-choice-list, .tk-tip, .goto-scrim, .goto, .cat-confirm, .nt-confirm, .pm-lane-menu, .designer-model-menu, .term-menu, dialog.ns-model-pop[open], dialog.diff-dlg[open], :popover-open) *) {
+      .xterm-viewport, .clear-input-text, .wf, .wf-visits, .wf-visits-wrap, .wf-pal, .wf-empty, .wf-list, .wf-rbody, .wf-pitems,
+      .wf-bbody, .dz-scroll):not(
+      :is(.menu, .att-pop, .archive-pop, .acct-more, .acct-connection[open], .acct-switch-pop, .ns-choice-list, .tk-tip, .goto-scrim, .goto, .cat-confirm, .nt-confirm, .pm-lane-menu, .designer-model-menu, .term-menu, dialog.ns-model-pop[open], dialog.diff-dlg[open], :popover-open) *) {
     scrollbar-width: none;
   }
 }

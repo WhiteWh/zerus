@@ -338,6 +338,83 @@ class RequestsAndWorkflow(unittest.TestCase):
             self.assertIn('lagging', summary.read_text()); self.assertIn('849', summary.read_text())
             self.assertEqual(native.writes, [])
 
+    def test_status_resource_refusal_names_only_the_static_check_and_expected_kind(self):
+        cases = (
+            ('/v1/betaGroups', None, 'group.resource', 'betaGroups'),
+            ('/v1/betaGroups', 'app', 'group.app', 'apps'),
+            ('/v1/builds', None, 'build.resource', 'builds'),
+            ('/v1/builds', 'preReleaseVersion', 'build.preReleaseVersion', 'preReleaseVersions'),
+            ('/v1/builds', 'app', 'build.app', 'apps'),
+            ('/v1/betaBuildLocalizations', None, 'localization.resource', 'betaBuildLocalizations'),
+            ('/v1/betaBuildLocalizations', 'build', 'localization.build', 'builds'),
+            ('/v1/betaGroups/group-1/builds', None, 'group.member', 'builds'),
+            ('/v1/builds/build-1/buildBetaDetail', None, 'detail.resource', 'buildBetaDetails'),
+            ('/v1/builds/build-1/buildBetaDetail', 'build', 'detail.build', 'builds'),
+            ('/v1/betaAppReviewSubmissions', None, 'review.resource', 'betaAppReviewSubmissions'),
+            ('/v1/betaAppReviewSubmissions', 'build', 'review.build', 'builds'),
+        )
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        summary = Path(temporary.name) / 'summary'
+        env = {'GITHUB_REPOSITORY': 'ufna/zerus', 'GITHUB_REF': 'refs/heads/main',
+               'ASC_KEY_ID': 'ABCDEFGH12', 'ASC_ISSUER_ID': '11111111-1111-4111-8111-111111111111',
+               'ASC_KEY': 'synthetic-key', 'BUILD_NUMBER': '2123', 'GITHUB_STEP_SUMMARY': str(summary)}
+        prefix = '::error::iOS Public beta: '
+
+        def run(mode, path, relationship, update):
+            native = FakeASC(member=True, review='APPROVED')
+            native.version = (ROOT/'mobile/ios/DEV_VERSION').read_text().strip()
+            collection, request = native.collection, native.request
+
+            def perturb(endpoint, value):
+                if endpoint == path:
+                    target = value['relationships'][relationship]['data'] if relationship else value
+                    target.update(update)
+
+            def read_collection(endpoint, query):
+                rows, included = collection(endpoint, query)
+                if rows:
+                    perturb(endpoint, rows[0])
+                return rows, included
+
+            def read_detail(method, endpoint, query=None, body=None):
+                self.assertEqual(method, 'GET')
+                self.assertIsNone(body)
+                result = request(method, endpoint, query, body)
+                perturb(endpoint, result['data'])
+                return result
+
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, 'argv', ['ios-public-beta.py', mode]), \
+                    patch.object(beta, 'Client', return_value=native) as client, \
+                    patch.object(native, 'collection', side_effect=read_collection), \
+                    patch.object(native, 'request', side_effect=read_detail), \
+                    patch.object(beta.ASC, 'token') as sign, \
+                    patch.object(beta.urllib.request, 'build_opener') as network, \
+                    patch('sys.stdout', io.StringIO()) as output:
+                status = beta.main()
+            self.assertTrue(client.call_args.kwargs['readonly'])
+            self.assertEqual(native.writes, [])
+            sign.assert_not_called()
+            network.assert_not_called()
+            return status, output.getvalue()
+
+        wrong_type = {'type': 'unprinted-response-type', 'id': 'unprinted-response-id'}
+        for path, relationship, check, kind in cases:
+            with self.subTest(check=check):
+                self.assertEqual(run('status', path, relationship, wrong_type), (
+                    1, prefix + f'Unexpected ASC resource type [check={check} expected={kind}]\n',
+                ))
+        self.assertEqual(run('check', '/v1/betaGroups', 'app', wrong_type),
+                         (1, prefix + 'Unexpected ASC resource type\n'))
+        self.assertEqual(run('status', None, None, {}), (0, ''))
+        detail = '/v1/builds/build-1/buildBetaDetail'
+        self.assertEqual(run('status', detail, 'build', {'id': 'bad id'}),
+                         (1, prefix + 'Invalid ASC resource identity\n'))
+        self.assertEqual(run('status', detail, 'build', {'id': 'other-build'}),
+                         (1, prefix + 'Beta detail belongs to another build\n'))
+        self.assertNotIn('[check=', summary.read_text())
+
     def test_workflow_conditions_refuse_prs_forks_and_unsuccessful_uploads(self):
         from test_ci_security import job, field
         text = (ROOT/'.github/workflows/ios-testflight.yml').read_text()

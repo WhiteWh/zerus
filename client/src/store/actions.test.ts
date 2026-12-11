@@ -200,7 +200,7 @@ describe("perform", () => {
     });
   });
 
-  it("words Stop as Qt does: sent, already ended, or failed", async () => {
+  it("distinguishes confirmed, submitted, already ended and failed stops", async () => {
     await createRoot(async (dispose) => {
       const a = setup();
       const stop: Action = { kind: "interrupt", turn_started: 1793000000.5 };
@@ -208,6 +208,11 @@ describe("perform", () => {
       await a.perform(session(), stop);
       expect(a.notices()).toMatchObject([{ tone: "info", sticky: false,
         text: "Interrupt sent to claude/sample-project/a (this computer). Waiting for the agent to stop…" }]);
+      vi.advanceTimersByTime(6000);
+      mocked.runAction.mockResolvedValueOnce({ outcome: "done", receipt: { status: "submitted", confirmed: true }, cleanup: null });
+      await a.perform(session(), stop);
+      expect(a.notices()).toMatchObject([{ tone: "info", sticky: false,
+        text: "Turn stopped for claude/sample-project/a (this computer)." }]);
       vi.advanceTimersByTime(6000);
       mocked.runAction.mockResolvedValueOnce({ outcome: "failed", detail: "hgs: This turn is no longer working" });
       await a.perform(session(), stop);

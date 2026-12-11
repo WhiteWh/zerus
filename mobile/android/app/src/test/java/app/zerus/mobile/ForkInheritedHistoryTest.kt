@@ -21,6 +21,21 @@ class ForkInheritedHistoryTest {
     }
     private fun page(vararg rows: JSONObject) = JSONObject().put("history_epoch", "epoch").put("events", JSONArray(rows.toList()))
 
+    @Test fun recentCodexHistorySharesTheCanonicalInheritedIdentity() {
+        val parent = JSONObject(mapOf("type" to "Inherited", "inherited_type" to "AgentMessage", "detail" to "Parent",
+            "at" to 10.0, "source" to "codex_transcript", "message_id" to "shared",
+            "conversation_id" to "parent", "inherited_from" to "codex/project/root",
+            "original_id" to "inherited_provider:parent:codex_transcript:AgentMessage:native:shared"))
+        val child = JSONObject(mapOf("type" to "AgentMessage", "detail" to "Child",
+            "at" to 11.0, "source" to "codex_transcript", "message_id" to "shared",
+            "conversation_id" to "child"))
+        val events = NativeParser.events(JSONObject().put("provider_messages", JSONArray(listOf(parent, child))))
+        assertEquals(listOf("Parent", "Child"), events.map { it.text })
+        assertEquals("inherited_provider:parent:codex_transcript:AgentMessage:native:shared", events.first().originalId)
+        assertFalse(ConversationReadPolicies.incoming(events.first()))
+        assertTrue(ConversationReadPolicies.incoming(events.last()))
+    }
+
     @Test fun inheritedRowsParseAsReadOnlyHistoryOfTheirSource() {
         val events = NativeParser.events(page(
             inherited(1, "UserPromptSubmit", "source request"),

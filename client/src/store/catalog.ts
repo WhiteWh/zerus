@@ -1,4 +1,4 @@
-import { batch, createSignal } from "solid-js";
+import { batch, createMemo, createSignal } from "solid-js";
 import { applyMachines } from "./machines";
 import { gitFor, gitPath } from "./gitStatus";
 import { createStore, produce, reconcile, unwrap } from "solid-js/store";
@@ -14,6 +14,7 @@ import { settings } from "./settings";
 import { sessionNoticeMode } from "../ui/sessions/leadNotices";
 import { createGitProjection } from "./git";
 import { anchorRetry, type RetryState } from "./retry";
+import { desktopService } from "./desktopService";
 
 /** Task 244: a lead's reply to a turn only the team's pastes opened is not
  * unread unless the lead's mode for team notices is Full (no mark, count or
@@ -240,6 +241,7 @@ export function toSession(computer: ComputerId, key: string, v: ViewRow, marks: 
     sharedNotifications: !!v.shared_notifications,
     notificationRevision: typeof v.notification_revision === "number" ? v.notification_revision : undefined,
     keepWarm: keepWarmOf(v.keep_warm),
+    advisorBindingId: optional(v.advisor_binding_id),
     questionRouting: questionRoutingOf(v.question_routing),
   };
   // Task 252: the folder's git status once the list asked for it (store/gitStatus.ts).
@@ -333,6 +335,71 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
   const drafted = (row: Pick<Session, "computer" | "catalogKey" | "name" | "sessionId">) => {
     const ref = { computer: row.computer, key: row.catalogKey, name: row.name, archive_id: null, session_id: row.sessionId ?? null };
     return [draftKey(ref), nameDraftKey(ref)].some((owner) => drafts.has(owner) || childDraftParents.has(owner));
+  };
+
+  // The durable-identity index (sessionRowId below), maintained
+  // incrementally: `owners` maps each indexed row id to the identity key it
+  // contributes and `members` maps each identity key to its rows in catalog
+  // arrival order, the first being the winner. A batch's upserted and removed
+  // rows update these in place, so the index never rebuilds across the whole
+  // catalog, and `identityRev` bumps only when an indexed row actually
+  // changed: an unrelated revision — a computer status, a marks or draft
+  // change — never recomputes the memo.
+  const owners = new Map<string, string>();
+  const members = new Map<string, string[]>();
+  const [identityRev, setIdentityRev] = createSignal(0);
+
+  /** A row's durable identity key; undefined when it has no session ID. */
+  const identityKeyOf = (row: Pick<Session, "computer" | "sessionId" | "conversationId">) =>
+    row.sessionId ? `${row.computer}\n${row.sessionId}\n${row.conversationId || ""}` : undefined;
+
+  /** Drop one row's membership; the next arrival of its key stays first. */
+  const dropMember = (id: string, key: string) => {
+    owners.delete(id);
+    const list = members.get(key);
+    if (!list) return;
+    const at = list.indexOf(id);
+    if (at >= 0) list.splice(at, 1);
+    if (!list.length) members.delete(key);
+  };
+
+  /**
+   * Give one upserted row its current identity; true when its membership
+   * changed. The key already held: first arrival wins as the ordered scan's
+   * first match did, so the row joins the members by its catalog position —
+   * a row the catalog does not hold yet (fresh this batch) joins last, as the
+   * catalog's arrival order appends it.
+   */
+  const reindex = (id: string, row: Session): boolean => {
+    const key = identityKeyOf(row);
+    const previous = owners.get(id);
+    if (key === previous) return false;
+    if (previous !== undefined) dropMember(id, previous);
+    if (key === undefined) return true;
+    const list = members.get(key);
+    if (!list) members.set(key, [id]);
+    else {
+      const at = catalog.order.indexOf(id);
+      if (at < 0) list.push(id);
+      else {
+        let join = list.length;
+        for (let index = 0; index < list.length; index += 1) {
+          const other = catalog.order.indexOf(list[index]);
+          if (other < 0 || other > at) { join = index; break; }
+        }
+        list.splice(join, 0, id);
+      }
+    }
+    owners.set(id, key);
+    return true;
+  };
+
+  /** Give up a removed row's membership; true when it held one. */
+  const unindex = (id: string): boolean => {
+    const key = owners.get(id);
+    if (key === undefined) return false;
+    dropMember(id, key);
+    return true;
   };
 
   const put = (id: string, next: Session, fresh: string[], delta = true) => {
@@ -449,6 +516,15 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
         orphans.delete(identity);
         adopted.push([from.id, to]);
       }
+      // The durable-identity index follows this batch's rows: each upserted
+      // row takes its current identity and each removed row gives up its
+      // membership, so only the rows that changed are touched. The identity
+      // revision bumps with them; the catalog's own revision still bumps for
+      // every change, but unrelated revisions never rebuild the index.
+      let indexed = false;
+      for (const next of upserted) if (reindex(next.key, next)) indexed = true;
+      for (const id of gone) if (unindex(id)) indexed = true;
+      if (indexed) setIdentityRev((n) => n + 1);
       if (gone.size || fresh.length) {
         for (const id of gone) { forgetCurrent(id, catalog.rows[id]); appearedAfter.delete(id); }
         setCatalog(produce((s) => {
@@ -531,11 +607,31 @@ export function createCatalog(given?: RowMarks, onMachines?: (b: Batch) => void)
     }
     if (touched) changed();
   };
-  return { catalog, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, refreshGit, gitInterests: git.interests };
+  /**
+   * The catalog row id of each durable session identity — computer, session ID
+   * and conversation — in arrival order: a binding's live row is found through
+   * this index by its exact durable identity, never a catalog scan for it. The
+   * index itself is maintained incrementally from each batch's upserted and
+   * removed rows ([`reindex`]/[`unindex`] above); this memo snapshots the
+   * winners only when the identity revision changes, so an unrelated revision —
+   * a computer status, a marks or draft change — never rebuilds it, and an
+   * earlier snapshot stays stable. The consumer reads the found row through
+   * `catalog.rows[id]`, so its fields stay live. First arrival wins, as the
+   * ordered scan's first match did. Rows without a durable session ID are not
+   * indexed: a binding resolves them by name, never by this identity.
+   */
+  const sessionRowId = createMemo(() => {
+    identityRev();
+    const index = new Map<string, string>();
+    for (const [key, list] of members) index.set(key, list[0]);
+    return index;
+  });
+
+  return { catalog, applyBatch, onReplaced, setDraftKeys, hasDraftKey: (key: string) => drafts.has(key), revision, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests: git.interests };
 }
 
 /** The app's catalog. Tests build their own with `createCatalog`. */
-export const { catalog, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, refreshGit, gitInterests } = createCatalog(appMarks, applyMachines);
+export const { catalog, revision, applyBatch, onReplaced, setDraftKeys, hasDraftKey, plainRows, plainComputers, refreshGit, sessionRowId, gitInterests } = createCatalog(appMarks, applyMachines);
 
 /** Rows in display order. */
 export const orderedRows = () => catalog.order.map((id) => catalog.rows[id]).filter(Boolean);
@@ -546,15 +642,20 @@ export function computerOffline(computer: ComputerId): boolean {
   return status === "reconnecting" || status === "ended";
 }
 
+export function localCatalogDelayed(computer: ComputerId): boolean {
+  return computer === "" && desktopService.localCatalogDelayed();
+}
+
+/** Whether the catalog reports a live or polled connection. */
+export function computerConnected(computer: ComputerId): boolean {
+  return connectionOf(catalog.computers[computer]?.status).fresh;
+}
+
 /**
- * The window's online state of a computer's rows, as the Overview's: its
- * stream is live or polled. Qt decides both alike: the Sessions list's
- * `entry.online` (SessionsWindow.cpp:3207-3213) is the Dashboard's
- * `machine.fresh` (DashboardPage.cpp:411-412), so a computer still
- * connecting, probing or unsupported is not online.
+ * Whether the window can treat this computer's catalog observations as current.
  */
 export function computerFresh(computer: ComputerId): boolean {
-  return connectionOf(catalog.computers[computer]?.status).fresh;
+  return computerConnected(computer) && !localCatalogDelayed(computer);
 }
 
 export type { RowOut };

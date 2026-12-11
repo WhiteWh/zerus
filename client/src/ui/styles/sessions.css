@@ -76,6 +76,7 @@
   .layout-right .sp-resize { right: auto; left: -5px; }
 
   /* Virtual rows: absolutely placed, moved with transforms only. */
+  .sp-scroll.keep-scroll, .strip-scroll.keep-scroll { overflow-anchor: none; }
   .vrow { position: absolute; top: 0; left: 0; right: 0; contain: layout style; }
   .rowhit { position: absolute; inset: 0; cursor: default; }
   .rowhit, .group-band { user-select: none; -webkit-user-select: none; }
@@ -146,6 +147,9 @@
   .sp-scroll[data-density="normal"] .sc-foot { top: 66px; }
   .sc-title { flex: 0 1 auto; font-size: 14px; font-weight: 600; line-height: 21px; }
   .sc-mute { flex: none; margin-right: 4px; color: var(--z-list-badge-muted); }
+  .sc-advisor { display: inline-grid; place-items: center; flex: none; width: 23px; height: 20px; margin-inline-start: 5px; border-radius: 4px; }
+  .sc-advisor:hover, .sc-advisor:focus-visible { background: var(--z-color-hover); }
+  .sc-advisor:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
   /* The crossed bell sits right after the name (owner, 2026-11-08). */
   .sc-title + .sc-mute { margin-left: 6px; margin-right: 0; }
   .sc-l1 > .sbadge { margin-left: 8px; flex: 0 0 auto; max-width: 100%; }
@@ -351,16 +355,18 @@
   .scard.compact.archived { position: relative; inset: auto; height: 36px; margin: 2px 2px; gap: 8px; }
   .scard.compact.archived .hint { font-size: var(--fs-xs); }
 
-  /* Native child rows: 64 px, card indented 24 px, the prototype's tree lines. */
+  /* Native child rows use the same 26 px step and 2 px card inset as child sessions. */
   .child-row { position: absolute; inset: 0; }
   /* A native subagent is a compact row that never expands (zerus-sa9qn.16). */
-  .child-row .scard.child { left: 26px; top: 4px; bottom: 6px; }
+  .child-row .scard.child { left: 28px; top: 4px; bottom: 6px; }
   .child-row .tree { position: absolute; left: 14px; top: 0; bottom: 0; width: 10px; pointer-events: none; }
   .child-row .tree::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 1px; background: var(--z-list-tree-line); }
   .child-row.last .tree::before { bottom: auto; height: 13px; }
   .child-row .tree::after { content: ""; position: absolute; left: 0; top: 11px; width: 9px; height: 8px; border-left: 1px solid var(--z-list-tree-line); border-bottom: 1px solid var(--z-list-tree-line); border-bottom-left-radius: 6px; }
-  .rowhit.has-kids-open::after { content: ""; position: absolute; left: 14px; bottom: 0; height: 6px; width: 1px; background: var(--z-list-tree-line); }
-  :root[data-tree-lines="indent"] .child-row .tree, :root[data-tree-lines="indent"] .rowhit.has-kids-open::after { display: none; }
+  .vrow.has-kids-open::before { content: ""; position: absolute; left: calc(var(--child-branch-indent) + 14px); bottom: 0; height: 6px; width: 1px; border-left: 1px solid var(--z-list-tree-line); pointer-events: none; }
+  /* At the cap, turn the rail into the parent's left edge above its rounded corner. */
+  .vrow.child-branch-at-cap::before { height: 15px; width: 15px; border-top: 1px solid var(--z-list-tree-line); border-top-left-radius: 6px; }
+  :root[data-tree-lines="indent"] .child-row .tree, :root[data-tree-lines="indent"] .vrow.has-kids-open::before { display: none; }
 
   /* Skeleton cards while the first snapshot arrives. */
   .skel-card { height: 84px; margin: 4px 2px 6px; padding: 8px 12px; display: grid; gap: 9px; align-content: start; border-radius: 8px; border: 1px solid var(--z-color-divider); }
@@ -450,8 +456,13 @@
   .strip-tile[data-frame="waiting"] { --frame: var(--z-list-frame-waiting); }
   .strip-tile[data-frame="muted"] { --frame: var(--z-list-frame-muted); }
   /* One centred block: marks 20 + 7 + 16 per name line + 5 + 13 (stripLayout). */
-  .st-block { position: absolute; left: 8px; right: 8px; top: 5px; bottom: 5px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; }
+  .strip-tile-open { position: absolute; inset: 0; border-radius: inherit; }
+  .strip-tile-open:focus-visible { outline: 2px solid var(--z-color-accent); outline-offset: 1px; }
+  .st-block { position: absolute; left: 8px; right: 8px; top: 5px; bottom: 5px; display: flex; flex-direction: column; align-items: center; justify-content: safe center; pointer-events: none; }
   .st-top { position: relative; align-self: stretch; display: flex; justify-content: space-between; height: 20px; flex: none; }
+  .st-block:has(.sc-advisor) { left: 5px; right: 5px; }
+  .st-top .sc-advisor { width: 18px; margin-inline-start: 0; pointer-events: auto; }
+  .st-top:has(.sc-advisor) .sc-favorite { margin-inline-start: 0; }
   .st-status, .st-provider { position: relative; }
   .st-provider { margin-top: 1px; }
   .strip-tile .sbadge.k-neutral::after, .strip-child .sbadge.k-neutral::after { content: ""; position: absolute; left: 10.5px; top: 8px; width: 5px; height: 5px; border-radius: 50%; background: var(--z-list-muted); opacity: .6; }
@@ -460,6 +471,7 @@
   .st-question { position: absolute; left: 19px; top: -5px; width: 12px; height: 12px; border-radius: 50%; background: var(--z-list-badge-attention-bg); color: var(--z-list-badge-attention-fg); font: 700 9px/12px var(--z-font-ui); text-align: center; font-style: normal; box-shadow: 0 0 0 2px var(--z-list-tile-surface); }
   .st-question.muted { background: var(--z-list-chip); color: var(--z-list-badge-muted); }
   .st-mute { position: absolute; left: 50%; top: 3px; margin-left: -7px; color: var(--z-list-badge-muted); }
+  .st-top:has(.sc-advisor) .st-mute { width: 11px; height: 11px; left: -3px; top: -3px; margin-left: 0; }
   .st-name { flex: none; margin-top: 7px; max-width: 100%; font-size: 12px; font-weight: 600; line-height: 16px; text-align: center; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
   .st-state { flex: none; margin-top: 5px; max-width: 100%; font-size: 10px; font-weight: 500; line-height: 13px; color: var(--z-list-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .st-state[data-tone="working"] { color: var(--z-list-tone-working); }

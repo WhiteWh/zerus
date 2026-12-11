@@ -28,10 +28,17 @@ export const RESOLVED = trNoop("This creation has already been resolved.");
 export const NO_PENDING = trNoop("No pending session creations");
 export const PROGRESS = trNoop("Session creation progress");
 export const WORKTREE_STORE_REFUSED = trNoop("Worktree creation did not start. Zerus could not verify its worktree records on this computer.");
+export const WORKTREE_STORE_READY = trNoop("The separate worktree receipt store is ready. Earlier results stay unconfirmed. Use Recreate to review a new session.");
+export const WORKTREE_STORE_COMMAND = "hgs worktrees recover-receipts --start-fresh --json";
+export const WORKTREE_STORE_EXPLANATION = trNoop("The clone is kept. Worktree creation did not start, and earlier results stay unconfirmed. Open a separate store only after checking any earlier destination and branch. The original receipt store is not changed.");
+export const WORKTREE_STORE_FAILED = trNoop("The separate store could not be opened: %1");
+export const WORKTREE_STORE_PEER_REVIEW = trNoop("Worktree records are on %1. Earlier results stay unconfirmed. Check the original store, earlier destination and branch on that computer before creating again.");
+export const WORKTREE_STORE_PEER_MAC = trNoop("For an older store with a changed device number, run the recovery command in a local terminal on that Mac. See Session creation progress in the reference.");
 export const BUTTON = {
   resume: trNoop("Continue setup"), check: trNoop("Check result"), stop: trNoop("Stop creating"), stopAfter: trNoop("Stop after preparation"),
   recreate: trNoop("Recreate…"), edit: trNoop("Edit choices…"), hide: trNoop("Hide status"), back: trNoop("Return to filters"),
   fix: trNoop("Fix folder rights"), fixing: trNoop("Fixing folder rights…"), elevated: trNoop("Waiting for the administrator prompt…"), fixed: trNoop("Folder rights fixed"),
+  recover: trNoop("Open a separate store"), copy: trNoop("Copy"),
 } as const;
 
 /** The folder a "the DeepSeek sandbox needs full control of FOLDER (missing …)" creation error names (SessionsWindow::sandboxFolderOf). */
@@ -72,7 +79,8 @@ export const accessibleText = (c: CreationCard) => `${c.tag}, ${computerOf(c)}, 
 
 /** The row's detail line: the error, else "Preparing the session in the background" only before the first stage writes the error field (384). */
 export function rowDetail(c: Pick<CreationCard, "error" | "caption" | "state">): string {
-  const error = c.error === WORKTREE_STORE_REFUSED ? tr(WORKTREE_STORE_REFUSED) : c.error;
+  const error = c.error === WORKTREE_STORE_REFUSED ? tr(WORKTREE_STORE_REFUSED)
+    : c.error === WORKTREE_STORE_READY ? tr(WORKTREE_STORE_READY) : c.error;
   const detail = error || (c.state === "saving" ? tr(PREPARING) : "");
   if (detail === c.caption) return "";
   return detail.startsWith(`${c.caption}: `) ? detail.slice(c.caption.length + 2) : detail;
@@ -124,7 +132,7 @@ export function panelButtons(c: CreationCard): PanelButtons {
   return {
     resume: c.can_resume,
     check: s === "unknown" || s === "recover" || s === "confirming",
-    stop: !c.launch_dispatched && s !== "stopped" && (s !== "failed" || c.worktree_pending === true) && s !== "storage_error",
+    stop: !c.launch_dispatched && !c.worktree_store_ready && s !== "stopped" && (s !== "failed" || c.worktree_pending === true) && s !== "storage_error",
     stopEnabled: !c.stop_requested || s === "unknown" || s === "recover",
     stopText: s === "cloning" || (s === "worktree" && !c.worktree_receipts) ? BUTTON.stopAfter : BUTTON.stop,
     edit: c.can_edit,
@@ -161,11 +169,17 @@ export function footerText(count: number, afterSessions: boolean): string {
   return afterSessions ? `, ${text}` : text;
 }
 
+/** The native journal's identity for a definite receipt-store refusal. */
+export function worktreeStoreRefusalId(c: CreationCard): string | undefined {
+  return c.state === "failed" && c.error === WORKTREE_STORE_REFUSED ? c.worktree_refusal_id : undefined;
+}
+
 /** The sticky notice for a failed, unknown or unsaved creation (1579-1585), and the memory key it is shown once for. */
 export function noticeOf(c: CreationCard): { key: string; text: string; attempt?: string } | undefined {
   if (c.state !== "failed" && c.state !== "unknown" && c.state !== "storage_error") return undefined;
-  if (c.state === "failed" && c.worktree_refusal_id && c.error === WORKTREE_STORE_REFUSED) {
-    return { key: "worktree receipt refusal", text: tr(WORKTREE_STORE_REFUSED), attempt: c.worktree_refusal_id };
+  const refusal = worktreeStoreRefusalId(c);
+  if (refusal) {
+    return { key: "worktree receipt refusal", text: tr(WORKTREE_STORE_REFUSED), attempt: refusal };
   }
   return { key: `${c.state}\n${c.error}`, text: tr("Creation %1: %2\n%3", c.tag, c.caption, c.error) };
 }
@@ -251,7 +265,7 @@ function withSession(rows: readonly Row[], s: Session, members: readonly Session
   const kids = s.subagents ?? [];
   const expanded = kids.length > 0 && scope.expanded(s.key);
   const add: Row[] = [{ type: "card", id: s.key, session: s, expandable: kids.length > 0, expanded, compactRow: scope.compact(s.key) }];
-  if (expanded) kids.forEach((child, i) => add.push({ type: "child", id: `${s.key}/${child.id}`, parent: s, child, first: i === 0, last: i === kids.length - 1 }));
+  if (expanded) kids.forEach((child, i) => add.push({ type: "child", id: `${s.key}/${child.id}`, parent: s, child, depth: 1, first: i === 0, last: i === kids.length - 1 }));
   return [...rows.slice(0, at), ...add, ...rows.slice(at)];
 }
 

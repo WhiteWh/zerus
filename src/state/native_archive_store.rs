@@ -1,5 +1,6 @@
 //! Versioned native-provider archive stores, separate from the terminal catalog.
 use super::*;
+use archive_catalog::{IndexError, IndexResult};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{
     fs,
@@ -32,7 +33,11 @@ const SCHEMA: &str = "
 ";
 
 fn sql<T>(result: rusqlite::Result<T>) -> Result<T> {
-    result.map_err(|error| format!("Native archive: {error}"))
+    page_sql(result).map_err(Into::into)
+}
+
+fn page_sql<T>(result: rusqlite::Result<T>) -> IndexResult<T> {
+    result.map_err(|error| IndexError::Sqlite("Native archive".into(), error))
 }
 
 pub(super) struct Store {
@@ -100,15 +105,15 @@ impl Store {
     }
 
     /// Attach only a fixed internal alias, keeping the store's on-disk schema.
-    pub(super) fn attach(&self, db: &Connection, alias: &'static str) -> Result<Option<String>> {
+    pub(super) fn attach(&self, db: &Connection, alias: &'static str) -> IndexResult<Option<String>> {
         let Some(path) = self.existing_path()? else {
             return Ok(None);
         };
-        sql(db.execute(
+        page_sql(db.execute(
             &format!("ATTACH DATABASE ?1 AS {alias}"),
             [path.to_str().ok_or("Native archive path is not UTF-8")?],
         ))?;
-        sql(db.query_row(
+        page_sql(db.query_row(
             &format!("SELECT value FROM {alias}.archive_meta WHERE key='id'"),
             [],
             |row| row.get(0),
@@ -139,14 +144,31 @@ impl Store {
             return Ok(None);
         };
         let db = open(&path, false)?;
-        let raw: Option<Vec<u8>> = sql(db
+        Ok(self.read_body(&db, "main", id)?)
+    }
+
+    /// Read the selected body from the same view that enumerated its key.
+    pub(super) fn attached_by_id(
+        &self,
+        db: &Connection,
+        alias: &'static str,
+        id: &str,
+    ) -> IndexResult<Option<Value>> {
+        if !session_id::canonical(id) {
+            return Err("invalid archive ID".into());
+        }
+        self.read_body(db, alias, id)
+    }
+
+    fn read_body(&self, db: &Connection, alias: &'static str, id: &str) -> IndexResult<Option<Value>> {
+        let raw: Option<Vec<u8>> = page_sql(db
             .query_row(
-                "SELECT substr(CAST(body AS BLOB), 1, ?2) FROM archive_rows WHERE id=?1",
+                &format!("SELECT substr(CAST(body AS BLOB), 1, ?2) FROM {alias}.archive_rows WHERE id=?1"),
                 params![id, storage::ID_RECORD_BYTES + 1],
                 |row| row.get(0),
             )
             .optional())?;
-        raw.map(|raw| self.decode(id, &raw)).transpose()
+        Ok(raw.map(|raw| self.decode(id, &raw)).transpose()?)
     }
 
     fn decode(&self, id: &str, raw: &[u8]) -> Result<Value> {

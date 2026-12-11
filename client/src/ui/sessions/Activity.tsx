@@ -8,7 +8,7 @@ import { tr, trNoop } from "../../i18n";
 import { createActivityScroll } from "./activity-scroll";
 import { activityReadingRows, createActivityAnchor } from "./activity-anchor";
 import { activityAnchorSeq, activityNearestRow, activityPositionCursor, activityPositions, type ActivityPosition } from "./activity-position";
-import { ActivityHeights, activityMeasureWindow, activityOverscan, createActivityResize, syncActivityHeights } from "./activity-heights";
+import { ACTIVITY_ESTIMATED_ROW_HEIGHT, ActivityHeights, activityMeasureWindow, activityOpeningWindow, activityOverscan, createActivityResize, syncActivityHeights } from "./activity-heights";
 import { searchPreview, clearSearchPreview } from "../../store/searchSelection";
 import { SearchHighlight } from "./SearchHighlight";
 import { For, Show, batch, createContext, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js";
@@ -30,8 +30,9 @@ import { processes, processViewKey, recordedProcess } from "../../store/processe
 import { selected, toast, contentScale, subagentOpen, setSubagentOpen, setMenu, setDetailTab, takeLatestRequest, type MenuEntry } from "../../store/ui";
 import { activity, processesTarget } from "../../store/session";
 import { computerOffline, orderedRows } from "../../store/catalog";
+import { desktopService } from "../../store/desktopService";
 import { flag, num, setSetting } from "../../store/settings";
-import type { ActivitySource, AttachmentScope } from "../../store/activitySource";
+import { shellSession, type ActivitySource, type AttachmentScope } from "../../store/activitySource";
 import { composer, draftKey } from "../../store/composer";
 import { terminal } from "../../store/terminal";
 import type { ActivityEvent, LocalMessage } from "../../types";
@@ -874,25 +875,23 @@ function Item(props: {
             </Show>
           }>{(queued) => <OutboxHeader item={queued()} />}</Show>
           <Show when={it.kind === "user" && it.receipt}><span class="act-receipt"><Show when={!it.receiptUnconfirmed}><Icon name="check" size={11} /></Show>{it.receipt}</span></Show>
+          <Show when={it.codexBusyMatch}>
+            <button type="button" class="icon-btn small act-delivery-details" aria-label={tr("Details")} title={tr("Details")} aria-expanded={open()} onClick={toggleOpen}>
+              <Icon name="info" size={12} />
+            </button>
+          </Show>
           <span class="grow" />
           <Show when={it.kind === "agent" && !it.excerpt}><button class="icon-btn small act-copy" title={tr("Copy as Markdown")} onClick={() => copyText(it.body ?? "", tr("The reply is on the clipboard"))}><Icon name="copy" size={12} /></button></Show>
         </header>
         {/* A fork's inherited row belongs to its source: never this session's attachments. */}
         <EchoBody item={it} scope={rowScope(it, props.scope)} />
         <Show when={it.kind === "agent" && !it.inherited && it.body}><ReplyMedia text={it.body!} /></Show>
-        <Show when={it.codexBusyMatch}>{(native) => <>
-          <button type="button" class="link" aria-expanded={open()} onClick={toggleOpen}>
-            {tr("Matched by text in the same Codex turn")}
-          </button>
-          <Show when={open()}>
-            <div class="act-body">
-              <p>{tr("The match does not confirm delivery of the Zerus send.")}</p>
-              <p>{tr("Codex input at %1", native().at)}</p>
-              <Body text={native().body ?? ""} />
-              <Show when={native().bodyTruncated}><p>{tr("Message is truncated")}</p></Show>
-            </div>
-          </Show>
-        </>}</Show>
+        <Show when={open() && it.codexBusyMatch}>{(native) => <div class="act-body">
+          <p>{tr("The match does not confirm delivery of the Zerus send.")}</p>
+          <p>{tr("Codex input at %1", native().at)}</p>
+          <Body text={native().body ?? ""} />
+          <Show when={native().bodyTruncated}><p>{tr("Message is truncated")}</p></Show>
+        </div>}</Show>
       </article>
     </Show>
   );
@@ -974,7 +973,8 @@ export function localRows(source: ActivitySource, s: Session | undefined): reado
 }
 
 /** Scrolling near the top reads the previous page, unless one is loading or none is left. */
-export const readsOlder = (source: ActivitySource) => !source.loadingOlder() && !source.olderDone() && source.events().length > 0;
+export const readsOlder = (source: ActivitySource) => !source.loadingOlder() && !source.olderDone()
+  && (source.events().length > 0 || source.hasEarlierNative?.() === true);
 
 /**
  * What the pane shows besides the transcript, for its source and the selected
@@ -991,6 +991,7 @@ export function paneStates(source: ActivitySource, s: Session | undefined) {
     attention: live === "attention",
     error: live === "error",
     offline: live === "offline",
+    listDelayed: s?.computer === "" && !!live && live !== "ended" && live !== "offline" && desktopService.localCatalogStale(),
     /** "This session left the list; its Activity stopped here." */
     ended: source.ended(),
     /** Why the last read failed, as a notice: read-only sources only (the live pane never showed its follow error). */
@@ -1009,6 +1010,11 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
   const source = (): ActivitySource => props.source ?? activity;
   let scroller!: HTMLDivElement;
   const [placed, setPlaced] = createSignal(false);
+  const [showOpeningProgress, setShowOpeningProgress] = createSignal(false);
+  const openingControls = () => {
+    const session = s();
+    return source().stalled?.() || (!!session && !source().readOnly && shellSession(session));
+  };
   const [restoring, setRestoring] = createSignal<ActivityPosition>();
   let restoredPage = false, windowEvents: readonly ActivityEvent[] = [], showingPreview = false;
   const [layoutHeld, setLayoutHeld] = createSignal(false);
@@ -1051,6 +1057,12 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
   });
   const project = createActivityProjections();
   const displayTarget = () => source().displayKey?.() ?? source().target()?.id;
+  createEffect(on([displayTarget, placed], ([, visible]) => {
+    setShowOpeningProgress(false);
+    if (visible) return;
+    const timer = setTimeout(() => setShowOpeningProgress(true), 150);
+    onCleanup(() => clearTimeout(timer));
+  }));
   // The service's submitted question routes of the live local session, never
   // a subagent's or an archive's (zerus-sa9qn.33). Read at most once per
   // window while its activity changes, and a child slowly as well.
@@ -1080,7 +1092,8 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
   });
   createEffect(() => {
     const items = built(), loaded = source().loaded();
-    const expired = source().olderDone() && source().events().length > 0 && source().summary()?.history_truncated === true;
+    const expired = !source().hasNewerNative?.() && source().olderDone() && source().events().length > 0
+      && source().summary()?.history_truncated === true;
     const pane = paneStates(source(), s());
     const summary = source().summary(), tool = String(summary?.current_tool || summary?.activity_summary || s()?.summary || "");
     resetTarget();
@@ -1090,10 +1103,20 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
       const content = new Map(items.map((item) => [item.id, JSON.stringify(item)]));
       syncActivityHeights(heights, measuredContent, content);
       const pending = new Set(measuring().map((index) => view.items[index]?.id));
-      setMeasuring(items.flatMap((item, index) => pending.has(item.id) || content.get(item.id) !== measuredContent.get(item.id) ? [index] : []));
+      const saved = restoring();
+      let anchor = saved ? items.findIndex(item => saved.anchors.some(anchor => anchor.key === `item-${item.id}`)) : -1;
+      if (saved && anchor < 0 && saved.seq !== undefined) {
+        const keys = items.map(item => `item-${item.id}`);
+        const nearest = activityNearestRow(source().events(), keys, saved.seq);
+        if (nearest !== undefined) anchor = keys.indexOf(nearest);
+      }
+      const candidates = placed() ? items.keys() : activityOpeningWindow(items.length, scroller.clientHeight, anchor);
+      setMeasuring([...candidates].filter(index => {
+        const id = items[index].id;
+        return pending.has(id) || content.get(id) !== measuredContent.get(id);
+      }));
       measuredContent = content;
       for (const key of virtualizer.itemSizeCache.keys()) if (!content.has(String(key))) virtualizer.itemSizeCache.delete(key);
-      const saved = restoring();
       const disclosures = Object.fromEntries(Object.entries({ ...expanded, ...saved?.expanded }).filter(([key]) => content.has(key)));
       setExpanded(reconcile(disclosures));
       setMore(reconcile(Object.fromEntries(Object.entries({ ...more, ...saved?.more }).filter(([key]) => content.has(key.slice(0, key.lastIndexOf("#")))))));
@@ -1154,7 +1177,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
       queueMicrotask(() => { if (target === source().target()?.id) write(); });
     },
     getScrollElement: () => (scroller?.isConnected ? scroller : null),
-    estimateSize: (index) => heights.get(view.items[index]?.id, measurementWidth) ?? 96,
+    estimateSize: (index) => heights.get(view.items[index]?.id, measurementWidth) ?? ACTIVITY_ESTIMATED_ROW_HEIGHT,
     measureElement: (element) => {
       const rect = element.getBoundingClientRect(), item = view.items[Number(element.getAttribute("data-index"))];
       if (item) heights.set(item.id, rect.width, rect.height);
@@ -1184,6 +1207,10 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
   // Stay at the bottom while it is in view; keep the reading position when an older page lands above.
   /** The newest event's seq the view has seen, for the count of new ones. */
   let newest: number | undefined;
+  // The composer can restore local receipts before Watch delivers the first
+  // page. They can be measured, but they do not finish opening the transcript.
+  const canPlaceLatest = () => !placed() && !restoring() && view.loaded && markdownReady()
+    && !measuring().length && (!view.items.length || virtualItems().length > 0);
   const end = createActivityEnd(
     () => ({ top: scroller.scrollTop, height: scroller.scrollHeight, viewport: scroller.clientHeight }),
     () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: "instant" }),
@@ -1191,10 +1218,16 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
     () => !motion.active() && !selectionInside(),
     // Wait for final Markdown and the virtual sizer before revealing keyed rows.
     () => {
-      if (!markdownReady() || measuring().length || (!view.loaded && !view.items.length) || (view.items.length && !virtualItems().length)) return;
-      const target = source().target()?.id;
+      if (!canPlaceLatest()) return;
+      const target = displayTarget();
       requestAnimationFrame(() => {
-        if (target === source().target()?.id && !placed() && markdownReady() && !measuring().length && (view.loaded || view.items.length)) setPlaced(true);
+        if (target !== displayTarget() || !canPlaceLatest()) return;
+        const bottom = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (Math.abs(scroller.scrollTop - bottom) > 1) {
+          end.changed();
+          return;
+        }
+        setPlaced(true);
       });
     },
   );
@@ -1261,6 +1294,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
     end.release(); setFollowing(false); reading.remember();
   };
   const latest = () => {
+    source().showLatestNative?.();
     ownNavigation.reset();
     setOwnReveal(undefined); setOwnPivot(undefined);
     setRestoring(undefined);
@@ -1592,13 +1626,13 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
     <ActivityLayoutHeld.Provider value={layoutHeld}>
     <div class="activity" style={{ position: "relative" }}>
       <span class="sr-only" role="status">{mainComposer() && composer.queuedAnnouncement() ? tr("Queued in Zerus") : ""}</span>
-      <Show when={!placed()}>
+      <Show when={!placed() && (showOpeningProgress() || openingControls())}>
         <div class="act-col" style={{ position: "absolute", inset: "0", "min-height": "0", "pointer-events": "none", "z-index": "1" }} role="status">
           <div class="act-label eyebrow">{tr("Recorded activity — messages and tool excerpts")}</div>
           {/* Placement waits for a first page, which a shell session and a
               stalled read never have: their states show here, above the
               hidden column and its scroller, and take clicks (zerus-soudn). */}
-          <Show when={!states().archived && !view.loaded && !view.items.length} fallback={<div class="act-older hint">{tr("Reading activity…")}</div>}>
+          <Show when={!states().archived && !view.loaded} fallback={<div class="act-older hint">{tr("Reading activity…")}</div>}>
             <div style={{ "pointer-events": "auto" }}><ActivityPending source={source()} session={s()} /></div>
           </Show>
         </div>
@@ -1607,7 +1641,7 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
       <RemoveQueuedDialog scope={inboxScope} />
       <LazyBoundary floating><SessionFileDialog /></LazyBoundary>
       <MediaViewerDialog />
-      <div class="act-scroll" ref={scroller} tabindex="-1" onContextMenu={activityMenu} onScroll={onScroll} style={{ "overflow-anchor": "none" }}
+      <div class="act-scroll" ref={scroller} tabindex="-1" aria-busy={!placed()} onContextMenu={activityMenu} onScroll={onScroll} style={{ "overflow-anchor": "none" }}
         onWheel={scrollIntent}
         onKeyDown={(e) => {
           if (e.defaultPrevented || (e.target as HTMLElement).closest("input,textarea,select,[contenteditable=true]")) return;
@@ -1632,6 +1666,9 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
         onTouchStart={() => { scrollIntent(); motion.hold(); }} onTouchMove={scrollIntent} onTouchEnd={() => motion.release()} onTouchCancel={() => motion.release()}>
         <div class="act-col" style={{ visibility: placed() ? "visible" : "hidden" }}>
           <Show when={!fullWidth()}><ColumnEdge /><ColumnEdge right /></Show>
+          <Show when={source().summary()?.provider_history_notice === "Some inherited Codex history is unavailable."}>
+            <div class="act-older hint">{tr("Some inherited Codex history is unavailable.")}</div>
+          </Show>
           <Show when={subagentOpen()}>
             <div class="subagent-bar">
               <button class="btn small" onClick={() => setSubagentOpen(undefined)}><Icon name="arrow-right" size={12} style={{ rotate: "180deg" }} />{tr("Main activity")}</button>
@@ -1657,16 +1694,17 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
               placed, so the loading heading was drawn twice (zerus-ig5q). */}
           <div class="act-label eyebrow" style={{ position: "relative", flex: "1", "min-width": "0" }}>
             <span style={{ visibility: source().loadingOlder() ? "hidden" : "inherit" }}>{tr("Recorded activity — messages and tool excerpts")}</span>
-            <span class="act-older hint" style={{ position: "absolute", inset: "0", padding: "0", display: "flex", "align-items": "center", "justify-content": "center", "text-transform": "none", "letter-spacing": "normal", "font-weight": "normal", visibility: source().loadingOlder() ? "inherit" : "hidden" }} aria-hidden={!source().loadingOlder()}>{tr("Reading earlier activity…")}</span>
+            <span class="act-older hint" style={{ position: "absolute", inset: "0", padding: "0", display: "flex", "align-items": "center", "justify-content": "center", "text-transform": "none", "letter-spacing": "normal", "font-weight": "normal", visibility: source().loadingOlder() ? "inherit" : "hidden" }} aria-hidden={!source().loadingOlder()}>{source().hasNewerNative?.() ? tr("Reading activity…") : tr("Reading earlier activity…")}</span>
           </div>
           <Show when={source().receiptError?.()}>{reason => <span role="status">{reason()}</span>}</Show>
+          <Show when={source().inheritedError?.()}>{reason => <span role="status">{reason()}</span>}</Show>
           <Show when={source().nextReceiptCursor?.()}>
             <button type="button" class="btn small ghost" disabled={source().receiptLoading?.()} onClick={() => void source().loadEarlierReceipts?.()}>{tr("Earlier sent messages")}</button>
           </Show>
           <Show when={source().hasReceiptPage?.()}>
             <button type="button" class="btn small ghost" onClick={() => source().resetReceiptPage?.()}>{tr("Latest sent messages")}</button>
           </Show>
-          <Show when={!source().olderDone() && source().events().length > 0}>
+          <Show when={!source().olderDone() && (source().events().length > 0 || source().hasEarlierNative?.())}>
             <button type="button" class="btn small ghost act-read-older" disabled={source().loadingOlder()} onClick={() => source().loadOlder()}>{tr("Read earlier activity")}</button>
           </Show>
           {/* Task 244: how this lead session shows the team's notices and its replies to them. */}
@@ -1677,6 +1715,10 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
                 <For each={NOTICE_MODES}>{(mode) => <option value={mode}>{tr(NOTICE_LABEL[mode])}</option>}</For>
               </select>
             </label>
+          </Show>
+          <Show when={source().hasNewerNative?.()}>
+            <button type="button" class="btn small ghost" disabled={source().loadingOlder()} onClick={() => source().loadNewerNative?.()}>{tr("Read newer activity")}</button>
+            <button type="button" class="btn small ghost" onClick={jumpToLatest}>{tr("Latest")}</button>
           </Show>
           </div>
           <Show when={view.expired}>
@@ -1731,6 +1773,9 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
             </Show>
             <Show when={states().offline}>
               <div class="notice warn"><Icon name="wifi-off" size={14} /><div><b>{tr("%1 is offline.", s()?.machine ?? "")}</b> {tr("This is the last activity received. It updates again when the machine reconnects.")}</div></div>
+            </Show>
+            <Show when={states().listDelayed}>
+              <div class="notice" role="status">{tr("List update delayed")}</div>
             </Show>
             <Show when={states().ended}>
               <div class="notice"><Icon name="archive" size={14} /><div>{tr("This session left the list; its Activity stopped here.")}</div></div>

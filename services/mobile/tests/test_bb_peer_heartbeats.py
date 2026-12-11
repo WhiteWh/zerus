@@ -26,7 +26,7 @@ def padded(size: int, *, withheld: bool = False) -> dict:
         if withheld:
             return {"ended_launches": [{"launch_id": "00000000-0000-4000-8000-0000000000ee",
                                         "name": "claude/example/failed", "code": 1, "output": text}]}
-        return {"padding": text}
+        return {"metrics": {"pad": text}}
 
     base = len(json.dumps(peer_listing(**padding("")))) + 1
     return peer_listing(**padding("x" * (size - base)))

@@ -52,6 +52,16 @@ pub(super) fn references(request: &Request) -> Result<Vec<String>, Problem> {
     if let Some(pause) = value.get("pause").and_then(|v| v.as_str()) {
         refs.push(format!("pause:{pause}"));
     }
+    if let Operation::RecordLand { qualification } = &request.operation {
+        for scope in [&qualification.stage, &qualification.target] {
+            refs.push(format!("node:{}", scope.node));
+            refs.push(format!("task:{}", scope.task.uuid));
+            refs.push(format!("effect:{}", scope.attempt_id));
+        }
+    }
+    if let Operation::LandVerdict { receipt_id, .. } = &request.operation {
+        refs.push(format!("land_receipt:{receipt_id}"));
+    }
     Ok(refs)
 }
 
@@ -61,6 +71,20 @@ pub(super) fn append(ctx: &Context<'_>, request: &Request) -> Result<u64> {
         .map(str::to_owned)
         .map_or_else(|| kind(ctx.op), Ok)?;
     let mut body = match ctx.op {
+        Operation::RecordLand { .. } => {
+            let receipt = ctx
+                .reply
+                .land_receipt
+                .as_ref()
+                .ok_or_else(|| invalid("Missing original Land receipt."))?;
+            format!("Land evidence {}: {}; local main {} observed as {} at {} ms. Gate results are member-reported; recording advances no stage.",receipt.request_id,receipt.reported_by,receipt.qualification.source.main_ref,receipt.qualification.source.main_base,receipt.main_observed_at_ms)
+        }
+        Operation::LandVerdict { receipt_id, .. } => {
+            let receipt = store::land::by_id(ctx.db, &ctx.team.id, receipt_id)?
+                .ok_or_else(|| invalid("Missing original Land receipt."))?
+                .receipt;
+            format!("Land verdict uses receipt {receipt_id}: {}. Gate results remain member-reported; coordinator PR and merge decisions are separate.",receipt.reported_by)
+        }
         Operation::AdvanceBase { commit } => {
             let reference: String = ctx
                 .db

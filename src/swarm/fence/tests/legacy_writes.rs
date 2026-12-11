@@ -495,6 +495,7 @@ struct LegacyBudgetTrace<'a> {
     inner: InProcess<'a>,
     source: String,
     latest_remote: Instant,
+    late_reply: std::cell::Cell<bool>,
 }
 impl Net for LegacyBudgetTrace<'_> {
     fn call(
@@ -505,21 +506,44 @@ impl Net for LegacyBudgetTrace<'_> {
         input: Option<&Value>,
         deadline: Instant,
     ) -> Result<Value> {
-        if command == "replica-task" && route.nodes.last() == Some(&self.source) {
-            let action = input.and_then(|v| v["cutover"]["action"].as_str());
-            if matches!(action, Some("export" | "prepare")) {
-                std::thread::sleep(left(deadline).saturating_sub(Duration::from_millis(100)));
-            }
-            if action == Some("adopt") {
-                assert!(
-                    deadline <= self.latest_remote,
-                    "remote adoption consumed the original local settlement reserve"
-                );
-            }
+        let adopt = command == "replica-task"
+            && route.nodes.last() == Some(&self.source)
+            && input.is_some_and(|v| v["cutover"]["action"] == "adopt");
+        if adopt {
+            assert!(
+                deadline <= self.latest_remote,
+                "remote adoption consumed the original local settlement reserve"
+            );
         }
-        self.inner.call(swarm, route, command, input, deadline)
+        let reply = self.inner.call(swarm, route, command, input, deadline)?;
+        if adopt && !self.late_reply.replace(true) {
+            // Expire the optional adoption reply at the reserved transport's
+            // post-call check. The source Export and Prepare still deliver
+            // the original root, and local settlement keeps its deadline.
+            TEST_ONE_SHOT_EXPIRY.set(Some(deadline));
+        }
+        Ok(reply)
     }
 }
+
+struct RestoreExpiry(Option<Instant>);
+
+impl Drop for RestoreExpiry {
+    fn drop(&mut self) {
+        TEST_ONE_SHOT_EXPIRY.set(self.0);
+    }
+}
+
+#[test]
+fn legacy_reply_expiry_only_affects_one_check_of_its_deadline() {
+    let deadline = soon();
+    let local = deadline + Duration::from_secs(1);
+    let _restore = RestoreExpiry(TEST_ONE_SHOT_EXPIRY.replace(Some(deadline)));
+    assert!(!left(local).is_zero());
+    assert_eq!(left(deadline), Duration::ZERO);
+    assert!(!left(deadline).is_zero());
+}
+
 #[test]
 fn legacy_short_writer_budget_keeps_its_original_local_reserve() {
     let m = members(&["a", "b"], &[("a", "b")]);
@@ -546,13 +570,16 @@ fn legacy_short_writer_budget_keeps_its_original_local_reserve() {
     catch_up_writer(&m.configs["b"], &original_net, "p", task.uuid(), soon()).unwrap();
     let original = held(&m, "b", task.uuid()).unwrap();
     synced(&m, "a");
+    let _restore = RestoreExpiry(TEST_ONE_SHOT_EXPIRY.replace(None));
     let deadline = Instant::now() + Duration::from_secs(3);
     let net = LegacyBudgetTrace {
         inner: InProcess::new(&m, Faults::default()),
         source: m.ids["b"].clone(),
         latest_remote: deadline - Duration::from_millis(500),
+        late_reply: std::cell::Cell::new(false),
     };
     catch_up_writer(&m.configs["a"], &net, "p", task.uuid(), deadline).unwrap();
+    assert!(net.late_reply.get() && TEST_ONE_SHOT_EXPIRY.get().is_none());
     let current = held(&m, "a", task.uuid()).unwrap();
     assert_eq!(current.floor_record(), original.floor_record());
     assert_eq!(

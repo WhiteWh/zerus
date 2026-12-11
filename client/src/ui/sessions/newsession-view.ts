@@ -144,6 +144,7 @@ export function createConfirm() {
 // polls and limits relabel them in place (NewSessionDialog.cpp 503-509, 908-911).
 
 export const computerKey = (row: ComputerRow) => row.target;
+// WhiteWh fork: the dialog keeps its own account list (the rail and the classic rows).
 export const accountKey = (row: AccountRow) => row.key;
 export const projectKey = (row: ProjectRow) => (row.newProject ? "\nnew" : row.id);
 export const folderKey = (row: FolderRow) => `${row.key}\n${row.path}`;

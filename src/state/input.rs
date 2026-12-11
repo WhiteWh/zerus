@@ -13,6 +13,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::time::Duration;
 
+pub(super) const SEND_TARGET_CHANGED: &str = "session identity changed; refresh before sending";
+
 pub(in crate::state) mod acceptance;
 mod codex_queue;
 pub(crate) mod composer;
@@ -169,7 +171,7 @@ pub(super) fn first_message_summary(record: &Value, live_pane: bool) -> Value {
     } else if !live_pane {
         "The agent is not running. Open Terminal to finish startup.".to_owned()
     } else {
-        checked_input(string(record, "name"), string(record, "run_id"), "", true)
+        checked_input(string(record, "name"), string(record, "run_id"), "", InputAdmission::Working)
             .and_then(|r| checked_terminal(&r, true))
             .err()
             .unwrap_or_default()
@@ -182,13 +184,19 @@ pub(super) fn first_message_summary(record: &Value, live_pane: bool) -> Value {
 fn checked_record_gate(
     name: &str, request: &Request, process: &mut ProcessCheck, mode: SendMode,
 ) -> std::result::Result<Value, Gate> {
-    let record = checked_input_gate(
+    let mut record = checked_input_gate(
         name,
         &request.expected_run_id,
         &request.expected_conversation_id,
-        true,
+        InputAdmission::Working,
         process,
     )?;
+    if !process.fresh_clear() && clear_context::send::fenced(&record)? {
+        if !clear_context::send::pending(&record) {
+            clear_context::observe_terminal(&mut record)?;
+        }
+        return Err(Gate::Waiting { reason: clear_context::send::WAIT.into(), dialog: None });
+    }
     if matches!(process, ProcessCheck::Namespace(..)) {
         namespace_ordinary_input(&record)?;
     }
@@ -282,17 +290,56 @@ impl SendMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputAdmission {
+    Working,
+    Ready,
+    Fork,
+}
+
 pub(super) fn checked_ready(name: &str, run_id: &str, conversation_id: &str) -> Result<Value> {
-    checked_input(name, run_id, conversation_id, false)
+    checked_input(name, run_id, conversation_id, InputAdmission::Ready)
+}
+
+pub(super) fn checked_fork(name: &str, run_id: &str, conversation_id: &str) -> Result<Value> {
+    checked_input(name, run_id, conversation_id, InputAdmission::Fork)
+}
+
+/// Apply the same receipt and terminal gates to the caller's selected source
+/// without persisting acceptance during a read-only preflight.
+pub(super) fn observe_fork(record: &Value) -> Result<Value> {
+    observe_fork_input(record, InputAdmission::Fork)
+}
+
+/// The caller must independently verify the exact archive restore. The
+/// pending-resume branch in the input gate runs the native readiness proof.
+pub(super) fn observe_restored_switch(record: &Value) -> Result<Value> {
+    if !resume_input::pending(record) {
+        return Err("The restored conversation is no longer waiting for confirmation".into());
+    }
+    observe_fork_input(record, InputAdmission::Working)
+}
+
+fn observe_fork_input(record: &Value, admission: InputAdmission) -> Result<Value> {
+    let mut observed = record.clone();
+    acceptance::reconcile_observed(&mut observed)?;
+    checked_bound_record_gate(
+        observed,
+        string(record, "run_id"),
+        string(record, "conversation_id"),
+        admission,
+        &mut ProcessCheck::Legacy,
+    )
+    .map_err(Gate::reason)
 }
 
 pub(super) fn launch_ready(name: &str, run_id: &str, conversation_id: &str) -> Result<()> {
-    checked_terminal(&checked_input(name, run_id, conversation_id, true)?, true)
+    checked_terminal(&checked_input(name, run_id, conversation_id, InputAdmission::Working)?, true)
 }
 
 /// A resume before its deferred SessionStart, verified as for its first message.
 pub(super) fn checked_resumed(name: &str, run_id: &str, conversation_id: &str) -> Result<Value> {
-    let record = checked_input(name, run_id, conversation_id, true)?;
+    let record = checked_input(name, run_id, conversation_id, InputAdmission::Working)?;
     if !clear_context::resume_clearable(&record) {
         return Err("The agent is no longer waiting for its resumed conversation; refresh".into());
     }
@@ -301,7 +348,7 @@ pub(super) fn checked_resumed(name: &str, run_id: &str, conversation_id: &str) -
 
 /// A Claude turn stopped with Esc, whose prompt may take /clear before Ready.
 pub(super) fn checked_interrupted(name: &str, run_id: &str, conversation_id: &str) -> Result<Value> {
-    let record = checked_input(name, run_id, conversation_id, true)?;
+    let record = checked_input(name, run_id, conversation_id, InputAdmission::Working)?;
     if !clear_context::stopped(&record) {
         return Err("The session is no longer interrupted; refresh before clearing".into());
     }
@@ -311,7 +358,7 @@ pub(super) fn checked_interrupted(name: &str, run_id: &str, conversation_id: &st
 /// Explicit reset after a typed native failed-turn completion. This checks the
 /// same live identity again immediately before the sole /clear submission.
 pub(super) fn checked_failed(name: &str, run_id: &str, conversation_id: &str) -> Result<Value> {
-    let record = checked_input(name, run_id, conversation_id, true)?;
+    let record = checked_input(name, run_id, conversation_id, InputAdmission::Working)?;
     if !clear_context::failed_turn(&record) {
         return Err("The failed native turn is no longer settled; refresh before clearing".into());
     }
@@ -322,7 +369,7 @@ pub(super) fn checked_failed(name: &str, run_id: &str, conversation_id: &str) ->
 /// not created a conversation yet. Other idle-only actions keep checked_ready.
 pub(super) fn checked_settings(name: &str, run_id: &str, conversation_id: &str) -> Result<Value> {
     if !conversation_id.is_empty() { return checked_ready(name, run_id, conversation_id); }
-    let record = checked_input(name, run_id, conversation_id, true)?;
+    let record = checked_input(name, run_id, conversation_id, InputAdmission::Working)?;
     if !first_message_ready(&record) {
         return Err("The new session is not ready for model settings; refresh or open Terminal".into());
     }
@@ -335,10 +382,13 @@ pub(crate) fn first_message_ready(record: &Value) -> bool {
     first_message_candidate(record) && !telemetry::work_remains(record)
 }
 
-/// Settings changes, clear and compaction require an entirely idle session:
-/// Ready as the listing reports it, which also gates forks.
-fn idle_only(record: &Value) -> Result<()> {
-    if telemetry::settled(record) {
+fn idle_only(record: &Value, admission: InputAdmission) -> Result<()> {
+    let settled = match admission {
+        InputAdmission::Working => return Ok(()),
+        InputAdmission::Ready => telemetry::settled(record),
+        InputAdmission::Fork => telemetry::fork_settled(record),
+    };
+    if settled {
         return Ok(());
     }
     Err("agent is busy or waiting for approval; wait for Ready or use Terminal".into())
@@ -359,7 +409,7 @@ pub(super) fn attention_message_summary(record: &Value, output: &mut Value, live
             string(record, "name"),
             string(record, "run_id"),
             string(record, "conversation_id"),
-            true,
+            InputAdmission::Working,
         )
         .and_then(|current| {
             checked_terminal(&current, true).map_err(|error| {
@@ -597,10 +647,63 @@ enum ProcessCheck {
     Verify,
     #[cfg(target_os = "linux")]
     Pinned(Box<native_readiness::Witness>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Fresh(Box<FreshInput>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct FreshInput {
+    clear: zerus_client_core::desktop::verified_send::Clear,
+    pid: u32,
+    process: crate::platform::ProcessIdentity,
+    pane: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FreshInput {
+    fn new(record: &Value, clear: &zerus_client_core::desktop::verified_send::Clear) -> Option<Self> {
+        let pid = u32::try_from(resume_input::checked_process(record).ok()?).ok()?;
+        let input = Self {
+            clear: clear.clone(),
+            pid,
+            process: crate::platform::process_identity(pid)?,
+            pane: string(record, "pane").to_owned(),
+        };
+        (input.matches(record) && clear_context::send::reserved(record, &clear.id).is_none())
+            .then_some(input)
+    }
+
+    fn matches(&self, record: &Value) -> bool {
+        clear_context::send::fresh_matches(record, &self.clear)
+            && record["pane"] == self.pane
+            && hook_caller::native_alive(record)
+            && resume_input::checked_process(record) == Ok(u64::from(self.pid))
+            && crate::platform::process_identity(self.pid).as_ref() == Some(&self.process)
+    }
+
+    fn ready(&self, record: &Value) -> bool {
+        self.matches(record)
+            && !effort::pending_applies(record)
+            && !codex_tasks::multiple(record)
+            && !codex_tasks::unresolved(record)
+            && input_queue::codex_waiting(record) == Ok(false)
+            && clear_context::send::reset_frame(record) == Ok(true)
+    }
 }
 
 impl ProcessCheck {
+    fn fresh_clear(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        { matches!(self, Self::Fresh(_)) }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        { false }
+    }
+
     fn admit(&mut self, record: &Value) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Self::Fresh(input) = self {
+            return input.ready(record);
+        }
         if let Self::Namespace(namespace, pin @ None) = self {
             *pin = Self::namespace_process(*namespace, record);
             return pin.is_some();
@@ -627,6 +730,8 @@ impl ProcessCheck {
             Self::Verify => false,
             #[cfg(target_os = "linux")]
             Self::Pinned(witness) => native_readiness::witness(record).as_ref() == Some(witness.as_ref()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Fresh(input) => input.matches(record),
         }
     }
 
@@ -656,6 +761,8 @@ impl ProcessCheck {
             Self::Verify => false,
             #[cfg(target_os = "linux")]
             Self::Pinned(_) => true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Fresh(_) => true,
         }
     }
 }
@@ -664,9 +771,9 @@ fn checked_input(
     name: &str,
     run_id: &str,
     conversation_id: &str,
-    allow_working: bool,
+    admission: InputAdmission,
 ) -> Result<Value> {
-    checked_input_gate(name, run_id, conversation_id, allow_working, &mut ProcessCheck::Legacy)
+    checked_input_gate(name, run_id, conversation_id, admission, &mut ProcessCheck::Legacy)
         .map_err(Gate::reason)
 }
 
@@ -678,15 +785,15 @@ fn checked_input_gate(
     name: &str,
     run_id: &str,
     conversation_id: &str,
-    allow_working: bool,
+    admission: InputAdmission,
     process: &mut ProcessCheck,
 ) -> std::result::Result<Value, Gate> {
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, run_id, conversation_id)?;
+    expect_or(name, run_id, conversation_id, SEND_TARGET_CHANGED)?;
     let mut record = read(name)?;
     acceptance::reconcile_locked(&mut record)?;
-    checked_bound_record_gate(record, run_id, conversation_id, allow_working, process)
+    checked_bound_record_gate(record, run_id, conversation_id, admission, process)
 }
 
 /// The keeper already holds the exact record, Root and SID. Reuse the native
@@ -695,12 +802,13 @@ fn checked_input_gate(
 pub(in crate::state) fn checked_bound_record(
     record: Value, run_id: &str, conversation_id: &str, allow_working: bool,
 ) -> Result<Value> {
-    checked_bound_record_gate(record, run_id, conversation_id, allow_working, &mut ProcessCheck::Legacy)
+    let admission = if allow_working { InputAdmission::Working } else { InputAdmission::Ready };
+    checked_bound_record_gate(record, run_id, conversation_id, admission, &mut ProcessCheck::Legacy)
         .map_err(Gate::reason)
 }
 
 fn checked_bound_record_gate(
-    record: Value, run_id: &str, conversation_id: &str, allow_working: bool,
+    record: Value, run_id: &str, conversation_id: &str, admission: InputAdmission,
     process: &mut ProcessCheck,
 ) -> std::result::Result<Value, Gate> {
     terminating::check_mutation(&record)?;
@@ -709,7 +817,7 @@ fn checked_bound_record_gate(
     }
     if string(&record, "run_id") != run_id || string(&record, "conversation_id") != conversation_id
     {
-        return Err("session identity changed; refresh before sending".into());
+        return Err(SEND_TARGET_CHANGED.into());
     }
     if !matches(&record, panes_of(&live()?, &record)) || !process.admit(&record) {
         return Err("the exact agent process is no longer running; resume it explicitly".into());
@@ -754,6 +862,7 @@ fn checked_bound_record_gate(
     if kimi_trust::current(&record).is_some() {
         return Err(Gate::Waiting { reason: "Kimi is waiting for folder trust approval. Choose an option in Activity or Terminal before sending a message.".into(), dialog: Some(Dialog::KimiTrust) });
     }
+    let allow_working = admission == InputAdmission::Working;
     let first_message =
         allow_working && conversation_id.is_empty() && first_message_candidate(&record);
     if first_message && !string(&record, "fork_parent_id").is_empty() {
@@ -798,9 +907,7 @@ fn checked_bound_record_gate(
     }
     // Text can be submitted to a working agent's native composer. The terminal
     // checks below still require an empty recognized prompt, never a dialog.
-    if !allow_working {
-        idle_only(&record)?;
-    }
+    idle_only(&record, admission)?;
     // zerus-iitw8.5: another send is still entering its message.
     if ordinary_typing(&record).is_some() {
         return Err(Gate::PendingInput(TYPING_REFUSAL.into()));
@@ -1208,6 +1315,33 @@ fn claude_input_frame_empty(screen: &str, cursor_y: usize) -> bool {
     false
 }
 
+/// Codex draws a full-width rule above and below the composer when its theme
+/// does not shade the input. Adjacent, matching rules enclose only the empty
+/// placeholder, so the status area can wrap or disappear independently.
+fn codex_empty_between_rules(above: &str, prompt: &str, below: &str) -> bool {
+    const PLACEHOLDER: &str = "Ask Codex to do anything";
+    let rule_width = |row| {
+        let cells = styled_cells(row, &mut TerminalStyle::default());
+        cells.iter().all(|(ch, cell)| *ch == '─' && !cell.background && !cell.inverse && !cell.dim)
+            .then_some(cells.len())
+    };
+    let Some(width) = rule_width(above) else { return false; };
+    // Codex leaves two cells at the left of the textarea and one at the right.
+    let available = width.saturating_sub(3);
+    if available < "Ask Codex".len() || rule_width(below) != Some(width) {
+        return false;
+    }
+    let cells = styled_cells(prompt, &mut TerminalStyle::default());
+    let [(marker, style), (' ', _), text @ ..] = cells.as_slice() else { return false; };
+    if !matches!(marker, '›' | '»') || style.dim || style.inverse
+        || text.iter().any(|(ch, cell)| cell.inverse || (!ch.is_whitespace() && !cell.dim))
+    {
+        return false;
+    }
+    let visible: String = text.iter().map(|(ch, _)| ch).collect();
+    visible.trim_end() == PLACEHOLDER[..available.min(PLACEHOLDER.len())].trim_end()
+}
+
 // A local model has no GPT prefix. Accept its native footer only when the
 // model/effort label matches this exact session's confirmed or launch model.
 fn codex_model_footer(footer: &str, model: Option<&str>) -> bool {
@@ -1234,10 +1368,10 @@ fn codex_status_row(plain: &str, model: Option<&str>) -> bool {
 fn codex_warning_footer(row: &str) -> bool {
     let plain: String = styled_row(row).iter().map(|(ch, _)| ch).collect();
     let Some(rest) = plain.trim().strip_prefix("⚠ ") else { return false; };
-    let Some((count, tail)) = rest.split_once(' ') else { return false; };
+    let (count, tail) = rest.split_once(' ').unwrap_or((rest, ""));
     !count.is_empty() && count.len() <= 9 && count.bytes().all(|ch| ch.is_ascii_digit())
         && count.parse::<u32>().is_ok_and(|value| value > 0)
-        && matches!(tail, "warning · f2 to view" | "warnings · f2 to view")
+        && matches!(tail, "" | "warning · f2 to view" | "warnings · f2 to view" | "· f2")
 }
 
 // The live goal indicator uses a compact descending duration, e.g. 0s or 11h 51m.
@@ -1266,6 +1400,7 @@ fn codex_shortcuts_footer(plain: &str) -> bool {
     }
     let Some(tail) = [
         "← for agents · ? for shortcuts",
+        "← for agents",
         "enter/esc latest · ? shortcuts",
     ]
     .iter()
@@ -1385,9 +1520,7 @@ pub(super) fn codex_wrapped_empty(
     }
     let last = rows.len() - 1;
     let shortcuts = &rows[last].0;
-    if !shortcuts
-        .trim_start()
-        .starts_with("← for agents · ? for shortcuts")
+    if !shortcuts.trim_start().starts_with("← for agents")
         || !codex_shortcuts_footer(shortcuts)
         || !rows[first..].iter().all(|r| r.1)
     {
@@ -1449,7 +1582,9 @@ pub(super) fn codex_wrapped_empty(
         .or_else(|| {
             // A named thread can wrap its title after a complete model/cwd row.
             // The title is decoration, never an identity or input-authority source.
-            if model.is_none() || last - first != 2 || !rows[first..last].iter().all(|row| row.2) {
+            if model.is_none() || last - first != 2 || !rows[first..last].iter().all(|row| row.2)
+                || !shortcuts.trim_start().starts_with("← for agents · ? for shortcuts")
+            {
                 return None;
             }
             std::iter::once(cwd)
@@ -1523,6 +1658,11 @@ fn composer_empty_for_model(agent: &str, screen: &str, cursor_x: usize, cursor_y
             return true;
         }
         return false;
+    }
+    if agent == "codex" && lines.get(cursor_y + 1).is_some_and(|below| {
+        codex_empty_between_rules(previous, row, below)
+    }) {
+        return true;
     }
     let prompt_cells = styled_row(row);
     let placeholder = prompt_cells
@@ -2213,31 +2353,93 @@ pub(super) fn dispatch_verified(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn send_desktop_verified(permit: &crate::desktop::verified_send::Permit)
     -> Result<zerus_client_core::desktop::verified_send::Reply>
 {
     use zerus_client_core::desktop::verified_send::{Outcome, Reply};
     let intent = permit.intent()?;
     let plan = intent.verify().map_err(str::to_owned)?;
-    let named = native_readiness::observation_record(&plan.session, &plan.run_id, &plan.conversation_id);
+    let named = exact_verified_send_record(&plan.session, &plan.run_id, &plan.conversation_id);
     let outcome = match named {
         Ok(record) if record["session_id"] == intent.session_id => {
             session_id::select_guarded_route(&plan.session, &intent.session_id, &plan.run_id,
                 &plan.conversation_id, storage::in_id_layout(&record));
-            match submit_core(&plan.session, intent.send.original.as_bytes(), Origin::Person,
-                true, SendMode::Ordinary, Some(&|| permit.intent().map(|_| ())), ProcessCheck::Verify)
+            let process = if let Some(clear) = &intent.clear {
+                FreshInput::new(&record, clear).map(|p| ProcessCheck::Fresh(Box::new(p)))
+            } else {
+                #[cfg(target_os = "linux")]
+                { Some(ProcessCheck::Verify) }
+                #[cfg(target_os = "macos")]
+                { None }
+            };
+            match process.map(|process| submit_core(&plan.session, intent.send.original.as_bytes(),
+                Origin::Person, true, SendMode::Ordinary, Some(&|| permit.intent().map(|_| ())), process))
             {
-                Ok(_) => Outcome::Submitted,
-                Err(Failure::NotOffered(witness)) => Outcome::Refused {
+                Some(Ok(receipt)) => {
+                    if let Some(clear) = &intent.clear {
+                        match finish_fresh_send(clear, &plan.request_id, receipt) {
+                            Ok(true) => Outcome::Submitted,
+                            Ok(false) | Err(_) => Outcome::Unknown,
+                        }
+                    } else { Outcome::Submitted }
+                }
+                Some(Err(Failure::NotOffered(witness))) => Outcome::Refused {
                     reason: witness.reason.chars().take(MAX_OBSERVE_REASON).collect(),
                 },
-                Err(Failure::Unknown(_) | Failure::TerminalRefusal(_)) => Outcome::Unknown,
+                Some(Err(Failure::Unknown(_) | Failure::TerminalRefusal(_))) => Outcome::Unknown,
+                None => Outcome::Refused { reason: clear_context::send::WAIT.into() },
             }
         }
-        _ => Outcome::Refused { reason: "session identity changed; refresh before sending".into() },
+        _ => Outcome::Refused { reason: SEND_TARGET_CHANGED.into() },
     };
     Ok(Reply { request_id: plan.request_id, run_id: plan.run_id, conversation_id: plan.conversation_id, outcome })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exact_verified_send_record(name: &str, run: &str, conversation: &str) -> Result<Value> {
+    let candidates = labels::candidates_metadata(name)?;
+    let first = candidates.first
+        .then(|| storage::read_metadata_at(&storage::label_record_path(name), name))
+        .transpose()?;
+    let mut matching = first.into_iter().chain(candidates.by_id).filter(|record| {
+        string(record, "run_id") == run && string(record, "conversation_id") == conversation
+    });
+    let record = matching.next().ok_or(SEND_TARGET_CHANGED)?;
+    if matching.next().is_some() {
+        return Err("more than one session has this run and conversation; open Terminal".into());
+    }
+    Ok(record)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn finish_fresh_send(
+    clear: &zerus_client_core::desktop::verified_send::Clear, id: &str, receipt: Value,
+) -> Result<bool> {
+    if receipt["request_id"] != id || receipt["fresh_clear_id"] != clear.id
+        || receipt["fresh_clear_entered"] != true
+    {
+        return Ok(false);
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        {
+            let Some(_guard) = writer_until(until)? else { return Ok(false) };
+            let Some(record) = read_run(&clear.name, &clear.run_id)? else { return Ok(false) };
+            let proof = clear_context::send::proof(&record);
+            if record["session_id"] != clear.session_id
+                || clear_context::send::reserved(&record, &clear.id) != Some(id)
+                || proof.is_none_or(|fence| fence["id"] != clear.id)
+            {
+                return Ok(false);
+            }
+            if proof.is_some_and(|fence| fence["successor"] == record["conversation_id"]) {
+                return clear_context::send::settle_fresh_receipt(&record);
+            }
+        }
+        if std::time::Instant::now() >= until { return Ok(false); }
+        std::thread::sleep(Duration::from_millis(30));
+    }
 }
 
 fn dispatch_send(
@@ -2465,7 +2667,7 @@ fn observe(name: &str, request: &ObserveRequest, mut process: ProcessCheck) -> R
     let conversation = &request.expected_conversation_id;
     let mut record = observe_record(name, run, conversation, &process)?;
     acceptance::reconcile_observed(&mut record)?;
-    let record = checked_bound_record_gate(record, run, conversation, true, &mut process)
+    let record = checked_bound_record_gate(record, run, conversation, InputAdmission::Working, &mut process)
         .map_err(Gate::reason)?;
     checked_terminal(&record, true)?;
     if process.pinned() && !process.recheck(&record) {
@@ -2477,12 +2679,12 @@ fn observe(name: &str, request: &ObserveRequest, mut process: ProcessCheck) -> R
 fn observe_record(name: &str, run: &str, conversation: &str, process: &ProcessCheck) -> Result<Value> {
     #[cfg(target_os = "linux")]
     if matches!(process, ProcessCheck::Verify) {
-        return native_readiness::observation_record(name, run, conversation);
+        return exact_verified_send_record(name, run, conversation);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = process;
     super::resolve_label_unrepaired(name)?;
-    expect(name, run, conversation)?;
+    expect_or(name, run, conversation, SEND_TARGET_CHANGED)?;
     read(name)
 }
 
@@ -3046,10 +3248,11 @@ fn check_namespace_request(
     if request.only_when_idle || !request.expected_compaction_id.is_empty() {
         return Err(dsh::NAMESPACE_REFUSAL.into());
     }
-    expect(
+    expect_or(
         name,
         &request.expected_run_id,
         &request.expected_conversation_id,
+        SEND_TARGET_CHANGED,
     )?;
     let record = read_selected_metadata(name)?;
     // The receipt gate still decides first-message acknowledgement replay
@@ -3058,7 +3261,7 @@ fn check_namespace_request(
         || (!request.expected_conversation_id.is_empty()
             && string(&record, "conversation_id") != request.expected_conversation_id)
     {
-        return Err("session identity changed; refresh before sending".into());
+        return Err(SEND_TARGET_CHANGED.into());
     }
     if effort::pending_applies(&record) {
         return Err("Apply pending model or effort settings in Terminal before sending from this process namespace".into());
@@ -3310,6 +3513,7 @@ fn submit_core(
     // submitting. A space still has token affinity; a newline moves the cursor
     // off the token. Native submission trims the newline; receipts keep `text`.
     let agent = string(&record, "agent").to_owned();
+    let codex = clear_context::send::ENABLED && agent == "codex";
     let pasted = if (matches!(agent.as_str(), "claude" | "kimi") && text.ends_with('\\'))
         || (agent == "codex"
             && text.split_whitespace().next_back().is_some_and(|token| token.starts_with('@')))
@@ -3419,14 +3623,21 @@ fn submit_core(
     }
     #[cfg(any(test, debug_assertions))]
     session_graph::receipt_pause();
-    if let Some(target) = session_graph::target_receipt(&record) {
+    if let Some(target) = (!process.fresh_clear()).then(|| session_graph::target_receipt(&record)).flatten() {
         delivery::bind(&mut receipt, &record, &target);
         receipt["graph_target"] = target;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let ProcessCheck::Fresh(input) = &process {
+        receipt["fresh_clear_id"] = json!(input.clear.id);
+        receipt["conversation_id"] = json!("");
+        clear_context::send::reserve(&mut record, &request_id);
     }
     if let Origin::KeepWarm(id) = origin {
         receipt["origin"] = json!("keep_warm");
         record["keep_warm_pending"] = json!({"request_id":request_id,"ping":id,"submitted_at":submitted_at});
     }
+    delivery::bind_sender(&mut receipt);
     // The marker may be published even when its write reports an error.
     if let Err(error) = receipt_index::persist(&receipt_path, &receipt) {
         cleanup();
@@ -3438,6 +3649,7 @@ fn submit_core(
     // Any input from anyone ends the person turn; the person's own next
     // message starts a new one at its own prompt (zerus-46l1q).
     super::person_turn::end(&mut record);
+    let previous_codex_input = journal::codex_busy::previous_input(&record, &receipt);
     record["input_pending_at"] = json!(submitted_at);
     record["input_pending_request"] = json!(request_id);
     // Task 98: the composer was empty, so an earlier delivery's leftover
@@ -3484,8 +3696,13 @@ fn submit_core(
     let mut residue: Option<String> = None;
     let mut pasted_at = now();
     let mut codex_append = None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut claude_outbox_window = None;
     let result: Result<()> = (|| {
         if let Some(queue) = &mut queue {
+            if codex {
+                clear_context::send::check(&read(name)?)?;
+            }
             let id = queue.offer()?;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if mode == SendMode::CodexQueue {
@@ -3536,6 +3753,15 @@ fn submit_core(
         }
         if string(&record, "agent") == "kimi" && mode == SendMode::DesktopNativeAccept {
             mode.check_send_gate(&record).map_err(Gate::reason)?;
+        }
+        if codex && !process.fresh_clear() {
+            clear_context::send::check(&read(name)?)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let ProcessCheck::Fresh(input) = &process {
+            if !input.ready(&read(name)?) || !admit.is_some_and(|check| check().is_ok()) {
+                return Err(clear_context::send::WAIT.into());
+            }
         }
         recheck_namespace_target(name, &request, &process)?;
         pasted_at = now();
@@ -3596,12 +3822,28 @@ fn submit_core(
         if request.only_when_idle && !mode.idle_input_ready(&read(name)?) {
             return Err("The agent began work before the team reminder could be submitted.".into());
         }
+        if codex && !process.fresh_clear() && clear_context::send::pending(&read(name)?) {
+            return Err(clear_context::send::WAIT.into());
+        }
+        if process.fresh_clear() && !admit.is_some_and(|check| check().is_ok()) {
+            return Err("The native desktop fresh-send authority expired before Enter".into());
+        }
         recheck_namespace_target(name, &request, &process)?;
-        let codex_activity = matches!(origin, Origin::Person)
+        let codex_activity = (matches!(origin, Origin::Person) && !process.fresh_clear())
             .then(|| acceptance::codex_terminal::BeforeEnter::capture(&record))
             .flatten();
+        let cutoff = now();
+        let mut deferred = codex_activity.as_ref().and_then(|witness| witness.deferred(cutoff));
+        let fenced = string(&record, "agent") == "codex"
+            && journal::codex_busy::fence_before_enter(
+                &record, &receipt, cutoff, deferred.as_ref(), previous_codex_input.as_ref(),
+            )
+                .unwrap_or(false);
         let enter_clock = std::time::Instant::now();
         let enter_at = now();
+        if let Some(witness) = &mut deferred {
+            witness.enter_at = enter_at;
+        }
         terminal.send(pane, &[backend::Key::Named("Enter")])?;
         // Task 121: Kimi 2.5 may take that Enter as the paste's own confirm
         // step; while the composer still holds exactly our paste, one more
@@ -3630,16 +3872,32 @@ fn submit_core(
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if receipt["claude_outbox"] == true {
+            // Put the existing monotonic proof deadline on Claude's clock
+            // using the wall-clock observation taken at this Enter.
+            claude_outbox_window = deadline.checked_duration_since(enter_clock)
+                .map(|remaining| (enter_at, enter_at + remaining.as_secs_f64()));
+        }
         if !native {
             if let Some(mut witness) = codex_activity {
                 if let Some(turn) = witness.turn_after(enter_at, enter_clock) {
                     receipt["codex_terminal_turn_id"] = turn;
-                } else if let Some(turn) = witness.active_turn().cloned() {
+                } else if let Some(turn) = witness.active_turn().filter(|_| fenced).cloned() {
                     codex_append = Some((witness, turn, enter_at, enter_clock));
                 }
             }
-            receipt["status"] = json!("submitted");
+            if process.fresh_clear() {
+                receipt["fresh_clear_entered"] = json!(true);
+            } else {
+                receipt["status"] = json!("submitted");
+            }
             receipt_index::persist(&receipt_path, &receipt)?;
+            if codex_append.is_some() && !deferred.as_ref().is_some_and(|witness| {
+                journal::codex_busy::remember(&record, &receipt, witness).unwrap_or(false)
+            }) {
+                codex_append = None;
+            }
         }
         Ok(())
     })();
@@ -3659,7 +3917,9 @@ fn submit_core(
             receipt["transcript_offset"] = json!(offset);
         }
         let _ = receipt_index::persist(&receipt_path, receipt);
-        crate::analytics::adapters::delivery(&root, &record, receipt, crate::analytics::adapters::Delivery::Uncertain);
+        if !process.fresh_clear() {
+            crate::analytics::adapters::delivery(&root, &record, receipt, crate::analytics::adapters::Delivery::Uncertain);
+        }
         let shown = residue
             .map(|text| {
                 let short: String = text.chars().take(200).collect();
@@ -3743,15 +4003,23 @@ fn submit_core(
                 if let Some(hash) = leftover_after_enter(pasted_draft.as_deref(), current.as_ref()) {
                     record_unsent_paste(name, &receipt_path, &mut receipt, &request_id, hash);
                 }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(anchor) = claude_outbox_window.and_then(|(enter_at, deadline_at)| {
+                    transcript.as_ref()?.outbox_anchor(enter_at, deadline_at)
+                }) {
+                    receipt["claude_outbox_transcript"] = anchor;
+                }
                 return Err(uncertain(
                     &mut receipt,
-                    "Claude recorded no submission of this message".into(),
+                    settle::NO_SUBMISSION.into(),
                     composer,
                 ))
             }
         }
     }
-    crate::analytics::adapters::delivery(&root, &record, &receipt, crate::analytics::adapters::Delivery::Submitted);
+    if !process.fresh_clear() {
+        crate::analytics::adapters::delivery(&root, &record, &receipt, crate::analytics::adapters::Delivery::Submitted);
+    }
     Ok(receipt)
 }
 
@@ -4273,10 +4541,10 @@ mod tests {
             record
         };
         let stale = telemetry::stale_hook_child();
-        assert!(idle_only(&stale).is_ok());
+        assert!(idle_only(&stale, InputAdmission::Ready).is_ok());
         assert!(first_message_candidate(&first(&stale)) && first_message_ready(&first(&stale)));
         for (case, record) in telemetry::remaining_work() {
-            assert_eq!(idle_only(&record).unwrap_err(),
+            assert_eq!(idle_only(&record, InputAdmission::Ready).unwrap_err(),
                 "agent is busy or waiting for approval; wait for Ready or use Terminal", "{case}");
             assert!(!first_message_ready(&first(&record)), "{case}");
         }
@@ -4747,10 +5015,44 @@ and then stop"));
         ));
     }
     #[test]
+    fn codex_bordered_composer_proves_its_own_input_boundary() {
+        let frame = |width: usize, input: &str, status: &str| {
+            let rule = "─".repeat(width);
+            format!("\x1b[38;2;128;128;128m{rule}\n\x1b[1m\x1b[39m›\x1b[0m {input}\n\x1b[38;2;128;128;128m{rule}\n{status}")
+        };
+        let full = "\x1b[2mAsk Codex to do anything\x1b[0m";
+        let clipped = "\x1b[2mAsk Codex\x1b[0m";
+        let status = "  ~/project with\n  spaces\n  ← for agents       ⚠ 2 · f2";
+        assert!(composer_empty("codex", &frame(40, full, status), 2, 1));
+        assert!(composer_empty("codex", &frame(40, full, ""), 2, 1));
+        assert!(composer_empty("codex", &frame(12, clipped, "  ⚠ 2"), 2, 1));
+        assert!(!composer_empty("codex", &frame(40, clipped, status), 2, 1));
+        assert!(!composer_empty("codex", &frame(40, full, status), 3, 1));
+        for input in [
+            "Ask Codex to do anything",
+            "\x1b[2mResume paused goal?\x1b[0m",
+            "\x1b[2;7mAsk Codex to do anything\x1b[0m",
+            "\x1b[2mAsk Codex to do anything\x1b[0m\n  retained draft",
+        ] {
+            assert!(!composer_empty("codex", &frame(40, input, status), 2, 1), "{input:?}");
+        }
+        let rules = frame(40, full, status);
+        for changed in [
+            rules.replacen(&"─".repeat(40), &"─".repeat(39), 1),
+            rules.replace("\n\x1b[1m", "\n[Image #1]\n\x1b[1m"),
+            rules.replace("\x1b[1m\x1b[39m›", "\x1b[2m\x1b[39m›"),
+        ] {
+            for y in [1, 2] {
+                assert!(!composer_empty("codex", &changed, 2, y), "{changed:?}");
+            }
+        }
+    }
+
+    #[test]
     fn codex_0167_agents_shortcuts_footer_preserves_the_empty_composer_boundary() {
         let screen = "\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  GPT-6.1-Sol default · /fixture\n  ← for agents · ? for shortcuts                  ⚠ 4 warnings · f2 to view";
         assert!(composer_empty("codex", screen, 2, 1));
-        for footer in ["← for agents · ? for shortcuts", "← for agents · ? for shortcuts   ⚠ 1 warning · f2 to view", "? for shortcuts"] {
+        for footer in ["← for agents · ? for shortcuts", "← for agents · ? for shortcuts   ⚠ 1 warning · f2 to view", "? for shortcuts", "← for agents", "← for agents   ⚠ 2 · f2", "← for agents   ⚠ 2"] {
             assert!(composer_empty("codex", &screen.replace("← for agents · ? for shortcuts                  ⚠ 4 warnings · f2 to view", footer), 2, 1));
         }
         for footer in ["← for agents · ? for shortcuts draft", "← for agents · ? for shortcuts ⚠ 4 warnings · f2 to view draft", "← for agents · ? for shortcuts ⚠ 0 warnings · f2 to view", "← for agents · ? for shortcuts ⚠ 4 warnings · enter to approve", "← for agents · ? for shortcuts\n  more input", "← for agents · Approve command?"] {

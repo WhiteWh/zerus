@@ -1,17 +1,22 @@
-// Native WebKit regression for zerus-bkbb: the end of a session's compaction
-// must not repaint, move or replace any other row of the Sessions list, also
-// while a native resnapshot rebuilds the service view of its online source.
-// Served by Vite, outside the app entry; every native read is refused. Run:
+// Native WebKit regression for stable Sessions rows during compaction, local
+// resnapshot, launch and archive, and for Details during Advisor reads.
+// Served by Vite outside the app entry, with synthetic native replies. Run:
 //   npx vite --port <free port> --strictPort, then
 //   python3 scripts/menu-smoke.py --title "Zerus list flicker regression" \
 //     --url http://127.0.0.1:<port>/scripts/list-flicker-smoke.html
 // in its own private Xvfb by default, or with --real-display under
 // flock -w 1800 /tmp/zerus-arch-display.lock.
+import { Suspense } from "solid-js";
 import { render } from "solid-js/web";
 import { SessionList } from "../ui/sessions/SessionList";
+import { Inspector } from "../ui/sessions/Inspector";
+import { creationRowId } from "../ui/sessions/creations-ui";
 import { applyBatch } from "../store/catalog";
-import { setSelectedKey } from "../store/ui";
-import { emptyBatch, type Batch, type ViewRow } from "../types";
+import { creationAdmitted, creations } from "../store/creations";
+import { setInspectorOpen, setInspectorTab } from "../store/inspector";
+import { selectedKey, setSelectedKey } from "../store/ui";
+import type { AdvisorBinding } from "../bridge";
+import { emptyBatch, type Batch, type CreationCard, type ViewRow } from "../types";
 import { applySkin, skins } from "../skin/runtime";
 import "../ui/styles/base.css";
 import "../ui/styles/app.css";
@@ -21,7 +26,20 @@ import "../ui/styles/client.css";
 import "../ui/styles/motion.css";
 
 const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
-native.__TAURI_INTERNALS__ = { invoke: (command) => Promise.reject(new Error(`synthetic smoke refuses ${command}`)) };
+let showCreations!: (cards: CreationCard[]) => void;
+const creationsReply = new Promise<CreationCard[]>((resolve) => { showCreations = resolve; });
+let replyAdvisor: ((value: { binding: AdvisorBinding | null }) => void) | undefined;
+let replyWaits: (() => void) | undefined;
+native.__TAURI_INTERNALS__ = { invoke: (command) => {
+  if (command === "creations_view") return creationsReply;
+  if (command === "advisor_binding") {
+    return new Promise<{ binding: AdvisorBinding | null }>((resolve) => { replyAdvisor = resolve; });
+  }
+  if (command === "advisor_consulting") {
+    return new Promise((resolve) => { replyWaits = () => resolve({ waits: [] }); });
+  }
+  return Promise.reject(new Error(`synthetic smoke refuses ${command}`));
+} };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -101,6 +119,102 @@ async function sample(name: string, drive: () => Promise<void>, detector = false
   else check(otherFrames === 0, `${name}: ${otherFrames} frames repainted ${changedKeys.size} other rows (${[...changedKeys].slice(0, 4).join(", ")})`);
 }
 
+async function lifecycle() {
+  const scroller = document.querySelector<HTMLElement>(".sp-scroll")!;
+  scroller.scrollTop = 500;
+  await sleep(150);
+  const before = snapshot();
+  const anchor = [...before.entries()].find(([, row]) => row.top >= scroller.getBoundingClientRect().top + 8);
+  if (!anchor) throw new Error("no visible list anchor");
+  const [key, visible] = anchor;
+  const after = () => snapshot().get(key);
+
+  // Archiving a session above the viewport must neither replace nor displace
+  // the first fully visible unaffected session.
+  applyBatch(batchOf({ removes: [{ computer: "", key: "run:run-0", reason: null }] }));
+  await frame(); await frame();
+  const archived = after();
+  check(archived?.node === visible.node, "archive replaced an unaffected visible row");
+  check(archived && Math.abs(archived.top - visible.top) <= 1, "archive moved an unaffected visible row");
+
+  // A launch's listed row may land in the same service batch as a removal.
+  // Equal row counts still need the new keys and their current offsets.
+  const created = "run:new-session";
+  applyBatch(batchOf({
+    removes: [{ computer: "", key: "run:run-1", reason: null }],
+    upserts: [{ computer: "", key: created, row: view(24, { run_id: "new-session" }) }],
+  }));
+  await frame(); await frame();
+  const launched = after();
+  check(launched?.node === visible.node, "launch batch replaced an unaffected visible row");
+  check(launched && Math.abs(launched.top - visible.top) <= 1, "launch batch moved an unaffected visible row");
+  scroller.scrollTop = scroller.scrollHeight;
+  await frame(); await frame();
+  check(snapshot().has(`\n${created}`), "launch batch did not produce the new row");
+
+  const creation: CreationCard = {
+    id: "fixture-launch", launch_id: "launch-25", tag: "session-25", state: "launching",
+    caption: "Starting", error: "", created: now, group: "", host: "", machine: "workstation",
+    cmd: "codex", account: "", target: "/srv/example/25", show_pending: true, launch_dispatched: true,
+    stop_requested: false, worktree_receipts: false, can_resume: false, can_edit: false, bound_session: "",
+  };
+  showCreations([creation]);
+  await frame();
+  check(creations().some((c) => c.id === creation.id), "creation card did not reach the creation store");
+  creationAdmitted(creation.id, { group: creation.group });
+  await frame(); await frame();
+  check(snapshot().has(creationRowId(creation.id)), "the pending creation was not shown");
+  const topAtLaunch = scroller.scrollTop;
+  const bound = "run:run-25";
+  applyBatch(batchOf({ upserts: [{ computer: "", key: bound, row: view(25, { launch_id: creation.launch_id }) }] }));
+  await frame(); await frame();
+  check(!snapshot().has(creationRowId(creation.id)) && snapshot().has(`\n${bound}`), "the live session did not replace the pending creation");
+  check(selectedKey() === `\n${bound}`, "the live session did not inherit the creation's selection");
+  check(Math.abs(topAtLaunch - scroller.scrollTop) <= 1, "the live handoff scrolled the list a second time");
+  cases.push({ name: "session launch and archive", before: visible.top, archived: archived?.top, launched: launched?.top,
+    pendingTop: topAtLaunch, boundTop: scroller.scrollTop });
+}
+
+async function details(host: HTMLElement) {
+  const key = "run:run-2";
+  const sessionId = "e263bd02-93e9-4eba-a0c2-85a408d72e50";
+  const advisorSession = "5b79e138-ed2f-4dee-bf28-859b72b329b1";
+  const binding: AdvisorBinding = { id: "binding-first", machine: "workstation", at: now, authorized_by: null, advisor: {
+    name: view(4).name, session_id: advisorSession, agent: "codex", account: "example",
+    run: "run-4", conversation: "conversation-4", reference: "",
+  } };
+  const row = { ...view(2), session_id: sessionId, advisor_binding_id: binding.id };
+  applyBatch(batchOf({ upserts: [{ computer: "", key, row },
+    { computer: "", key: "run:run-4", row: view(4, { session_id: advisorSession }) }] }));
+  setSelectedKey(`\n${key}`);
+  setInspectorTab("details");
+  setInspectorOpen(true);
+  render(() => <Suspense fallback={<div class="inspector-space" />}><Inspector available={900} /></Suspense>, host);
+  await frame(); await frame();
+  const card = host.querySelector("#icard-details-session");
+  check(!!card, "Details was hidden by its initial Advisor read");
+  const originalReply = replyAdvisor;
+  originalReply?.({ binding });
+  await frame(); await frame();
+  check(!!replyWaits && !!card && host.contains(card), "Details disappeared while Advisor waits were loading");
+  replyWaits?.();
+  await frame(); await frame();
+  const settled = host.querySelector("#icard-details-session");
+  check(!!settled, "Details did not open after the read");
+  check(host.querySelector(".advisor-value")?.textContent?.includes(binding.advisor.name), "Details did not show the resolved Advisor");
+
+  applyBatch(batchOf({ upserts: [{ computer: "", key, row: { ...row, advisor_binding_id: "binding-next" } }] }));
+  await frame(); await frame();
+  check(!!replyAdvisor && replyAdvisor !== originalReply, "an Advisor binding change did not request fresh settings");
+  check(!!settled && host.querySelector("#icard-details-session") === settled, "Details disappeared during an Advisor refresh");
+  replyAdvisor?.({ binding: null });
+  replyWaits?.();
+  await frame(); await frame();
+  check(!!settled && host.querySelector("#icard-details-session") === settled, "an Advisor refresh replaced a Details card");
+  check(host.querySelector(".advisor-value")?.textContent?.includes("none"), "Details did not show the updated assignment");
+  cases.push({ name: "Details while Advisor settings are delayed" });
+}
+
 async function run() {
   await document.fonts.ready;
   applySkin(skins[0]);
@@ -144,6 +258,12 @@ async function run() {
     await sleep(60);
     applyBatch(batchOf({ computers: [{ computer: "", status: "live", attempt: 0 }] }));
   }, true);
+
+  await lifecycle();
+  const inspectorHost = document.createElement("div");
+  inspectorHost.className = "work";
+  document.getElementById("root")!.append(inspectorHost);
+  await details(inspectorHost);
 
   const report = { failures, cases, userAgent: navigator.userAgent };
   document.body.textContent = JSON.stringify(report);

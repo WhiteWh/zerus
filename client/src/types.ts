@@ -82,6 +82,7 @@ export interface ViewRow {
   notification_revision?: number | null;
   /** The host's Keep cache warm state (`hgs keep-warm`), when it reports one. */
   keep_warm?: KeepWarmState | null;
+  advisor_binding_id?: string;
   /** The host's per-child question route switch (zerus-sa9qn.32). */
   question_routing?: { send_to_parent: boolean; revision: number } | null;
   /** `created`, in whole seconds (it keys a conversation-less attention mark). */
@@ -309,6 +310,7 @@ export interface DesktopService {
     code: string;
   };
   connected: boolean;
+  local_catalog_delayed?: boolean;
   reconnecting?: boolean;
   epoch: string | null;
   generation: number | null;
@@ -433,10 +435,14 @@ export const isEmptyBatch = (b: Batch) =>
   !b.git?.length && !b.upserts.length && !b.removes.length && !b.replaces.length && !b.computers.length && !b.machines?.length && !b.activity.length
   && !b.desktop_service && !b.tasks?.length && !b.groups?.length && !b.grouping && !b.processes_view && !b.composer && !b.draft_keys && !b.composer_events?.length && !b.teams?.length;
 
+export interface ClaudeNativeInput { uuid: string; prompt_id: string }
+
 /** One Activity event as `inspect` returns it; unknown fields are kept. */
 export interface ActivityEvent {
   seq?: number;
   claude_prompt_id?: string;
+  claude_terminal?: boolean;
+  claude_native_input?: ClaudeNativeInput;
   claude_outbox_request_id?: string;
   claude_outbox?: boolean;
   claude_queued_outbox?: boolean;
@@ -466,6 +472,24 @@ export interface ActivityEvent {
     scope: "session";
     child: { name: string; session_id: string; run_id: string; conversation_id: string };
     event: { kind: "provider_policy"; source: string; event_id: string; turn_id: string; at: number };
+  };
+  /** The session Activity projection of one advisor consultation record: the
+   * outcome fact and both sides' exact identity — the requesting session and
+   * the advisor session — so Activity names the consultation the same way the
+   * task history does. Advisory metadata only. */
+  advisor_consultation?: {
+    outcome: string;
+    requester_name: string;
+    requester_reference: string;
+    advisor_name: string;
+    advisor_agent: string;
+    advisor_account: string;
+    checkpoint: string;
+    wait_id: string;
+  };
+  advisor_assignment?: {
+    change: "assigned" | "changed" | "removed";
+    advisor_name: string;
   };
   /** OpenCode's inbox: a waiting message is `queued`, and after Stop it stays `not_delivered` until it is sent or removed. */
   delivery_state?: string;
@@ -571,6 +595,13 @@ export interface ReadMark {
   session_id?: string | null;
 }
 
+export interface GpuMetrics {
+  name: string;
+  utilization_percent: number | null;
+  memory_used_bytes: number | null;
+  memory_total_bytes: number | null;
+}
+
 /** A computer's machine card from its `catalog.meta` (client/core `machine.rs`); an older host leaves fields null. */
 export interface MachineMetrics {
   cpu_percent: number | null;
@@ -584,6 +615,7 @@ export interface MachineMetrics {
   memory_used_bytes: number | null;
   memory_total_bytes: number | null;
   memory_available_bytes: number | null;
+  gpus?: GpuMetrics[];
   uptime_seconds: number | null;
   /** Unix seconds. */
   sampled_at: number | null;
@@ -926,6 +958,9 @@ export interface CreationCard {
   worktree_fenced?: boolean;
   worktree_refusal_id?: string;
   worktree_pending?: boolean;
+  worktree_recovery?: boolean;
+  worktree_store_ready?: boolean;
+  worktree_recovery_error?: string;
   can_resume: boolean; can_edit: boolean;
   /** The exact bound session's full name, empty until bound or on an older host. */
   bound_session: string;
@@ -1020,6 +1055,7 @@ export interface ClearControl {
 }
 /** One local message row (core `local_messages::LocalMessage`). */
 export interface LocalMessage {
+  claude_native_input?: ClaudeNativeInput;
   id: string; text: string; status: "sending" | "sent" | "error"; attachments: Record<string, unknown>[]; run_id: string; conversation_id: string;
   submitted_at: number; error: string; uncertain: boolean; message_id: string | null; submitted_text: string | null; source: string | null; voice: Record<string, unknown> | null;
 }
@@ -1044,6 +1080,7 @@ export interface WaitingMessage {
   /** Unix seconds from the original desktop enqueue. */
   queued_at?: number;
   preview: string;
+  text?: string;
   /** Metadata only. Waiting file bytes never leave the native outbox. */
   attachments?: Pick<AttachmentView, "name" | "mime" | "reference" | "bytes">[];
   state: "waiting" | "reserved" | "unknown" | "failed";
@@ -1062,7 +1099,27 @@ export interface SkipWaiting {
   queue_revision: number;
   queue: [string, WaitingMessage["state"]][];
 }
-export type WaitingRemovalIntent = { kind: "skip_unknown"; binding: SkipWaiting; restore?: boolean };
+export interface ClearedWaiting {
+  handle: number;
+  key: string;
+  request_id: string;
+  selection_epoch: number;
+  route_revision: number;
+  queue_revision: number;
+  editor_revision: number;
+  clear: {
+    id: string;
+    name: string;
+    session_id: string;
+    run_id: string;
+    predecessor: string;
+    reset: boolean;
+    successor?: string;
+  };
+}
+export type WaitingRemovalIntent =
+  | { kind: "skip_unknown"; binding: SkipWaiting; restore?: boolean }
+  | { kind: "cleared"; binding: ClearedWaiting; restore: boolean };
 export type DeliveryObservation = "accepted" | "no_input" | "unresolved";
 export interface TerminalOutboxReceipt {
   request_id: string;
@@ -1070,12 +1127,14 @@ export interface TerminalOutboxReceipt {
   conversation_id: string;
   queued_at?: number | null;
   preview: string;
+  text?: string;
   attachments: EventAttachment[];
   delivery_in_composer?: boolean;
 }
 
 export interface ComposerView {
   handle: number; key: string; subagent?: { agent_id: string; send_supported: boolean; hint: string } | null; loaded: boolean; rev: number; text_epoch: number; text: string; position: number; anchor: number;
+  confirmed_send_epoch?: number;
   attachments: AttachmentView[]; removed: string | null; attaching: boolean; sending: boolean; recording?: boolean; waiting: string | null; uncertain: boolean;
   /** The desktop service still sends this draft's message: no Allow retry, and its status is not an error. */
   delivery_pending?: boolean;
@@ -1091,6 +1150,7 @@ export interface ComposerView {
   ordinary_send_block?: string;
   waiting_in_zerus?: WaitingMessage[];
   skip_waiting?: SkipWaiting;
+  cleared_waiting?: ClearedWaiting;
   terminal_only_outbox?: TerminalOutboxReceipt[];
   attachments_available: boolean; attachments_reason: string; session_status: string; session_status_error: boolean; session_blocks_input: boolean;
   /** The open session's last read failed (Qt's m_inspectError). */

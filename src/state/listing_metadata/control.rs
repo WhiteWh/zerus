@@ -89,7 +89,7 @@ pub(super) fn status_at(root: &Path) -> Value {
                 [generation],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if repair::directories(&store)? == dirs && repair::gap_stamp(&store)? == gap {
+            if repair::directories_match(&store, &dirs)? && repair::gap_stamp(&store)? == gap {
                 return Ok(json!({"state":"ready","generation":generation}));
             }
         }

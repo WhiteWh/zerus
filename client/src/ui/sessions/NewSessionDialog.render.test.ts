@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
 import type { NewSessionState } from "../../store/newSession";
+import type { AccountRow } from "./newsession-ui";
 
 // Real dialog/TextInput; edits publish a model echo and an asynchronous form
 // answer, without a native bridge or any session creation.
@@ -27,6 +28,7 @@ vi.mock("../../store/newSession", async () => {
     newSession: state, closeNewSession: () => setState(undefined), startNewSession: vi.fn(),
     newSessionActions: {
       chooseProject: vi.fn((project: number) => update({ project })),
+      chooseAccount: vi.fn((account: number) => update({ account })),
       setName: (name: string) => update({ name }), setUrl: (url: string) => update({ url }),
       setDestination: (destination: string) => update({ destination }),
       setNewProjectName: (newProjectName: string) => update({ newProjectName }),
@@ -39,7 +41,7 @@ vi.mock("../../store/newSession", async () => {
     },
   };
 });
-import { newSessionActions } from "../../store/newSession";
+import { newSessionActions, startNewSession } from "../../store/newSession";
 import { NewSessionDialog } from "./NewSessionDialog";
 
 let dispose: (() => void) | undefined;
@@ -65,12 +67,53 @@ function state(): NewSessionState {
 }
 beforeEach(async () => {
   vi.mocked(newSessionActions.chooseProject).mockClear();
+  vi.mocked(newSessionActions.chooseAccount).mockClear();
+  vi.mocked(startNewSession).mockClear();
   fixture.write(state());
   vi.spyOn(HTMLDialogElement.prototype, "showModal").mockImplementation(function (this: HTMLDialogElement) { this.open = true; });
   vi.spyOn(HTMLDialogElement.prototype, "close").mockImplementation(function (this: HTMLDialogElement) { this.open = false; });
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => createComponent(NewSessionDialog, {}), host);
   await settle();
+});
+
+describe("New session account picker", () => {
+  const account: AccountRow = {
+    key: "codex\nwork", id: "work", provider: "codex", host: "", shell: false,
+    profile: undefined, members: [], usage: undefined, name: "work@example.invalid", summary: "limits n/a",
+    tone: undefined, tooltip: "work@example.invalid", accessible: "Codex work@example.invalid",
+  };
+  const shell: AccountRow = {
+    ...account, key: "sh\n", id: "", provider: "sh", shell: true, name: "Run shell",
+    summary: "Interactive terminal session", tooltip: "", accessible: "Run shell",
+  };
+
+  it("keeps the existing choice, arrows, launch and in-place refresh", async () => {
+    const state = fixture.read()!;
+    fixture.write({ ...state, accounts: [account, shell], account: 0, form: { ...state.form!, start_enabled: true } });
+    await settle();
+    const list = document.querySelector<HTMLElement>('[role="listbox"][aria-label="Account and agent"]')!;
+    const first = list.querySelector("#ns-account-0")!;
+    const shellOption = list.querySelector<HTMLElement>("#ns-account-1")!;
+    expect(first.getAttribute("aria-selected")).toBe("true");
+    expect(shellOption.textContent).toContain("Run shell");
+    list.focus();
+    expect(newSessionActions.chooseAccount).not.toHaveBeenCalled();
+
+    fixture.write({ ...fixture.read()!, accounts: [{ ...account, summary: "$6.20" }, shell] });
+    await settle();
+    expect(list.querySelector("#ns-account-0")).toBe(first);
+    expect(first.textContent).toContain("$6.20");
+
+    list.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    await settle();
+    expect(newSessionActions.chooseAccount).toHaveBeenLastCalledWith(1);
+    expect(shellOption.getAttribute("aria-selected")).toBe("true");
+    list.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(startNewSession).toHaveBeenCalledOnce();
+    (first as HTMLElement).click();
+    expect(newSessionActions.chooseAccount).toHaveBeenLastCalledWith(0);
+  });
 });
 
 describe("explicit Destination choices", () => {

@@ -30,6 +30,7 @@ export interface FollowRequest {
 
 export interface ActivityPort {
   receiptPage?(target: FollowTarget, cursor: string): Promise<Record<string, unknown>>;
+  inheritedHistory?(target: FollowTarget, before?: string, after?: string): Promise<Record<string, unknown>>;
   follow(request: FollowRequest): Promise<void>;
   unfollow(computer: ComputerId, key: string): Promise<void>;
   /**
@@ -57,6 +58,16 @@ const OLDER_TIMEOUT_MS = 4000;
 export const OLDER_PAGE = 100;
 /** A page read that is not answered within this time ends without claiming the history is done. */
 export const OLDER_PAGE_TIMEOUT_MS = 15_000;
+const INHERITED_WINDOW = 400;
+type InheritedRow = ActivityEvent & { history_cursor: string };
+
+/** Unwrap the shared read-only history envelope for the desktop projection. */
+export function inheritedEvent(value: unknown): ActivityEvent | undefined {
+  if (!value || typeof value !== "object") return;
+  const row = value as ActivityEvent & { inherited_type?: string };
+  if (row.type === "Inherited" && row.inherited_from && typeof row.inherited_type === "string")
+    return { ...row, type: row.inherited_type };
+}
 
 /** An OpenCode user message keeps the same identity from inbox through history. */
 export function opencodePromptId(e: ActivityEvent): string | undefined {
@@ -68,10 +79,21 @@ export function opencodePromptId(e: ActivityEvent): string | undefined {
 export function eventKey(e: ActivityEvent): string {
   const opencode = opencodePromptId(e);
   if (opencode) return `p:opencode:${opencode}`;
+  // The Zerus-side notices (advisor consultations, child-policy advisories)
+  // carry a stable identity digest of their exact fact. The journal merges
+  // them into a native provider window with a synthetic seq that continues
+  // after the provider's newest maximum, so every new native event renumbers
+  // the notices: a notice keyed on its mutable seq moves its row, takes a key
+  // that used to identify another row, and sorts an older notice below later
+  // messages. Its own identity is stable, so it keys before the seq branch.
+  if (typeof e.source === "string" && e.source.startsWith("zerus_")
+      && typeof e.message_id === "string" && e.message_id) return `n:${e.source}:${e.message_id}`;
   if (typeof e.seq === "number" && e.seq > 0) return `s${e.seq}`;
   const voice = e.voice && typeof e.voice.id === "string" ? e.voice.id : "";
   if (e.source === "hgs_voice" && (voice || e.message_id)) return `v${voice || e.message_id}`;
   if (e.activity_key) return `k${e.activity_key}`;
+  if (e.source === "codex_transcript" && e.inherited_from && e.conversation_id && e.message_id)
+    return `p${e.source}:${e.conversation_id}:${e.type}:${e.message_id}`;
   if (e.message_id && (e.source === "codex_transcript" || e.source === "claude_transcript" || e.source === "kimi_wire" || e.source === "qwen_transcript")) return `p${e.source}:${e.type}:${e.message_id}`;
   if (e.source === "hgs_delivery" && e.message_id) return `r${e.message_id}`;
   return `t${e.type ?? ""}:${e.at ?? ""}:${(e.detail ?? "").slice(0, 48)}`;
@@ -128,6 +150,115 @@ export function createActivity(port: ActivityPort) {
   const [currentSummary, setCurrentSummary] = createSignal<Record<string, unknown> | undefined>();
   const [transcriptSummary, setTranscriptSummary] = createSignal<Record<string, unknown> | undefined>();
   const [displayKey, setDisplayKey] = createSignal<string | undefined>();
+  const [inheritedRows, setInheritedRows] = createSignal<readonly InheritedRow[]>([]);
+  const [inheritedLoading, setInheritedLoading] = createSignal(false);
+  const [inheritedDone, setInheritedDone] = createSignal(false);
+  const [inheritedDetached, setInheritedDetached] = createSignal(false);
+  const [inheritedError, setInheritedError] = createSignal<string>();
+  let inheritedBefore: string | undefined;
+  let inheritedEpoch: string | undefined;
+  let inheritedGeneration = 0;
+  const nativeHistoryAvailable = () => {
+    const t = target(), state = currentSummary();
+    return !!(port.inheritedHistory && t?.runId && t.conversationId
+      && state?.codex_inherited_history === true && state.run_id === t.runId
+      && state.conversation_id === t.conversationId);
+  };
+  const hasEarlierNative = () => nativeHistoryAvailable() && !inheritedDone();
+  const hasNewerNative = () => nativeHistoryAvailable() && inheritedDetached();
+  function resetInheritedHistory() {
+    inheritedGeneration++;
+    inheritedBefore = undefined;
+    inheritedEpoch = undefined;
+    setInheritedRows([]);
+    setInheritedLoading(false);
+    setInheritedDone(false);
+    setInheritedDetached(false);
+    setInheritedError(undefined);
+  }
+  async function loadInheritedHistory(t: FollowTarget, newer = false) {
+    const read = port.inheritedHistory;
+    if (!read) return;
+    const generation = inheritedGeneration;
+    const sameTarget = () => t === target() && generation === inheritedGeneration;
+    setInheritedLoading(true);
+    setInheritedError(undefined);
+    try {
+      // The first page may repeat the recent Watch window. Skip at most one
+      // overlapping page per action to keep the request bounded.
+      for (let step = 0; step < (newer ? 1 : 2); step++) {
+        const after = newer ? inheritedRows().at(-1)?.history_cursor : undefined;
+        const page = newer ? await read(t, undefined, after)
+          : await read(t, inheritedBefore);
+        if (!sameTarget()) return;
+        if (page.run_id !== t.runId || page.conversation_id !== t.conversationId
+            || typeof page.history_epoch !== "string" || !Array.isArray(page.events)
+            || (inheritedEpoch && inheritedEpoch !== page.history_epoch)) throw new Error("Unbound inherited activity");
+        inheritedEpoch = page.history_epoch;
+        const status = page.source_status as Record<string, unknown> | undefined;
+        // A provisional page is not a continuous window. Keep the existing
+        // rows and cursor until the native and journal indexes have settled.
+        if (status?.inherited === "indexing" || status?.inherited_provider === "indexing") return;
+        const state = currentSummary();
+        const recent = Array.isArray(state?.provider_messages) ? state.provider_messages : [];
+        const known = new Set(inheritedRows().map(eventKey));
+        for (const value of recent) {
+          const row = inheritedEvent(value);
+          if (row) known.add(eventKey(row));
+        }
+        let overlap = true;
+        const rows = page.events.map(value => {
+          const row = inheritedEvent(value);
+          const cursor = (value as { history_cursor?: unknown } | null)?.history_cursor;
+          if (!row || typeof cursor !== "string" || !cursor) throw new Error("Unbound inherited row");
+          const key = eventKey(row);
+          overlap &&= known.has(key) || byKey.has(key);
+          return { ...row, history_cursor: cursor };
+        });
+        const nextBefore = page.has_more_before === true ? page.next_before : undefined;
+        if ((!newer && page.has_more_before === true && (typeof nextBefore !== "string" || nextBefore === inheritedBefore))
+            || (newer && (rows.some(row => row.history_cursor === after) || (!rows.length && page.has_more_after === true)))) {
+          throw new Error("Inherited activity cursor did not advance");
+        }
+        // Retain the overlap. A later Watch refresh can evict those rows
+        // from its recent window without moving this page's cursor.
+        const previous = inheritedRows(), ordered = newer ? [...previous, ...rows] : [...rows, ...previous];
+        const joined = [...new Map(ordered.map(row => [eventKey(row), row])).values()];
+        const evicted = joined.length > INHERITED_WINDOW;
+        const kept = newer ? joined.slice(-INHERITED_WINDOW) : joined.slice(0, INHERITED_WINDOW);
+        batch(() => {
+          setInheritedRows(kept);
+          if (newer) {
+            if (evicted) {
+              inheritedBefore = kept[0]?.history_cursor;
+              setInheritedDone(false);
+            }
+            setInheritedDetached(page.has_more_after === true);
+          } else if (evicted) {
+            // The retained newest row is now the exclusive anchor for
+            // recovering the newer rows. Show only this continuous window.
+            setInheritedDetached(true);
+          }
+        });
+        if (newer) return;
+        if (typeof nextBefore !== "string") { setInheritedDone(true); return; }
+        inheritedBefore = nextBefore;
+        if (!overlap || evicted) return;
+      }
+    } catch {
+      if (sameTarget()) setInheritedError(newer ? tr("Could not load newer activity.") : tr("Could not load earlier activity."));
+    } finally {
+      if (sameTarget()) setInheritedLoading(false);
+    }
+  }
+  function loadNewerNative() {
+    const t = target();
+    if (t && hasNewerNative() && !inheritedLoading() && inheritedRows().length)
+      return loadInheritedHistory(t, true);
+  }
+  function showLatestNative() {
+    if (inheritedDetached()) resetInheritedHistory();
+  }
   // Keep at most one earlier receipt page beside the current one.
   const [receiptPage, setReceiptPage] = createSignal<Record<string, unknown>>();
   const [receiptLoading, setReceiptLoading] = createSignal(false);
@@ -169,7 +300,7 @@ export function createActivity(port: ActivityPort) {
     const { native_queue_state, ...receipt } = row;
     return receipt;
   }
-  function displayedTranscript() {
+  function displayedReceipts() {
     const current = transcriptSummary(), page = receiptPage(), t = target();
     const recent = current?.codex_queued_messages;
     if (!current || !Array.isArray(recent)) return current;
@@ -185,6 +316,11 @@ export function createActivity(port: ActivityPort) {
     }
     const ids = new Set(first.map(row => row?.request_id));
     return { ...current, codex_queued_messages: [...first, ...older.filter(row => !ids.has(row?.request_id)).map(historicalReceipt)] };
+  }
+  function displayedTranscript() {
+    const current = displayedReceipts(), older = inheritedRows();
+    return current && older.length ? { ...current, inherited_history: older,
+      inherited_history_detached: inheritedDetached() } : current;
   }
   const [ended, setEnded] = createSignal(false);
   const [loaded, setLoaded] = createSignal(false);
@@ -276,6 +412,7 @@ export function createActivity(port: ActivityPort) {
     const prev = target();
     if (prev?.id === next?.id) return;
     resetReceiptPage();
+    resetInheritedHistory();
     const conversation = summary()?.conversation_id || prev?.conversationId;
     const continuing = !!prev && !!next && prev.computer === next.computer && prev.name === next.name
       && typeof conversation === "string" && !!conversation && next.conversationId === conversation;
@@ -417,7 +554,9 @@ export function createActivity(port: ActivityPort) {
   function loadOlder(savedAfter?: number) {
     const t = target();
     const oldest = oldestSeq();
-    if (!t || subscribed !== t || loadingOlder() || olderDone() || oldest === undefined) return;
+    if (t && subscribed === t && !loadingOlder() && !inheritedLoading() && savedAfter === undefined && hasEarlierNative())
+      return loadInheritedHistory(t);
+    if (!t || subscribed !== t || loadingOlder() || inheritedLoading() || inheritedDetached() || olderDone() || oldest === undefined) return;
     if (oldest <= 1) { setOlderDone(true); return; }
     if (!port.older || savedAfter !== undefined) { legacyOlder(t, oldest, savedAfter); return; }
     const token = {};
@@ -583,7 +722,9 @@ export function createActivity(port: ActivityPort) {
     return { computer: t.computer, name: t.name, conversation_id: conversation, archive_id: null };
   };
 
-  return { target, displayKey, events, summary, currentSummary, transcriptSummary: displayedTranscript, nextReceiptCursor, loadEarlierReceipts, receiptLoading, receiptError, hasReceiptPage: () => !!receiptPage(), resetReceiptPage, ended, loaded, loadingOlder, olderDone, error, stalled, retry, refresh, follow, loadOlder, applyActivity, attachmentScope };
+  return { target, displayKey, events, summary, currentSummary, transcriptSummary: displayedTranscript, nextReceiptCursor, loadEarlierReceipts, receiptLoading, receiptError, hasReceiptPage: () => !!receiptPage(), resetReceiptPage, ended, loaded,
+    loadingOlder: () => loadingOlder() || inheritedLoading(), olderDone: () => (inheritedDetached() || olderDone()) && !hasEarlierNative(),
+    hasEarlierNative, hasNewerNative, loadNewerNative, showLatestNative, inheritedError, error, stalled, retry, refresh, follow, loadOlder, applyActivity, attachmentScope };
 }
 
 export type ActivityStore = ReturnType<typeof createActivity>;

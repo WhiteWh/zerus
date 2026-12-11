@@ -111,6 +111,8 @@ pub struct ViewRow {
     pub summary: String,
     /// The last hook event, seconds since the Unix epoch.
     pub updated_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advisor_binding_id: Option<String>,
     /// The host's Keep cache warm state (`keep_warm` of the listing), as reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm: Option<Value>,
@@ -1507,6 +1509,7 @@ pub fn row(value: &Value) -> ViewRow {
         effort: some(text(value, "effort")),
         summary: simplified(&session.summary()),
         updated_at: number(value, "last_event_at").filter(|at| *at > 0.0),
+        advisor_binding_id: some(text(value, "advisor_binding_id")),
         keep_warm: object(value, "keep_warm").map(|warm| Value::Object(warm.clone())),
         question_routing: value
             .get("question_routing")

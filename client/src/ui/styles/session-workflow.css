@@ -183,7 +183,7 @@
   .wfel.d-rem { fill: var(--z-color-danger); text-decoration: line-through; }
   .wfel.open { fill: var(--z-color-danger); font-weight: 600; }
   .wfel.faded { opacity: .45; }
-  @keyframes wf-dash { to { stroke-dashoffset: -22; } }
+  @keyframes wf-dash { 50% { opacity: .45; } }
   .wfn.current::after { content: ""; position: absolute; inset: -6px; border-radius: 13px; border: 1.5px solid var(--z-color-status-working); opacity: 0; animation: wf-ring 1.8s ease-out infinite; pointer-events: none; }
   @keyframes wf-ring { 0% { opacity: .7; transform: scale(.98); } 100% { opacity: 0; transform: scale(1.06); } }
   .wf-marquee { position: absolute; border: 1px dashed var(--z-color-accent); background: color-mix(in srgb, var(--z-color-accent) 6%, transparent); border-radius: 6px; pointer-events: none; }

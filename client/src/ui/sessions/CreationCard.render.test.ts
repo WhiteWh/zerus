@@ -30,7 +30,7 @@ beforeAll(async () => {
       },
       load(id) {
         if (id === stores) return `export const agentKind = (cmd) => cmd;
-          export const computerFresh = () => true, computerOffline = () => false;
+          export const computerConnected = () => true, computerFresh = () => true, computerOffline = () => false;
           export const selectedKey = () => undefined, peek = () => false, setPeek = () => {}, setMenu = () => {};
           export const now = () => 0, settings = {}, sessionMark = () => undefined;`;
         if (id === translations) return `export const trNoop = s => s;

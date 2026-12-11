@@ -152,6 +152,33 @@ class SessionActions(unittest.TestCase):
         receipt=self.request('interrupt',dict(self.identity(),expected_turn_started=self.record['turn_started']))
         self.assertFalse(receipt['confirmed']);self.assertEqual(self.received()[len(before):],b'\x1b')
         self.assertEqual(json.loads(self.record_path.read_text())['phase'],'working')
+    def test_claude_stop_confirms_a_returned_automatic_recovery_prompt(self):
+        from textwrap import wrap
+
+        prompt = ('[HGS automatic recovery] The previous turn stopped with a temporary provider error. '
+                  'Continue the current task from the existing conversation. '
+                  'Check any uncertain operation before repeating it.')
+        rule = '─' * 58
+        rows = wrap(prompt, width=54)
+        body = '\r\n'.join([rule, '❯\u00a0' + rows[0], *('  ' + row for row in rows[1:]), rule])
+        cursor = f'{len(rows[-1]) + 2}:{len(rows)}'
+        def display(footer):
+            return f'\x1b[2J\x1b[H{body}\r\n\r\n  {footer}\x1b[{len(rows) + 1};{len(rows[-1]) + 3}H'
+        idle = display('⏵⏵ bypass permissions on (shift+tab to cycle)')
+        active = display('⏸ manual mode on · esc to interrupt · ← for agents')
+        (self.root/'on-escape').write_bytes(idle.encode())
+        for frame, keys in [(active, b'\x1b'), (idle, b'')]:
+            with self.subTest(keys=keys):
+                self.working('claude')
+                self.record['prompt'] = prompt
+                self.write_record()
+                self.screen(frame, cursor)
+                before = self.received()
+                receipt = self.request('interrupt', dict(self.identity(), expected_turn_started=self.record['turn_started']))
+                self.assertTrue(receipt['confirmed'])
+                self.assertEqual(self.received()[len(before):], keys)
+                self.assertEqual(json.loads(self.record_path.read_text())['phase'], 'interrupted')
+                self.assertIn(rows[0], self.tmux('capture-pane', '-p', '-t', self.pane))
     def test_claude_terminal_approval_answers_settle_from_the_screen(self):
         # Claude Code 2.1.296 sends no hook after an approval is answered in Terminal.
         # Its real screens settle the request; anything short of proof keeps it waiting.

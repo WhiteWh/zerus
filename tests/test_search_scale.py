@@ -44,9 +44,11 @@ class SearchScale(unittest.TestCase):
             path.write_text(json.dumps(value), encoding='utf-8')
 
     def query(self, indexed=False, query='synthetic'):
+        report = self.root / f'io-report-{uuid.uuid4().hex}'
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             process = subprocess.Popen([str(HGS), '__state', 'search', '--query', query, '--limit', '20'] +
-                                       (['--indexed'] if indexed else []), env=self.env,
+                                       (['--indexed'] if indexed else []),
+                                       env=dict(self.env, HGS_TEST_IO_REPORT=str(report)),
                                        stdin=subprocess.DEVNULL, stdout=out, stderr=err)
             until = time.monotonic() + 30
             try:
@@ -54,7 +56,6 @@ class SearchScale(unittest.TestCase):
                     if time.monotonic() >= until:
                         raise TimeoutError('private search exceeded 30 seconds')
                     time.sleep(.005)
-                io = dict(line.split(':') for line in Path(f'/proc/{process.pid}/io').read_text().splitlines())
                 _, status, usage = os.wait4(process.pid, 0)
                 process.returncode = os.waitstatus_to_exitcode(status)
             finally:
@@ -64,15 +65,36 @@ class SearchScale(unittest.TestCase):
             out.seek(0); err.seek(0)
             self.assertEqual(process.returncode, 0, err.read().decode())
             value = json.load(out)
-        return value, int(io['rchar']), usage.ru_maxrss
+            read = None
+            if report.exists():
+                try:
+                    read = int(dict(line.split(' ', 1) for line in report.read_text().splitlines())['rchar'])
+                except (KeyError, ValueError):
+                    pass
+            report.unlink(missing_ok=True)
+        return value, read, usage.ru_maxrss
 
     def assert_bounded(self, indexed):
         value, read, rss = self.query(indexed)
-        self.assertLess(read, 12 << 20, f'discovery/fallback read {read} bytes before a bounded result')
         self.assertLess(rss, 96 << 10, f'discovery retained {rss} KiB of shell-job histories')
         result = value['fallback'] if indexed else value
         self.assertTrue(result['truncated'], 'an incomplete inventory must not claim complete search coverage')
         self.assertTrue(result['results'], 'bounded discovery must still search the records it admitted')
+        # The read-volume bound is its own subtest so it can skip on a runner
+        # whose process cannot read its own /proc/self/io, while the RSS/result
+        # assertions above still run.
+        with self.subTest('read-volume'):
+            if not self._self_io_readable():
+                self.skipTest('/proc/self/io is not readable to this process')
+            if type(read) is not int or read < 0:
+                self.fail(f'the child did not report a nonnegative integer rchar: {read!r}')
+            self.assertLess(read, 12 << 20, f'discovery/fallback read {read} bytes before a bounded result')
+
+    def _self_io_readable(self):
+        try:
+            return 'rchar' in Path('/proc/self/io').read_text()
+        except OSError:
+            return False
 
     def test_ordinary_search_bounds_discovery_before_loading_saved_histories(self):
         self.assert_bounded(False)

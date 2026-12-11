@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use zerus_replica::{ProjectStore, Stage};
-mod copy;
+pub(in crate::teams) mod copy;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Selection {

@@ -73,6 +73,9 @@ struct Inner {
     /// Task 315: the desktop's team default mute (Qt's `FleetState::applyMute`)
     /// from each computer's team list, applied to every row before the tap.
     team_mutes: zerus_client_core::team_mutes::TeamMutes,
+    local_catalog_delayed: bool,
+    /// Once the local subscription greets, keep its state apart from the source walk.
+    local_service_status: Option<ComputerStatus>,
 }
 
 /// Task 8: receives a computer's stream team heads (None: poll).
@@ -366,6 +369,29 @@ impl Pump {
 }
 
 impl Inner {
+    fn set_local_service_status(&mut self, status: ComputerStatus) {
+        self.local_service_status = Some(status);
+        self.local_catalog_delayed = status == ComputerStatus::Live;
+        self.service_changed = true;
+        self.coalescer.push(Change::Computer {
+            computer: ComputerId::local(),
+            status,
+        });
+    }
+
+    fn catalog_online(&self, computer: &str) -> bool {
+        self.mirror
+            .computers
+            .get(computer)
+            .and_then(|rows| rows.status)
+            .is_none_or(|status| {
+                !matches!(
+                    status,
+                    ComputerStatus::Reconnecting { .. } | ComputerStatus::Ended
+                )
+            })
+    }
+
     /// Apply receipt retention and native's optional question keep before
     /// either the tray tap or the webview sees an incoming row. The indexes
     /// name only service-scoped rows in this mirror.
@@ -373,6 +399,14 @@ impl Inner {
         let mut remuted = Vec::new();
         match &mut change {
             Change::Remove { .. } => self.cache_dirty = true,
+            Change::Computer { computer, status }
+                if computer.is_local()
+                    && *status != ComputerStatus::Live
+                    && self.local_service_status == Some(ComputerStatus::Live) =>
+            {
+                self.service_changed |= !self.local_catalog_delayed;
+                self.local_catalog_delayed = true;
+            }
             Change::Upsert { computer, row, .. } => {
                 self.cache_dirty = true;
                 self.team_mutes.apply(&computer.0, row);
@@ -474,8 +508,24 @@ impl Pump {
         let (groups, grouping) = inner.grouping.take();
         batch.groups = groups;
         batch.grouping = grouping;
+        // Keep the walk's status in the native mirror for consumers that
+        // require a fresh catalog. Local transport drives the window status.
+        if let Some(status) = inner.local_service_status {
+            if let Some(local) = batch
+                .computers
+                .iter_mut()
+                .find(|row| row.computer.is_local())
+            {
+                local.status = status.name().into();
+                local.attempt = status.attempt();
+            }
+        }
         if std::mem::take(&mut inner.service_changed) {
-            batch.desktop_service = inner.service.as_ref().map(|cached| cached.replay(now()));
+            batch.desktop_service = inner.service.as_ref().map(|cached| {
+                let mut snapshot = cached.replay(now());
+                snapshot.local_catalog_delayed = snapshot.connected && inner.local_catalog_delayed;
+                snapshot
+            });
         }
         batch.stale = std::mem::take(&mut inner.stale_out);
         // Task 235: the first rows the webview gets, cached or live.
@@ -552,6 +602,12 @@ impl Pump {
             inner.coalescer.push(Change::Replace { computer: ComputerId(computer.clone()), rows });
             inner.stale_out.insert(computer, Some(saved));
         }
+        if let Some(status) = inner.local_service_status {
+            inner.coalescer.push(Change::Computer {
+                computer: ComputerId::local(),
+                status,
+            });
+        }
         self.wake(inner);
     }
 
@@ -572,6 +628,9 @@ impl Pump {
         {
             return;
         }
+        if !snapshot.connected && inner.local_service_status == Some(ComputerStatus::Live) {
+            inner.set_local_service_status(ComputerStatus::Reconnecting { attempt: 0 });
+        }
         inner.service = Some(service::Cached::receive(
             snapshot,
             inner.service.as_ref(),
@@ -579,6 +638,23 @@ impl Pump {
         ));
         inner.service_changed = true;
         self.wake(inner);
+    }
+
+    /// Only the checked subscription hello can bring the local window online.
+    pub fn local_service_ready(&self) {
+        let mut inner = self.lock();
+        inner.set_local_service_status(ComputerStatus::Live);
+        self.wake(inner);
+    }
+
+    /// Only a complete walk clears a notice. A healthy restaging keeps its prior state.
+    pub fn local_catalog_current(&self) {
+        let mut inner = self.lock();
+        if inner.local_catalog_delayed {
+            inner.local_catalog_delayed = false;
+            inner.service_changed = true;
+            self.wake(inner);
+        }
     }
 
     /// Membership only: do not clone another complete row snapshot while
@@ -1083,23 +1159,23 @@ impl Pump {
         })
     }
 
-    /// Whether the computer counts as online, as the frontend's
-    /// `computerOffline` reads it: neither reconnecting nor ended.
+    /// Whether the catalog source passes the native online check.
     pub fn online(&self, computer: &str) -> bool {
-        self.lock()
-            .mirror
-            .computers
-            .get(computer)
-            .and_then(|rows| rows.status)
-            .is_none_or(|status| {
-                !matches!(
-                    status,
-                    ComputerStatus::Reconnecting { .. } | ComputerStatus::Ended
-                )
-            })
+        self.lock().catalog_online(computer)
     }
 
-    /// Whether the view currently shows the computer Live, exactly.
+    /// Composer connectivity. Its native run and delivery checks are separate.
+    pub fn composer_online(&self, computer: &str) -> bool {
+        let inner = self.lock();
+        if computer.is_empty() {
+            if let Some(status) = inner.local_service_status {
+                return status == ComputerStatus::Live;
+            }
+        }
+        inner.catalog_online(computer)
+    }
+
+    /// Whether the native catalog source is Live.
     pub fn live(&self, computer: &str) -> bool {
         self.lock()
             .mirror

@@ -7,7 +7,9 @@ use rusqlite::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, time::Duration};
+#[cfg(not(unix))]
+use std::fs;
+use std::{path::Path, time::Duration};
 
 const DAY: i64 = 86_400_000;
 pub const EVENT_DAYS: i64 = 14;
@@ -61,6 +63,14 @@ impl Store {
             crate::private_stores::ensure(root, crate::platform::Private::Directory)?,
             "Analytics directory must be private"
         );
+        #[cfg(unix)]
+        let identity = {
+            if create {
+                crate::sqlite_file::create(&path)?;
+            }
+            crate::sqlite_file::private(&path)?
+        };
+        #[cfg(not(unix))]
         if create {
             let file = crate::platform::refuse_link(crate::platform::private_open(
                 fs::OpenOptions::new()
@@ -87,7 +97,9 @@ impl Store {
         } else {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         };
-        let mut db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let mut db = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        #[cfg(unix)]
+        crate::sqlite_file::bind_private(&db, &path, identity)?;
         db.busy_timeout(timeout)?;
         if writable {
             db.pragma_update(None, "secure_delete", true)?;
@@ -989,4 +1001,23 @@ fn usage(
     tx.execute("INSERT INTO usage VALUES(?,?,?,?,1) ON CONFLICT(scope,epoch) DO UPDATE SET at=excluded.at,payload=excluded.payload",
         params![event.scope.0.as_slice(),epoch.0.as_slice(),event.observed_ms,serde_json::to_string(&saved)?])?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn observer_open_preserves_the_live_writer_lock() {
+        let root = tempfile::tempdir().unwrap();
+        crate::platform::restrict_dir(root.path()).unwrap();
+        let store = Store::open(root.path(), true, true).unwrap().unwrap();
+        store.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let observer = Store::open_observer(root.path()).unwrap().unwrap();
+        assert!(crate::sqlite_file::foreign_lock_refused(
+            &root.path().join("analytics.sqlite3")
+        ));
+        drop(observer);
+        store.db.execute_batch("ROLLBACK").unwrap();
+    }
 }

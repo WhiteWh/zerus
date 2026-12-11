@@ -82,5 +82,14 @@ the driver at 64/128 records. Each run needs the shared heavy lease. The
 [exact-main baseline JSON](../../docs/benchmarks/2026-11-29-watch-baseline.json)
 contains the 20,000/50,000 comparison rows for the later watch reader switch.
 
+Add `--small --check-point-upsert` for the saved-row regression control. It
+starts a private profiled metadata worker, checks for a single upsert and one
+catalog cursor advance, and reports Watch and worker reads. The report keeps
+full-list attempts, pending retries, scheduled and coalesced reasons, and
+committed cloned rows for the exact applied Watch cuts. The driver requires
+post-commit worker accounting for both cuts. Until the point path lands,
+expect a saved JSON report with `passed: false` and exit status 1 for a
+scheduled or executed full walk or clone.
+
 Final enabled/disabled cold-file, warm, publication and pinned-reader results:
 [ordinary listing qualification](../../docs/benchmarks/2026-11-16-listing-reader.md).

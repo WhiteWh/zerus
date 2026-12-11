@@ -946,7 +946,18 @@ fn round(owner: &str, entry: &Entry, panes: &Snapshot, now: f64,
             }
             save_runtime(owner, &next, verify)
         }
-        Step::Send => send(owner, entry, record.as_ref().unwrap(), if runtime.is_object() { runtime } else { json!({}) }, now, verify),
+        Step::Send => {
+            let record = record.as_ref().unwrap();
+            let mut runtime = if runtime.is_object() { runtime } else { json!({}) };
+            if let Some(reason) = crate::accounts::budget::hold(record, now) {
+                runtime["state"] = json!("waiting");
+                runtime["reason"] = json!(reason);
+                runtime["next_at"] = json!(now + 60.0);
+                return save_runtime(owner, &runtime, verify);
+            }
+            send(owner, entry, record, runtime, now, verify)
+        }
+
     }
 }
 
@@ -1088,7 +1099,10 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let request = parse(super::without_bom(&bytes))?;
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    if !expect_label(name, &request.expected_run_id, &request.expected_conversation_id)? {
+        println!("{}", json!({"ok":false,"error":"stale_identity"}));
+        return Ok(1);
+    }
     let Some(record) = notifications::current(name)? else {
         println!("{}", json!({"ok":false,"error":"not_found"}));
         return Ok(1);

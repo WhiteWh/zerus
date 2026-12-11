@@ -126,6 +126,22 @@ fn save(record: &Value) -> Result<()> {
     )
 }
 
+fn archived_binding(record: &Value, snapshot: &Snapshot) -> Result<bool> {
+    if ["session_id", "run_id", "conversation_id"].iter().any(|key| string(record, key).is_empty())
+        || pause_active(record)
+        || terminating::pending(record)
+        || !identities_gone(record)
+        || terminal_live(snapshot, record)?
+        || !root().join("archives").is_dir()
+    {
+        return Ok(false);
+    }
+    let catalog = archive_catalog::catalog()?;
+    let Some(id) = archive_catalog::find(&catalog, record)? else { return Ok(false); };
+    let archived = archive::read_archive(string(record, "name"), &id)?;
+    Ok(session_action::Scope::for_record(record).check_base(&archived).is_ok())
+}
+
 /// Called with the state writer lock, after tmux created the prospective new
 /// pane but before changing its run marker or replacing the durable binding.
 pub(super) fn prepare_replacement(
@@ -157,7 +173,9 @@ pub(super) fn prepare_replacement(
         return Err(format!("{name}: launch does not own the new terminal pane"));
     }
     let retry = retryable(record, None) || requested.is_some_and(|id| retryable(record, Some(id)));
-    if !(retry || fresh && identities_gone(record) && !pause_active(record)) {
+    if !(retry || fresh && identities_gone(record) && !pause_active(record)
+        || archived_binding(record, &snapshot)?)
+    {
         return Err(format!(
             "{name}: saved or running binding changed; refusing to replace its context"
         ));
@@ -166,6 +184,16 @@ pub(super) fn prepare_replacement(
     // Unconfirmed failures always retain their diagnostic record first.
     if unconfirmed(record) {
         save(record)?;
+    }
+    Ok(())
+}
+
+/// Keep diagnostics when the exact, exited Switch target has no saved context.
+#[cfg(target_os = "linux")]
+pub(super) fn retire_switch_target(record: &Value) -> Result<()> {
+    if retryable(record, None) {
+        save(record)?;
+        storage::remove_record(record)?;
     }
     Ok(())
 }

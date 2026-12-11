@@ -13,6 +13,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""
@@ -53,6 +54,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""
@@ -85,6 +87,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""
@@ -119,6 +122,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""
@@ -158,6 +162,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""
@@ -190,6 +195,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""
@@ -222,6 +228,7 @@
         }
       ],
       "catalog": {
+        "catalog_unavailable": false,
         "defaults": {
           "effort": "",
           "model": ""

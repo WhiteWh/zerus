@@ -777,7 +777,7 @@ impl Validated {
         };
         Ok(*intent)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn verified_send(&self) -> Result<&zerus_client_core::desktop::verified_send::Intent> {
         self.check()?;
         let Request::VerifiedSend { intent } = &self.0 else {
@@ -1463,19 +1463,36 @@ pub(super) fn authenticate_program_stop(location: &Scope, value: &Value) -> Resu
 
 /// One registered, sealed original child of the selected native frontend.
 /// The ordinary IPC and CLI send routes cannot use this own-helper proof.
-#[cfg(target_os = "linux")]
-pub(super) fn authenticate_verified_send(location: &Scope, value: Value) -> Result<Validated> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn authenticate_verified_send(location: &Scope, value: Value, fresh: bool) -> Result<Validated> {
     let envelope: Envelope = serde_json::from_value(value).context("invalid verified send envelope")?;
     ensure!(envelope.valid() && matches!(envelope.request, Request::VerifiedSend { .. }),
         "expected closed verified send request");
     let until = Instant::now() + WAIT;
     let pid = std::process::id();
+    #[allow(unused_mut)]
     let mut caller = Process::read(pid)?;
+    #[cfg(target_os = "linux")]
+    {
     caller.linux_freshness = Some(std::sync::Arc::new(LinuxFreshness::Own {
-        image: program_helper_image::OwnImage::capture_verified_send(until)?,
+        image: program_helper_image::OwnImage::capture_verified_send(until, fresh)?,
         until,
     }));
-    ensure!(caller.current(), "original verified send helper expired");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ensure!(fresh, "only verified fresh-context send is available on macOS");
+        let own = platform::describe(pid).context("original helper image unavailable")?;
+        let selected = platform::file_identity(Path::new(&own.executable))
+            .context("original helper image unavailable")?;
+        ensure!(platform::file_identity(Path::new(&caller.executable)) == Some(selected),
+            "original helper image changed");
+        let argv = caller.arguments()?;
+        let args = argv.get(1..).context("original helper arguments missing")?;
+        ensure!(args == [zerus_client_core::run::rendezvous::ARG, "desktop", "verified-fresh-send", "--json"],
+            "unexpected original fresh send helper command");
+    }
+    ensure!(caller.current() && Instant::now() < until, "original verified send helper expired");
     authenticate_caller(location, pid, envelope, caller, until)?
         .into_request(&mut Order::default())
 }

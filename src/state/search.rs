@@ -54,14 +54,15 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if cursor.is_none() {
         search_index::wait_small(&root());
     }
-    if indexed {
-        println!("{}", search_index::indexed(query, limit, cursor)?);
+    let value = if indexed {
+        search_index::indexed(query, limit, cursor)?
     } else {
         if cursor.is_some() {
             return Err("search cursors require --indexed".into());
         }
-        println!("{}", legacy(query, limit)?);
-    }
+        legacy(query, limit)?
+    };
+    println!("{}", value);
     Ok(0)
 }
 

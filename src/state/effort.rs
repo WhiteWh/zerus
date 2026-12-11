@@ -39,6 +39,10 @@ pub(super) use picker_scope::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use picker_scope::owned_send as picker_owned_send;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const EFFORT_TARGET_CHANGED: &str = "Session identity changed; refresh before changing effort";
+const SETTINGS_TARGET_CHANGED: &str = "session identity changed; refresh before changing settings";
+
 const MAX_TAIL: u64 = 8 * 1024 * 1024;
 const LEVELS: &[&str] = &[
     "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "on",
@@ -337,14 +341,10 @@ fn gateway_server(record: &Value) -> Option<super::model_servers::Server> {
 
 /// Claude Code caches its account's signed model catalog for the /model picker.
 /// The picker lists main models and its expandable overflow section.
-fn claude_catalog(record: &Value) -> Vec<ModelOption> {
-    type Cached = (u64, Option<SystemTime>, Vec<ModelOption>);
-    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Cached>>> = OnceLock::new();
-    let Ok(entries) = fs::read_dir(agent_home(record).join("cache").join("model-catalog")) else {
-        return vec![];
-    };
+fn newest_claude_catalog(record: &Value) -> Option<(Option<SystemTime>, u64, PathBuf)> {
+    let entries = fs::read_dir(agent_home(record).join("cache").join("model-catalog")).ok()?;
     // One file per account and organization; the newest belongs to this sign-in.
-    let newest = entries
+    entries
         .flatten()
         .take(64)
         .filter(|entry| entry.file_name().to_string_lossy().ends_with("-cc.json"))
@@ -352,22 +352,10 @@ fn claude_catalog(record: &Value) -> Vec<ModelOption> {
             let meta = entry.metadata().ok().filter(|meta| meta.is_file())?;
             Some((meta.modified().ok(), meta.len(), entry.path()))
         })
-        .max_by_key(|(modified, _, _)| *modified);
-    let Some((modified, size, path)) = newest else {
-        return vec![];
-    };
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some((cached_size, stamp, models)) = cache.lock().ok().as_ref().and_then(|c| c.get(&path)) {
-        if *cached_size == size && *stamp == modified {
-            return models.clone();
-        }
-    }
-    let Some(value) = File::open(&path)
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, Value>(BufReader::new(file.take(MAX_TAIL))).ok())
-    else {
-        return vec![];
-    };
+        .max_by_key(|(modified, _, _)| *modified)
+}
+
+fn claude_models(value: &Value) -> Vec<ModelOption> {
     let catalog = &value["catalog"];
     if value["version"] != 2 || string(catalog, "surface") != "cc" {
         return vec![];
@@ -406,10 +394,42 @@ fn claude_catalog(record: &Value) -> Vec<ModelOption> {
             default_effort,
         });
     }
-    if let Ok(mut cached) = cache.lock() {
-        cached.insert(path, (size, modified, models.clone()));
-    }
     models
+}
+
+fn claude_catalog_snapshot_observed(record: &Value, after: impl FnOnce()) -> (Vec<ModelOption>, bool) {
+    type Cached = (u64, Option<SystemTime>, Vec<ModelOption>, Option<f64>);
+    static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Cached>>> = OnceLock::new();
+    let Some((modified, size, path)) = newest_claude_catalog(record) else {
+        return (vec![], true);
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let cached = cache.lock().ok().and_then(|entries| entries.get(&path).cloned());
+    let (models, stale_at) = match cached {
+        Some((cached_size, stamp, models, stale_at)) if cached_size == size && stamp == modified => (models, stale_at),
+        _ => {
+            let Some(value) = File::open(&path)
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, Value>(BufReader::new(file.take(MAX_TAIL))).ok())
+            else {
+                return (vec![], true);
+            };
+            let stale_at = value["staleAt"].as_f64().filter(|stale| stale.is_finite());
+            let models = claude_models(&value);
+            if let Ok(mut entries) = cache.lock() {
+                entries.insert(path, (size, modified, models.clone(), stale_at));
+            }
+            (models, stale_at)
+        }
+    };
+    after();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
+    let unavailable = models.is_empty() || stale_at.is_none_or(|stale| stale <= now);
+    (models, unavailable)
+}
+
+fn claude_catalog(record: &Value) -> Vec<ModelOption> {
+    claude_catalog_snapshot_observed(record, || {}).0
 }
 
 fn history(record: &Value) -> Settings {
@@ -925,15 +945,28 @@ pub(super) fn pending_catalog_available(record: &Value) -> bool {
     !catalog(record).is_empty()
 }
 
+fn account_models_observed(provider: &str, home: &Path, after: impl FnOnce()) -> Value {
+    let record = json!({"agent":provider,"agent_home":home});
+    let (models, unavailable) = if provider == "claude" {
+        claude_catalog_snapshot_observed(&record, after)
+    } else {
+        (catalog(&record), false)
+    };
+    let mut result = json!({"models":models.iter().take(64).map(|m| json!({"id":m.id,"label":m.label,
+        "effort_options":m.efforts,"default_effort":m.default_effort})).collect::<Vec<_>>(),
+        "truncated":models.len()>64});
+    if provider == "claude" {
+        result["catalog_unavailable"] = json!(unavailable);
+    }
+    result
+}
+
 pub(super) fn account_models(provider: &str, home: &Path) -> Value {
     // Task #19: DeepSeek's catalog is its host's, else its composed profile's.
     if provider == "dsh" {
         return super::dsh::account_models(home);
     }
-    let models = catalog(&json!({"agent":provider,"agent_home":home}));
-    json!({"models":models.iter().take(64).map(|m| json!({"id":m.id,"label":m.label,
-        "effort_options":m.efforts,"default_effort":m.default_effort})).collect::<Vec<_>>(),
-        "truncated":models.len()>64})
+    account_models_observed(provider, home, || {})
 }
 
 fn settings_reason(record: &Value, models: &[ModelOption]) -> &'static str {
@@ -1428,21 +1461,31 @@ fn cursor(record: &Value) -> Result<backend::PaneInfo> {
     )
 }
 
+const PICKER_REACTION_TIMEOUT: Duration = Duration::from_secs(2);
+const PICKER_TIMEOUT: &str = "provider did not confirm the expected change; inspect Terminal";
+
 fn wait_until<T>(read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    wait_until_for(Duration::from_secs(2), read)
+    wait_until_for(PICKER_REACTION_TIMEOUT, read)
 }
 
-fn wait_until_for<T>(timeout: Duration, mut read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    let deadline = Instant::now() + timeout;
+fn picker_observation_deadline(deadline: Instant) -> Result<Instant> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let deadline = picker_scope::deadline(deadline)?;
+    Ok(deadline)
+}
+
+fn wait_until_for<T>(timeout: Duration, read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    wait_until_deadline(picker_observation_deadline(Instant::now() + timeout)?, read)
+}
+
+fn wait_until_deadline<T>(deadline: Instant, mut read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
     loop {
         if let Some(value) = read()? {
             reacted();
             return Ok(value);
         }
         if Instant::now() >= deadline {
-            return Err("provider did not confirm the expected change; inspect Terminal".into());
+            return Err(PICKER_TIMEOUT.into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1549,6 +1592,36 @@ fn kimi_command_ready(record: &Value) -> Result<bool> {
         && row.chars().skip(12).collect::<String>().trim() == "│")
 }
 
+fn open_kimi_effort_picker(
+    mut observe: impl FnMut() -> Result<Option<Value>>,
+    enter: impl FnOnce(&Value) -> Result<()>,
+    now: impl Fn() -> Instant,
+) -> Result<()> {
+    let deadline = picker_observation_deadline(now() + PICKER_REACTION_TIMEOUT)?;
+    let check_deadline = || {
+        if now() < deadline { Ok(()) } else { Err(PICKER_TIMEOUT.to_owned()) }
+    };
+    let record = wait_until_deadline(deadline, || {
+        check_deadline()?;
+        let first = observe()?;
+        if first.is_some() {
+            reacted();
+        }
+        check_deadline()?;
+        if first.is_none() {
+            return Ok(None);
+        }
+        // Kimi can redraw the composer as its completion menu settles.
+        // Recheck the exact command with a fresh terminal guard.
+        // A missed frame remains pending within the original deadline.
+        let fresh = observe()?;
+        check_deadline()?;
+        Ok(fresh)
+    })?;
+    check_deadline()?;
+    enter(&record)
+}
+
 fn kimi_effort_confirmation(screen: &str, from: &str, to: &str) -> bool {
     let title = format!("Switch effort from {from} to {to}?");
     let lines: Vec<_> = screen.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -1576,15 +1649,14 @@ fn kimi_change(name: &str, request: &Request, current: &Settings) -> Result<()> 
     }
     sent_keys();
     backend::current().send(string(&record, "pane"), &[backend::Key::Literal("/effort")])?;
-    wait_until(|| {
-        let record = checked(name, request, false)?;
-        Ok(kimi_command_ready(&record)?.then_some(()))
-    })?;
-    let record = checked(name, request, false)?;
-    if !kimi_command_ready(&record)? {
-        return Err("terminal changed before opening effort picker".into());
-    }
-    send_key(&record, "Enter")?;
+    open_kimi_effort_picker(
+        || {
+            let record = checked(name, request, false)?;
+            Ok(kimi_command_ready(&record)?.then_some(record))
+        },
+        |record| send_key(record, "Enter"),
+        Instant::now,
+    )?;
     let (levels, mut index) = wait_until(|| {
         let record = checked(name, request, false)?;
         Ok(kimi_picker(&capture(&record)?))
@@ -2453,9 +2525,15 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if session_id::selected().is_none() {
-            super::resolve_effort_label(name, super::LabelGuard::Given {
-                run:request.expected_run_id.clone(),conversation:request.expected_conversation_id.clone()
-            }).map_err(|error|error.text)?;
+            super::resolve_picker_label(
+                name,
+                super::LabelGuard::Given {
+                    run: request.expected_run_id.clone(),
+                    conversation: request.expected_conversation_id.clone(),
+                },
+                Some(EFFORT_TARGET_CHANGED),
+            )
+            .map_err(|error| error.text)?;
         }
         let original=storage::read_metadata(name)?;
         if storage::in_id_layout(&original) {
@@ -2747,9 +2825,15 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         if session_id::selected().is_none() {
-            super::resolve_effort_label(name, super::LabelGuard::Given {
-                run:request.expected_run_id.clone(),conversation:request.expected_conversation_id.clone()
-            }).map_err(|error|error.text)?;
+            super::resolve_picker_label(
+                name,
+                super::LabelGuard::Given {
+                    run: request.expected_run_id.clone(),
+                    conversation: request.expected_conversation_id.clone(),
+                },
+                Some(SETTINGS_TARGET_CHANGED),
+            )
+            .map_err(|error| error.text)?;
         }
         let original=storage::read_metadata(name)?;
         if storage::in_id_layout(&original) {return Err("Session moved into the ID layout; refresh before changing settings".into());}
@@ -2764,13 +2848,18 @@ pub(super) fn dispatch_settings(args: &[String]) -> Result<i32> {
     }
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    expect_or(
+        name,
+        &request.expected_run_id,
+        &request.expected_conversation_id,
+        SETTINGS_TARGET_CHANGED,
+    )?;
     let mut record = read(name)?;
     terminating::check_mutation(&record)?;
     if string(&record, "run_id") != request.expected_run_id
         || string(&record, "conversation_id") != request.expected_conversation_id
     {
-        return Err("session identity changed; refresh before changing settings".into());
+        return Err(SETTINGS_TARGET_CHANGED.into());
     }
     if request
         .expected_pending_id
@@ -3109,6 +3198,77 @@ mod tests {
 
     fn kimi_model_row(screen: &str) -> Option<String> {
         kimi_model_list(screen).map(|list| list.selected().raw.clone())
+    }
+
+    #[test]
+    fn kimi_command_wait_keeps_a_redraw_pending_until_a_fresh_recheck() {
+        let mut frames = [
+            Some(json!("first frame")),
+            None,
+            Some(json!("settled frame")),
+            Some(json!("verified frame")),
+        ]
+        .into_iter();
+        let mut entered = None;
+        open_kimi_effort_picker(
+            || Ok(frames.next().expect("unexpected observation")),
+            |record| {
+                entered = Some(record.clone());
+                Ok(())
+            },
+            Instant::now,
+        )
+        .unwrap();
+        assert_eq!(entered, Some(json!("verified frame")));
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn kimi_command_wait_propagates_a_fresh_guard_refusal() {
+        let mut frames = [
+            Ok(Some(json!("first frame"))),
+            Err("terminal ownership changed".into()),
+        ]
+        .into_iter();
+        assert_eq!(
+            open_kimi_effort_picker(
+                || frames.next().expect("unexpected observation"),
+                |_| panic!("ownership refusal admitted Enter"),
+                Instant::now,
+            )
+            .unwrap_err(),
+            "terminal ownership changed"
+        );
+        assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn kimi_command_wait_refuses_enter_when_either_frame_crosses_its_deadline() {
+        use std::cell::Cell;
+
+        for late_read in [1, 2] {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let mut reads = 0;
+            let mut enters = 0;
+            let result = open_kimi_effort_picker(
+                || {
+                    reads += 1;
+                    if reads == late_read {
+                        clock.set(start + PICKER_REACTION_TIMEOUT + Duration::from_millis(50));
+                    }
+                    Ok(Some(json!("exact command frame")))
+                },
+                |_| {
+                    enters += 1;
+                    Ok(())
+                },
+                || clock.get(),
+            );
+            assert_eq!(result.unwrap_err(), PICKER_TIMEOUT);
+            assert_eq!(reads, late_read, "another read started after expiry");
+            assert_eq!(enters, 0, "a late frame admitted Enter");
+        }
     }
 
     /// #1317 R6: a failed settings receipt writes the previous record back
@@ -4241,6 +4401,25 @@ mod tests {
         assert_eq!(options(&record, "claude-haiku-5-5").len(), 5);
         assert!(options(&record, "claude-haiku-4-5").is_empty());
         assert!(catalog(&json!({"agent":"claude","agent_home":home.path().join("missing")})).is_empty());
+    }
+
+    #[test]
+    fn claude_catalog_models_and_availability_survive_a_refresh_boundary() {
+        for (initial_stale, replacement_stale) in [(false, true), (true, false)] {
+            let home = claude_home();
+            let path = home.path().join("cache/model-catalog/org-0123456789ab-cc.json");
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64;
+            let mut original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            original["staleAt"] = json!(if initial_stale { 0 } else { now + 60_000 });
+            fs::write(&path, original.to_string()).unwrap();
+            let result = account_models_observed("claude", home.path(), || {
+                let mut replacement: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                replacement["staleAt"] = json!(if replacement_stale { 0 } else { now + 60_000 });
+                fs::write(&path, replacement.to_string()).unwrap();
+            });
+            assert!(!result["models"].as_array().unwrap().is_empty());
+            assert_eq!(result["catalog_unavailable"], initial_stale, "{initial_stale} -> {replacement_stale}");
+        }
     }
 
     #[test]

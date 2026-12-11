@@ -207,6 +207,7 @@ export interface Session {
   notificationRevision?: number;
   /** The host's Keep cache warm state, when it reports one. */
   keepWarm?: import("../../types").KeepWarmState;
+  advisorBindingId?: string;
   /** Whether this child's blocking questions go to its parent (zerus-sa9qn.32). */
   questionRouting?: { sendToParent: boolean; revision: number; personOff: boolean };
 }

@@ -4,7 +4,7 @@ import { FavoriteMark } from "./FavoriteMark";
 import { tr, trNoop } from "../../i18n";
 import { AGENT_LABEL, AgentLogo, Icon } from "../lib/icons";
 import { terminal } from "../../store/terminal";
-import { catalog, computerFresh, computerOffline } from "../../store/catalog";
+import { catalog, computerConnected, computerFresh, computerOffline } from "../../store/catalog";
 import { quietAttention, visibleUnreadReply } from "../../store/attention";
 import { optionalQuestionCount, optionalQuestionCountText } from "./optional-questions";
 import { now } from "../../store/ui";
@@ -148,7 +148,7 @@ export function badgeKind(s: Session): BadgeKind {
   if (s.reviewLater) return s.muted ? "muted-attention" : "attention";
   if (status === "working" || status === "background") return status;
   if (s.draft && status !== "offline") return "draft";
-  if (visibleUnreadReply(s, computerFresh(s.computer))) return quietAttention(s) ? "muted-unread" : "unread";
+  if (visibleUnreadReply(s, computerConnected(s.computer))) return quietAttention(s) ? "muted-unread" : "unread";
   if (status === "scheduled" || status === "waiting" || status === "paused") return status;
   return "neutral";
 }
@@ -156,11 +156,11 @@ export function badgeKind(s: Session): BadgeKind {
 // Edge mark: attention/error > draft > unread; muted rows turn it grey.
 export function emphasis(s: Session): string | undefined {
   const status = statusOf(s);
-  if (quietAttention(s) && !(s.quiet && !s.muted && s.reviewLater) && (status === "attention" || s.reviewLater || visibleUnreadReply(s, computerFresh(s.computer)))) return "muted";
+  if (quietAttention(s) && !(s.quiet && !s.muted && s.reviewLater) && (status === "attention" || s.reviewLater || visibleUnreadReply(s, computerConnected(s.computer)))) return "muted";
   if (status === "attention" || s.reviewLater) return "attention";
   if (status === "error") return s.quiet && !s.muted ? "muted" : "error";
   if (s.draft) return "draft";
-  if (visibleUnreadReply(s, computerFresh(s.computer))) return "unread";
+  if (visibleUnreadReply(s, computerConnected(s.computer))) return "unread";
   return undefined;
 }
 
@@ -245,6 +245,21 @@ export function SupervisedMark(props: { session: Session }) {
   );
 }
 
+export function AdvisorMark(props: { session: Session; onOpen?: (session: Session) => void }) {
+  return (
+    <Show when={props.session.advisorBindingId}>
+      <button type="button" class="sc-advisor accent" aria-label={tr("Open the advisor session")}
+        title={tr("Open the advisor session")} disabled={!props.onOpen}
+        onPointerDown={(event) => event.stopPropagation()}
+        onDblClick={(event) => event.stopPropagation()}
+        onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
+        onClick={(event) => { event.stopPropagation(); props.onOpen?.(props.session); }}>
+        <Icon name="message-square-reply" size={14} />
+      </button>
+    </Show>
+  );
+}
+
 // The prototype's agent artwork loads once, outside the entry chunk; until
 // then, and for agents without artwork, tiles show the provider glyph.
 const [agentLogos, setAgentLogos] = createSignal<Readonly<Record<string, readonly LogoPath[]>>>();
@@ -279,8 +294,8 @@ export function AgentTile(props: { agent: AgentKind; size?: number }) {
 
 function TeamBadge(props: { kind: "asking" | "needs"; count: number }) {
   const asking = () => props.kind === "asking";
-  const label = () => asking() ? tr("Asking: %1", props.count) : tr("Needs you: %1", props.count);
-  const tooltip = () => asking() ? tr("Child sessions waiting for their parent's answer") : tr("Child sessions with a request only you can answer");
+  const label = () => asking() ? tr("Asking: %1", props.count) : tr("Child attention: %1", props.count);
+  const tooltip = () => asking() ? tr("Child sessions waiting for their parent's answer") : tr("Child sessions needing your attention");
   return (
     <span class={`team-badge ${asking() ? "team-asking" : "team-needs"}`} role="img" aria-label={label()} title={tooltip()}>
       <Icon name={asking() ? "question" : "attention"} size={12} />
@@ -562,7 +577,7 @@ const titleReserve = (name: string, max: number) => ({ "min-width": `${Math.min(
 
 function detailText(s: Session): string {
   if (s.summary) return s.summary;
-  if (visibleUnreadReply(s, computerFresh(s.computer))) return tr("Response ready to read");
+  if (visibleUnreadReply(s, computerConnected(s.computer))) return tr("Response ready to read");
   if (s.status === "ready") return tr("Waiting for your next message");
   if (s.status === "paused") return tr("Resume to continue");
   return "";
@@ -723,6 +738,7 @@ export function SessionCard(props: {
   onChip?: (kind: "services" | "background" | "git") => void;
   onCompact?: () => void;
   onOpenActivity?: () => void;
+  onOpenAdvisor?: (session: Session) => void;
   team?: Team;
   onToggleTeam?: () => void;
   onOpenTeam?: () => void;
@@ -784,9 +800,10 @@ export function SessionCard(props: {
             machine chip after it keep their whole box. */}
         <span class="sc-title ell" style={titleReserve(s().title, props.member ? 0 : 72)} title={s().name}>{s().title}</span>
         <FavoriteMark session={s()} />
+        <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
         <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
         <StatusBadge kind={kind()} caption={statusCaption(s())} heat={state().shown.heat} title={state().kind ? state().shown.tooltip : undefined} />
-        <Show when={visibleUnreadReply(s(), computerFresh(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}>
+        <Show when={visibleUnreadReply(s(), computerConnected(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}>
           <span class="sc-extra"><StatusBadge kind={quietAttention(s()) ? "muted-unread" : "unread"} caption="" iconOnly /></span>
         </Show>
         <OptionalQuestionsChip session={s()} />
@@ -874,7 +891,7 @@ export function ChildCard(props: { parent: Session; child: Subagent; last: boole
 export function teamSummary(team: Team): string[] {
   return [
     tr("%1 of %2 working", team.working, team.total),
-    team.needsYou ? tr("Needs you: %1", team.needsYou) : "",
+    team.needsYou ? tr("Child attention: %1", team.needsYou) : "",
     team.asking ? tr("Asking: %1", team.asking) : "",
     team.errors ? tr("Errors: %1", team.errors) : "",
   ].filter(Boolean);
@@ -994,7 +1011,7 @@ export function ContainerCard(props: { container: Container; selected: boolean; 
 
 export function CompactCard(props: { session: Session; selected: boolean; onExpand: () => void; team?: Team; onToggleTeam?: () => void;
   /** A session another one started: it keeps its own row, so no supervised arrow (task 467). */
-  fromParent?: { name: string; key?: string }; onOpenParent?: (key: string) => void; onOpenActivity?: () => void }) {
+  fromParent?: { name: string; key?: string }; onOpenParent?: (key: string) => void; onOpenActivity?: () => void; onOpenAdvisor?: (session: Session) => void }) {
   const s = () => props.session;
   // Tooltips hold still under the pointer (zerus-5ryrx).
   const described = steadyTitle(() => compactDescription(s()));
@@ -1007,6 +1024,7 @@ export function CompactCard(props: { session: Session; selected: boolean; onExpa
       <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
       <span class="sc-title ell" style={titleReserve(s().title, 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{s().title}</span>
       <FavoriteMark session={s()} />
+      <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} />
       <OptionalQuestionsChip session={s()} />

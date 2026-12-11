@@ -120,6 +120,10 @@ jobs:
       - name: Rust tests
         run: |
           mkdir -p artifacts/test-results
+          # Upstream's private-store repair needs a parent this user owns and
+          # nobody else can change; the runner's TEMP is not one (private_tmp.py).
+          tmp=$(python scripts/ci/private_tmp.py "$RUNNER_TEMP/private-tmp")
+          export TMP="$tmp" TEMP="$tmp"
           # Owner, 2026-11-11: every test binary runs, and a test that failed is
           # run once more alone; only one that fails twice fails the build
           # (scripts/ci/cargo-test-retry.py names the unstable ones).

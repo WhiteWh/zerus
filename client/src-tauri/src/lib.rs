@@ -215,6 +215,8 @@ mod startup_log;
 #[allow(dead_code)]
 mod startup_relaunch;
 // Its text needs the interface catalog, so its portable tests need `live` too.
+#[cfg(feature = "live")]
+mod claude_gateway;
 #[cfg(all(feature = "live", any(windows, test)))]
 mod startup_note;
 #[cfg(feature = "live")]
@@ -1178,7 +1180,7 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                                 composer::archived_row(key, name)
                                     .or_else(|| pump.row(computer, key))
                                     .or_else(|| pump.row_named(computer, name))
-                                    .map(|row| (row, pump.online(computer)))
+                                    .map(|row| (row, pump.composer_online(computer)))
                             })
                         },
                         facts: {
@@ -1275,13 +1277,13 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                     ))
                 }));
                 composers.set_outbox_status(std::sync::Arc::new(actions::check_outbox_receipt));
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if desktop_service::mode() {
                     let (checking, sending) = (app.handle().clone(), app.handle().clone());
                     composers.set_verified_send(composer::handed::VerifiedRoute {
-                        current: std::sync::Arc::new(move |scope| {
+                        current: std::sync::Arc::new(move |scope, fresh| {
                             checking.state::<commands::AppState>().desktop_service()
-                                .is_some_and(|service| service.verified_send_source(scope))
+                                .is_some_and(|service| service.verified_send_source(scope, fresh))
                         }),
                         send: std::sync::Arc::new(move |target, session, checkpoint, stdin| {
                             let bound = zerus_client_core::Target {
@@ -1305,7 +1307,7 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                             };
                             desktop_service::termination_outcome::verified_send(
                                 sending.state::<commands::AppState>().desktop_service(),
-                                &target.source, session, &target.session_id, checkpoint, stdin, hold)
+                                target, session, checkpoint, stdin, hold)
                         }),
                     });
                 }
@@ -1972,6 +1974,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         renderer::renderer_diagnostics,
         window_theme::window_theme,
         commands::codex_receipt_page,
+        commands::codex_inherited_history,
         content_search::content_search,
         content_search::cancel_content_search,
         claude_app::claude_app_sessions,
@@ -2017,6 +2020,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         approvals::approvals_list,
         approvals::approvals_detail,
         keep_warm::keep_warm_set,
+        claude_gateway::claude_gateway,
         worktree_policy::worktree_policy_view,
         worktree_policy::worktree_policy_read,
         worktree_policy::worktree_policy_choose,
@@ -2159,6 +2163,11 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         actions::attention_marks,
         actions::update_attention_marks,
         actions::session_reference,
+        actions::advisor_binding,
+        actions::advisor_consulting,
+        actions::select_advisor,
+        actions::clear_advisor,
+        actions::wait_cancel,
         actions::copy_command,
         actions::archive_page,
         actions::archived_activity,
@@ -2264,6 +2273,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         creations::creation_details,
         creations::creation_action,
         creations::creation_plan,
+        creations::creation_recover_receipts,
         newsession::new_session_form,
         newsession::new_session_start,
         newsession::new_session_plan,

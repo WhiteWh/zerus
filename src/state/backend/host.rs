@@ -166,7 +166,9 @@ pub(crate) const SESSION_CONTEXT: &[&str] = &[
     "HGS_FRESH_REPLACES",
     "HGS_FORK_PARENT_ID",
     "HGS_FORK_SOURCE_NAME",
+    "HGS_FORK_SOURCE_SESSION_ID",
     "HGS_FORK_AGENT_HINT_REVISION",
+    crate::swarm::SWITCH_PROJECT_ENV,
     "HGS_LAUNCH_ID",
     "HGS_ACCOUNT_ID",
     "HGS_TRACKING",
@@ -2315,6 +2317,8 @@ mod tests {
             "HGS_AGENT_HINT_OFF=native-claude",
             r"HGS_CONFIG_DIR=C:\private\unchanged",
             "HGS_FORK_AGENT_HINT_REVISION=1",
+            "HGS_FORK_SOURCE_SESSION_ID=previous-source",
+            "HGS_SWITCH_PROJECT=previous-placement",
         ])
         .unwrap();
         let environment = session_environment(
@@ -2331,6 +2335,10 @@ mod tests {
         assert!(!environment
             .iter()
             .any(|entry| entry.starts_with("HGS_FORK_AGENT_HINT_REVISION=")));
+        assert!(!environment
+            .iter()
+            .any(|entry| entry.starts_with("HGS_SWITCH_PROJECT=")
+                || entry.starts_with("HGS_FORK_SOURCE_SESSION_ID=")));
     }
 
     #[test]

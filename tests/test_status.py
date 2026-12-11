@@ -14,6 +14,8 @@ import time
 import unittest
 import uuid
 
+from helper_custody import HelperCustody
+
 REPO = Path(__file__).resolve().parents[1]
 HGS = Path(os.environ.get("HGS_TEST_BIN", REPO / "target/debug/hgs")).resolve()
 
@@ -48,10 +50,20 @@ else:
 
 
 class Status(unittest.TestCase):
+    HELPER_TIMEOUT = 30
+
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='hgs-status-')
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.custody = None
+        if self._testMethodName == 'test_counts_match_full_listing_as_sessions_and_coverage_change':
+            self.custody = HelperCustody()
+            self.addCleanup(self.custody.close)
+            # A finalizer would delete the root even when exit is unconfirmed.
+            self.root = Path(tempfile.mkdtemp(prefix='hgs-status-'))
+            self.addCleanup(self.cleanup_listing_fixture)
+        else:
+            self.temp = tempfile.TemporaryDirectory(prefix='hgs-status-')
+            self.addCleanup(self.temp.cleanup)
+            self.root = Path(self.temp.name)
         self.home = self.root / 'home'
         self.state = self.root / 'state'
         self.config = self.root / 'config'
@@ -85,11 +97,25 @@ class Status(unittest.TestCase):
         path.write_text(text)
         path.chmod(0o755)
 
+    def run_hgs(self, *args, timeout):
+        run = self.custody.run if self.custody is not None else subprocess.run
+        return run([str(HGS), *args], env=self.env, capture_output=True, text=True,
+                   stdin=subprocess.DEVNULL, timeout=timeout)
+
     def hgs(self, *args, code=0):
-        result = subprocess.run([str(HGS), *args], env=self.env, capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL, timeout=30)
+        result = self.run_hgs(*args, timeout=30)
         self.assertEqual(result.returncode, code, result.stderr)
         return result.stdout if code == 0 else result.stdout + result.stderr
+
+    def cleanup_listing_fixture(self):
+        disabled = self.hgs('listing-index', 'disable', '--json')
+        self.assertEqual(json.loads(disabled)['state'], 'disabled')
+        # Refusal of the last foreground read can still leave a new helper.
+        try:
+            self.custody.wait_until(time.monotonic() + self.HELPER_TIMEOUT)
+        except (OSError, RuntimeError) as error:
+            self.fail(f'{error}; retained {self.root}')
+        shutil.rmtree(self.root)
 
     def hold(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,7 +228,7 @@ class Status(unittest.TestCase):
         def listed():
             deadline=time.monotonic()+8
             while time.monotonic()<deadline:
-                result=subprocess.run([str(HGS),'ls','--json','--local'],env=self.env,capture_output=True,text=True,timeout=12)
+                result=self.run_hgs('ls','--json','--local',timeout=12)
                 if result.returncode==0:return json.loads(result.stdout)
                 time.sleep(.05)
             self.fail(result.stderr)

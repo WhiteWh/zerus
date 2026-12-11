@@ -35,6 +35,13 @@ pub enum Status {
     Error,
 }
 
+/// The identities witnessed in a direct Claude terminal receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeNativeInput {
+    pub uuid: String,
+    pub prompt_id: String,
+}
+
 /// One local message row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LocalMessage {
@@ -57,6 +64,8 @@ pub struct LocalMessage {
     /// The associated provider message, or the Zerus receipt ID for terminal sends.
     #[serde(default)]
     pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_native_input: Option<ClaudeNativeInput>,
     #[serde(default)]
     pub submitted_text: Option<String>,
     /// The provenance of a provider-backed or voice row.
@@ -288,6 +297,7 @@ impl LocalMessages {
             error: String::new(),
             uncertain: false,
             message_id: None,
+            claude_native_input: None,
             submitted_text: None,
             source: source.map(str::to_owned),
             voice: None,
@@ -347,6 +357,10 @@ impl LocalMessages {
             .and_then(|rows| rows.iter_mut().find(|row| row.id == request_id))
         else {
             return detail;
+        };
+        row.claude_native_input = match outcome {
+            Outcome::Done { receipt, .. } => direct_claude_input(row, receipt),
+            _ => None,
         };
         match outcome {
             Outcome::Done { receipt, .. } => {
@@ -671,6 +685,7 @@ impl LocalMessages {
             error: String::new(),
             uncertain: false,
             message_id: Some(id),
+            claude_native_input: None,
             submitted_text: None,
             source: Some("hgs_voice".into()),
             voice: Some(message.clone()),
@@ -697,6 +712,39 @@ impl LocalMessages {
     pub fn forget(&mut self, key: &str) {
         self.drop_key(key);
     }
+}
+
+fn direct_claude_input(row: &LocalMessage, receipt: &Value) -> Option<ClaudeNativeInput> {
+    if row.source.is_some()
+        || !row.attachments.is_empty()
+        || !receipt["attachments"].as_array().is_some_and(Vec::is_empty)
+        || row.run_id.is_empty()
+        || row.conversation_id.is_empty()
+        || receipt["request_id"] != row.id
+        || receipt["run_id"] != row.run_id
+        || receipt["conversation_id"] != row.conversation_id
+        || receipt["status"] != "submitted"
+        || receipt["transport"] != "terminal"
+        || receipt["native"] != "transcript"
+        || receipt["delivery_binding"]["provider"] != "claude"
+        || receipt["first_message"] == true
+        || receipt["claude_outbox"] == true
+        || !receipt["origin"].as_str().unwrap_or("").is_empty()
+        || !receipt["agent_id"].as_str().unwrap_or("").is_empty()
+    {
+        return None;
+    }
+    let native = &receipt["native_input"];
+    let uuid = native["uuid"]
+        .as_str()
+        .filter(|id| crate::creation::canonical_uuid(id))?;
+    let prompt_id = native["prompt_id"]
+        .as_str()
+        .filter(|id| crate::creation::canonical_uuid(id))?;
+    Some(ClaudeNativeInput {
+        uuid: uuid.into(),
+        prompt_id: prompt_id.into(),
+    })
 }
 
 fn claude_outbox_echo(row: &LocalMessage, event: &Value, id: &str) -> bool {
@@ -757,6 +805,56 @@ mod tests {
 
     fn send(messages: &mut LocalMessages, id: &str, text: &str, files: &[StoredFile]) {
         messages.sending(KEY, id, None, text, files, "run-1", "conv-1", 100.0, None);
+    }
+
+    #[test]
+    fn retains_only_a_scoped_direct_claude_transcript_witness() {
+        let id = "00000001-2222-4444-8888-000000000001";
+        let native = json!({"uuid":"00000002-2222-4444-8888-000000000002",
+            "prompt_id":"00000003-2222-4444-8888-000000000003"});
+        let saved = json!({"request_id":id,"run_id":"run-1","conversation_id":"conv-1",
+            "status":"submitted","transport":"terminal","native":"transcript","attachments":[],
+            "delivery_binding":{"provider":"claude"},"native_input":native});
+        let mut messages = LocalMessages::default();
+        send(&mut messages, id, "same", &[]);
+        let done = |receipt| Outcome::Done {
+            receipt,
+            cleanup: None,
+        };
+        messages.finished(KEY, id, &done(saved.clone()));
+        let projected = json!(messages.rows(KEY)[0]);
+        assert_eq!(projected["message_id"], id);
+        assert_eq!(projected["claude_native_input"], native);
+        for (field, wrong) in [
+            ("request_id", json!("other")),
+            ("run_id", json!("run-2")),
+            ("conversation_id", json!("conv-2")),
+            ("status", json!("uncertain")),
+            ("native", json!("queue")),
+            ("native_input", json!({"uuid":native["uuid"]})),
+            ("claude_outbox", json!(true)),
+            ("agent_id", json!("another-agent")),
+            ("attachments", json!([{"name":"test.png"}])),
+            ("delivery_binding", json!({"provider":"codex"})),
+        ] {
+            let mut receipt = saved.clone();
+            receipt[field] = wrong;
+            messages.finished(KEY, id, &done(receipt));
+            assert!(
+                messages.rows(KEY)[0].claude_native_input.is_none(),
+                "{field}"
+            );
+        }
+        messages.finished(KEY, id, &done(saved));
+        messages.finished(
+            KEY,
+            id,
+            &Outcome::Uncertain {
+                detail: "unknown".into(),
+            },
+        );
+        assert!(messages.rows(KEY)[0].uncertain);
+        assert!(messages.rows(KEY)[0].claude_native_input.is_none());
     }
 
     #[test]

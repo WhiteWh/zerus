@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Built-app cleanup/recovery walk, private D-Bus/Xvfb and fake hgs only.
+"""Built-app cleanup, recovery and Archive Undo walks in private D-Bus/Xvfb.
 
 A replay never holds native ownership, so the Terminate walk proves the
 cleanup offer refuses (native origin unavailable) and reviews the folders
@@ -24,7 +24,13 @@ if '--worker' not in sys.argv:
     parser.add_argument('--legacy', action='store_true', help='Recovery against help without guarded-create-v1')
     parser.add_argument('--undo-native', action='store_true', help='Native delay/cancel/hidden/source/quit seam')
     parser.add_argument('--undo-ui', action='store_true', help='Visible Undo, five windows, exact batch and close-to-tray')
+    parser.add_argument('--service-hgs', type=Path, help='With --undo-ui, exercise the Saved-row Archive menu with this real CLI')
     args = parser.parse_args()
+    if args.service_hgs:
+        if not args.undo_ui or args.recovery or args.legacy or args.undo_native:
+            parser.error('--service-hgs requires --undo-ui alone')
+        from archive_undo_service_smoke import run
+        raise SystemExit(run(args.app, args.service_hgs))
     if args.legacy or args.undo_native or args.undo_ui: args.recovery = True
     app = args.app.resolve()
     assert app.is_file()

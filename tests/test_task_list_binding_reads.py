@@ -10,7 +10,7 @@ import time
 import unittest
 import uuid
 
-from test_tasks import Fixture, HGS, agent_record
+from test_tasks import Fixture, HGS, TMUX, agent_record
 from test_watch import Stream
 
 
@@ -37,9 +37,11 @@ class TaskListBindingReads(Fixture):
                                                                    "output": "x" * 65536}})))
 
     def measured(self, *args, **extra_env):
-        """Read this child's final I/O before reaping; no host counters/cache drops."""
+        """Read this child's own reported I/O; no host counters/cache drops."""
+        report = self.root / f"io-report-{uuid.uuid4().hex}"
         with (self.root / "stdout").open("w+") as out, (self.root / "stderr").open("w+") as err:
-            child = subprocess.Popen([str(HGS), "task", *args], env=dict(self.env, **extra_env),
+            child = subprocess.Popen([str(HGS), "task", *args],
+                                     env=dict(self.env, HGS_TEST_IO_REPORT=str(report), **extra_env),
                                      stdin=subprocess.DEVNULL, stdout=out, stderr=err)
             try:
                 until = time.monotonic() + 30
@@ -47,15 +49,16 @@ class TaskListBindingReads(Fixture):
                     if time.monotonic() >= until:
                         self.fail("private task read exceeded 30 seconds")
                     time.sleep(.005)
-                counts = dict(line.split(":", 1) for line in Path(f"/proc/{child.pid}/io").read_text().splitlines())
                 code = child.wait()
                 out.seek(0)
                 err.seek(0)
+                counts = dict(line.split(" ", 1) for line in report.read_text().splitlines())
                 return code, out.read(), err.read(), int(counts["rchar"])
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+                report.unlink(missing_ok=True)
 
     def test_unassigned_page_reads_no_unrelated_bindings_and_polls_unchanged(self):
         for n in range(4):
@@ -86,6 +89,25 @@ class TaskListBindingReads(Fixture):
         self.assertNotEqual(code, 0)
         self.assertIn("only send and cancel take --agent", stderr)
         self.assertLess(read, 2 * 1024 * 1024, f"a refused caller read {read} bytes of unrelated state")
+
+    @unittest.skipUnless(TMUX, 'requires tmux')
+    def test_a_nested_command_does_not_inherit_the_io_report(self):
+        # HGS_TEST_IO_REPORT is stripped before dispatch, so a child the
+        # measured command spawns cannot inherit it and win the exclusive
+        # report. The listing command necessarily reaches the backend tmux shim.
+        report = self.root / f"io-report-{uuid.uuid4().hex}"
+        probe = self.root / "probe.txt"
+        self.script("tmux", '#!/bin/sh\nprintf "%s" "${HGS_TEST_IO_REPORT-unset}" > "' + str(probe) +
+                    '"\n[ -d "' + str(self.socket.parent) + '" ] || { echo "private tmux socket directory is gone" >&2; exit 97; }\nexec ' +
+                    TMUX + ' -S "' + str(self.socket) + '" -f /dev/null "$@"\n')
+        result = subprocess.run([str(HGS), "ls", "--json", "--local", "--no-archives"],
+                                env=dict(self.env, HGS_TEST_IO_REPORT=str(report)),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(probe.read_text(), "unset", "a nested hgs inherited HGS_TEST_IO_REPORT")
+        self.assertTrue(report.exists(), "the measured top-level ls did not write the report")
+        self.assertIn("rchar ", report.read_text())
+        report.unlink(missing_ok=True)
 
     def test_media_metadata_and_legacy_rows_stay_equal_after_routing_cache_warmup(self):
         data = b"synthetic attachment bytes"

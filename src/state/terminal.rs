@@ -132,12 +132,12 @@ fn validate(request: &Request) -> Result<()> {
         _ => Err("Unsupported terminal action".into()),
     }
 }
-
+const TERMINAL_CHANGED: &str = "Terminal no longer belongs to this exact live session";
 
 fn checked(name: &str, request: &Request) -> Result<Value> {
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    expect_or(name, &request.expected_run_id, &request.expected_conversation_id, TERMINAL_CHANGED)?;
     if opencode::exists(name) {return Err(backend::OPENCODE_TERMINAL.text().into());}
     if dsh::exists(name) {
         return Err(backend::DEEPSEEK_TERMINAL.text().into());
@@ -149,7 +149,7 @@ fn checked(name: &str, request: &Request) -> Result<Value> {
         || !process_alive(&record)
         || !matches(&record, panes_of(&live()?, &record))
     {
-        return Err("Terminal no longer belongs to this exact live session".into());
+        return Err(TERMINAL_CHANGED.into());
     }
     Ok(record)
 }

@@ -160,6 +160,44 @@ class Accounts(unittest.TestCase):
         self.assertEqual(json.loads(self.run_hgs('account','model-settings','code').stdout)['defaults'],dict(model='',effort=''))
         self.assertEqual((home/'config.toml').read_bytes(),original)
 
+    def test_claude_unavailable_model_catalogs_offer_terminal_recovery_without_saving(self):
+        self.add('work','claude')
+        home=self.config/'accounts/work'
+        directory=home/'cache/model-catalog';directory.mkdir(parents=True)
+        path=directory/'organization-account-cc.json'
+        calls=self.root/'claude-calls'
+        native=self.bin/'claude'
+        native.write_text('#!/bin/sh\nprintf called >> "'+str(calls)+'"\n')
+        native.chmod(0o755)
+        now=int(time.time()*1000)
+        healthy=dict(version=2,fetchedAt=now,staleAt=now+60000,catalog=dict(surface='cc',state={},config=dict(models=[
+            dict(id='claude-current',name='Current',section='main',thinking=dict(type='effort',effort_options=[dict(id='high')]))])))
+        path.write_text(json.dumps(healthy))
+        settings=json.loads(self.run_hgs('account','model-settings','work').stdout)
+        self.assertFalse(settings['catalog_unavailable'])
+        saved=json.loads(self.run_hgs('account','model-defaults','work','--model','claude-current','--effort','high','--revision',settings['revision']).stdout)
+        before=(self.config/'accounts.json').read_bytes()
+        for state in ('missing','empty','stale'):
+            path.unlink(missing_ok=True)
+            if state!='missing':
+                value=json.loads(json.dumps(healthy))
+                if state=='empty':value['catalog']['config']['models']=[]
+                else:value['staleAt']=0
+                path.write_text(json.dumps(value))
+            settings=json.loads(self.run_hgs('account','model-settings','work').stdout)
+            self.assertTrue(settings['catalog_unavailable'],state)
+            error=self.run_hgs('account','model-defaults','work','--model','claude-other','--revision',saved['revision'],ok=False)
+            self.assertIn(b'The Claude model list is unavailable. Open Terminal, run /model in Claude, then refresh.',error.stderr,state)
+            self.assertEqual((self.config/'accounts.json').read_bytes(),before,state)
+        path.write_text(json.dumps(healthy))
+        settings=json.loads(self.run_hgs('account','model-settings','work').stdout)
+        self.assertFalse(settings['catalog_unavailable'])
+        error=self.run_hgs('account','model-defaults','work','--model','claude-other','--revision',saved['revision'],ok=False)
+        self.assertIn(b"The model is unavailable in this account's native catalog.",error.stderr)
+        self.assertNotIn(b'Open Terminal',error.stderr)
+        self.assertEqual((self.config/'accounts.json').read_bytes(),before)
+        self.assertFalse(calls.exists(),'catalog reads and refusals must not invoke Claude')
+
     def test_model_defaults_reads_ignore_newer_entries_and_writes_preserve_them_verbatim(self):
         self.add('code','codex')
         home=self.config/'accounts/code'
@@ -655,7 +693,7 @@ for line in sys.stdin:
     def test_explicit_agent_install_is_allowlisted_and_failed_download_never_runs(self):
         # Unix runs npm or the vendors' install.sh; Windows gets install.ps1 (src/accounts/install.rs).
         for provider,package,url in (('codex','@openai/codex',''),('claude','','https://claude.ai/install.sh'),
-                                     ('kimi','','https://code.kimi.com/kimi-code/install.sh'),('dsh','@deepseek-ai/dsh@0.2.2-rc.1','')):
+                                     ('kimi','','https://code.kimi.com/kimi-code/install.sh'),('dsh','@deepseek-ai/dsh@0.2.2-rc.5','')):
             result=json.loads(self.run_hgs('account','install',provider,'--dry-run').stdout)
             self.assertEqual(result,{'provider':provider,'package':package,'installer_url':url,'dry_run':True})
         self.run_hgs('account','install','arbitrary-command',ok=False)

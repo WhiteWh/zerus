@@ -444,6 +444,23 @@ os.execv(__HGS__,[__HGS__]+sys.argv[1:])
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.strip(), 'legacy-command')
 
+    def test_creation_recipe_refuses_before_bootstrap_while_the_writer_is_dormant(self):
+        sid, run = str(uuid.uuid4()), str(uuid.uuid4())
+        name = 'codex/p/dormant'
+        state = self.root / 'absent-creation-state'
+        env = dict(self.env, HGS_SESSION=name, HGS_SESSION_ID=sid, HGS_RUN_ID=run,
+                   HGS_LAUNCH_SESSION_ID=sid, HGS_AGENT='codex', HGS_TRACKING='1',
+                   HGS_TERMINAL_NAME=name, HGS_STATE_DIR=str(state))
+        for layout in ('first', 'id'):
+            with self.subTest(layout=layout):
+                result = subprocess.run([str(test_pause.HGS), '--run',
+                                         f'sid-create1:{sid}:{run}:{layout}', '/bin/echo', 'must-not-start'],
+                                        env=env, text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('The session-labels writer is unavailable', result.stderr)
+                self.assertFalse(state.exists())
+
     def test_a_required_auto_recipe_keeps_its_nonzero_resume_count(self):
         self.use_required_helper()
         escaped = ''.join(c if c.isascii() and c.isalnum() else '-' for c in str(self.project.resolve()))
@@ -643,6 +660,12 @@ os.execv(__HGS__, [__HGS__] + sys.argv[1:])
             with self.subTest(agent=agent):
                 source = self.start(agent)
                 original = self.binding(source)
+                if agent == 'kimi':
+                    # Kimi Fork requires its source instance lock closed
+                    # (01fd4d73f / #2343): pause the source first, unlike the
+                    # live-fork coverage kept for Claude and Codex.
+                    self.wait(lambda: self.binding(source).get('activity') == 'idle')
+                    self.pause_settled(source)
                 self.hgs('fork', source, '-n', 'child', '-d',
                          '--expected-run-id', original['run_id'],
                          '--expected-conversation-id', original['conversation_id'])

@@ -156,12 +156,18 @@ pub(super) fn run(writer: Guard, control: Arc<host::Control>) -> Result<Vec<u8>>
         owner.check()?;
         if string(&frame.binding, "session_id").is_empty() || frame.resolve_send_label() {
             let request = frame.request_guard()?;
-            crate::state::resolve_effort_label(
+            let stale_refusal = match frame.operation {
+                host::frame::Operation::Effort => EFFORT_TARGET_CHANGED,
+                host::frame::Operation::Settings => SETTINGS_TARGET_CHANGED,
+                host::frame::Operation::Send => input::SEND_TARGET_CHANGED,
+            };
+            crate::state::resolve_picker_label(
                 string(&frame.binding, "name"),
                 crate::state::LabelGuard::Given {
                     run: request.expected_run_id,
                     conversation: request.expected_conversation_id,
                 },
+                Some(stale_refusal),
             )
             .map_err(|error| match error.value {
                 Some(value) => crate::state::session_id::refuse((error.text, value)),

@@ -18,7 +18,7 @@ import { setMachineFilter, setPage, setProjectFilter, setAccountFilter, setFolde
 import { flag, num, setSetting } from "../../store/settings";
 import { accountTooltip, balanceTitle, clock, summaryText, usageLoading, windowsAt } from "../lib/usage";
 import { machineKey } from "./machines-ui";
-import { accountIdentity, accountTone, accountsNote, cpuFigure, level, loadTip, memoryFigure, metricsLoading, sampleNote, sampleTip, sessionsLabel } from "./overview-ui";
+import { accountIdentity, accountTone, accountsNote, cpuFigure, gpuFigure, level, loadTip, memoryFigure, metricsLoading, sampleNote, sampleTip, sessionsLabel, vramFigure, type Figure } from "./overview-ui";
 import { useLocalSpeed } from "../lib/localSpeed";
 import { tr } from "../../i18n";
 
@@ -36,6 +36,19 @@ function LoadBar(props: { percent?: number; fresh: boolean }) {
   return (
     <div class="ov-load" data-level={level(props.percent, props.fresh)} title={loadTip(props.percent, props.fresh)}>
       <i style={{ width: `${props.percent === undefined ? 0 : Math.max(0, Math.min(100, props.percent))}%` }} />
+    </div>
+  );
+}
+
+function MachineMeter(props: { label: string; figure: Figure; fresh: boolean }) {
+  return (
+    <div class="ov-mm" title={props.figure.tip}>
+      <span class="ov-mlabel">{props.label}</span>
+      <span class="ov-mline">
+        <b class="ov-mval tabular" data-level={level(props.figure.percent, props.fresh)}>{props.figure.value}</b>
+        <LoadBar percent={props.figure.percent} fresh={props.fresh} />
+      </span>
+      <span class="ov-mdetail ell">{props.figure.detail}</span>
     </div>
   );
 }
@@ -58,22 +71,12 @@ function MachineCard(props: { m: MachineCardModel; stats: OverviewStats; now: nu
         <button class="icon-btn small" data-tip={tr("Machine settings")} aria-label={tr("Machine settings")} onClick={() => { requestMachine(machineKey(props.m.computer)); setPage("machines"); }}><Icon name="settings" size={14} /></button>
       </header>
       <div class="ov-mmeters">
-        <div class="ov-mm" title={cpu().tip}>
-          <span class="ov-mlabel">{tr("CPU")}</span>
-          <span class="ov-mline">
-            <b class="ov-mval tabular" data-level={level(cpu().percent, c().fresh)}>{cpu().value}</b>
-            <LoadBar percent={cpu().percent} fresh={c().fresh} />
-          </span>
-          <span class="ov-mdetail">{cpu().detail}</span>
-        </div>
-        <div class="ov-mm" title={memory().tip}>
-          <span class="ov-mlabel">{tr("Memory")}</span>
-          <span class="ov-mline">
-            <b class="ov-mval tabular" data-level={level(memory().percent, c().fresh)}>{memory().value}</b>
-            <LoadBar percent={memory().percent} fresh={c().fresh} />
-          </span>
-          <span class="ov-mdetail">{memory().detail}</span>
-        </div>
+        <MachineMeter label={tr("CPU")} figure={cpu()} fresh={c().fresh} />
+        <MachineMeter label={tr("Memory")} figure={memory()} fresh={c().fresh} />
+        <For each={props.m.meta?.metrics.gpus}>{(gpu) => <>
+          <MachineMeter label={tr("GPU")} figure={gpuFigure(gpu)} fresh={c().fresh} />
+          <MachineMeter label={tr("VRAM")} figure={vramFigure(gpu)} fresh={c().fresh} />
+        </>}</For>
       </div>
       <footer class="ov-mfoot">
         <button class="su-link" title={c().fresh ? tr("View sessions on %1", props.m.name) : tr("View last known sessions on %1", props.m.name)} onClick={openSessions}>

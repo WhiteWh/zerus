@@ -340,6 +340,9 @@ export const activityPort: ActivityPort = {
   receiptPage: (target, cursor) => invoke<Record<string, unknown>>("codex_receipt_page", {
     computer: target.computer, key: target.key, run_id: target.runId, conversation_id: target.conversationId, cursor,
   }),
+  inheritedHistory: (target, before, after) => invoke<Record<string, unknown>>("codex_inherited_history", {
+    computer: target.computer, key: target.key, run_id: target.runId, conversation_id: target.conversationId, before, after,
+  }),
   follow: (request) => source?.follow(request) ?? Promise.resolve(),
   unfollow: (computer, key) => source?.unfollow(computer, key) ?? Promise.resolve(),
   older: (computer, key, before, limit) => source?.older?.(computer, key, before, limit) ?? Promise.resolve(false),
@@ -508,6 +511,114 @@ export async function queueReadMarks(marks: ReadMark[]): Promise<ReadMark[] | un
 export async function sessionReference(target: Target, archiveId: string | null): Promise<string> {
   if (!inTauri()) throw "Actions need the desktop app.";
   return invoke<string>("session_reference", { target, archiveId });
+}
+
+/** The advisor identity as verified when a computer's binding was selected. */
+export interface AdvisorIdentity {
+  name: string;
+  session_id: string;
+  agent: string;
+  account: string;
+  run: string;
+  conversation: string;
+  /** The `zerus://session?...` reference of this exact binding. */
+  reference: string;
+}
+
+/** The owner-selected advisor for one saved session. */
+export interface AdvisorBinding {
+  id: string;
+  machine: string;
+  at: number;
+  authorized_by: unknown;
+  advisor: AdvisorIdentity;
+}
+
+export async function advisorBinding(computer: string, requester: string): Promise<{ binding: AdvisorBinding | null }> {
+  if (!inTauri()) return { binding: null };
+  return invoke<{ binding: AdvisorBinding | null }>("advisor_binding", { computer, requester });
+}
+
+/** One open wait of a waiter: the in-flight consultation evidence. */
+export interface AdvisorWaitEvidence {
+  wait_id: string;
+  state: string;
+  acknowledged: boolean;
+  label: string;
+  /** The task reference the reservation names, parsed from the label. */
+  task_ref?: string;
+  /** The pinned attempt the reservation names, parsed from the label. */
+  attempt?: string;
+  /** The task's exact current managed attempt, when this read resolved it. */
+  current_attempt?: string;
+  /**
+   * The reservation's attempt is the task's exact current attempt. A
+   * superseded attempt, or a task this read could not resolve, is false: the
+   * wait is stale evidence and never consulting.
+   */
+  binds_current_attempt: boolean;
+  binds_current_turn?: boolean;
+  created: number;
+  deadline?: number;
+  overdue: boolean;
+  /** The wait's label follows the advisor reservation convention. */
+  advisor_wait: boolean;
+  /** The wait's producer is the bound advisor at its bound run. */
+  producer_match: boolean;
+  /** The wait's producer run as the journal holds it. */
+  producer_run: string;
+}
+
+/** The in-flight consultation evidence of a computer: the bounded open waits
+ * of one exact waiter. Consulting comes from this, never from a generic
+ * acknowledgement or a busy flag alone. */
+export async function advisorConsulting(
+  computer: string,
+  requester: string,
+  run: string,
+  conversation: string,
+): Promise<AdvisorWaitEvidence[]> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  const value = await invoke<{ waits: AdvisorWaitEvidence[] }>("advisor_consulting", {
+    computer,
+    requester,
+    waiterRun: run,
+    waiterConversation: conversation,
+  });
+  return value.waits ?? [];
+}
+
+/** Select an advisor for one session by a durable ID or session reference. */
+export async function selectAdvisor(computer: string, requester: string, reference: string): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<void>("select_advisor", { computer, requester, reference });
+}
+
+export async function clearAdvisor(computer: string, requester: string): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<void>("clear_advisor", { computer, requester });
+}
+
+/**
+ * Cancel one exact open wait of one exact waiter: the advisor pilot's
+ * manual-continuation path. A deliberate owner operation on that one
+ * dependency; it changes no other wait and needs no producer ticket.
+ */
+export async function waitCancel(
+  computer: string,
+  machineId: string,
+  waitId: string,
+  run: string,
+  conversation: string,
+): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<null>("wait_cancel", {
+    computer,
+    machineId,
+    waitId,
+    run,
+    conversation,
+  });
 }
 
 /** The command that opens the session in a terminal, written for this computer's shell. */
@@ -720,6 +831,7 @@ export type AccountEditKind = "rename" | "default" | "remove" | "permissions" | 
 export interface AccountModelCatalog {
   models: import("./types").CatalogModel[];
   defaults: {model:string;effort:string}; provider_defaults: {model:string;effort:string}; effort_supported:boolean;
+  catalog_unavailable?: boolean;
 }
 export interface AccountEditValues {label?:string;mode?:string;model?:string;effort?:string;color?:string;emoji?:string}
 export interface AccountEditView { handle: string; kind: AccountEditKind; label: string; machine: string; provider: string; permission_mode?:string; compact_on_expiry?:boolean; permission_detail?:string; models?:AccountModelCatalog|null; permissions?:PermissionEditor|null;
@@ -1094,6 +1206,8 @@ export const creationDetails = (id: string) => desktopNewSession<string | null>(
 export const creationAction = (id: string, action: CreationAction) => desktopNewSession<void>("creation_action", { id, action });
 /** Edit choices…: the operation while it can still be edited, else null. A read. */
 export const creationPlan = (id: string) => desktopNewSession<Record<string, unknown> | null>("creation_plan", { id });
+/** The one refused-card action; the host alone confirms and runs the unchanged local command. */
+export const creationRecoverReceipts = (id: string) => desktopNewSession<void>("creation_recover_receipts", { id });
 
 /**
  * `creations`: each changed card, or `{ id, removed: true }` for an evicted operation; resolves with the stop
@@ -1135,6 +1249,25 @@ export const listDirectories = (computer: ComputerId, path: string, hidden: bool
 /** New folder in the folder browser: its receipt. A lost one is read again, never sent again. */
 export const createDirectory = (computer: ComputerId, path: string) => desktopNewSession<Record<string, unknown>>("create_directory", { computer, path });
 /** The system folder dialog on this computer; null when cancelled. */
+type ClaudeGatewaySelection = { enabled: boolean; port: number; model: string };
+export interface ClaudeGatewayView {
+  status: "not_detected" | "unconfigured" | "ready";
+  reason: "no_listener" | "missing_profile" | "disabled" | "messages_unavailable" | "route_unverified" | "credential_unavailable" | "claude_unavailable" | "verified" | "owner_confirmed";
+  profile: { revision: string; selection: ClaudeGatewaySelection; owner_confirmation?: string } | null;
+  default_port: number;
+  confirmation_reference?: string | null;
+}
+type ClaudeGatewayRead = { op: "status" }
+  | { op: "set"; expected_revision: string | null; selection: ClaudeGatewaySelection }
+  | { op: "confirm_route"; expected_revision: string;
+    decision: { action: "confirm"; credential_reference: string } | { action: "revoke" } };
+type ClaudeGatewayLaunch = { op: "launch"; revision: string; directory: string; launch_id: string };
+export function claudeGateway(request: ClaudeGatewayRead): Promise<ClaudeGatewayView>;
+export function claudeGateway(request: ClaudeGatewayLaunch): Promise<{ launch_id: string }>;
+export function claudeGateway(request: ClaudeGatewayRead | ClaudeGatewayLaunch) {
+  return desktop<ClaudeGatewayView | { launch_id: string }>("claude_gateway", { request });
+}
+
 export const pickLocalFolder = (start: string) => desktopNewSession<string | null>("pick_local_folder", { start });
 export const localFolderExists = (path: string) => desktopNewSession<boolean>("local_folder_exists", { path });
 /** Task 200: New team's folder check on this computer (Qt PathProbe): it exists, and it holds `.git`. */

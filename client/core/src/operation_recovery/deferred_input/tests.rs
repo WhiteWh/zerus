@@ -52,6 +52,23 @@ fn the_record_round_trips_and_refuses_unknown_fields() {
 }
 
 #[test]
+fn a_fresh_send_marks_its_bound_clear_without_changing_ordinary_checkpoints() {
+    let ordinary = Checkpoint::reserve(intent(Kind::Send));
+    assert_eq!(ordinary.fresh_clear_id, None);
+    let mut fresh = ordinary.clone();
+    fresh.fresh_clear_id = Some("11111111-1111-4111-8111-111111111111".into());
+    assert!(fresh.valid());
+    let text = serde_json::to_string(&fresh).unwrap();
+    assert_eq!(serde_json::from_str::<Checkpoint>(&text).unwrap(), fresh);
+    let mut wrong_kind = Checkpoint::reserve(intent(Kind::Answer));
+    wrong_kind.fresh_clear_id = fresh.fresh_clear_id.clone();
+    assert!(!wrong_kind.valid());
+    let mut wrong_id = fresh;
+    wrong_id.fresh_clear_id = Some("not-a-clear-id".into());
+    assert!(!wrong_id.valid());
+}
+
+#[test]
 fn every_inconsistent_field_is_invalid() {
     let good = Checkpoint::reserve(intent(Kind::Send));
     type Change = Box<dyn Fn(&mut Checkpoint)>;

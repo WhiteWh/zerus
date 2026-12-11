@@ -22,6 +22,11 @@ export interface ActivitySource {
   loadingOlder(): boolean;
   /** No older page to read: the view never asks for one. */
   olderDone(): boolean;
+  hasEarlierNative?(): boolean;
+  hasNewerNative?(): boolean;
+  loadNewerNative?(): void;
+  showLatestNative?(): void;
+  inheritedError?(): string | undefined;
   /** The session left the list and its Activity stopped. */
   ended(): boolean;
   /** Reads before the oldest event, optionally from a saved reading window's cursor. */

@@ -34,10 +34,11 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     }
     let _bindings = try_bindings(Duration::from_secs(2))
         .ok_or("OpenCode session writer is busy; no message was sent")?;
-    expect(
+    expect_or(
         name,
         string(&request, "expected_run_id"),
         string(&request, "expected_conversation_id"),
+        REQUEST_TARGET_CHANGED,
     )?;
     let record = binding(name)?;
     check_request_identity(&record, &request)?;

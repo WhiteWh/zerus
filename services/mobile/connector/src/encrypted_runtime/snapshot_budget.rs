@@ -2,7 +2,7 @@
 //! Current rows and other metadata are never candidates for removal.
 use super::{alerts, encoded, Failure, Result, Value};
 
-const PLAIN_BYTES: usize = 1024 * 1024;
+pub(super) const PLAIN_BYTES: usize = 1024 * 1024;
 const PREVIEW_ROWS: usize = 50;
 
 fn preview(row: &Value) -> Option<(Vec<usize>, u64)> {

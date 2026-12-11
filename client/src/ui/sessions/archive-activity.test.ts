@@ -86,6 +86,7 @@ import type { ActivitySource } from "../../store/activitySource";
 import { followedFor } from "../../store/actions";
 import { archive, archivedSession } from "../../store/archive";
 import { applyBatch, toSession } from "../../store/catalog";
+import { desktopService } from "../../store/desktopService";
 import { restoreSession } from "../../store/restores";
 import { selected, setPage, setSelectedKey, setStateFilter } from "../../store/ui";
 import { snapshotOf } from "./actions-ui";
@@ -122,7 +123,7 @@ describe("the Activity view with a read-only source", () => {
     const source = readOnlySource();
     expect(transcriptOf(source).map((i) => i.kind)).toEqual(["user", "tools", "agent"]);
     for (const row of rows) {
-      expect(paneStates(source, row)).toEqual({ archived: false, working: false, attention: false, error: false, offline: false, ended: false, failure: "" });
+      expect(paneStates(source, row)).toEqual({ archived: false, working: false, attention: false, error: false, offline: false, listDelayed: false, ended: false, failure: "" });
     }
     // Its older pages are done: scrolling to the top reads nothing.
     expect(readsOlder(source)).toBe(false);
@@ -142,6 +143,28 @@ describe("the Activity view with a read-only source", () => {
     expect(paneStates(live, rows[2]).error).toBe(true);
     expect(paneStates(live, rows[4]).archived).toBe(true);
     expect(readsOlder(live)).toBe(true);
+  });
+
+  it("keeps a transient delay silent and reports a service disconnect as offline", () => {
+    const live = readOnlySource({ readOnly: undefined });
+    const service = {
+      connected: true, epoch: "fixture", generation: 1, background: {}, local_catalog_delayed: true,
+      attention_counts: null, automatic_approvals: null, details_available: true, code: "",
+    };
+    const previous = desktopService.state();
+    desktopService.apply(service);
+    const computer = (status: string) => applyBatch({ ...emptyBatch(), computers: [{ computer: "", status, attempt: 0 }] });
+    try {
+      computer("live");
+      expect(paneStates(live, rows[3])).toMatchObject({ listDelayed: false, offline: false });
+      expect(paneStates(live, { ...rows[3], computer: "studio" }).listDelayed).toBe(false);
+      desktopService.apply({ ...service, connected: false });
+      computer("reconnecting");
+      expect(paneStates(live, rows[3])).toMatchObject({ listDelayed: false, offline: true });
+    } finally {
+      desktopService.apply(previous ?? { ...service, connected: false });
+      computer("live");
+    }
   });
 });
 

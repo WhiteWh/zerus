@@ -453,8 +453,10 @@ else if (process.argv[2] === 'login') {
         offline = self.root / 'offline'
         offline.mkdir()
         (offline / 'peer').write_text('')
+        offline_peer = dict(host='peer', ok=False, error='offline', error_detail='fixture offline',
+                            projects={}, sessions=[])
         box = self.json('@peer', 'ls', '--json', FAKE_SSH_OFFLINE_DIR=str(offline))
-        self.assertEqual(box, dict(host='peer', ok=False, error='offline', error_detail='fixture offline', projects={}, sessions=[]))
+        self.assertEqual(box, offline_peer)
         refused = 'ssh: connect to host peer port 22: Connection refused\r\n'
         box = self.json('@peer', 'ls', '--json', **self.canned(stderr=refused, code=255))
         self.assertEqual((box['error'], box['error_detail']), ('offline', refused.strip()))
@@ -465,9 +467,12 @@ else if (process.argv[2] === 'login') {
         argv = self.calls()[-1]
         self.assertEqual(argv[-2:], ['peer', '~/.local/bin/hgs ls --local --json'])
         self.assertEqual(argv[:4], ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3'])
-        fleet = self.json('ls', '--json', HGS_PEERS='peer other', **self.canned(stdout=json.dumps(remote)))
-        self.assertEqual([box['host'] for box in fleet], ['win-client', 'peer-self', 'peer-self'])
-        self.assertEqual([call[-2] for call in self.calls()[-2:]], ['peer', 'other'])
+        previous_calls = len(self.calls())
+        fleet = self.json('ls', '--json', HGS_PEERS='peer other', FAKE_SSH_OFFLINE_DIR=str(offline),
+                          **self.canned(stdout=json.dumps(remote)))
+        self.assertEqual([box['host'] for box in fleet], ['win-client', 'peer', 'peer-self'])
+        self.assertEqual(fleet[1:], [offline_peer, remote])
+        self.assertCountEqual([call[-2] for call in self.calls()[previous_calls:]], ['peer', 'other'])
 
     def test_exit_codes_and_link_states_pass_through(self):
         result = self.hgs('@peer', 'send', 'claude/p', '--json', input='{"text":"hi"}', **self.canned(code=7))

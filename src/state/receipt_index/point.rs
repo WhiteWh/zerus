@@ -361,22 +361,22 @@ fn claude_outbox_identity(name: &str, query: &OutboxQuery) -> bool {
         && uuid(&query.expected_conversation_id)
 }
 
-/// Read one final native Claude receipt. No transcript search, pane input,
-/// or replay can result from a missing or non-final receipt.
+/// Observe one native Claude receipt. An exact unknown head may acquire late
+/// proof from its bound transcript. Observation never sends or retries input.
 pub(in crate::state) fn claude_outbox_status(state: &Path, name: &str, bytes: &[u8]) -> Result<Value> {
     let query: OutboxQuery = serde_json::from_slice(bytes).map_err(|_| "Invalid Claude outbox query")?;
     if !claude_outbox_identity(name, &query) {
         return Err("Invalid Claude outbox identity".into());
     }
-    let receipt = original(state, Source::Terminal, &query.request_id)
+    let original = original_bytes(state, Source::Terminal, &query.request_id)
         .map_err(|_| "Original Claude delivery is unconfirmed")?;
-    claude_outbox_submission(name, &query, receipt)
+    claude_outbox_evidence(state, name, &query, &original, None)
 }
 
 /// The explicit check classifies one bounded snapshot. In particular a failure
 /// to prove submission cannot trigger a second open to look for refusal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(in crate::state) fn observe_claude_outbox(state: &Path, name: &str, bytes: &[u8]) -> Result<Value> {
+pub(in crate::state) fn observe_claude_outbox(state: &Path, name: &str, bytes: &[u8], machine: &str) -> Result<Value> {
     let query: OutboxQuery = serde_json::from_slice(bytes).map_err(|_| "Invalid Claude outbox query")?;
     // Typed terminal refusals retain their existing bounded identity rules;
     // positive Claude receipts additionally require canonical run/CID UUIDs.
@@ -386,23 +386,36 @@ pub(in crate::state) fn observe_claude_outbox(state: &Path, name: &str, bytes: &
     let original = original_bytes(state, Source::Terminal, &query.request_id)
         .map_err(|_| "Original Claude delivery is unconfirmed")?;
     if claude_outbox_identity(name, &query) {
-        if let Ok(receipt) = decode_metadata(&original, Source::Terminal, &query.request_id) {
-            if let Ok(submission) = claude_outbox_submission(name, &query, receipt) {
-                return Ok(submission);
-            }
+        if let Ok(submission) = claude_outbox_evidence(state, name, &query, &original, Some(machine)) {
+            return Ok(submission);
         }
     }
     terminal_outbox_refusal_from_bytes(name, &query, &original)
 }
 
-fn claude_outbox_submission(name: &str, query: &OutboxQuery, receipt: Original) -> Result<Value> {
-    if !receipt.claude_outbox || receipt.status != "submitted" || receipt.transport != "terminal"
+fn claude_outbox_evidence(state: &Path, name: &str, query: &OutboxQuery, bytes: &[u8], machine: Option<&str>) -> Result<Value> {
+    let mut receipt = decode_metadata(bytes, Source::Terminal, &query.request_id).map_err(str::to_owned)?;
+    if !receipt.claude_outbox || receipt.transport != "terminal"
         || receipt.request_id != query.request_id || receipt.name != name
         || receipt.run_id != query.expected_run_id || receipt.conversation_id != query.expected_conversation_id
         || receipt.digest != query.input_sha256 || receipt.first_message || !receipt.agent_id.is_empty()
-        || !matches!(receipt.native.as_str(), Some("transcript" | "queue"))
         || !receipt.submitted_at.is_finite() || receipt.submitted_at <= 0.0
     {
+        return Err("Original Claude delivery is unconfirmed".into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if receipt.status == "in_progress" {
+        if let Some(proof) = late_claude_outbox(state, bytes, &receipt, machine) {
+            // Return a positive observation for the original outbox request.
+            // The on-disk receipt stays intact and cannot authorize replay.
+            receipt.status = "submitted".into();
+            receipt.native = json!("transcript");
+            receipt.native_input = proof;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (state, machine, &mut receipt);
+    if receipt.status != "submitted" || !matches!(receipt.native.as_str(), Some("transcript" | "queue")) {
         return Err("Original Claude delivery is unconfirmed".into());
     }
     let native_input = if receipt.native == "transcript"
@@ -417,6 +430,47 @@ fn claude_outbox_submission(name: &str, query: &OutboxQuery, receipt: Original) 
         "conversation_id":receipt.conversation_id,"input_sha256":query.input_sha256,
         "transport":receipt.transport,"native":receipt.native,"native_input":native_input,
         "submitted_at":receipt.submitted_at}))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn late_claude_outbox(state: &Path, bytes: &[u8], receipt: &Original, machine: Option<&str>) -> Option<Value> {
+    use sha2::{Digest, Sha256};
+
+    let original: Value = serde_json::from_slice(bytes).ok()?;
+    if original["delivery"] != "uncertain"
+        || original["uncertain_reason"] != input::settle::NO_SUBMISSION
+        || super::super::root() != state
+    {
+        return None;
+    }
+    let text = original["submitted_text"].as_str().filter(|text| !text.is_empty())?;
+    let machine = match machine {
+        Some(machine) => machine.to_owned(),
+        None => super::super::session_action::status_machine(&crate::config::Config::load().ok()?).ok()?,
+    };
+    let record = super::super::storage::read_metadata(&receipt.name).ok()?;
+    let target = super::super::session_graph::target_receipt_for_machine(&record, &machine)?;
+    if record["run_id"] != receipt.run_id || record["conversation_id"] != receipt.conversation_id
+        || record["input_pending_request"] != receipt.request_id
+        || record["input_pending_digest"] != receipt.digest
+        || record["input_pending_text_sha256"] != format!("{:x}", Sha256::digest(text.as_bytes()))
+        || record["input_pending_at"].as_f64() != Some(receipt.submitted_at)
+        || !string(&record, "expected_id").is_empty()
+        || delivery_binding(&record, &target)? != original["delivery_binding"]
+        || receipt.delivery_binding.as_ref()?.provider != "claude"
+    {
+        return None;
+    }
+    // Older receipts carry the pre-paste reservation time only. It cannot
+    // prove which Enter produced a queued row, even when its text matches.
+    let anchor = original.get("claude_outbox_transcript")?;
+    let proof = input::settle::late_queued_proof(&record, text, receipt.submitted_at, anchor)?;
+    if super::super::storage::read_metadata(&receipt.name).ok()? != record
+        || original_bytes(state, Source::Terminal, &receipt.request_id).ok()? != bytes
+    {
+        return None;
+    }
+    Some(proof)
 }
 
 /// Historical proof only: no name resolution, current-session read, SQL,

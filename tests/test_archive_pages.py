@@ -1,6 +1,8 @@
 """Indexed archive pages on private synthetic records; no agent or live mark is touched."""
 import json
 import hashlib
+import helper_custody
+import errno
 import os
 import shlex
 from pathlib import Path
@@ -14,55 +16,90 @@ import uuid
 import time
 if os.name == 'posix':
     import fcntl
-    import select
 
 REPO=Path(__file__).resolve().parents[1]
 HGS=Path(os.environ.get('HGS_TEST_BIN',REPO/'target/debug/hgs')).resolve()
 
-class HelperCustody:
-    """An inherited lifetime channel for this fixture's commands and helpers.
 
-    Only the private command receives the writer. The unchanged Unix launcher
-    passes it to detached helpers, including those not yet at lease admission.
-    No helper writes to or explicitly closes it: kernel EOF follows their exit.
-    """
-    def __init__(self):
-        self.reader,self.writer=os.pipe()
-        self.settled=False
-    def run(self,*args,**kwargs):
-        if self.writer is None:
-            raise RuntimeError('The fixture helper scope is already closing')
-        kwargs['pass_fds']=(*kwargs.get('pass_fds',()),self.writer)
-        return subprocess.run(*args,**kwargs)
-    def close_writer(self):
-        if self.writer is not None:
-            writer,self.writer=self.writer,None
-            os.close(writer)
-    def wait_until(self,deadline):
-        self.close_writer()
-        remaining=deadline-time.monotonic()
-        if remaining<=0:
-            raise TimeoutError('Fixture helpers did not exit before teardown')
-        readable,_,_=select.select([self.reader],[],[],remaining)
-        if not readable or time.monotonic()>deadline:
-            raise TimeoutError('Fixture helpers did not exit before teardown')
-        if os.read(self.reader,1)!=b'':
-            raise RuntimeError('The fixture helper lifetime channel is not EOF')
-        self.settled=True
-    def close(self):
+def _io_report_lines(root):
+    """Each HGS_TEST_IO_REPORT file: name, wall-clock mtime, and its rchar line."""
+    report_dir = root / 'io-reports'
+    if not report_dir.is_dir():
+        return []
+    reports = []
+    for path in sorted(report_dir.iterdir()):
         try:
-            self.close_writer()
-        finally:
-            if self.reader is not None:
-                reader,self.reader=self.reader,None
-                os.close(reader)
+            st = path.stat()
+            rchar = next((line for line in path.read_text(errors='replace').splitlines()
+                          if line.startswith('rchar ')), 'rchar <absent>')
+        except OSError:
+            continue
+        reports.append((path.name, st.st_mtime, rchar))
+    return reports
+
+
+def _subtree_entries(root, rel):
+    """Remaining files under one subtree: rel path, size, mtime_ns, inode."""
+    target = root / rel
+    if not target.is_dir():
+        return []
+    entries = []
+    for p in target.rglob('*'):
+        try:
+            st = p.lstat()
+            entries.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino))
+        except OSError:
+            pass
+    return entries
+
+
+def _sqlite_sidecars(root):
+    """Remaining index.sqlite3* sidecars: rel path, size, mtime_ns, inode."""
+    entries = []
+    for p in root.rglob('index.sqlite3*'):
+        try:
+            st = p.lstat()
+            entries.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino))
+        except OSError:
+            pass
+    return entries
+
+
+def _diagnose_enotempty(root, teardown_start):
+    """Read-only diagnostic for the ENOTEMPTY race: name the surviving entries,
+    the io-reports written by each hgs child (a report whose mtime is later than
+    the fixture's teardown start is the late opener), and the subtrees a late
+    writer recreates. Never signals and never mutates the tree."""
+    entries = []
+    for p in root.rglob('*'):
+        try:
+            st = p.lstat()
+            entries.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino))
+        except OSError:
+            pass
+    reports = _io_report_lines(root)
+    late = [name for (name, mtime, _rchar) in reports if mtime > teardown_start]
+    print('ENOTEMPTY diag root={0}\n'
+          '  teardown_start={1}\n'
+          '  entries={2!r}\n'
+          '  io-reports={3!r}\n'
+          '  late-report={4!r}\n'
+          '  listing-metadata={5!r}\n'
+          '  certified={6!r}\n'
+          '  sidecars={7!r}'.format(
+              root, teardown_start, entries, reports, late,
+              _subtree_entries(root, 'state/listing-metadata'),
+              _subtree_entries(root, 'state/certified'),
+              _sqlite_sidecars(root)),
+          file=sys.stderr)
 
 
 class ArchivePages(unittest.TestCase):
     HELPER_TIMEOUT=30
     def setUp(self):
-        self.custody=HelperCustody() if os.name=='posix' else None
+        self.custody=helper_custody.HelperCustody() if os.name=='posix' else None
         self.cleanup_ready=False
+        self._io_seq=0
         # Cleanup owns this root explicitly. An unknown helper lifetime must
         # retain it; TemporaryDirectory's finalizer would delete it anyway.
         self.root=Path(tempfile.mkdtemp(prefix='zerus-archive-pages-'))
@@ -84,6 +121,16 @@ class ArchivePages(unittest.TestCase):
             self.addCleanup(self.launch.close)
             fcntl.flock(self.launch,fcntl.LOCK_EX)
     def command(self,*args,**kwargs):
+        argv = args[0] if args else None
+        if isinstance(argv, (list, tuple)) and argv and str(argv[0]) == str(HGS):
+            self._io_seq += 1
+            report_dir = self.root / 'io-reports'
+            report_dir.mkdir(parents=True, exist_ok=True)
+            first = argv[1] if len(argv) > 1 else 'hgs'
+            safe = ''.join(ch if ch.isalnum() else '_' for ch in str(first))
+            env = dict(kwargs.get('env') or os.environ)
+            env['HGS_TEST_IO_REPORT'] = str(report_dir / f'{self._io_seq:04d}-{safe}')
+            kwargs['env'] = env
         return self.custody.run(*args,**kwargs) if self.custody else subprocess.run(*args,**kwargs)
     def warm_listing(self):
         # Establish the complete ordinary reader before measuring warm I/O.
@@ -121,7 +168,13 @@ class ArchivePages(unittest.TestCase):
     def cleanup_fixture(self):
         try:
             if self.cleanup_ready:
-                shutil.rmtree(self.root)
+                teardown_start = time.time()
+                try:
+                    shutil.rmtree(self.root)
+                except OSError as error:
+                    if error.errno == errno.ENOTEMPTY:
+                        _diagnose_enotempty(self.root, teardown_start)
+                    raise
             else:
                 print(f'Fixture root retained: helper cleanup is unconfirmed: {self.root}',file=sys.stderr)
         finally:
@@ -158,6 +211,109 @@ class ArchivePages(unittest.TestCase):
         r=self.command([str(HGS),'archives','--json']+(['--bounded'] if bounded else []),input=json.dumps(query or {}),capture_output=True,text=True,env=self.env,timeout=30)
         if fail:self.assertNotEqual(r.returncode,0,r.stdout);return r
         self.assertEqual(r.returncode,0,r.stderr);return json.loads(r.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "private archive helper custody uses a Unix pipe")
+    def test_explicit_archive_page_waits_for_sqlite_contention(self):
+        record = self.record(0)
+        self.refresh()
+        self.assert_archive_sqlite_contention(
+            self.state / "archive-catalog-v1.sqlite3", [record["archive_id"]], "archive metadata index",
+        )
+
+    @unittest.skipUnless(os.name == "posix", "private archive helper custody uses a Unix pipe")
+    def test_explicit_archive_page_waits_for_an_attached_native_store(self):
+        from contextlib import closing
+
+        path = self.state / "dsh/archives-v1.sqlite3"
+        path.parent.mkdir(mode=0o700)
+        archive_id = str(uuid.uuid4())
+        record = dict(version=1, name="dsh/example/archived", agent="dsh", backend="dsh",
+                      archive_id=archive_id, session_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()),
+                      conversation_id=str(uuid.uuid4()), state="archived", archived_at=200, created=1)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                CREATE TABLE archive_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE archive_rows(id TEXT PRIMARY KEY, name TEXT, at REAL, search TEXT, body TEXT);
+                INSERT INTO archive_meta VALUES ('id', 'native-catalog');
+            """)
+            db.execute("INSERT INTO archive_rows VALUES (?, ?, ?, ?, ?)",
+                       (archive_id, record["name"], 200, record["name"], json.dumps(record)))
+        with self.subTest(catalog="native only"):
+            self.assertFalse((self.state / "archive-catalog-v1.sqlite3").exists())
+            self.assert_archive_sqlite_contention(path, [archive_id], "Native archive")
+        with self.subTest(catalog="native and terminal"):
+            terminal = self.record(0)
+            self.refresh()
+            self.assert_archive_sqlite_contention(
+                path, [archive_id, terminal["archive_id"]], "Native archive",
+            )
+
+        cases = [
+            ("", "Native archive: Invalid column type Null at index: 0, name: substr(CAST(body AS BLOB), 1, ?2)"),
+            ("{", "EOF while parsing an object at line 1 column 1"),
+        ]
+        for body, reason in cases:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE archive_rows SET body = ? WHERE id = ?", (body, archive_id))
+            for options in ([], ["--bounded"]):
+                with self.subTest(malformed_native_body=body, options=options):
+                    refused = self.command(
+                        [str(HGS), "archives", "--json", *options], input="{}", env=self.env,
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                    self.assertEqual(
+                        refused.stderr.strip(),
+                        f'hgs: {record["name"]}: cannot read archive {archive_id}: {reason}',
+                    )
+
+    def assert_archive_sqlite_contention(self, path, archive_ids, error_prefix):
+        from contextlib import closing, contextmanager
+
+        command = [str(HGS), "archives", "--json"]
+
+        @contextmanager
+        def held_database():
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+                db.execute("BEGIN EXCLUSIVE")
+                yield
+
+        with self.subTest(lock="released at 400 ms"):
+            listing = None
+            try:
+                with held_database():
+                    listing = subprocess.Popen(
+                        command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True, pass_fds=(self.custody.writer,),
+                    )
+                    try:
+                        stdout, stderr = listing.communicate("{}", timeout=.4)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        self.fail(f"Archive page returned while SQLite was held: {stderr or stdout}")
+                stdout, stderr = listing.communicate(timeout=5)
+                self.assertEqual(listing.returncode, 0, stderr)
+                page = json.loads(stdout)
+                self.assertEqual(page["total"], len(archive_ids))
+                self.assertEqual([row["archive_id"] for row in page["sessions"]], archive_ids)
+            finally:
+                if listing is not None and listing.poll() is None:
+                    listing.kill()
+                    listing.communicate()
+
+        with self.subTest(lock="held through the deadline"), held_database():
+            started = time.monotonic()
+            result = self.command(
+                command + ["--bounded"], input="{}", env=self.env, capture_output=True, text=True, timeout=7,
+            )
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertEqual(result.stderr.strip(), f"hgs: {error_prefix}: database is locked")
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 1.8)
+            self.assertLess(elapsed, 3.0)
+
     @unittest.skipUnless(os.name=='posix','Private native worker exclusion uses flock')
     def test_cold_requests_report_unknown_and_a_detached_worker_publishes_ready_coverage(self):
         records=[self.record(i,100+i) for i in range(128)]

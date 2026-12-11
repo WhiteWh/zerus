@@ -6,13 +6,13 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::PathBuf;
 
-pub(super) const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(in crate::teams) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The ordinary document reader intentionally has no file-size limit. This
 /// optional control proof refuses large scopes before invoking that reader;
 /// it never makes a supported document unreadable to its normal users.
-pub(super) fn task_bytes(dir: &Path, task: &str, remaining: &mut u64) -> Result<()> {
+pub(in crate::teams) fn task_bytes(dir: &Path, task: &str, remaining: &mut u64) -> Result<()> {
     for extension in [
         "loro", "updates", "managed", "cutover", "prepare", "proposal",
     ] {
@@ -41,7 +41,7 @@ pub(super) fn task_bytes(dir: &Path, task: &str, remaining: &mut u64) -> Result<
 }
 
 #[derive(serde::Serialize)]
-pub(super) struct Copy {
+pub(in crate::teams) struct Copy {
     points: Vec<(PathBuf, u64, u64)>,
     markers: Vec<(PathBuf, Vec<u8>)>,
 }
@@ -81,7 +81,7 @@ fn marker(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl Copy {
-    pub(super) fn pin(state: &Path, project: &str) -> Result<Self> {
+    pub(in crate::teams) fn pin(state: &Path, project: &str) -> Result<Self> {
         let root = state.join("replica");
         let dir = root.join(format!("{:x}", Sha256::digest(project.as_bytes())));
         let mut points = Vec::new();
@@ -127,7 +127,7 @@ impl Copy {
             ],
         })
     }
-    pub(super) fn current(&self) -> bool {
+    pub(in crate::teams) fn current(&self) -> bool {
         self.points.iter().all(|(path, device, inode)| {
             std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
                 && FileIdentity::at(path)

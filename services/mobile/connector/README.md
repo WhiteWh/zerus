@@ -150,6 +150,58 @@ archives and report `mobile_archive.available=false`. The runtime vectors
 compare both heartbeats with Python: `heartbeat-legacy.json` and the paged
 `heartbeat-snapshot` of `projections.jsonl`.
 
+### Opt-in encrypted inventory
+
+The local encrypted gateway accepts `inventory_reader` as a computer-scoped
+READ with an empty session and payload `{schema:1,request_id}`. The request ID
+matches the authenticated envelope and the body. The gateway records the
+authenticated Phone device, key generation and opt-in time for 24 hours. An
+exact replay returns the retained encrypted receipt without renewing the
+opt-in. The opt-in schema first appears in the journal when a Phone opts in.
+The read-only checker accepts a dormant journal or the exact inventory schema
+with a first-opt-in record signed by the configured gateway and tied to the
+original authenticated request in the journal. The live connector requires
+the same proof before a lease can authorize tiered listing or paging. Reader
+expiry and result retention leave that proof intact. Routes to peer computers
+keep their existing inventory protocol.
+
+An opted-in phone receives the existing bytes whenever the legacy heartbeat
+fits, including its validated archive preview. When the current inventory
+overflows, the gateway can send a tiered snapshot to that recipient. It keeps
+each input, error and completed signal row full. A pending question also keeps
+its row full when its notification was muted or acknowledged. Light rows carry
+only `name`, `run_id`, `conversation_id`, `phase`, `activity`, `reply_id`,
+`mobile_unread_reply`, `allowed_actions` and `relay_scope_id`. The remaining
+full rows are chosen by recency. The tier leaves 64 KiB of the 1 MiB plaintext
+budget in reserve. `snapshot.inventory` is `{schema:1,revision,total,full,light}`
+and counts only current sessions.
+
+`inventory_rows` is a computer-scoped READ with payload
+`{schema:1,request_id,revision,after}`. Pass null for the first cursor and the
+previous result's `next_after` thereafter. It reads the retained snapshot's
+original full rows for the light identities, in lexical scope ID order. A result
+contains `{schema:1,revision,rows,next_after}` and is limited to 64 rows and
+256 KiB. Null `next_after` means the page is final. A row that cannot fit a
+page produces a refusal when reached. Reads retain the existing authenticated
+request ID and encrypted journal replay contract.
+
+The fail-closed rules are:
+
+1. Signal rows and light rows together over the cap, or a listing beyond the retained bound: `Failure::Retry`, as today.
+2. A phone without a live opt-in never receives a partial row.
+3. A page for another revision returns no rows. A connector that has just restarted answers unavailable until its next listing.
+4. An old connector answers `unsupported operation`. A journal written by the current build must replay unchanged.
+5. A new phone that meets a row without `inventory` treats it as today's complete row. For a light row it shows "details not loaded" and invents nothing.
+
+The retained listing is in memory and bounded at 32 MiB. A revision refusal
+includes the current revision when one is available. The approved old-connector
+equivalence covers the exact `unsupported operation` and
+`Encrypted request class does not match the native operation` refusals for these
+READs. Manifest presence is the primary indication. Future phone clients use a
+bounded record tied to that connector build to suppress further opt-ins after
+the documented refusals. Authentication, revision, journal and transport errors
+retain their own meanings.
+
 Encrypted computer packets keep the existing 1 MiB plaintext limit. After all
 scope and task advertisements are encoded, a validated paged-archive preview
 may retain a shorter prefix of recent archives to fit that packet. Its

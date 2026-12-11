@@ -36,6 +36,20 @@
   .irow-ico { flex: none; width: var(--insp-row-ico); height: 16px; display: grid; place-items: center; color: var(--z-color-muted); }
   .irow-ico .state-dot { margin: 0; }
   .irow-val { flex: 1; min-width: 0; }
+  .advisor-value { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; vertical-align: middle; }
+  .advisor-value svg { flex: none; }
+  dialog.dlg.advisor-picker { width: 540px; height: min(440px, calc(100vh - 64px)); overflow: hidden; }
+  .advisor-picker > form { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; flex: 1; min-height: 0; }
+  .advisor-picker-search { min-width: 0; padding: 4px 16px 10px; }
+  .advisor-picker-body { display: flex; flex-direction: column; min-height: 0; gap: 6px; margin: 0 16px 10px; overflow: hidden; }
+  .advisor-picker-results { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; contain: paint; }
+  .advisor-picker-option { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; }
+  .advisor-picker-option > :last-child { text-align: right; }
+  .advisor-picker-option.on { background: var(--z-color-card-selected); }
+  .advisor-picker-empty { display: grid; place-items: center; min-height: 100%; padding: 12px; text-align: center; }
+  .advisor-picker-error { margin: 0; overflow-wrap: anywhere; }
+  [data-queue-index] .irow { align-items: flex-start; }
+  [data-queue-index] .irow-val { white-space: pre-wrap; overflow-wrap: anywhere; }
   /* Subagents (zerus-5ffek): each row is laid out on its own; the finished fold. */
   .isub > .irow { contain: content; }
   .isub-more { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--z-color-muted); text-align: left; }
@@ -79,6 +93,10 @@
   .usage td { height: 26px; padding: 0; border-bottom: 1px solid color-mix(in srgb, var(--z-color-divider) 60%, transparent); color: var(--z-color-text-2); }
   .usage tr:last-child td { border-bottom: 0; }
   .usage td:last-child { text-align: right; color: var(--z-color-text); }
+  .session-usage-breakdown .hint { overflow-wrap: anywhere; }
+  .session-usage-breakdown th, .session-usage-breakdown td { padding-inline: 3px; }
+  .session-usage-breakdown th { text-align: left; vertical-align: bottom; }
+  .session-usage-breakdown th:not(:first-child), .session-usage-breakdown td:not(:first-child) { text-align: right; }
   .insp-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 2px 2px 0; }
 
   .inspector { flex-shrink: 0; }

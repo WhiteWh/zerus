@@ -166,7 +166,7 @@ fn create_stage(
 ) -> Result<u32> {
     // Normal progression skips disabled steps. A replacement is a separate
     // creation entry point and must respect the same setting.
-    if kind == StageKind::Land && !ctx.team.settings.land_allowed {
+    if kind.is_land() && !ctx.team.settings.land_allowed {
         return Err(invalid(
             "Landing is disabled in Team settings. Enable Land stages to create a replacement.",
         ));
@@ -215,6 +215,7 @@ fn metadata(
         zerus_team_plan::catalog::StageKind::Review => "Review",
         zerus_team_plan::catalog::StageKind::Test => "Test",
         zerus_team_plan::catalog::StageKind::Land => "Land",
+        zerus_team_plan::catalog::StageKind::LandV1 => "Qualified Land",
     };
     let (report, commit, notes): (String, String, Vec<ReportNote>) = ctx
         .db

@@ -255,14 +255,6 @@ pub struct SshChild {
     #[cfg(windows)]
     pub(crate) _job: ChildJob,
 }
-/// The output of a successful ssh command, without its error text.
-pub fn ssh_capture(args: &[String]) -> Option<String> {
-    let remote = args.last()?;
-    let out = ssh_output(crate::ssh_bytes::command(remote).ok()?.args(args).stderr(Stdio::null())).ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
 
 /// Replace `path` with a fully written temporary file. Windows refuses the rename
 /// while a scanner or reader briefly holds the destination; retry that for a
@@ -467,6 +459,7 @@ pub struct ProcessImage {
 
 /// Distinguishes a file from a different one later found at the same path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", derive(serde::Deserialize, serde::Serialize))]
 pub struct FileIdentity {
     pub device: u64,
     pub inode: u64,
@@ -483,7 +476,7 @@ pub enum Private {
     File,
 }
 
-/// #569: what `repair_private` found at a path and did.
+/// What `repair_private` found at a path and did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrivateRepair {
     /// Nothing to do: the entry is private.
@@ -494,6 +487,9 @@ pub enum PrivateRepair {
     /// The entry stays as it is: owned by another account, a link or reparse
     /// point, the wrong kind of entry, or not closable by this user.
     Refused(String),
+    /// A DACL write completed, but its exact result could not be confirmed.
+    #[cfg(windows)]
+    Unverified(String),
 }
 
 /// Why a bounded child process gave no result.

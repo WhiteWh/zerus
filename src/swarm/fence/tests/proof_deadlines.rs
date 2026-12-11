@@ -95,7 +95,16 @@ fn a_save_past_the_deadline_is_uncertain(certified_path: bool) {
     };
     let runs = std::cell::Cell::new(0);
     let net = counted(&m, Faults::default());
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Allow bounded real setup. Expire only this deadline, after the fence
+    // enters the actual save, so a slow proof cannot stand in for a late save.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    struct RestoreExpiry(Option<Instant>);
+    impl Drop for RestoreExpiry {
+        fn drop(&mut self) {
+            TEST_EXPIRED_DEADLINE.set(self.0);
+        }
+    }
+    let _restore = RestoreExpiry(TEST_EXPIRED_DEADLINE.replace(None));
     let reserve = send(FIRST, &runs);
     let answer = admit_attempt(
         &m.configs["a"],
@@ -103,15 +112,24 @@ fn a_save_past_the_deadline_is_uncertain(certified_path: bool) {
         "p",
         &uuid,
         deadline,
-        |admitted, task| with_proof_pause_for_test(0, PAUSE, || reserve(admitted, task)).0,
+        |admitted, task| {
+            assert!(
+                !left(deadline).is_zero(),
+                "the save must enter before expiry"
+            );
+            TEST_EXPIRED_DEADLINE.set(Some(deadline));
+            reserve(admitted, task)
+        },
     )
     .unwrap();
-    assert!(Instant::now() >= deadline);
-    assert!(
-        matches!(answer, Admission::Uncertain(_)),
-        "a save after entry must not authorize input or become a retryable refusal: {answer:?}"
-    );
     assert_eq!((runs.get(), attempts(&m, &uuid)), (1, 1));
+    let Admission::Uncertain(reason) = answer else {
+        panic!("a late save must not authorize input or become a retryable refusal: {answer:?}");
+    };
+    assert!(
+        reason.contains("deadline elapsed after reservation"),
+        "{reason}"
+    );
     let saved = held(&m, "a", &uuid)
         .unwrap()
         .view()

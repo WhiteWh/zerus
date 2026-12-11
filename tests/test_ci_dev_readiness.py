@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 import test_ci_security as security
 from test_ci_security import field, inline_python, job
 
@@ -49,73 +51,92 @@ class DevReadiness(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         exec(code, {})
 
-    def regression_selected(self, *, event='push', branch='main', repository='ufna/zerus',
-                            source_repository='ufna/zerus', private=False,
+    def regression_evaluate(self, expression, *, event='push', branch='main', ref='refs/heads/main',
+                            repository='ufna/zerus', source_repository='ufna/zerus',
+                            source_path='.github/workflows/ci.yml', private=False,
                             enabled='true', conclusion='success', event_name='workflow_run',
-                            observer='success', covered='false', cancelled=False):
-        expression = field(job(self.regression, 'checks'), 'if')
+                            observer='success', run_checks='true', source='a' * 40,
+                            matrix='success', cancelled=False, run_id=100):
+        expression = expression.strip().removeprefix('${{').removesuffix('}}').strip()
         expression = expression.replace('&&', ' and ').replace('||', ' or ')
         expression = re.sub(r'!(?!=)', 'not ', expression)
         expression = re.sub(r"(?<!')\bfalse\b(?!')", 'False', expression)
-        class Outputs(SimpleNamespace):
-            def __getattr__(self, _): return ''  # GitHub's missing-output value.
-        # GitHub's string comparison ignores case; the helper emits lowercase.
-        outputs = Outputs(**({} if covered is None else {'covered': covered.casefold()}))
-        return bool(eval(expression, {'__builtins__': {}}, {
+        return eval(expression, {'__builtins__': {}}, {
             'cancelled': lambda: cancelled,
-            'needs': SimpleNamespace(overlap=SimpleNamespace(result=observer, outputs=outputs)),
-            'github': SimpleNamespace(repository=repository, event_name=event_name, event=SimpleNamespace(
-                repository=SimpleNamespace(private=private), workflow_run=SimpleNamespace(
-                    event=event, head_branch=branch, conclusion=conclusion,
+            'format': lambda template, *values: template.format(*values),
+            'needs': SimpleNamespace(checks=SimpleNamespace(result=matrix), overlap=SimpleNamespace(
+                result=observer, outputs=SimpleNamespace(run_checks=run_checks.casefold(), source=source))),
+            'github': SimpleNamespace(repository=repository, ref=ref, run_id=run_id, event_name=event_name,
+                event=SimpleNamespace(repository=SimpleNamespace(private=private), workflow_run=SimpleNamespace(
+                    event=event, path=source_path, head_branch=branch, conclusion=conclusion,
                     head_repository=SimpleNamespace(full_name=source_repository)))),
             'vars': SimpleNamespace(DEV_UPDATES_ENABLED=enabled),
-        }))
+        })
 
-    def test_regressions_run_after_success_or_failure_against_exact_build_source(self):
-        for result in ('success', 'failure'):
-            self.assertTrue(self.regression_selected(conclusion=result))
-        self.assertFalse(self.regression_selected(conclusion='cancelled'))
-        self.assertIn('workflows: [CI]', self.regression)
-        self.assertIn('types: [completed]', self.regression)
-        self.assertIn('ref: ${{ github.event.workflow_run.head_sha }}', self.regression)
-        self.assertEqual(field(job(self.regression, 'checks'), 'uses'), './.github/workflows/checks.yml')
+    def test_regression_wakes_on_success_failure_cancellation_and_schedule(self):
+        selection = field(job(self.regression, 'overlap'), 'if')
+        for result in ('success', 'failure', 'cancelled'):
+            self.assertTrue(self.regression_evaluate(selection, conclusion=result))
+        self.assertTrue(self.regression_evaluate(selection, event_name='schedule', event='not-a-push'))
+        definition = yaml.load(self.regression, Loader=yaml.BaseLoader)
+        self.assertEqual(definition['on']['workflow_run'],
+                         dict(workflows=['CI'], types=['completed'], branches=['main']))
+        self.assertEqual(definition['on']['schedule'], [{'cron': '13,43 * * * *'}])
+        self.assertEqual(set(definition['jobs']), {'overlap', 'checks', 'index'})
+        self.assertIn("if: steps.selection.outputs.run_checks == 'true'", self.regression)
         self.assertNotIn('continue-on-error', self.regression)
 
-    def test_regression_overlap_requires_a_positive_observation_and_honours_cancellation(self):
-        for observer in ('success', 'failure', 'skipped', 'cancelled', ''):
-            for covered in (None, '', 'false', 'true', 'TrUe'):
-                with self.subTest(observer=observer, covered=covered):
-                    expected = not (observer == 'success' and covered in ('true', 'TrUe'))
-                    self.assertEqual(self.regression_selected(observer=observer, covered=covered), expected)
-                    self.assertFalse(self.regression_selected(observer=observer, covered=covered, cancelled=True))
+    def test_matrix_requires_positive_admission_and_pinned_source(self):
+        checks = job(self.regression, 'checks')
+        expression = field(checks, 'if')
+        self.assertEqual(field(checks, 'uses'), './.github/workflows/checks.yml')
+        self.assertIn('ref: ${{ needs.overlap.outputs.source }}', checks)
+        for observer in ('success', 'failure', 'skipped', 'cancelled'):
+            for run_checks in ('', 'false', 'true', 'TrUe'):
+                for source in ('', 'a' * 40):
+                    with self.subTest(observer=observer, run_checks=run_checks, source=source):
+                        expected = bool(source) and observer == 'success' and run_checks.casefold() == 'true'
+                        self.assertEqual(self.regression_evaluate(expression, observer=observer,
+                                                                  run_checks=run_checks, source=source), expected)
+                        self.assertFalse(self.regression_evaluate(expression, observer=observer,
+                                                                  run_checks=run_checks, source=source,
+                                                                  cancelled=True))
 
-    def regression_group(self, build_source, *, wrapper_source='c' * 40, run_id=100):
-        group = re.search(r'(?m)^  group: (.*)$', self.regression)[1]
-        github = SimpleNamespace(sha=wrapper_source, ref='refs/heads/main',
-            workflow='CI regression', run_id=run_id,
-            event=SimpleNamespace(workflow_run=SimpleNamespace(head_sha=build_source)))
-        return re.sub(r'\$\{\{\s*(.*?)\s*\}\}',
-                      lambda match: str(eval(match[1], {'__builtins__': {}}, {'github': github})), group)
+    def test_idle_tick_selects_only_the_read_only_selector(self):
+        definition = yaml.load(self.regression, Loader=yaml.BaseLoader)
+        selector = definition['jobs']['overlap']
+        self.assertEqual(selector['permissions'], {'contents': 'read', 'actions': 'read'})
+        self.assertEqual(selector['cache-mode'], 'none')
+        self.assertFalse(any('upload-artifact' in step.get('uses', '') for step in selector['steps']))
+        index = field(job(self.regression, 'index'), 'if')
+        self.assertFalse(self.regression_evaluate(index, run_checks='false', matrix='skipped'))
+        self.assertFalse(self.regression_evaluate(index, matrix='cancelled'))
+        self.assertFalse(self.regression_evaluate(index, cancelled=True))
+        self.assertTrue(self.regression_evaluate(index, matrix='failure'))
+        self.assertTrue(self.regression_evaluate(index, matrix='success'))
 
-    def test_late_older_build_cannot_cancel_newer_source_regression(self):
-        # Build completion can reverse push order. Both workflow_run wrappers
-        # can also have the same default-branch SHA while testing different refs.
-        newer = self.regression_group('b' * 40, run_id=100)
-        late_older = self.regression_group('a' * 40, run_id=101)
-        self.assertNotEqual(newer, late_older)
+    def test_trusted_wakeups_share_one_non_preemptive_slot(self):
+        concurrency = yaml.load(self.regression, Loader=yaml.BaseLoader)['concurrency']
+        group = concurrency['group']
+        self.assertEqual(concurrency['cancel-in-progress'], 'false')
+        self.assertNotIn('queue', concurrency)
+        for context in (dict(run_id=101, conclusion='cancelled'), dict(run_id=102, conclusion='success'),
+                        dict(run_id=103, event_name='schedule')):
+            self.assertEqual(self.regression_evaluate(group, **context), 'ci-regression-main')
 
-    def test_duplicate_source_regressions_still_share_cancellation(self):
-        first = self.regression_group('a' * 40, wrapper_source='b' * 40, run_id=100)
-        duplicate = self.regression_group('a' * 40, wrapper_source='c' * 40, run_id=101)
-        self.assertEqual(first, duplicate)
-        self.assertIn('  cancel-in-progress: true\n', self.regression)
-
-    def test_other_sources_cannot_enter_the_main_regression_route(self):
-        for context in (dict(event='pull_request'), dict(branch='topic'),
+    def test_other_sources_cannot_enter_or_displace_main_regression(self):
+        selection = field(job(self.regression, 'overlap'), 'if')
+        group = yaml.load(self.regression, Loader=yaml.BaseLoader)['concurrency']['group']
+        for context in (dict(event='pull_request'), dict(branch='topic'), dict(ref='refs/heads/topic'),
                         dict(repository='example/zerus'), dict(source_repository='example/zerus'),
-                        dict(private=True), dict(enabled=''), dict(event_name='workflow_dispatch')):
+                        dict(source_path='.github/workflows/nightly.yml'), dict(private=True),
+                        dict(enabled=''), dict(event_name='workflow_dispatch'),
+                        dict(event_name='schedule', ref='refs/heads/topic'),
+                        dict(event_name='schedule', repository='example/zerus')):
             with self.subTest(context=context):
-                self.assertFalse(self.regression_selected(**context))
+                self.assertFalse(self.regression_evaluate(selection, **context))
+                self.assertEqual(self.regression_evaluate(group, run_id=88, **context),
+                                 'ci-regression-unused-88')
         self.assertNotRegex(self.regression, r'(?m)^\s*(?:secrets:|environment:|contents: write|actions: write)')
         self.assertIn('cache-mode: read', self.regression)
         self.assertIn('save_caches: false', self.regression)

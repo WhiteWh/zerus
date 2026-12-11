@@ -1,7 +1,7 @@
-//! One original native-input file across a future legacy-to-ID move.
+//! One original native-input file across a legacy-to-ID move.
 //!
-//! Dormant: no record move or writer calls this yet. The caller must retain
-//! the state writer throughout preparation and the eventual metadata commit.
+//! Creation and stopped-session rename reach this through the session-label
+//! writer gate. The caller retains the state writer through the metadata commit.
 //! A busy driver refuses immediately. Both keys refer to the same kernel lock;
 //! neither a new lock nor a dropped pathname lock can bridge the move.
 use super::*;
@@ -16,6 +16,7 @@ mod kind;
 mod reservation;
 pub(in crate::state) use fresh::Fresh;
 pub(in crate::state) use kind::{InputKind, KindProof};
+pub(in crate::state) use reservation::check_legacy_creation;
 
 /// A negative allocation decision only. This does not select or mutate an
 /// existing first holder, nor prove that any record move completed.

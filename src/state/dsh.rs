@@ -153,7 +153,7 @@ const ADAPTER_VERSION: &str = "0.2.1-rc.2";
 // Task #61 (team ede724c4): 0.2.2-rc.1 was reviewed upstream on 2026-11-05
 // (a27dd5141, with the bridge's native interfaces that are in this tree, and
 // scripts/ci/agent-compatibility.json); a fork merge kept the older list.
-const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1"];
+const REVIEWED_VERSIONS: &[&str] = &["0.2.1-rc.2", "0.2.1-rc.5", "0.2.2-rc.1", "0.2.2-rc.5"];
 /// The harness release recommended to install: the newest reviewed one.
 const VERSION: &str = "0.2.1-rc.5";
 fn reviewed_harness_version(version: &str) -> bool {
@@ -3337,7 +3337,7 @@ pub(super) fn fork(
     if expected_run.is_some_and(|id| id != string(&record, "run_id"))
         || expected_conversation.is_some_and(|id| id != string(&record, "conversation_id"))
     {
-        return Err("source session changed; refresh before forking".into());
+        return Err(super::fork::SOURCE_CHANGED.into());
     }
     if dry && retirement::pending(&record) { return Err(retirement::RESTORE_PENDING.into()); }
     retirement::ready(&mut record)?;
@@ -3452,7 +3452,7 @@ pub(super) fn fork(
     // after the bindings lock is released (zerus-wx3k).
     drop(_guard);
     if let Ok(config) = crate::config::Config::load() {
-        crate::swarm::inherit_fork_project(&config, &target, name, None, &run, &json!(child));
+        crate::swarm::inherit_fork_project(&config, &target, name, None, record["session_id"].as_str(), &run, &json!(child));
     }
     match scope {
         Some(scope) => scope.result(&target, &run, child, None),
@@ -3550,7 +3550,7 @@ fn schedules(record: &Value, args: &[String]) -> Result<Value> {
 pub(super) fn processes(name: &str, output: Option<&str>, stop: Option<&str>, run: Option<&str>, conversation: Option<&str>, generation: Option<&str>) -> Result<i32> {
     let record=binding(name)?;
     if (output.is_some() || stop.is_some()) && (run!=Some(string(&record,"run_id")) || conversation!=Some(string(&record,"conversation_id"))) {
-        return Err("The process belongs to a different session run or conversation".into());
+        return Err(super::processes::SESSION_CHANGED.into());
     }
     let inspected=rpc(&record,"inspect",json!({"sessionId":record["conversation_id"]}))?;
     println!("{}",processes::dsh_dispatch(&record,&inspected,output,stop,generation)?);Ok(0)
@@ -3753,6 +3753,12 @@ fn inspect_record(name: &str, record: &Value, agent_id: Option<&str>, include_pr
         }
     }
     result["cursor"] = json!(0);
+    // Include Zerus's own notices in the main conversation's native Activity.
+    let events = if agent_id.is_none() {
+        journal::merge_zerus_notices(&record, events)
+    } else {
+        events
+    };
     result["events"] = json!(events);
     attachments::decorate(&record, agent_id.unwrap_or(""), &mut result);
     result["voice_messages"] = conversation_history::inspected_voice_messages(&record, &result, agent_id);
@@ -4529,6 +4535,7 @@ pub(crate) fn dispatch(command: &str, args: &[String]) -> Result<i32> {
                 receipt["submitted_text"] = json!(text);
                 receipt["submitted_at"] = json!(now());
                 receipt["status"] = json!("pending");
+                delivery::bind_sender(&mut receipt);
                 if let Some(target) = session_graph::target_receipt(&record) {
                     delivery::bind(&mut receipt, &record, &target);
                     if agent_id.is_empty() {
@@ -4682,6 +4689,15 @@ mod current_read_tests {
     #[test]
     fn listed_rows_report_background_work() {
         run_private("state::dsh::current_read_tests::list_processes");
+    }
+
+    /// The advisor consultation notice reaches the DeepSeek Activity window:
+    /// the main inspection merges the session's Zerus-side journal notices
+    /// after the provider's events, with their exact wire format — the
+    /// production constructor's notice, never a hand-written shape.
+    #[test]
+    fn advisor_notices_reach_the_provider_window() {
+        run_private("state::dsh::current_read_tests::advisor_notice_window");
     }
 
     /// Runs the ignored fixture `test` in a child process with private state.
@@ -5044,6 +5060,89 @@ mod current_read_tests {
         let current = shown.unwrap()["current_read"].clone();
         assert_eq!((current["attention_signature"].clone(), current["attention_complete"].clone()), (Value::Null, json!(true)));
         assert_eq!(read_marks::accepts(&snapshot_from(&record(), &idle), Some(&[]), &current), (true, false));
+    }
+
+    /// The main inspection of a DeepSeek session merges the session's
+    /// Zerus-side journal notices into the provider's event window. The notice
+    /// is built by the production constructor and seeded through the real
+    /// journal writer, in a child process with private state.
+    #[test]
+    #[ignore = "run by advisor_notices_reach_the_provider_window"]
+    fn advisor_notice_window() {
+        if std::env::var_os("ZERUS_DSH_CURRENT_READ_FIXTURE").is_none() {
+            return;
+        }
+        use crate::tasks::advisor::consultation_notice;
+        use zerus_replica::advisor::{Consultation, Outcome};
+        std::fs::create_dir_all(root()).unwrap();
+        let consultation = Consultation {
+            checkpoint: "before-report-attempt".into(),
+            task_ref: "T-234567".into(),
+            attempt: "9d724474-4cf6-4be3-a00a-ae4b6feb064e".into(),
+            input_digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            wait_id: "wa1".into(),
+            outcome: Outcome::Consulted,
+            advisor_name: "codex/example/advisor".into(),
+            advisor_agent: "codex".into(),
+            advisor_account: "advisor@example.invalid".into(),
+            advisor_run: "advisor-run".into(),
+            advisor_conversation: "advisor-conv".into(),
+            advisor_reference:
+                "zerus://session?machine=m1&name=codex%2Fexample%2Fadvisor&conversation=advisor-conv&run=advisor-run"
+                    .into(),
+            requester_reference:
+                "zerus://session?machine=m1&name=dsh%2Fproject%2Fcurrent&conversation=session-A&run=run-A"
+                    .into(),
+            delivery_request_id: Some("55555555-5555-4555-8555-555555555555".into()),
+        };
+        let caller =
+            json!({"name": NAME, "run_id": "run-A", "conversation_id": "session-A"});
+        let notice = consultation_notice(&consultation, &caller, 1_733_700_000.5);
+        journal::activity_notice(&record(), &notice).unwrap();
+        // The provider window: one completed turn's answer, then the merged
+        // notice after it.
+        let mut inspected = page("host-1", &[3], &[]);
+        inspected["page"]["records"] = json!([
+            {"event": {"type": "turn/start", "seq": 1, "time": 1_000_000.0, "data": {}}},
+            {"event": {"type": "assistant/message", "seq": 2, "time": 2_000_000.0,
+                "data": {"message": {"id": "m1", "content": [{"type": "text", "text": "hello"}]}}}},
+        ]);
+        let (shown, _) = inspect(false, None, BTreeMap::from([
+            ("list", vec![Ok(list("host-1", vec![row(&[3], Some(&[]))]))]),
+            ("inspect", vec![Ok(inspected)]),
+        ]));
+        let shown = shown.unwrap();
+        let events = shown["events"].as_array().expect("the inspection window");
+        let answer_at = events
+            .iter()
+            .position(|event| event["type"] == "AgentMessage")
+            .expect("the provider answer");
+        let notice_at = events
+            .iter()
+            .position(|event| event["source"] == "zerus_advisor")
+            .expect("the merged notice");
+        assert!(notice_at > answer_at, "{events:#?}");
+        let answer = &events[answer_at];
+        assert_eq!(answer["source"].as_str(), Some("dsh_native"));
+        // The notice keeps the production wire format: the seconds `at`, the
+        // bare outcome word, both sides with their exact identity, and the
+        // stable notice identity.
+        let merged = &events[notice_at];
+        assert_eq!(merged["at"].as_f64(), Some(1_733_700_000.5));
+        assert_eq!(merged["advisor_consultation"]["outcome"].as_str(), Some("consulted"));
+        assert_eq!(merged["advisor_consultation"]["requester_name"].as_str(), Some(NAME));
+        assert_eq!(
+            merged["advisor_consultation"]["advisor_name"].as_str(),
+            Some("codex/example/advisor")
+        );
+        assert_eq!(
+            merged["advisor_consultation"]["advisor_account"].as_str(),
+            Some("advisor@example.invalid")
+        );
+        assert_eq!(merged["advisor_consultation"]["checkpoint"].as_str(), Some("before-report-attempt"));
+        assert_eq!(merged["advisor_consultation"]["wait_id"].as_str(), Some("wa1"));
+        assert_eq!(merged["message_id"], notice["message_id"]);
+        assert!(merged["seq"].is_null());
     }
 }
 
@@ -6329,6 +6428,7 @@ mod compatibility_tests {
         assert!(reviewed_harness_version("0.2.1-rc.2"));
         assert!(reviewed_harness_version("0.2.1-rc.5"));
         assert!(reviewed_harness_version("0.2.2-rc.1"));
+        assert!(reviewed_harness_version("0.2.2-rc.5"));
         for unknown in ["0.2.1-rc.1", "0.2.1-rc.3", "0.2.1-rc.4", "0.2.1-rc.6",
             "0.2.1-rc.50", "0.2.1", "0.2.2", "0.2.2-rc.2", "0.3.0", "0.2.1-rc.5+unreviewed", "0.2.1-rc.5\nother"] {
             assert!(!reviewed_harness_version(unknown), "{unknown}");

@@ -122,7 +122,10 @@ impl Reference {
         }
         Ok(reference)
     }
-    fn uri(&self) -> String {
+    /// The `zerus://session?...` URI of this reference, percent-encoded. The
+    /// advisor binding keeps it so the interface can show and resolve the
+    /// exact connection.
+    pub(crate) fn uri(&self) -> String {
         let fields = [
             ("machine", &self.machine),
             ("host", &self.host),
@@ -144,6 +147,8 @@ impl Reference {
         )
     }
 }
+pub(crate) const SESSION_CHANGED: &str = "Session changed before copying its reference; refresh it";
+
 pub(crate) fn create(config: &Config, args: &[String]) -> cli::Result<i32> {
     let name = args.first().ok_or_else(|| {
         Error::new(
@@ -182,10 +187,7 @@ pub(crate) fn create(config: &Config, args: &[String]) -> cli::Result<i32> {
     if expected_run.is_some_and(|id| id != text("run_id"))
         || expected_conversation.is_some_and(|id| id != text("conversation_id"))
     {
-        return Err(Error::new(
-            1,
-            "Session changed before copying its reference; refresh it",
-        ));
+        return Err(Error::new(1, SESSION_CHANGED));
     }
     if !agent.is_empty() {
         let child =
@@ -294,7 +296,7 @@ fn caller(config: &Config) -> cli::Result<Option<(Reference, String)>> {
     from_record(config, &record).map(Some)
 }
 
-fn from_record(config: &Config, record: &Value) -> cli::Result<(Reference, String)> {
+pub(crate) fn from_record(config: &Config, record: &Value) -> cli::Result<(Reference, String)> {
     let text = |key: &str| record[key].as_str().unwrap_or_default().to_owned();
     let reference = Reference {
         machine: swarm::local_node_id(config).map_err(|e| Error::new(1, e.to_string()))?,

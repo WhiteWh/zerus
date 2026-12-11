@@ -173,6 +173,7 @@ pub(super) fn command(args: &[String]) -> Result<Value> {
         &common,
         Some(&path),
         Instant::now() + Duration::from_secs(12),
+        false,
     );
     let row = review["worktrees"]
         .as_array()

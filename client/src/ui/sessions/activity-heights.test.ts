@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { ACTIVITY_OVERSCAN, ACTIVITY_RESIZE_OVERSCAN, ACTIVITY_RESIZE_SETTLE_MS, ActivityHeights, activityMeasureWindow,
-  activityOverscan, createActivityResize, syncActivityHeights } from "./activity-heights";
+  activityOpeningWindow, activityOverscan, createActivityResize, syncActivityHeights } from "./activity-heights";
 
 it("remeasures only the visible window and eight rows on each side, regardless of loaded count", () => {
   const range = { startIndex: 50, endIndex: 53 };
@@ -10,6 +10,12 @@ it("remeasures only the visible window and eight rows on each side, regardless o
   expect(activityMeasureWindow({ startIndex: 98, endIndex: 99 }, 100)).toEqual(Array.from({ length: 10 }, (_, i) => i + 90));
   expect(activityMeasureWindow(null, 100)).toEqual([]);
   expect(activityMeasureWindow(range, 100, 2)).toEqual([48, 49, 50, 51, 52, 53, 54, 55]);
+});
+
+it("keeps opening measurements near the end or the saved reading row", () => {
+  expect(activityOpeningWindow(100, 400, -1)).toEqual(Array.from({ length: 13 }, (_, i) => 87 + i));
+  expect(activityOpeningWindow(1000, 400, 50)).toEqual(Array.from({ length: 21 }, (_, i) => 42 + i));
+  expect(activityOpeningWindow(3, 400, -1)).toEqual([0, 1, 2]);
 });
 
 it("uses separate width estimates without retaining DOM or clearing other loaded rows", () => {
@@ -51,18 +57,18 @@ it("does not store zero or invalid geometry", () => {
   expect(heights.get("row", 600)).toBeUndefined();
 });
 
-it("keeps estimates only for loaded rows across transcript updates (the cache bound)", () => {
+it("keeps changed-row estimates until remeasurement and only for loaded rows", () => {
   // #1155 review: the update path, not only retain() itself.
   const heights = new ActivityHeights();
   const page = (ids: string[], changed = "") => new Map(ids.map((id) => [id, id === changed ? `${id}*` : id]));
   let loaded = page(["a", "b", "c"]);
   syncActivityHeights(heights, new Map(), loaded);
   for (const id of ["a", "b", "c"]) heights.set(id, 800, 100);
-  // An older page lands and the tail is trimmed; "b" changed.
+  // An older page lands and the tail is trimmed; "b" changed and is remeasured.
   const next = page(["older", "a", "b"], "b");
   syncActivityHeights(heights, loaded, next); loaded = next;
   expect(heights.get("a", 800)).toBe(100);
-  expect(heights.get("b", 800)).toBeUndefined();
+  expect(heights.get("b", 800)).toBe(100);
   expect(heights.get("c", 800)).toBeUndefined();
   // Another target: nothing of the old transcript remains.
   heights.set("a", 800, 100);

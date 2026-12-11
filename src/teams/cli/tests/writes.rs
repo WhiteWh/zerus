@@ -80,6 +80,35 @@ fn create_from_a_template_records_the_team_and_launches_nothing() {
 }
 
 #[test]
+fn an_admitted_local_terminal_creates_through_the_cli_writer() {
+    use super::super::{run_admitted, CliPerson};
+    let harness = Harness::new();
+    let caller = person_caller();
+    let person = CliPerson::prove(&caller).unwrap();
+    let input = ask(
+        &harness,
+        57,
+        json!({
+            "project": "example-project",
+            "name": "Terminal team",
+            "goal": "A local Teams request",
+            "home": MACHINE,
+            "integration_branch": "zerus/team/local-terminal",
+            "base_commit": COMMIT,
+        }),
+    );
+    let args = ["create", "--template", "bugfix"].map(str::to_owned);
+    let (reply, exit) = run_admitted(&harness.config, &caller, &args, Some(&input), Some(&person));
+    assert_eq!(exit, 0, "{reply}");
+    assert_eq!(reply["actor"]["origin"], "cli_interim");
+    assert_eq!(harness.revision(), 1);
+    assert_eq!(
+        run_admitted(&harness.config, &caller, &args, Some(&input), Some(&person)),
+        (reply, 0)
+    );
+}
+
+#[test]
 fn create_needs_a_person_and_a_known_template() {
     let harness = Harness::new();
     let input = ask(

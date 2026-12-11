@@ -282,6 +282,119 @@ pub(super) async fn connected(f: &Fixture) -> (Arc<Service>, CacheServer) {
     .await;
     (service, cache)
 }
+
+#[test]
+fn fresh_send_carries_attachments_through_one_held_original() {
+    use std::sync::atomic::AtomicUsize;
+    use zerus_client_core::{
+        actions::send_input,
+        attachments::Attachment,
+        desktop::verified_send::{envelope_bytes, Clear},
+        operation_recovery::deferred_input::{message_sha256, Checkpoint, Intent, Kind},
+    };
+
+    if crate::test_context::desktop_fixture() {
+        return;
+    }
+    let _process = crate::PROCESS_TREE.read().unwrap();
+    tauri::async_runtime::block_on(async {
+        for (size, oversized, lost) in [
+            (64 << 10, false, false),
+            (800 << 10, false, false),
+            (64 << 10, true, false),
+            (64 << 10, false, true),
+        ] {
+            let f = fixture(json!({"verified_fresh_send_fixture":true, "fresh_lost_reply":lost}));
+            let (service, _cache) = connected(&f).await;
+            let target = capture().target;
+            let clear = Clear {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_id: uuid::Uuid::new_v4().to_string(),
+                name: target.name.clone(),
+                run_id: target.run_id.clone(),
+                predecessor: target.conversation_id.clone(),
+                reset: true,
+                successor: None,
+            };
+            let successor = uuid::Uuid::new_v4().to_string();
+            if !lost {
+                std::fs::write(
+                    f.0.join("fresh-session-start"),
+                    json!({"hook_event_name":"SessionStart", "source":"clear", "session_id":successor,
+                        "clear_id":clear.id, "run_id":clear.run_id, "predecessor":clear.predecessor}).to_string(),
+                ).unwrap();
+            }
+            let file = Attachment {
+                name: "private.bin".into(),
+                mime: "application/octet-stream".into(),
+                reference: "[File #1]".into(),
+                bytes: (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>().into(),
+            };
+            let text = "Exact original [File #1]";
+            let checkpoint = Checkpoint::reserve(Intent {
+                kind: Kind::Send,
+                draft_revision: 4,
+                message_sha256: message_sha256(text, [(
+                    file.name.as_str(), file.mime.as_str(), file.reference.as_str(), file.bytes.as_ref()
+                )]),
+                run_id: target.run_id.clone(),
+                conversation_id: target.conversation_id.clone(),
+                question: None,
+                start: None,
+                retry_of: None,
+                consent: false,
+            });
+            let request = checkpoint.request_id.clone();
+            let mut input = send_input(&target, text, &[file], None, None, &request).unwrap();
+            if oversized {
+                input.resize(envelope_bytes(true) + 1, b' ');
+            }
+            let original = (!oversized).then(|| input.clone());
+            eventually("verified fresh send source", || {
+                service.snapshot().verified_fresh_send_supported && service.notification_scope("").is_some()
+            }).await;
+            let scope = service.notification_scope("").unwrap();
+            let verified = crate::composer::send::VerifiedTarget::fresh_fixture(
+                clear, (scope.epoch, scope.incarnation, scope.generation),
+            );
+            let offers = Arc::new(AtomicUsize::new(0));
+            let handoffs = offers.clone();
+            let online = service.clone();
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                RENDEZVOUS.set(true); // Exercise the held prefix used on macOS too.
+                BEFORE_RPC_INPUT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move || { handoffs.fetch_add(1, Ordering::SeqCst); }));
+                });
+                let result = verified_send(Some(online), &verified, &target.name, &checkpoint, &input, Arc::new(()));
+                BEFORE_RPC_INPUT.with_borrow_mut(Option::take);
+                RENDEZVOUS.set(false);
+                result
+            }).await.unwrap();
+            let envelope = f.0.join("fresh-envelope");
+            let settlement = f.0.join("fresh-settlement");
+            if oversized {
+                assert!(matches!(outcome, Outcome::Failed { detail } if detail.contains("exceed the send limit")));
+                assert_eq!(offers.load(Ordering::SeqCst), 0);
+                assert!(!envelope.exists() && !settlement.exists());
+            } else {
+                assert_eq!(offers.load(Ordering::SeqCst), 1, "{size} bytes, lost {lost}: {outcome:?}");
+                let held: Value = serde_json::from_slice(&std::fs::read(envelope).unwrap()).unwrap();
+                assert_eq!(held["request"]["intent"]["send"]["original"].as_str().unwrap().as_bytes(), original.unwrap());
+                assert_eq!(held["request"]["intent"]["send"]["request_id"], request);
+                if lost {
+                    assert!(matches!(outcome, Outcome::Uncertain { .. }));
+                    assert!(!settlement.exists());
+                } else {
+                    assert!(matches!(outcome, Outcome::Done { receipt, .. } if receipt["request_id"] == request));
+                    let evidence: Value = serde_json::from_slice(&std::fs::read(settlement).unwrap()).unwrap();
+                    assert_eq!(evidence, json!({"request_id": request, "successor": successor}));
+                }
+            }
+            service.join().await.unwrap();
+        }
+    });
+}
+
 fn calls(f: &Fixture) -> Vec<Value> {
     std::fs::read_to_string(f.0.join("termination-calls"))
         .unwrap_or_default()

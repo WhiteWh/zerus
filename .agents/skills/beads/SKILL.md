@@ -5,14 +5,14 @@ description: Use when working in a repository that uses bd or Beads for durable 
 
 # Beads
 
-Use Beads as the shared project task system. Local plans, scratch files, and personal memories are useful, but they are not the durable source of truth for project work.
+Use Beads for engineering work with epics, dependencies or tracked blockers. Use Zerus tasks for direct assignments and acceptance. Link an existing bead when a separate Zerus execution task is needed.
 
 ## First Step
 
-Run:
+Read the referenced issue with `bd show <id>`. For a workflow refresher, run:
 
 ```bash
-bd prime
+bd prime --no-memories
 ```
 
 If that prints nothing, check whether the repository has an active Beads workspace:
@@ -63,7 +63,7 @@ bd close <id> --reason="Completed"
 
 Use Beads for:
 
-- shared project tasks
+- engineering epics and dependent subtasks
 - blockers and dependencies
 - discovered follow-up work
 - work that must survive thread reset, compaction, or handoff
@@ -76,5 +76,5 @@ Use agent-local planning tools only for the current turn's execution checklist. 
 - Do not create markdown TODO files as the source of truth when Beads is available.
 - Do not use `bd edit`; it opens an interactive editor. Use `bd update` flags instead.
 - Prefer `--json` when parsing `bd` output programmatically.
-- If hooks are installed, `bd prime` may already be injected. Run it manually when context is missing.
+- The startup hook supplies short workflow guidance. Use `bd memories <keyword>` for historical context as needed.
 - Do not auto-close or mutate tasks unless the work is actually complete.

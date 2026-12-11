@@ -6,7 +6,7 @@ import { suggestions } from "./suggestions";
 import { anyHidden, documentVisibility, type PageVisibility } from "./visibility";
 import type { Timers } from "./terminal";
 import type { Answer, ClearControl, ColdPrompt, ComposerView, InboxRemoveReply, Inspect, SendReply, SessionRef, StartQuestion } from "../types";
-import { DRAFT_KEPT, earlierInputDraftStatus, EARLIER_INPUT_PENDING, EARLIER_INPUT_UNOBSERVED, sendErrorText } from "../ui/sessions/send-error";
+import { DRAFT_KEPT, earlierInputDraftStatus, EARLIER_INPUT_UNOBSERVED, sendErrorText } from "../ui/sessions/send-error";
 import { trNoop, tr } from "../i18n";
 
 // The open composer (Qt MessageComposer) over the Rust hub. The webview owns
@@ -156,7 +156,7 @@ export function statusLine(v: ComposerView | undefined, own: string | undefined,
     return { text: coreText(v.ordinary_send_block), error: false };
   }
   if (hasDraft && v.earlier_input_held && !v.uncertain && !v.delivery_pending) {
-    return { text: tr("%1 %2", tr(DRAFT_KEPT), tr(v.previous_message_pending === true ? EARLIER_INPUT_PENDING : EARLIER_INPUT_UNOBSERVED)),
+    return { text: v.previous_message_pending === true ? tr(DRAFT_KEPT) : tr("%1 %2", tr(DRAFT_KEPT), tr(EARLIER_INPUT_UNOBSERVED)),
       error: true, multiline: true };
   }
   if (v.compaction_notice_id) return {
@@ -169,7 +169,7 @@ export function statusLine(v: ComposerView | undefined, own: string | undefined,
   if (!below) return { text: coreText(v.status), error: v.status_error };
   if (tooLong) return { text: tr(TOO_LONG), error: true };
   if (hasDraft && v.previous_message_pending === true && !v.offers_native_queue && !v.uncertain && !v.delivery_pending && v.available && !v.session_status) {
-    return { text: tr(EARLIER_INPUT_PENDING), error: false, multiline: true };
+    return { text: tr(DRAFT_KEPT), error: false, multiline: true };
   }
   // Rust's length check may still see older text: the next item then.
   const text = v.status === TOO_LONG ? v.session_status || v.unavailable_reason : v.status;
@@ -294,6 +294,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   }
 
   function apply(next: ComposerView | undefined) {
+    let rebaseEdit = false;
     batch(() => {
       if (!next) {
         timer?.();
@@ -306,7 +307,8 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
         dropDialog();
         return;
       }
-      if (next.handle !== view()?.handle) {
+      const previous = view();
+      if (next.handle !== previous?.handle) {
         epoch = 0;
         rev = next.rev;
         dirty = false;
@@ -319,18 +321,22 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       }
       setView(next);
       if (next.text_epoch > epoch) {
+        rebaseEdit = next.confirmed_send_epoch === next.text_epoch && rev > next.rev && text() !== previous?.text;
         epoch = next.text_epoch;
         setHandBack(undefined);
         setStarting(false);
         rev = Math.max(rev, next.rev);
-        dirty = false;
-        setText(next.text);
-        setSelection({ start: next.anchor, end: next.position });
+        dirty = rebaseEdit;
+        if (!rebaseEdit) {
+          setText(next.text);
+          setSelection({ start: next.anchor, end: next.position });
+        }
         setError(undefined);
       }
       if (next.sending || next.waiting) setStarting(false);
       takeOffer(next);
     });
+    if (rebaseEdit) void flush();
   }
 
   /**
@@ -471,6 +477,11 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
     return h === handle() && binding?.handle === h && opening() === 0 && binding?.key === current?.key
       && binding?.queue[0]?.[0] === requestId ? binding : undefined;
   };
+  const clearedWaitingBinding = (h: number, requestId: string) => {
+    const current = view(), binding = current?.cleared_waiting;
+    return h === handle() && binding?.handle === h && opening() === 0 && binding.key === current?.key
+      && binding.request_id === requestId ? binding : undefined;
+  };
 
   async function removeWaiting(h: number, requestId: string, intent?: import("../types").WaitingRemovalIntent) {
     if (h !== handle() || operationLocked()) return;
@@ -547,7 +558,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
 
   return {
     view, text, selection, dialog, locked, operationLocked, ordinaryInputHeld, sendEnabled, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
-    waitingMessages, removeWaiting, skipWaitingBinding, removedWaiting, opening: () => opening() > 0,
+    waitingMessages, removeWaiting, skipWaitingBinding, clearedWaitingBinding, removedWaiting, opening: () => opening() > 0,
     queuedAnnouncement: () => queuedAnnouncement() !== undefined && queuedAnnouncement() === handle(),
     /** Cancel on a held row: Rust disables it until hgs answers. */
     cancelHeld: (requestId: string) => heldCall((h) => port.heldCancel?.(h, requestId)),

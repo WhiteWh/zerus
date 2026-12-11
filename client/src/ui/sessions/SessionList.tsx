@@ -1,20 +1,21 @@
 import { TextInput } from "../lib/TextField";
 import { ListingIssues } from "./ListingIssues";
 import { steadyTitle } from "../lib/steady-title";
-import { inspectSession, setKeepWarm, windowVisibility } from "../../bridge";
+import { advisorBinding, inspectSession, setKeepWarm, windowVisibility } from "../../bridge";
+import { openSession } from "../../store/desk";
 import { sessionTerminalEntry } from "../../store/sessionTerminal";
 import { groupOf } from "../../store/organization";
 import { taskDragOver, taskDrop } from "../../store/taskAssignment";
-import { For, Show, Suspense, createMemo, createEffect, createSignal, lazy, on, onCleanup } from "solid-js";
+import { For, Show, Suspense, batch, createMemo, createComputed, createEffect, createSignal, lazy, on, onCleanup } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { Icon } from "../lib/icons";
 import { tr, trNoop } from "../../i18n";
-import { listRows, membersByGroup, rowHeight, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, type Container, type Row } from "./model";
+import { listRows, listedSessionIgnoringCollapse, membersByGroup, rowHeight, shownSummary, machineChoices, projectChoices, filterCounts as counts, pickerCounts, hiddenFormerParentKey, setHiddenFormerParentKey, type Container, type Row } from "./model";
 import { parentBadgeText,
-  SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, StatusBadge, badgeKind, statusCaption, stripCaption,
+  SessionCard, ChildCard, CompactCard, ContainerCard, teamSummary, AgentBadge, AdvisorMark, StatusBadge, badgeKind, statusCaption, stripCaption,
   emphasis, childStatus, captionText, openCodeAvailabilityCaption, refusalCaption, gitTooltip, paletteIndex, folderOf, ProviderGlyph,
 } from "./SessionCard";
-import { agentKind, catalog, computerFresh, computerOffline } from "../../store/catalog";
+import { agentKind, catalog, computerConnected, computerFresh, computerOffline, sessionRowId } from "../../store/catalog";
 import { StateRefusalDetail, TakeoverRefusalDetail, servicePausedEmpty, stateRefusal, takeoverRefused } from "../components/DesktopServiceStatus";
 import { CleanupReviewButton } from "../screens/CleanupChip";
 import { visibleUnreadReply } from "../../store/attention";
@@ -47,7 +48,7 @@ import { creationCount, creationFooter, creationStatusMenu } from "../../store/c
 import {
   now, selectedKey, setSelectedKey, setExpandedChildren, expandedChildren,
   setCompactRows, compactRows, expandCompactRows, stateFilter, setStateFilter, search, setSearch, stripMode, setStripMode,
-  setMenu, visibleMenu, machineFilter, setMachineFilter, projectFilter, setProjectFilter, accountFilterSet, setAccountFilter, folderFilter, setPage,
+  setMenu, visibleMenu, machineFilter, setMachineFilter, projectFilter, setProjectFilter, accountFilterSet, setAccountFilter, folderFilter, setFolderFilter, setPage,
   multi, peek, setPeek, setSubagentOpen, sessionsWidth, setSessionsWidth, commitSessionsWidth, menu, subagentOpen, teamsCollapsed, setTeamCollapsed as setTeamsCollapsed,
   revealing, setRevealing, setDetailTab, showLatestActivity,
   type StateFilter, type MenuEntry,
@@ -276,6 +277,8 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
   const cp = copyEntries(s, details);
   const mute = muteEntry(s), mark = markEntry(s), fresh = freshActionEntry(s);
   const archived = s.state === "archived";
+  // A retired provider (Antigravity) offers no lifecycle at all.
+  const saved = (s.state === "paused" || s.state === "stopped") && s.cmd !== "agy";
   const favoriteKey = favoriteIdentity(s), wasFavorite = favorite(s);
   return [
     // Keep attention actions first, with Mark before Mute; Keep cache warm follows Mute (Qt).
@@ -287,6 +290,8 @@ export function sessionMenu(s: Session, inspected?: import("../../types").Detail
       } }]),
     { label: compactRows[s.key] ? tr("Expand session row") : tr("Compact session row"), icon: compactRows[s.key] ? "expand-row" : "compact-row", action: () => setRowCompact(s.key, !compactRows[s.key]) },
     { separator: true },
+    // A saved session resumes in the background, or with its terminal opened.
+    ...(saved ? [act.change] : []),
     ...(archived ? [] : [sessionTerminalEntry(s, details)]),
     cp.command,
     cp.id,
@@ -321,8 +326,7 @@ function openSessionMenu(e: MouseEvent, s: Session) {
 /**
  * An ended parent's container (zerus-sa9qn.17): Open, Resume or Restore, and
  * Move to archive of its own listed row through the row's existing entries;
- * for a parent known only from its children, Open in Archive. Nothing else:
- * the container grants no session action of its own.
+ * for a parent known only from its children, a name search and a display toggle.
  */
 export function containerMenu(c: Container): MenuEntry[] {
   const row = c.key ? catalog.rows[c.key] : undefined;
@@ -330,8 +334,13 @@ export function containerMenu(c: Container): MenuEntry[] {
     const act = actionEntries(row, undefined, { context: true });
     return [{ label: tr("Open"), icon: "chevron-right", action: () => setSelectedKey(row.key) }, act.change, ...(act.archive ? [act.archive] : [])];
   }
-  if (c.state === "archived") return [{ label: tr("Open in Archive"), icon: "archive", action: () => { setSearch(c.name); setStateFilter("archived"); } }];
-  return [{ label: tr("Open"), icon: "chevron-right", disabled: true, hint: tr("This parent session is no longer listed on %1.", c.machine), action: () => {} }];
+  if (c.key) return [{ label: tr("Open"), icon: "chevron-right", disabled: true, hint: tr("This parent session is no longer listed on %1.", c.machine), action: () => {} }];
+  const items: MenuEntry[] = [{ label: tr("Search Archive for parent"), icon: "archive", action: () => batch(() => {
+    setProjectFilter([]); setAccountFilter([]); setFolderFilter(undefined);
+    setSearch(Array.from(c.name).slice(0, 256).join("")); setStateFilter("archived");
+  }) }];
+  if (c.formerParentKey) items.push({ label: tr("Hide parent container"), action: () => setHiddenFormerParentKey(c.formerParentKey) });
+  return items;
 }
 
 /** A context target is independent of the open conversation and selection. */
@@ -539,20 +548,66 @@ function useRows(strip: boolean) {
   // observe the box during render, before it is attached and sized.
   let scrollEl: HTMLElement | undefined;
   const rows = listRows;
-  const heights = createMemo(() => rows().map((r) => rowHeight(r, strip)));
+  // A former parent may have one container in each project. Its logical
+  // team key stays shared for collapse; each rendered row's id is already
+  // project-scoped by group-rows (no second JSON.stringify here).
+  const shape = createMemo(() => rows().map((r) => ({ id: r.id, height: rowHeight(r, strip) })), [], {
+    equals: (a, b) => a.length === b.length && a.every((r, i) => r.id === b[i].id && r.height === b[i].height),
+  });
+  const layout = createMemo(() => {
+    const entries = shape();
+    const indexOf = new Map<string, number>();
+    let offset = 0;
+    const offsets = entries.map(({ id, height }, index) => {
+      indexOf.set(id, index);
+      const start = offset;
+      offset += height;
+      return start;
+    });
+    return { entries, indexOf, offsets, keyAt: (i: number) => entries[i]?.id ?? i };
+  });
+  const scope = createMemo(() => JSON.stringify([stateFilter(), machineFilter(), projectFilter(), [...accountFilterSet()], folderFilter()]));
+  let restoreOffset: number | undefined;
+  // Capture from the old layout before the virtualizer updates the spacer.
+  // WebKit can otherwise drop its anchor when an insert and removal share a batch.
+  createComputed(on([layout, scope], ([next, scope], previous) => {
+    restoreOffset = undefined;
+    const top = scrollEl?.scrollTop ?? 0;
+    if (!top || !scrollEl || !previous || previous[1] !== scope || stateFilter() === "archived") return;
+    const old = previous[0];
+    if (old.entries.length === next.entries.length && old.entries.every(({ id }) => next.indexOf.has(id))) return;
+    let first = 0;
+    let end = old.entries.length;
+    while (first < end) {
+      const middle = Math.floor((first + end) / 2);
+      if (old.offsets[middle] + old.entries[middle].height <= top) first = middle + 1;
+      else end = middle;
+    }
+    const bottom = top + scrollEl.clientHeight;
+    for (let i = first; i < old.entries.length && old.offsets[i] < bottom; i++) {
+      const index = next.indexOf.get(old.entries[i].id);
+      if (index === undefined) continue;
+      restoreOffset = top + next.offsets[index] - old.offsets[i];
+      break;
+    }
+  }));
   const virtualizer = createVirtualizer({
-    get count() { return rows().length; },
+    get count() { return layout().entries.length; },
     // Only once it is in the page: a box observed while Solid is still creating
     // it reports no size, and the list would stay empty (the scroller appears
     // with the first rows, after the placeholder).
     getScrollElement: () => (scrollEl?.isConnected ? scrollEl : null),
-    estimateSize: (i) => heights()[i] ?? 94,
-    getItemKey: (i) => rows()[i]?.id ?? i,
+    estimateSize: (i) => layout().entries[i]?.height ?? 94,
+    // The function's identity invalidates cached measurements when a key or
+    // height changes at the same row count.
+    get getItemKey() { return layout().keyAt; },
     overscan: 6,
   });
-  // Re-measure only when ids or heights change, not on every row update.
-  const shape = createMemo(() => rows().map((r, i) => `${r.id}:${heights()[i]}`).join("|"));
-  createEffect(on(shape, () => virtualizer.measure(), { defer: true }));
+  createEffect(on(layout, () => {
+    if (restoreOffset !== undefined && restoreOffset !== scrollEl?.scrollTop) {
+      virtualizer.scrollToOffset(restoreOffset, { behavior: "instant" });
+    }
+  }));
   const byId = createMemo(() => new Map(rows().map((r) => [r.id, r])));
   const items = createMemo(() => virtualizer.getVirtualItems());
   // getVirtualItems() is one store array reconciled by index; reading its keys
@@ -565,11 +620,13 @@ function useRows(strip: boolean) {
   }), [], { equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]) });
   // The scroller can be replaced (placeholder, then the list); observe the new box once it is in the page.
   const ref = (el: HTMLElement) => { scrollEl = el; requestAnimationFrame(() => virtualizer._willUpdate()); };
-  // Fixed heights per row type, so every row's offset is known without the DOM.
-  const offsets = createMemo(() => { let y = 0; return heights().map((h) => { const t = y; y += h; return t; }); });
+  const heights = createMemo(() => shape().map((r) => r.height));
+  const offsets = () => layout().offsets;
+  const indexOf = (id: string) => layout().indexOf.get(id);
+  const heightOf = (id: string) => layout().entries[indexOf(id) ?? -1]?.height ?? 94;
   // One frame per project, around its header row alone (owner, 2026-11-09).
   const frames = createMemo(() => headerFrames(rows(), heights()));
-  return { ref, rows, virtualizer, byId, keys, gitKeys, startOf, offsets, heights, frames, heightOf: (id: string) => { const i = rows().findIndex((r) => r.id === id); return heights()[i] ?? 94; } };
+  return { ref, rows, virtualizer, byId, keys, gitKeys, startOf, offsets, heights, heightOf, indexOf, frames };
 }
 
 /** The panel slide in flight, and the timer that ends it. */
@@ -639,15 +696,18 @@ export function SessionList() {
     ...(!stripMode() || peek() ? list.gitKeys() : stripGitRows()),
   ])].slice(0, 48), followGitRows));
   onCleanup(() => followGitRows([]));
-  // A row the menu bar or a notification opened (Qt's revealRow): scrolled to
-  // once the list has it; another selection drops the request.
-  createEffect(on([revealing, list.rows, selectedKey], ([id, rows, selected]) => {
+  // Reveal the selected row once it exists. A creation card can be replaced
+  // by its live session before the frame, invalidating the earlier scroll.
+  createEffect(on([revealing, selectedKey, () => list.indexOf(revealing() ?? "")], ([id, selected, index]) => {
     if (!id) return;
     if (selected !== id) { setRevealing(undefined); return; }
-    const index = rows.findIndex((r) => r.id === id);
-    if (index < 0) return;
-    setRevealing(undefined);
-    requestAnimationFrame(() => list.virtualizer.scrollToIndex(index, { align: "center" }));
+    if (index === undefined) return;
+    const frame = requestAnimationFrame(() => {
+      if (revealing() !== id || selectedKey() !== id) return;
+      setRevealing(undefined);
+      list.virtualizer.scrollToIndex(index, { align: "auto" });
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
   }));
   let panel: HTMLDivElement | undefined;
   let section: HTMLElement | undefined;
@@ -872,6 +932,9 @@ export function SessionList() {
           <ScopeButton icon="accounts" label="accounts" selected={selectedFilterAccounts().map((a) => a.id)} set={chooseFilterAccounts} choices={accountChoices()} total={[...pickerCounts().account.values()].reduce((n, v) => n + v, 0)} open={refreshAccounts} />
         </div>
         <FilterChips />
+        <Show when={stateFilter() !== "archived" && hiddenFormerParentKey()}>
+          <div class="filter-chips"><button class="fchip-sel" onClick={() => setHiddenFormerParentKey(undefined)}>{tr("Show hidden parent container")}</button></div>
+        </Show>
         <ListingIssues />
         <Show when={listRevealNotice()}>{(notice) => <div class="sp-reveal-notice" role="status">{notice()}</div>}</Show>
         <Show when={folderFilter()}>{(folder) => <div class="filter-chips"><button class="fchip-sel" title={`${native(folder().path, folder().style)}${tr("\nClear folder filter")}`} onClick={clearFolderScope}>{tr("Folder: %1", leaf(folder().path, folder().style))}<Icon name="x" size={11} /></button></div>}</Show>
@@ -879,7 +942,7 @@ export function SessionList() {
         <Show when={stateFilter() === "archived"}><ArchiveBar /></Show>
         <Show when={search().trim()} fallback={<>
           <Show when={catalog.order.length > 0 || creationCount() > 0 || stateFilter() === "archived"} fallback={<ListPlaceholder />}>
-            <div class="sp-scroll" data-density={compactSessionRows() ? "compact" : "normal"} classList={{ organizing: !!dragItem() }} ref={list.ref} tabindex="0" onKeyDown={onKey} role="tree"
+            <div class="sp-scroll" data-density={compactSessionRows() ? "compact" : "normal"} classList={{ organizing: !!dragItem(), "keep-scroll": stateFilter() !== "archived" }} ref={list.ref} tabindex="0" onKeyDown={onKey} role="tree"
               onDragOver={(e) => organizeOver(e, list)} onDrop={(e) => organizeDrop(e)} onDragLeave={(e) => { if (!(e.currentTarget as Element).contains(e.relatedTarget as Node)) setDrop(undefined); }}
               aria-label={tr("Agent sessions; Ctrl-click to select several; drag to organize, left/right to collapse or expand a group")}>
               <Show when={list.rows().length} fallback={<NoMatches />}>
@@ -1005,8 +1068,9 @@ function DropIndicator() {
 type RowSource = ReturnType<typeof useRows>;
 
 /** Child session indentation: 26 px per level, at most three levels (spec 3.3). */
-const indentOf = (depth = 0) => Math.min(Math.max(depth, 1), 3) * 26 - 26;
-const cardLevel = (row: Row | undefined) => row?.type === "card" && row.depth ? row.depth + 1 : undefined;
+const MAX_INDENT_DEPTH = 3;
+const indentOf = (depth = 0) => Math.min(Math.max(depth, 1), MAX_INDENT_DEPTH) * 26 - 26;
+const cardLevel = (row: Row | undefined) => (row?.type === "card" || row?.type === "child") && row.depth ? row.depth + 1 : undefined;
 
 /** Name the tree item itself; webviews do not reliably derive it from the card's groups.
  * Keep the working clock out so every timer tick does not rename the focused item. */
@@ -1031,6 +1095,7 @@ export function sessionRowName(row: Row | undefined): string | undefined {
 function cardDescription(row: Row | undefined): string | undefined {
   if (row?.type !== "card") return undefined;
   const parts: string[] = [];
+  if (row.session.advisorBindingId) parts.push(tr("Has an advisor"));
   if (row.fromParent) parts.push(parentBadgeText(row.fromParent, row.session.parent?.state === "live"));
   else if (row.depth && row.parentKey) parts.push(tr("Child of %1, level %2", catalog.rows[row.parentKey]?.title ?? "", row.depth + 1));
   if (row.team) {
@@ -1040,15 +1105,52 @@ function cardDescription(row: Row | undefined): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
+let advisorOpenSerial = 0;
+async function openAdvisorSession(session: Session): Promise<void> {
+  const { computer, sessionId, advisorBindingId } = session;
+  if (!sessionId || !advisorBindingId) return;
+  const serial = ++advisorOpenSerial;
+  const initialPage = page();
+  const initialSelection = selectedKey();
+  const current = () => serial === advisorOpenSerial && page() === initialPage && selectedKey() === initialSelection;
+  try {
+    const { binding } = await advisorBinding(computer, sessionId);
+    if (!current()) return;
+    const advisor = binding?.id === advisorBindingId ? binding.advisor : undefined;
+    const key = advisor && sessionRowId().get(
+      `${computer}\n${advisor.session_id}\n${advisor.conversation}`,
+    );
+    const target = key ? catalog.rows[key] : undefined;
+    if (!target || target.state === "archived") {
+      notify("warn", tr("The session is no longer available."), false, "advisor-open", tr("Advisor"));
+      return;
+    }
+    openSession({ computer: target.computer, key: target.catalogKey, attention: true, preserveFilters: true },
+      { keepFiltersIf: listedSessionIgnoringCollapse });
+  } catch (error) {
+    if (current()) notify("error", String(error), false, "advisor-open", tr("Advisor"));
+  }
+}
+
 /** One virtual row, bound to its id: content updates in place while the row exists. */
 function ListRow(props: { id: string; list: RowSource }) {
   const row = () => props.list.byId().get(props.id);
   const top = () => props.list.startOf().get(props.id) ?? 0;
+  const expandedParentDepth = () => {
+    const parent = row();
+    return parent?.type === "card" && parent.expanded ? parent.depth ?? 0 : undefined;
+  };
+  const childBranchIndent = () => {
+    const depth = expandedParentDepth();
+    return depth === undefined ? undefined : `${indentOf(depth + 1)}px`;
+  };
   const openActivity = () => { setSelectedKey(props.id); setSubagentOpen(undefined); showLatestActivity(); };
   const pulse = () => listRevealPulse()?.row === props.id ? listRevealPulse() : undefined;
   return (
-    <div class="vrow" data-type={row()?.type} data-key={props.id} style={{ transform: `translateY(${top()}px)`, height: `${props.list.heightOf(props.id)}px` }}
-      classList={{ "locate-pulse-a": !!pulse() && pulse()!.serial % 2 === 0, "locate-pulse-b": !!pulse() && pulse()!.serial % 2 !== 0, "locate-static": !!pulse() && motionReduced() }}
+    <div class="vrow" data-type={row()?.type} data-key={props.id}
+      style={{ transform: `translateY(${top()}px)`, height: `${props.list.heightOf(props.id)}px`, "--child-branch-indent": childBranchIndent() }}
+      classList={{ "has-kids-open": expandedParentDepth() !== undefined, "child-branch-at-cap": (expandedParentDepth() ?? 0) >= MAX_INDENT_DEPTH,
+        "locate-pulse-a": !!pulse() && pulse()!.serial % 2 === 0, "locate-pulse-b": !!pulse() && pulse()!.serial % 2 !== 0, "locate-static": !!pulse() && motionReduced() }}
       role="treeitem" aria-label={sessionRowName(row())} aria-selected={row()?.type === "child"
         ? (row() as Extract<Row, { type: "child" }>).parent.key === selectedKey() && (row() as Extract<Row, { type: "child" }>).child.id === subagentOpen()
         : props.id === selectedKey() && !subagentOpen()} aria-level={cardLevel(row())}
@@ -1057,7 +1159,7 @@ function ListRow(props: { id: string; list: RowSource }) {
       <Show when={row()?.type === "header" ? (row() as Extract<Row, { type: "header" }>) : undefined}>{(h) => <Header row={h()} list={props.list} />}</Show>
       <Show when={row()?.type === "child" ? (row() as Extract<Row, { type: "child" }>) : undefined}>
         {(c) => (
-          <div class="rowhit" onClick={() => { setSelectedKey(c().parent.key); setSubagentOpen(c().child.id); }}>
+          <div class="rowhit" style={{ left: `${indentOf(c().depth)}px` }} onClick={() => { setSelectedKey(c().parent.key); setSubagentOpen(c().child.id); }}>
             <ChildCard parent={c().parent} child={c().child} first={c().first} last={c().last} selected={selectedKey() === c().parent.key && subagentOpen() === c().child.id} />
           </div>
         )}
@@ -1070,12 +1172,12 @@ function ListRow(props: { id: string; list: RowSource }) {
             <i class="team-tree compact" classList={{ last: !!v().lastChild }} aria-hidden="true" style={{ "--indent": `${indentOf(v().depth)}px` }} />
           </Show>
           {/* zerus-sa9qn.17: presentational. Opening its own listed row is the only selection; no drag, multi-selection or attention. */}
-          <div class="rowhit" classList={{ nested: (v().depth ?? 0) > 0, "context-target": visibleMenu()?.sessionKey === v().id }}
+          <div class="rowhit" classList={{ nested: (v().depth ?? 0) > 0, "context-target": visibleMenu()?.sessionKey === props.id }}
             style={(v().depth ?? 0) > 0 ? { left: `${indentOf(v().depth) + 26}px` } : undefined}
             onClick={() => { const key = v().container.key; if (key && catalog.rows[key]) setSelectedKey(key); }}
-            onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setMenu({ x: e.clientX, y: e.clientY, items: containerMenu(v().container), sessionKey: v().id }); }}>
+            onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setMenu({ x: e.clientX, y: e.clientY, items: containerMenu(v().container), sessionKey: props.id }); }}>
             <ContainerCard container={v().container} selected={!!v().container.key && selectedKey() === v().container.key}
-              team={v().team} onToggleTeam={() => setTeamCollapsed(v().id.slice("container:".length), !v().team!.collapsed)} />
+              team={v().team} onToggleTeam={() => setTeamCollapsed(v().collapseKey, !v().team!.collapsed)} />
           </div>
           </>
         )}
@@ -1094,9 +1196,9 @@ function ListRow(props: { id: string; list: RowSource }) {
             onContextMenu={(e) => sessionContextMenu(e, v().session)}
             onDblClick={(e) => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey) setRowCompact(v().session.key, !compactRows[v().session.key]); }}>
             <Show when={!v().compactRow} fallback={<CompactCard session={v().session} selected={selectedKey() === v().session.key || !!multi[v().session.key]} onExpand={() => setRowCompact(v().session.key, false)}
-              fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} onOpenActivity={openActivity}
+              fromParent={v().fromParent} onOpenParent={(key) => { setSelectedKey(key); setRevealing(key); }} onOpenActivity={openActivity} onOpenAdvisor={openAdvisorSession}
               team={v().team} onToggleTeam={() => setTeamCollapsed(v().session.key, !v().team!.collapsed)} />}>
-              <SessionCard session={v().session} selected={(selectedKey() === v().session.key && !subagentOpen()) || !!multi[v().session.key]} expandable={v().expandable}
+              <SessionCard onOpenAdvisor={openAdvisorSession} session={v().session} selected={(selectedKey() === v().session.key && !subagentOpen()) || !!multi[v().session.key]} expandable={v().expandable}
                 expanded={v().teamSummary ? !teamsCollapsed(v().teamSummary!.id) : !!expandedChildren[v().session.key]}
                 onToggleChildren={() => setExpandedChildren(v().session.key, !expandedChildren[v().session.key])}
                 onCold={(action) => coldAction(v().session, action)} onChip={(kind) => openChip(v().session, kind)}
@@ -1198,7 +1300,7 @@ function Strip(props: { onEnter: () => void; onToggle: () => void; onGitRows: (r
           </button>
         )}</For>
       </div>
-      <div class="strip-scroll" ref={list.ref}
+      <div class="strip-scroll" classList={{ "keep-scroll": stateFilter() !== "archived" }} ref={list.ref}
         onDragOver={(e) => organizeOver(e, list)} onDrop={(e) => organizeDrop(e)} onDragLeave={(e) => { if (!(e.currentTarget as Element).contains(e.relatedTarget as Node)) setDrop(undefined); }}>
         <div style={{ height: `${list.virtualizer.getTotalSize()}px`, position: "relative" }}>
           <For each={list.keys()}>{(id) => <StripRow id={id} list={list} />}</For>
@@ -1261,18 +1363,20 @@ function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource
   // A tooltip: no live seconds, and it holds still under the pointer (zerus-5ryrx).
   const tip = steadyTitle(() => [`${s().name}: ${statusCaption(s(), false)}`, s().summary, `${folderOf(s())}${s().branch ? ` / ${s().branch}` : ""} on ${s().machine}`, s().git ? gitTooltip(s(), now() * 1000) : "", optionalCount() ? `${optionalCount()} optional question(s) waiting` : ""].filter(Boolean).join("\n"));
   return (
-    <button class="strip-tile" classList={{ selected: selectedKey() === s().key, "context-target": visibleMenu()?.sessionKey === s().key, dragged: dragItem()?.id === s().key }} data-frame={frame()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave} onClick={() => selectSession(s().key)}
+    <div class="strip-tile" classList={{ selected: selectedKey() === s().key, "context-target": visibleMenu()?.sessionKey === s().key, dragged: dragItem()?.id === s().key }} data-frame={frame()} title={tip.title()} onPointerEnter={tip.enter} onPointerLeave={tip.leave} onClick={() => selectSession(s().key)}
       draggable={POINTER_DRAG ? undefined : "true"} onDragStart={(e) => startDrag(e, { kind: "session", id: s().key })}
       onPointerDown={(e) => pointerOrganize(e, { kind: "session", id: s().key }, props.list)}
       onContextMenu={(e) => sessionContextMenu(e, s())}>
+      <button type="button" class="strip-tile-open" aria-label={s().name} />
       <span class="st-block">
         <span class="st-top">
           <span class="st-status">
             <StatusBadge kind={kind()} caption="" iconOnly />
-            <Show when={visibleUnreadReply(s(), computerFresh(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}><i class="st-unread" classList={{ muted: !!s().muted }} /></Show>
+            <Show when={visibleUnreadReply(s(), computerConnected(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}><i class="st-unread" classList={{ muted: !!s().muted }} /></Show>
           </span>
           <Show when={s().muted}><Icon name="mute" size={14} class="st-mute" /></Show>
           <FavoriteMark session={s()} />
+          <AdvisorMark session={s()} onOpen={openAdvisorSession} />
           <span class="st-provider">
             <AgentBadge agent={s().agent} narrow />
             <Show when={optionalCount()}><i class="st-question" classList={{ muted: !!s().muted }}>?</i></Show>
@@ -1281,7 +1385,7 @@ function StripTile(props: { row: Extract<Row, { type: "card" }>; list: RowSource
         <span class="st-name">{s().title}</span>
         <span class="st-state" data-tone={kind()}>{stripCaption(s())}</span>
       </span>
-    </button>
+    </div>
   );
 }
 

@@ -1,8 +1,8 @@
 import { groupRows, type Row } from "./group-rows";
 export { groupRows, withContainers, endedParent, type Row, type ListInput, type Container } from "./group-rows";
-import { createMemo } from "solid-js";
+import { createMemo, createSignal } from "solid-js";
 import { archive, archiveRows, fleetComputers } from "../../store/archive";
-import { catalog, computerFresh, hasDraftKey, orderedRows } from "../../store/catalog";
+import { catalog, computerConnected, computerFresh, hasDraftKey, orderedRows } from "../../store/catalog";
 import { machineCards } from "../../store/machines";
 import { archiveMachineChoices, archiveProjectChoices } from "./archive-filters";
 import { defaultProject, grouping, groups } from "../../store/organization";
@@ -143,6 +143,8 @@ export const nestKeyOf = createMemo(() => {
   };
 });
 
+export const [hiddenFormerParentKey, setHiddenFormerParentKey] = createSignal<string>();
+
 /** The live list's inputs: the filters, grouping and row state the list reads. */
 function listScope() {
   const f = stateFilter();
@@ -151,6 +153,7 @@ function listScope() {
   const visible = (s: Session) => matchesLiveFilters(s, f, q);
   return {
     grouping: grouping(), members: membersByGroup(), visible, online, projects: projectFilter(),
+    connected: (s: Session) => computerConnected(s.computer),
     expanded: (k: string) => !!expandedChildren[k], compact: (k: string) => !!compactRows[k], filter: f, hosts, query: q,
     accounts: accountFilter(), folder: folderFilter(),
     // Qt hides empty projects always while filtering, and otherwise per the
@@ -165,7 +168,7 @@ function listScope() {
     teamOf: (s: Session) => teams.teamOf(s),
     teamFolded: (id: string) => teamsCollapsed(id),
     parentKey: parentKeyOf(), nestKey: nestKeyOf(), projectOf: (key: string) => groups[key]?.group, teamCollapsed, teamExpanded, favorite,
-    containers: true, machineOf: (s: Session) => machineCards[s.computer]?.machine_id,
+    containers: true, hiddenFormerParentKey: hiddenFormerParentKey(), machineOf: (s: Session) => machineCards[s.computer]?.machine_id,
   };
 }
 

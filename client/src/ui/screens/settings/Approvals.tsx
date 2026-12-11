@@ -45,10 +45,13 @@ export function ApprovalsSection() {
   const [categoryBusy, setCategoryBusy] = createSignal(false);
   const serviceCategories = () => desktopService.state()?.automatic_approval_categories ?? undefined;
   const serviceSwitch = () => desktopService.state()?.automatic_approvals;
+  const serviceApprovalLocked = () => serviceApprovalIntent.checking() || serviceApprovalIntent.busy() || !!serviceApprovalIntent.pending();
+  const switchLocked = () => optIn.busy() || (desktopService.enabled()
+    && (!canToggleServiceApproval(desktopService.state()) || serviceApprovalLocked()));
   const categoryOn = (category: ApprovalCategory) => desktopService.enabled()
     ? serviceCategories()?.includes(category.id) ?? category.on : flag(category.key);
   const categoriesLocked = () => desktopService.enabled() && (!serviceCategories() || typeof serviceSwitch() !== "boolean"
-    || !!serviceApprovalIntent.pending() || categoryBusy() || optIn.busy());
+    || serviceApprovalLocked() || categoryBusy() || optIn.busy());
   const failed = (error: unknown) => bus.notify("error", String(error), true);
   const changeCategory = (category: ApprovalCategory, on: boolean) => {
     if (!desktopService.enabled()) { void setSetting(category.key, on).catch(failed); return; }
@@ -67,8 +70,11 @@ export function ApprovalsSection() {
       <SectionHead title={trNoop("Automatic approvals")} />
       <Group class="appr-toggle">
         <div class="set-row"><div class="set-row-text"><label class="set-label danger" for="appr-on">{tr("Automatically approve tool requests (dangerous)")}</label></div>
-          <div class="set-row-control"><Switch id="appr-on" checked={desktopService.enabled() ? desktopService.state()?.automatic_approvals === true : flag(APPROVALS_KEY)} label={trNoop("Automatically approve tool requests (dangerous)")} disabled={optIn.busy() || (desktopService.enabled() && (!canToggleServiceApproval(desktopService.state()) || !!serviceApprovalIntent.pending()))}
-            onChange={(on) => optIn.request(on, document.getElementById("appr-on") ?? document.activeElement as HTMLElement)} /></div></div>
+          <div class="set-row-control"><Switch id="appr-on" checked={desktopService.enabled() ? serviceSwitch() === true : flag(APPROVALS_KEY)} label={trNoop("Automatically approve tool requests (dangerous)")} disabled={switchLocked()}
+            onChange={(on) => {
+              if (!switchLocked()) optIn.request(on, document.getElementById("appr-on") ?? document.activeElement as HTMLElement);
+            }} /></div></div>
+        <Show when={desktopService.enabled() && serviceApprovalIntent.busy()}><Status kind="busy">{tr("Saving…")}</Status></Show>
         <Show when={desktopService.enabled()}><p class="set-group-hint">{tr("Automatic approvals are owned by the background service and may continue while this window is closed.")}</p></Show>
         <Show when={desktopService.enabled() && serviceApprovalIntent.pending()}>
           <Actions>

@@ -13,6 +13,7 @@ vi.mock("../../i18n", () => ({ tr: (source: string, ...values: unknown[]) => val
   text.replace(`%${index + 1}`, String(value)), source) }));
 vi.mock("../../store/composer", () => ({ composer: {
   operationLocked: () => false, waitingMessages: () => [], removeWaiting: vi.fn(), skipWaitingBinding: vi.fn(),
+  clearedWaitingBinding: vi.fn(),
 } }));
 vi.mock("../../store/ui", () => ({ setDetailTab: vi.fn() }));
 

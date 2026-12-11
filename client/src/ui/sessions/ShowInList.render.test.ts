@@ -3,12 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
 import type { Session } from "./types";
-import type { GroupingOut, ViewRow } from "../../types";
+import type { ArchivePage, DesktopService, GroupingOut, ViewRow } from "../../types";
 
 const fixture = vi.hoisted(() => ({
   scroll: vi.fn(), index: (): number => 0, move: (_n: number) => {}, saved: undefined as Session | undefined,
   media: undefined as ((event: { matches: boolean }) => void) | undefined,
-  inspect: vi.fn(async () => null), archive: vi.fn(async () => ({ rows: [], next_cursor: "", previous_cursor: null, total: 0, position: 0 })),
+  inspect: vi.fn(async () => null), archive: vi.fn(async (): Promise<ArchivePage> => ({ rows: [], next_cursor: "", previous_cursor: null, total: 0, position: 0 })),
   collapse: (_id: string, _collapsed: boolean) => {},
 }));
 vi.hoisted(() => {
@@ -36,13 +36,15 @@ vi.mock("@tanstack/solid-virtual", async () => {
 });
 
 import { ShowInListButton } from "./ShowInList";
+import { MenuLayer } from "../components/Overlays";
 import { ParentDialogs } from "./ParentDialogs";
 import { parentEntries } from "./session-extra-entries";
 import { setParentDialog } from "../../store/parentLinks";
 import { installUiLanguage, uiLanguage } from "../../i18n";
 import { SessionList } from "./SessionList";
-import { listRows } from "./model";
+import { filterCounts, listRows, setHiddenFormerParentKey, type Row } from "./model";
 import { applyBatch, catalog, toSession } from "../../store/catalog";
+import { desktopService } from "../../store/desktopService";
 import { applyGrouping, grouping } from "../../store/organization";
 import { applyMachines } from "../../store/machines";
 import { teams } from "../../store/teams";
@@ -50,9 +52,9 @@ import { setTeamCollapsed, teamCollapsed } from "../../store/teamCollapse";
 import { settingsReady, setSetting } from "../../store/settings";
 import { emptyBatch } from "../../types";
 import { forgetListReveal, listRevealPulse } from "../../store/listReveal";
-import { bindSearchRow, machineFilter, projectFilter, accountFilter, folderFilter, search, selected, selectedKey,
+import { bindSearchRow, counts, machineFilter, projectFilter, accountFilter, folderFilter, search, selected, selectedKey,
   setPage, setSelectedKey, setSearch, setStateFilter, setMachineFilter, setProjectFilter, setAccountFilter, setFolderFilter,
-  setStripMode, stripMode, setPeek, setSubagentOpen, subagentOpen, stateFilter, setCompactRows } from "../../store/ui";
+  setStripMode, stripMode, setPeek, setSubagentOpen, subagentOpen, stateFilter, setCompactRows, setMenu } from "../../store/ui";
 
 const MACHINE = "00000000-0000-4000-8000-0000000000aa";
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -73,7 +75,7 @@ let host: HTMLElement, dispose: (() => void) | undefined;
 const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve(); };
 function mount() {
   host = document.createElement("div"); document.body.append(host);
-  dispose = render(() => [createComponent(ShowInListButton, {}), createComponent(SessionList, {}), createComponent(ParentDialogs, {})], host);
+  dispose = render(() => [createComponent(ShowInListButton, {}), createComponent(SessionList, {}), createComponent(ParentDialogs, {}), createComponent(MenuLayer, {})], host);
 }
 const locate = async () => { host.querySelector<HTMLButtonElement>('[aria-label="Show in session list"]')!.click(); await flush(); };
 const shownRow = (id: string) => [...host.querySelectorAll<HTMLElement>(".vrow")].find((el) => el.dataset.key === id);
@@ -96,7 +98,84 @@ beforeEach(async () => {
 });
 afterEach(() => {
   dispose?.(); dispose = undefined; forgetListReveal(); setSelectedKey(undefined); fixture.saved = undefined;
+  setMenu(undefined); setHiddenFormerParentKey(undefined);
   document.body.replaceChildren(); vi.useRealTimers(); vi.unstubAllGlobals();
+});
+
+describe("former-parent containers in Sessions", () => {
+  const parent = { machine: MACHINE, name: "codex/old/former", session_id: uuid(30), run_id: "old-run", conversation_id: "old-conversation", state: "missing" as const };
+  const boxes = () => [...host.querySelectorAll<HTMLElement>('.vrow[data-type="container"]')];
+  const openMenu = async (target: HTMLElement) => {
+    target.querySelector(".rowhit")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    await flush();
+  };
+  const choose = (label: string) => {
+    const item = [...host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent?.trim() === label);
+    expect(item).toBeDefined();
+    item!.click();
+  };
+
+  it("hides one missing parent across its projects, promotes both children and restores the prior collapse", async () => {
+    const otherParent = { ...parent, session_id: uuid(31), conversation_id: "another-conversation" };
+    put([row(1, { parent }), row(2, { parent }), row(3, { parent: otherParent })], "", ["alpha", "beta", "beta"]);
+    mount(); await flush();
+    // Two copies of the same former parent are distinct virtual rows, and each
+    // DOM data-key is exactly its row id (no project double-encoding).
+    const [alpha, beta] = boxes();
+    const containerIds = listRows().filter((entry) => entry.type === "container").map((entry) => entry.id);
+    expect(alpha.dataset.key).toBe(containerIds[0]);
+    expect(beta.dataset.key).toBe(containerIds[1]);
+    expect(alpha.dataset.key).not.toBe(beta.dataset.key);
+    const former = listRows().find((entry) => entry.type === "container" && entry.project === "alpha");
+    expect(former).toBeDefined();
+    const teamKey = (former as Extract<Row, { type: "container" }>).collapseKey;
+    setTeamCollapsed(teamKey, true);
+    await flush();
+    await openMenu(boxes()[0]); choose("Hide parent container"); await flush();
+    expect(listRows().map((entry) => [entry.type, entry.id])).toEqual([
+      ["header", "h:alpha"], ["card", key(1)], ["header", "h:beta"], ["card", key(2)],
+      ["container", expect.any(String)], ["card", key(3)],
+    ]);
+    for (const n of [1, 2]) {
+      expect(listRows().find((entry) => entry.id === key(n))).toMatchObject({ fromParent: { name: parent.name } });
+      expect(catalog.rows[key(n)]?.parent).toEqual(parent);
+    }
+    [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Show hidden parent container")!.click();
+    expect(listRows().filter((entry) => entry.type === "container" && entry.collapseKey === teamKey).map((entry) => entry.type === "container" && entry.team?.collapsed)).toEqual([true, true]);
+    setTeamCollapsed(teamKey, false);
+  });
+
+  it("uses the bounded Archive name search from the Ended menu and leaves a same-name result unselected", async () => {
+    put([row(1, { parent })]);
+    setSelectedKey(key(1)); setProjectFilter(["alpha"]);
+    fixture.archive.mockResolvedValueOnce({ rows: [{
+      ...row(31), name: parent.name, group: "beta", rank: 0, state: "archived",
+      archive_id: uuid(32), archived_at: 100,
+    }], next_cursor: "another-page", previous_cursor: null, total: 1, position: 0 });
+    mount(); await flush();
+    expect(boxes()[0].textContent).toContain("Ended");
+    expect(fixture.archive).not.toHaveBeenCalled();
+    await openMenu(boxes()[0]); choose("Search Archive for parent"); await flush();
+    expect([stateFilter(), search(), projectFilter()]).toEqual(["archived", parent.name, []]);
+    vi.advanceTimersByTime(300); await flush();
+    expect(fixture.archive).toHaveBeenCalledExactlyOnceWith("", 0, 253402300800, "", parent.name, expect.any(Number));
+    expect(listRows().find((entry) => entry.type === "card")).toMatchObject({ session: { archiveId: uuid(32), sessionId: uuid(31) } });
+    expect(selectedKey()).toBe(key(1));
+    expect(fixture.inspect).not.toHaveBeenCalled();
+  });
+
+  it("keeps the existing Open action for a listed ended parent", async () => {
+    put([row(30, { name: parent.name, state: "stopped", status: "ended" }),
+      row(1, { parent: { ...parent, state: "saved" }, status: "working" })]);
+    setStateFilter("active");
+    mount(); await flush();
+    await openMenu(boxes()[0]);
+    expect(host.querySelector('[role="menu"]')?.textContent).not.toContain("Hide parent container");
+    expect(host.querySelector('[role="menu"]')?.textContent).not.toContain("Search Archive for parent");
+    choose("Open");
+    expect(selectedKey()).toBe(key(30));
+    expect(fixture.archive).not.toHaveBeenCalled();
+  });
 });
 
 describe("Show in session list", () => {
@@ -250,4 +329,172 @@ it("uses the reviewed Russian labels for supervision and the two project choices
     setCompactRows(key(2), false);
     await setSetting("workspace/language", "en", { persist: false });
   }
+});
+
+describe("local catalog delay in the mounted Sessions list", () => {
+  function heartbeat(revision: number, delayed = false, connected = true) {
+    const attention_counts = {
+      revision: String(revision), epoch: "fixture", scope: "shared_host_state" as const, display_only: true as const,
+      authority: false as const, local_marks_included: false as const,
+      aggregate: { complete: true, total: 1, attention: 0, known_total: 1, known_attention: 0 }, computers: [],
+    };
+    desktopService.apply({
+      connected, epoch: "fixture", generation: 1, background: {}, local_catalog_delayed: delayed,
+      attention_counts, automatic_approvals: null, details_available: true, code: "",
+    } satisfies DesktopService);
+  }
+  afterEach(() => heartbeat(0, false, false));
+
+  it("uses the connection for card and project unread badges during local catalog delay", async () => {
+    const pending = row(43, { status: "background", background: 1, activity: "idle", reply_id: "reply-43",
+      shared_read: true, unread_candidate: false, needs_attention: false });
+    const update = (row: ViewRow) => applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: "run:locate-43", row }] });
+    const expectReply = (visible: boolean) => {
+      expect(catalog.rows[key(43)]).toMatchObject({
+        runId: "locate-43", conversationId: "conversation-43", replyId: "reply-43", unreadReply: true,
+      });
+      const card = shownRow(key(43))?.querySelector(".scard");
+      expect(card).toBeTruthy();
+      expect.soft(card?.getAttribute("data-emphasis") === "unread").toBe(visible);
+      expect.soft(listRows().find((item) => item.type === "header" && item.project === "alpha")).toMatchObject({ unread: visible ? 1 : 0 });
+      expect.soft(!!host.querySelector(".group-band .gb-count.hot")).toBe(visible);
+    };
+    put([pending]);
+    heartbeat(1);
+    mount(); await flush();
+    expectReply(false);
+
+    heartbeat(1, true);
+    await flush();
+    expectReply(false);
+
+    update({ ...pending, status: "ready", background: 0, unread_candidate: true });
+    await flush();
+    expectReply(true);
+
+    update(pending);
+    heartbeat(1, false, false);
+    applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "reconnecting", attempt: 0 }] });
+    await flush();
+    expectReply(true);
+  });
+
+  it.each([false, true])("keeps the mounted projection on a count-only heartbeat (delayed: %s)", async (delayed) => {
+    put([row(41, { status: "working", activity: "busy" })]);
+    heartbeat(1, delayed);
+    mount(); await flush();
+    const rows = listRows(), counts = filterCounts(), node = shownRow(key(41));
+    expect(node).toBeDefined();
+
+    heartbeat(2, delayed);
+    await flush();
+    expect(listRows()).toBe(rows);
+    expect(filterCounts()).toBe(counts);
+    expect(shownRow(key(41))).toBe(node);
+  });
+
+  it("keeps the global attention count with its mounted row through a local refresh", async () => {
+    const active = row(61, { status: "working", activity: "busy" });
+    const waiting = row(62, { status: "attention", phase: "input", needs_attention: true, needs_action: true });
+    const update = (row: ViewRow) => applyBatch({ ...emptyBatch(), upserts: [
+      { computer: "", key: `run:${row.run_id}`, row },
+    ] });
+    const expectAttention = (total: number, phase: string) => {
+      expect(filterCounts().attention, `${phase} tab count`).toBe(total);
+      expect.soft(counts().attention, `${phase} global count`).toBe(total);
+    };
+
+    put([active, waiting]);
+    heartbeat(1);
+    setStateFilter("attention");
+    mount(); await flush();
+    const node = shownRow(key(62));
+    expect(node).toBeDefined();
+    expectAttention(1, "initial");
+
+    heartbeat(2, true);
+    update({ ...active, summary: "Unrelated catalog write" });
+    await flush();
+    expect(shownRow(key(62))).toBe(node);
+    expectAttention(1, "delayed");
+
+    heartbeat(3);
+    await flush();
+    expect(shownRow(key(62))).toBe(node);
+    expectAttention(1, "recovered");
+
+    heartbeat(4, true);
+    update({ ...waiting, status: "ready", phase: "idle", needs_action: false, needs_attention: false });
+    expectAttention(0, "resolved during delay");
+    await flush();
+    expect(shownRow(key(62))).toBeUndefined();
+    update(waiting);
+    expectAttention(1, "new request during delay");
+    await flush();
+    expect(shownRow(key(62))).toBeDefined();
+
+    heartbeat(5, false, false);
+    applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "reconnecting", attempt: 1 }] });
+    expectAttention(0, "disconnected");
+    await flush();
+    expect(shownRow(key(62))).toBeUndefined();
+  });
+
+  it("keeps the same keyed Active rows, selection and scroll during a refused refresh", async () => {
+    const active = row(61, { status: "working", activity: "busy" });
+    const waiting = row(62, { status: "attention", phase: "input", needs_attention: true, needs_action: true });
+    put([active, waiting, row(63, { status: "scheduled" })]);
+    heartbeat(1);
+    setStateFilter("active");
+    setSelectedKey(key(62));
+    mount(); await flush();
+    fixture.move(1); await flush();
+    const scroller = host.querySelector<HTMLElement>(".sp-scroll")!;
+    scroller.scrollTop = 73;
+    const node = shownRow(key(62));
+    expect(node?.getAttribute("aria-selected")).toBe("true");
+    const order = listRows().map((entry) => entry.id);
+    for (const [revision, delayed] of [[2, true], [3, false], [4, true], [5, false]] as const) {
+      heartbeat(revision, delayed);
+      applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: "run:locate-61",
+        row: { ...active, summary: `Catalog write ${revision}` } }] });
+      await flush();
+      expect.soft(listRows().map((entry) => entry.id)).toEqual(order);
+      expect.soft(shownRow(key(62))).toBe(node);
+      expect.soft(selectedKey()).toBe(key(62));
+      expect.soft(host.querySelector(".sp-scroll")).toBe(scroller);
+      expect.soft(scroller.scrollTop).toBe(73);
+    }
+    expect(fixture.scroll).not.toHaveBeenCalled();
+
+    heartbeat(6, true);
+    applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: "run:locate-62",
+      row: { ...waiting, status: "ready", phase: "idle", needs_action: false, needs_attention: false } }] });
+    await flush();
+    expect(listRows().some((entry) => entry.id === key(62))).toBe(false);
+    expect(selectedKey()).toBe(key(62));
+  });
+
+  it.each(["working", "background"])("keeps a %s row in Active during a list delay and drops it on disconnect", async (status) => {
+    put([row(42, { status, activity: status === "working" ? "busy" : "idle" })]);
+    heartbeat(1);
+    setStateFilter("active");
+    mount(); await flush();
+    expect(shownRow(key(42))).toBeDefined();
+
+    heartbeat(2, true);
+    await flush();
+    expect(shownRow(key(42))).toBeDefined();
+    expect(filterCounts().active).toBe(1);
+
+    heartbeat(3);
+    await flush();
+    expect(shownRow(key(42))).toBeDefined();
+
+    heartbeat(4, false, false);
+    applyBatch({ ...emptyBatch(), computers: [{ computer: "", status: "reconnecting", attempt: 0 }] });
+    await flush();
+    expect(shownRow(key(42))).toBeUndefined();
+    expect(filterCounts().active).toBe(0);
+  });
 });

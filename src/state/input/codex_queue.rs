@@ -58,7 +58,12 @@ pub(super) fn has_earlier(record: &Value) -> Result<bool> {
     let account = HistoryRoot::open(record)?;
     let transcript = account.resolve_transcript(Path::new(string(record,"transcript")))?;
     let pid = record["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).ok_or("Codex process identity unavailable")?;
-    if !process_alive(record) || !crate::platform::holds_open(pid, &transcript).unwrap_or(false) {
+    if !process_alive(record)
+        || !matches!(
+            crate::platform::holds_open(pid, &transcript),
+            Ok(crate::platform::OpenFiles::Held)
+        )
+    {
         return Err("Could not verify the account of this Codex session".into());
     }
     let mut file = crate::platform::no_follow(OpenOptions::new().read(true)).open(&transcript)

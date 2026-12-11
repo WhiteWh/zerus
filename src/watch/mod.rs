@@ -111,7 +111,7 @@ fn with_saved_peers(config: &Config) -> Config {
 }
 
 fn list_local(config: &Config) -> std::result::Result<Value, String> {
-    crate::cli::local_listing(config).map_err(|error| error.message)
+    crate::cli::local_listing(config).map_err(|error| crate::state::listing_public_error(&error))
 }
 
 fn structure_now() -> Option<u64> {
@@ -503,6 +503,23 @@ impl Out {
         protocol::encode_body(body).ok()
     }
 
+    fn offer_provider_message(&self, sub: &mut Subscription, mut message: Value) -> bool {
+        let id = activity::message_id(&message);
+        let Some(rev) = sub.message_rev(&id, &message) else {
+            return true;
+        };
+        activity::shrink_event(&mut message, activity::PAYLOAD_LIMIT);
+        let coalesce = format!("event|{}|{}|{id}", topic::ACTIVITY, sub.key);
+        let body = Body::Event(protocol::EventUpdate {
+            topic: topic::ACTIVITY.into(),
+            key: sub.key.clone(),
+            id,
+            rev,
+            event: message,
+        });
+        self.offer(&body, Some(coalesce))
+    }
+
     /// Queues a frame unless the client fell behind (false).
     fn offer(&self, body: &Body, coalesce: Option<String>) -> bool {
         match Self::encode(body) {
@@ -679,7 +696,7 @@ impl<'a> Watch<'a> {
 
     fn with_root(config: &'a Config, writer: Writer, git_results: mpsc::Sender<Input>, root: PathBuf) -> Self {
         // Stamps are taken before the first listing: a change during it lists again.
-        let scan = stamps::scan(&root);
+        let scan = stamps::scan(&root, &config.dir);
         let identities = scan.bindings.keys().map(|path| (path.clone(), source::binding_identity(path))).collect();
         Self {
             config,
@@ -1729,7 +1746,7 @@ impl<'a> Watch<'a> {
     fn scan_inputs(&mut self, now: Instant, phases: &mut crate::state::slow_calls::Phases) {
         let journal = self.poll_journal();
         phases.mark("journal");
-        let scan = stamps::scan(&self.root);
+        let scan = stamps::scan(&self.root, &self.config.dir);
         phases.mark("stamps");
         let (changed, removed) = scan.changed_bindings(&self.scan);
         // Inputs other than bindings, and added or removed bindings, change
@@ -2021,13 +2038,8 @@ impl<'a> Watch<'a> {
         };
         // Usage and question records can append without a public message.
         sub.dirty |= tail.position() != before;
-        for mut message in messages {
-            let id = activity::message_id(&message);
-            let Some(rev) = sub.message_rev(&id, &message) else { continue };
-            activity::shrink_event(&mut message, activity::PAYLOAD_LIMIT);
-            let coalesce = format!("event|{}|{}|{id}", topic::ACTIVITY, sub.key);
-            let body = Body::Event(protocol::EventUpdate { topic: topic::ACTIVITY.into(), key: sub.key.clone(), id, rev, event: message });
-            if !self.out.offer(&body, Some(coalesce)) {
+        for message in messages {
+            if !self.out.offer_provider_message(sub, message) {
                 sub.resync = Some(reason::OVERFLOW);
                 return;
             }

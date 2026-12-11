@@ -113,6 +113,9 @@ pub(super) fn submit(name: &str, request: Request, prepared: Option<&Value>) -> 
         kimi_tui_choice::identity(&record)?;
         input::checked_terminal(&current, false)?;
         if !clear_context::ready(&current, typed)? { return Err(format!("The native input changed before {typed}")); }
+        if !clear_context::ready_for_context(&current) {
+            return Err("Wait for the agent to become idle before compacting context".into());
+        }
         backend::current().send(string(&current,"pane"), &[backend::Key::Named("Enter")])?;
         Ok(())
     })();

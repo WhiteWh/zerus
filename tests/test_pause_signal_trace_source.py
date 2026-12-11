@@ -334,7 +334,8 @@ def mac_protected_source(name, text):
     return text.replace(ARCHIVE_RESTORE_EXPECTATION_UPDATE, "", 1)
 
 
-MAC_PROTECTED = {'direct_signal_agent': '0e0e76129449c8490a15cb5efadccb631f46aefe8d62b8081a8bf3364c2fd9bd', 'DirectSignalTrace': 'fb9bc39f72f835553e15c00b5744337a23fb3c6ba7d800143e87964c1a32c880', 'Lifecycle': '0c75dcf0a29b6aeacd206e972daccb084584cb9396080baba237f83beae17f87', 'Archive': 'e4bb6ea60a035bb09a2b05a33350d8c69d310b53e8742f59c851deaaf2af74a9'}
+# zerus-zrek7 re-pins Archive after the missing native history assertion update.
+MAC_PROTECTED = {'direct_signal_agent': '0e0e76129449c8490a15cb5efadccb631f46aefe8d62b8081a8bf3364c2fd9bd', 'DirectSignalTrace': 'fb9bc39f72f835553e15c00b5744337a23fb3c6ba7d800143e87964c1a32c880', 'Lifecycle': '0c75dcf0a29b6aeacd206e972daccb084584cb9396080baba237f83beae17f87', 'Archive': '99b17fce2f602376d19f72b40f61282567e88c9d7410a8cb79da098f2fce487e'}
 # The fake agent also records HGS_SESSION_ID (zerus-ucck P1, approved addition).
 # Lifecycle gains only zerus-b64dl's plain-environment hook health/repair checks in
 # test_wrapper_named_hgs_executable_keeps_one_hook_entry_per_event (25 inserted lines).

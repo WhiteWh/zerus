@@ -168,6 +168,13 @@ A backend class there provides only its setup and teardown, `running()`,
 `describe()`, `alive()` and attach client; extend the contract rather than the
 backend classes when a behaviour must hold for both.
 
+`HGS_TEST_IO_REPORT=<path>` is an internal test-only variable, not part of the
+user-facing `HGS_*` surface. When set on Linux, `hgs` writes its own
+`/proc/self/io` `rchar`, `wchar` and `read_bytes` to that path (created
+exclusively, mode `0600`) after the command returns, so tests can measure a
+child's read volume without the parent reading `/proc/PID/io`, which hosted
+runners deny with `EACCES`. It is a no-op on non-Linux and when unset.
+
 On Arch, `bash scripts/ci/arch.sh` also builds and validates the pacman package
 as an unprivileged user. It substitutes a local Git source only in its disposable
 build directory; it never installs the package or enables services.

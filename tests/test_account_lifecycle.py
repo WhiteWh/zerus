@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import unittest
 import subprocess
+import uuid
 import test_fork
 import test_pause
 
@@ -96,6 +97,60 @@ with open(home / "argv.jsonl", "a") as f:''').replace('"codex_home": os.environ.
             self.assertIn(invocation['api_key'],('',None))
         self.hgs('codex','p','-n','one','--account','work','-d',rc=1)
 
+    def test_an_archived_binding_releases_the_name_for_an_explicit_account(self):
+        self.hgs('account', 'add', 'next', '--provider', 'codex')
+        for requested in ('native-codex', 'next'):
+            with self.subTest(account=requested):
+                tag = 'archived-' + requested
+                name = self.start('codex', tag, '--new', '--account', 'native-codex')
+                self.hgs('pause', name)
+                original = self.binding(name)
+                state = self.root / 'state'
+                [path] = [path for path in state.glob('*.json')
+                          if json.loads(path.read_bytes()) == original]
+                residual = path.read_bytes()
+                existing = set((state / 'archives').glob('*.json'))
+                self.hgs('archive', name)
+                [archive_path] = set((state / 'archives').glob('*.json')) - existing
+                archive = archive_path.read_bytes()
+                archived = json.loads(archive)
+                keys = ('name', 'run_id', 'session_id', 'conversation_id')
+                self.assertEqual([archived[key] for key in keys], [original[key] for key in keys])
+                self.assertFalse(self.binding(name))
+                # Simulate archive publication completing before the old binding is removed.
+                path.write_bytes(residual)
+                path.chmod(0o600)
+                self.assertEqual(self.binding(name), original)
+                launch = str(uuid.uuid4())
+                self.hgs('codex', 'p', '-n', tag, '--new', '--account', requested,
+                         '--launch-id', launch, '-d')
+                self.wait(lambda: self.binding(name).get('launch_id') == launch
+                          and self.binding(name).get('conversation_id'))
+                current = self.binding(name)
+                self.assertEqual(current['account_id'], requested)
+                self.assertNotEqual(current['session_id'], original['session_id'])
+                self.assertNotEqual(current['run_id'], original['run_id'])
+                self.assertEqual(archive_path.read_bytes(), archive)
+                self.assertEqual(set((state / 'archives').glob('*.json')), existing | {archive_path})
+
+    def test_live_and_saved_holders_refuse_the_same_explicit_account(self):
+        name = self.start('codex', 'occupied', '--new', '--account', 'native-codex')
+        self.hgs('pause', name)
+        self.hgs('archive', name)
+        self.start('codex', 'occupied', '--new', '--account', 'native-codex')
+        command = [str(test_pause.HGS), 'codex', 'p', '-n', 'occupied', '--new',
+                   '--account', 'native-codex', '-d']
+        for saved in (False, True):
+            with self.subTest(saved=saved):
+                if saved:
+                    self.hgs('pause', name)
+                before = self.binding(name)
+                result = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, 'hgs: This session already has an account. '
+                                 'Open it from Sessions, or choose a new session name.\n')
+                self.assertEqual(self.binding(name), before)
+
     def test_claude_profile_also_isolates_global_anthropic_config(self):
         self.hgs('account','add','work','--provider','claude','--label','Work')
         source=self.start('claude','one','--account','work','--new')
@@ -167,8 +222,13 @@ with open(home / "argv.jsonl", "a") as f:''').replace('"codex_home": os.environ.
             account='native-'+provider
             self.hgs('account','permissions',account,'--mode','bypass')
             source=self.start(provider,'permissions')
-            self.hgs('pause',source);self.resume(source)
+            self.hgs('pause',source)
+            # Kimi's external fork needs the source instance closed; a live
+            # (resumed) Kimi refuses with "Pause or close". Pause stays the
+            # separate explicit action the product documents (reference.md).
+            if provider != 'kimi': self.resume(source)
             branch=self.fork(source,'permissions-branch')
+            if provider == 'kimi': self.resume(source)
             invocations=[v['argv'] for v in map(json.loads,(self.root/'argv.jsonl').read_text().splitlines()) if v['agent']==provider]
             self.assertTrue(invocations)
             for argv in invocations:self.assertIn(flag,argv)

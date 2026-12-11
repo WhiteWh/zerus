@@ -288,7 +288,8 @@ impl Held {
 /// True only for verified absence of a negative entry and a pristine legacy
 /// lock, if it exists. Any unknown, alias, unreadable entry or extra link means
 /// use a NEW session ID and its own ID-layout key. It never changes an existing
-/// first holder. Dormant: no constructor calls this allocation check yet.
+/// first holder. A gated constructor checks again under its writer before
+/// committing a first holder.
 pub(in crate::state) fn legacy_key_available(name: &str) -> bool {
     fn available(name: &str) -> Result<bool> {
         if name.is_empty() || name.len() > 2048 {
@@ -323,4 +324,36 @@ pub(in crate::state) fn legacy_key_available(name: &str) -> bool {
         Ok(crate::platform::canonical(root()).map_err(|e| e.to_string())? == state.path)
     }
     available(name).unwrap_or(false)
+}
+
+/// A fleet downgrade can close the gate after a move. Legacy creation must
+/// still leave the permanently reserved old key to the original session.
+pub(in crate::state) fn check_legacy_creation(name: &str) -> Result<()> {
+    if matches!(fs::symlink_metadata(root()), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let state = Directory::open(&existing_absolute_root()?)?;
+    if absent(&state, ANCHOR)? && absent(&state, DIRECTORY)? {
+        // A pre-upgrade namespace has no reservation scope. An old lock is
+        // available here only if it is absent or still an original plain file.
+        if absent(&state, "native-input")? {
+            return Ok(());
+        }
+        let inputs = state.child("native-input")?;
+        let key = format!("{}.lock", label_key(name));
+        if absent(&inputs, &key)?
+            || inputs
+                .read_private(&key)?
+                .metadata()
+                .map_err(|error| error.to_string())?
+                .len()
+                == 0
+        {
+            return Ok(());
+        }
+    } else if legacy_key_available(name) {
+        return Ok(());
+    }
+    Err("This session label's legacy input key is reserved or unavailable".into())
 }

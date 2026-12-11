@@ -17,10 +17,17 @@ fn bounded(value: &Value, key: &str, max: usize) -> Result<String> {
     }
     Ok(text.to_owned())
 }
+const FILE_TARGET_CHANGED: &str = "The conversation changed. Reopen the file from its original conversation";
+
 fn binding(name: &str, input: &Value) -> Result<Value> {
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, string(input, "expected_run_id"), string(input, "expected_conversation_id"))?;
+    expect_or(
+        name,
+        string(input, "expected_run_id"),
+        string(input, "expected_conversation_id"),
+        FILE_TARGET_CHANGED,
+    )?;
     let archived = string(input, "archive_id");
     let record = if !archived.is_empty() {
         archive::read_archive(name, archived)?
@@ -34,9 +41,7 @@ fn binding(name: &str, input: &Value) -> Result<Value> {
     if record["run_id"] != input["expected_run_id"]
         || record["conversation_id"] != input["expected_conversation_id"]
     {
-        return Err(
-            "The conversation changed. Reopen the file from its original conversation".into(),
-        );
+        return Err(FILE_TARGET_CHANGED.into());
     }
     let child = string(input, "agent_id");
     if !child.is_empty() && record["subagents"].get(child).is_none() {

@@ -4,11 +4,13 @@ import base64
 import hashlib
 import hook_caller_fixtures
 import codex_refusal_artifacts
+import input_listing_custody
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -64,7 +66,7 @@ signal.signal(signal.SIGUSR2, launch)
 # images; 'claude-swallow' ignores every Enter.
 composer, pasting, processing = '', None, False
 def claude(text):
-    rule = '\u2500' * 40
+    rule = '\u2500' * 200
     paths = [line for line in text.splitlines() if line.startswith('/') and line.endswith('.png')]
     if paths:
         text = '\n'.join(line for line in text.splitlines() if line.strip() and line not in paths)
@@ -135,9 +137,14 @@ finally:
 
 
 class InputTransport(unittest.TestCase):
-    def setUp(self, *, agent_name="agent.py"):
-        self.temp = tempfile.TemporaryDirectory(prefix="hgs-input-")
-        self.root = Path(self.temp.name)
+    def setUp(self, *, agent_name="agent.py", root=None):
+        # A caller with its own teardown gate can supply a manually managed root.
+        owns_listing = sys.platform == "linux" and root is None
+        self.temp = tempfile.TemporaryDirectory(prefix="hgs-input-") if root is None and not owns_listing else None
+        if owns_listing:
+            # A finalizer must not remove this home after a failed exit proof.
+            root = Path(tempfile.mkdtemp(prefix="hgs-input-")).resolve()
+        self.root = Path(self.temp.name) if self.temp is not None else root
         self.bin = self.root / ".local/bin"
         self.bin.mkdir(parents=True)
         self.socket = self.root / "socket"
@@ -152,6 +159,10 @@ class InputTransport(unittest.TestCase):
         self.env.pop('NO_COLOR', None)
         if self._testMethodName.startswith('test_no_color_'):
             self.env['NO_COLOR'] = '1'
+        self._listing_worker = None
+        if owns_listing:
+            self._listing_worker = input_listing_custody.ListingWorker(HGS, self.state, self.env)
+            self.addCleanup(self._listing_worker.close)
         (self.bin / "hgs").symlink_to(HGS)
         self.script("tmux", '#!/bin/sh\nexec ' + TMUX + ' -S "' + str(self.socket) + '" -f /dev/null "$@"\n')
         agent = self.root / agent_name
@@ -177,6 +188,18 @@ class InputTransport(unittest.TestCase):
         self.write_record()
 
     def tearDown(self):
+        # Some native fixtures borrow only tearDown. Their own setUp and
+        # private home lifecycle do not borrow the InputTransport worker.
+        worker = getattr(self, "_listing_worker", None)
+        try:
+            if worker is not None:
+                worker.settle()
+            InputTransport._remove_fixture(self)
+        finally:
+            if worker is not None:
+                worker.release()
+
+    def _remove_fixture(self):
         hook_error = None
         if path := getattr(self, "native_hook_socket", None):
             import hook_caller_fixtures
@@ -198,9 +221,12 @@ class InputTransport(unittest.TestCase):
                 break
             time.sleep(.02)
         self.assertFalse(pids, 'owned fixture panes survived tmux shutdown')
-        codex_refusal_artifacts.preserve(self.root, self.id(), REPO / "artifacts/test-results/python")
-        self.temp.cleanup()
         if hook_error: raise hook_error
+        codex_refusal_artifacts.preserve(self.root, self.id(), REPO / "artifacts/test-results/python")
+        if self.temp is not None:
+            self.temp.cleanup()
+        else:
+            shutil.rmtree(self.root)
 
     def script(self, name, value):
         path = self.bin / name
@@ -254,12 +280,154 @@ class InputTransport(unittest.TestCase):
         path = self.root / "received"
         return path.read_bytes() if path.exists() else b""
 
+    def test_external_wait_delivers_one_guarded_receipt(self):
+        import signal
+
+        output = self.root / "external-declaration.json"
+        script = self.root / "open-external-wait.py"
+        declaration = json.dumps(dict(request_id=str(uuid.uuid4()), label="Synthetic build"))
+        script.write_text(
+            "import json, pathlib, subprocess\n"
+            f"result = subprocess.run([{str(HGS)!r}, 'wait', 'begin-external', '--json'], "
+            f"input={declaration!r}, text=True, capture_output=True, timeout=10)\n"
+            f"path = pathlib.Path({str(output)!r})\n"
+            "temporary = path.with_suffix('.tmp')\n"
+            "temporary.write_text(json.dumps((result.returncode, result.stdout, result.stderr)))\n"
+            "temporary.rename(path)\n"
+        )
+        env = dict(self.env, HGS_SESSION=self.name, HGS_RUN_ID=self.run_id)
+        # The waiting session must open its own wait. The external publisher
+        # runs outside this ancestry and holds only the resulting ticket.
+        launch = dict(argv=[sys.executable, str(script)], env=env)
+        (self.root / "nested-launch.json").write_text(json.dumps(launch))
+        os.kill(self.record["pid"], signal.SIGUSR2)
+        self.wait_for(output.exists)
+        status, stdout, stderr = json.loads(output.read_text())
+        self.assertEqual(status, 0, stderr)
+        ticket = json.loads(stdout)["reply_ticket"]
+        self.assertEqual(ticket["expected_run_id"], self.run_id)
+
+        def publish(result):
+            return subprocess.run([str(HGS), "wait", "publish-external", "--json"],
+                                  input=json.dumps(ticket | {"result": result}),
+                                  env=self.env, text=True, capture_output=True, timeout=15)
+
+        result = "synthetic build passed"
+        first = publish(result)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        completed = json.loads(first.stdout)
+        self.assertEqual(completed["state"], "completed", completed)
+        self.wait_for(lambda: self.received().endswith(b"\r"))
+        delivered = self.received()
+        self.assertEqual(delivered.count(result.encode()), 1)
+        retry = publish(result)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout), completed)
+        self.assertNotEqual(publish("different result").returncode, 0)
+        self.assertEqual(self.received(), delivered)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux rollout object identity")
+    def test_codex_busy_cutoff_cannot_skip_an_unfenced_intervening_send(self):
+        from contextlib import closing
+        from datetime import datetime, timezone
+        import sqlite3
+
+        body = "Two equal inputs in one native turn"
+        earlier = time.time() - 7
+        intervening = earlier + 1
+        def append(path, kind, at, payload):
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(dict(type=kind, timestamp=datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                                             payload=payload)) + "\n")
+
+        rollout = self.root / "codex-rollout.jsonl"
+        append(rollout, "session_meta", earlier - 1, dict(id=self.conversation_id))
+        append(rollout, "event_msg", earlier - 1, dict(type="task_started", turn_id="same-turn"))
+        prefix = rollout.read_bytes()
+        identity = rollout.stat()
+        witness = dict(path=str(rollout), device=identity.st_dev, inode=identity.st_ino,
+                       offset=len(prefix), prefix=list(hashlib.sha256(prefix[-4096:]).digest()),
+                       turn="same-turn", enter_at=earlier)
+
+        receipts = self.state / "input_receipts"
+        receipts.mkdir(mode=0o700)
+        originals = {}
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        for request, entered in [(first, earlier), (second, intervening)]:
+            path = receipts / f"{request}.json"
+            original = json.dumps(dict(request_id=request, submitted_at=entered - 0.1, text=body,
+                                       submitted_text=body, status="submitted", transport="terminal",
+                                       attachments=[], name=self.name, run_id=self.run_id,
+                                       conversation_id=self.conversation_id)).encode()
+            path.write_bytes(original)
+            path.chmod(0o600)
+            originals[path] = original
+        self.record.update(transcript=str(rollout), input_pending_request=second,
+                           input_pending_at=intervening - 0.1,
+                           input_pending_text_sha256=hashlib.sha256(body.encode()).hexdigest(),
+                           activity="busy", phase="tool", active_tools={"private-tool": {}})
+        self.write_record()
+        self.screen("\x1b[0m\x1b[2J\x1b[27;1H\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
+                    "\r\n\r\n  GPT-6-Astra xhigh · /project · Session title"
+                    "\r\n  \x1b[1m?\x1b[0m for shortcuts\x1b[27;3H", "2:26")
+        journal = self.state / "events.sqlite3"
+        with closing(sqlite3.connect(journal)) as db, db:
+            db.execute("CREATE TABLE events(seq INTEGER PRIMARY KEY,name TEXT,conversation TEXT,payload TEXT)")
+            db.execute("CREATE TABLE codex_busy_pending (request TEXT PRIMARY KEY, name TEXT, run TEXT, "
+                       "conversation TEXT, submitted_at REAL, has_files INTEGER, digest BLOB, enter_at REAL, "
+                       "until REAL, witness TEXT)")
+            db.execute("CREATE TABLE codex_busy_activity (seq INTEGER PRIMARY KEY, request TEXT UNIQUE, "
+                       "name TEXT, run TEXT, conversation TEXT, submitted_at REAL, has_files INTEGER)")
+            db.execute("INSERT INTO codex_busy_pending VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (first, self.name, self.run_id, self.conversation_id, earlier - 0.1, 0,
+                        hashlib.sha256(body.encode()).digest(), earlier, earlier + 30, json.dumps(witness)))
+            db.execute("INSERT INTO events VALUES(1,?,?,?)",
+                       (self.name, self.conversation_id, json.dumps(dict(type="UserPromptSubmit",
+                        at=intervening + 2.8, run_id=self.run_id, codex_activity_turn="same-turn",
+                        message_text=body, message_text_truncated=False))))
+        # B's append completed while its optional cutoff was unavailable.
+        append(rollout, "response_item", intervening + 3, dict(type="message", role="user",
+               content=[dict(type="input_text", text=body)]))
+
+        def inspect():
+            return json.loads(subprocess.check_output([str(HGS), "inspect", self.name, "--skip-processes"],
+                                                     env=self.env, timeout=15))
+
+        self.assertEqual(inspect()["codex_busy_activity_matches"], [])
+        # Exercise the actual terminal Send path for C and its successful
+        # cutoff. C's different body cannot disambiguate the first two sends.
+        third = self.send(self.payload(text="A different third input"))
+        self.assertEqual(third["status"], "submitted")
+        third_path = receipts / f"{third['request_id']}.json"
+        originals[third_path] = third_path.read_bytes()
+        self.assertEqual(inspect()["codex_busy_activity_matches"], [])
+        appended = time.time()
+        with closing(sqlite3.connect(journal)) as db, db:
+            self.assertEqual(db.execute("SELECT until FROM codex_busy_pending WHERE request=?", (first,)).fetchone(),
+                             (earlier + 30,))
+            self.assertIsNotNone(db.execute("SELECT 1 FROM codex_busy_pending WHERE request=?",
+                                            (third["request_id"],)).fetchone())
+            db.execute("INSERT INTO events VALUES(2,?,?,?)",
+                       (self.name, self.conversation_id, json.dumps(dict(type="UserPromptSubmit",
+                        at=appended, run_id=self.run_id, codex_activity_turn="same-turn",
+                        message_text=third["submitted_text"], message_text_truncated=False))))
+        append(rollout, "response_item", appended + 0.000001, dict(type="message", role="user",
+               content=[dict(type="input_text", text=third["submitted_text"])]))
+        self.assertEqual(inspect()["codex_busy_activity_matches"],
+                         [dict(native_seq=2, request_id=third["request_id"],
+                               submitted_at=third["submitted_at"], has_files=False)])
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
     def claude_composer(self):
         """The fake agent shows pastes in a Claude composer and records Enter in the transcript (zerus-iitw8)."""
         if not self.record.get('transcript'):
             self.record['transcript'] = str(self.root / 'claude-transcript.jsonl')
             self.write_record()
         (self.root / 'claude-composer').write_text(self.record['transcript'])
+        # The recovery continuation is one long line. Make the pane wide enough
+        # for it to fit on a single row, so the settle matcher's single-row
+        # path (cursor at the end of the text) holds without wrap geometry.
+        self.tmux("resize-window", "-t", self.pane, "-x", "240", "-y", "30")
 
     def composer_for(self, agent):
         if agent == 'claude':
@@ -549,6 +717,170 @@ int main(int argc,char **argv) {
         hook=subprocess.run([str(HGS),'__state','hook'],env=env,input=json.dumps(event),capture_output=True,text=True)
         self.assertEqual(hook.returncode,0,hook.stderr)
         self.assertNotIn('expected_id',self.inspect())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'uses a private fsync gate at history publication')
+    def test_keep_switch_admits_only_verified_live_codex_archive_restore(self):
+        import select
+
+        date = Path('2026/01/01')
+        rollout = self.root / date / f'rollout-{self.conversation_id}.jsonl'
+        rollout.parent.mkdir(parents=True)
+        self.resumed_unconfirmed(rollout=rollout)
+        archive_id, session_id = str(uuid.uuid4()), str(uuid.uuid4())
+        self.record.update(restore_archive_id=archive_id, session_id=session_id,
+                           base=['codex'], launch_dir=str(self.root))
+        self.write_record()
+        archives = self.state / 'archives'
+        archives.mkdir(exist_ok=True)
+        archive = archives / f'{archive_id}.json'
+        original = dict(version=1, name=self.name, agent='codex', archive_id=archive_id,
+                        session_id=session_id, run_id=str(uuid.uuid4()),
+                        conversation_id=self.conversation_id, transcript=str(rollout))
+        archive.write_text(json.dumps(original))
+        def cli(*args):
+            return subprocess.run([str(HGS), *args], env=self.env, capture_output=True,
+                                  text=True, timeout=20)
+        account = cli('account', 'add', 'next', '--provider', 'codex')
+        self.assertEqual(account.returncode, 0, account.stderr)
+        destination = self.root / 'config/accounts/next/sessions' / date
+        destination.mkdir(parents=True, mode=0o700)
+        args = ('switch', self.name, '--agent', 'codex', '--account', 'next',
+                '-n', 'continued')
+        source_bytes, archive_bytes = self.record_path.read_bytes(), archive.read_bytes()
+        positive = cli(*args, '--keep', '--dry-run')
+        self.assertEqual(positive.returncode, 0, positive.stderr)
+        self.assertIn('with its conversation', positive.stdout)
+        self.assertNotEqual(cli(*args, '--dry-run').returncode, 0)
+        self.assertNotEqual(cli('fork', self.name, '-d', '--dry-run').returncode, 0)
+
+        # Clear publishes its request under Root before typing, then releases
+        # Root while the exact native successor remains unresolved.
+        clear = dict(request_id=str(uuid.uuid4()), run_id=self.run_id,
+                     conversation_id=self.conversation_id, at=time.time(),
+                     restore_archive_id=archive_id, restore_archive_run_id=original['run_id'])
+        pending = json.dumps(dict(self.record, clear_context_request=clear)).encode()
+        with self.subTest(phase='Clear already published'):
+            try:
+                self.record_path.write_bytes(pending)
+                for flags in (('--dry-run',), ()):
+                    refused = cli(*args, '--keep', *flags)
+                    self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                    self.assertIn('outstanding Clear', refused.stderr)
+                    self.assertEqual(self.record_path.read_bytes(), pending)
+                    self.assertEqual(archive.read_bytes(), archive_bytes)
+                    self.assertEqual(list(destination.iterdir()), [])
+                    self.assertNotIn('continued', self.tmux('list-sessions'))
+            finally:
+                self.record_path.write_bytes(source_bytes)
+
+        with self.subTest(phase='Clear published after preflight'):
+            import fcntl
+            import shlex
+
+            account = cli('account', 'add', 'late', '--provider', 'codex')
+            self.assertEqual(account.returncode, 0, account.stderr)
+            late_destination = self.root / 'config/accounts/late/sessions' / date
+            late_destination.mkdir(parents=True, mode=0o700)
+            late_args = ('switch', self.name, '--agent', 'codex', '--account', 'late',
+                         '-n', 'continued-late', '--keep')
+            witness = self.root / 'fork-probe'
+            release = self.root / 'release-fork-probe'
+            os.mkfifo(release)
+            self.script('held-fork-runner', f"""#!/bin/sh
+if [ "$1" = --help ]; then
+    exec 3<> {shlex.quote(str(release))}
+    : > {shlex.quote(str(witness))}
+    read -r unused <&3
+    exec 3>&-
+fi
+exec {shlex.quote(str(HGS))} "$@"
+""")
+            env = dict(self.env, HGS_EXECUTABLE=str(self.bin / 'held-fork-runner'))
+            with subprocess.Popen([str(HGS), *late_args], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    self.wait_for(witness.exists)
+                    with (self.state / '.lock').open('rb') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.record_path.write_bytes(pending)
+                    release_fd = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
+                    with os.fdopen(release_fd, 'w') as pipe:
+                        pipe.write('continue\n')
+                    stdout, stderr = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 1, stdout + stderr)
+                    self.assertIn('outstanding Clear', stderr)
+                    self.assertEqual(self.record_path.read_bytes(), pending)
+                    self.assertEqual(archive.read_bytes(), archive_bytes)
+                    self.assertEqual(list(late_destination.iterdir()), [])
+                    self.assertNotIn('continued-late', self.tmux('list-sessions'))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate(timeout=5)
+                    self.record_path.write_bytes(source_bytes)
+
+        with self.subTest(phase='ordinary pending input'):
+            pending_input = json.dumps(dict(self.record, input_pending_at=time.time())).encode()
+            self.record_path.write_bytes(pending_input)
+            try:
+                refused = cli(*args, '--keep', '--dry-run')
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn('Waiting for the agent to confirm', refused.stderr)
+                self.assertEqual(self.record_path.read_bytes(), pending_input)
+            finally:
+                self.record_path.write_bytes(source_bytes)
+
+        archive.write_text(json.dumps(dict(original, transcript=str(self.root / 'other.jsonl'))))
+        mismatch = cli(*args, '--keep', '--dry-run')
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn('archive restore source changed', mismatch.stderr)
+        archive.write_bytes(archive_bytes)
+        self.record['supervisor']['start'] = 'a different birth'
+        self.write_record()
+        uncertain = cli(*args, '--keep', '--dry-run')
+        self.assertNotEqual(uncertain.returncode, 0)
+        self.assertIn('supervisor has changed', uncertain.stderr)
+        self.record_path.write_bytes(source_bytes)
+
+        library = self.root / 'stage-fsync.so'
+        gate = Path(__file__).parent / 'fixtures/opencode-fsync-gate.c'
+        subprocess.run(['cc', '-std=c11', '-O2', '-shared', '-fPIC', str(gate), '-ldl',
+                        '-o', str(library)], capture_output=True, check=True, timeout=30)
+        witness_read, witness_write = os.pipe()
+        release_read, release_write = os.pipe()
+        try:
+            entry = ('import os,sys; env=dict(os.environ,ZERUS_FSYNC_OWNER_PID=str(os.getpid()));'
+                     'os.execve(sys.argv[1],sys.argv[1:],env)')
+            env = dict(self.env, LD_PRELOAD=str(library),
+                       ZERUS_FSYNC_PREFIX=str(destination) + '/.zerus-conversation-',
+                       ZERUS_FSYNC_WITNESS_FD=str(witness_write),
+                       ZERUS_FSYNC_RELEASE_FD=str(release_read))
+            with subprocess.Popen([sys.executable, '-c', entry, str(HGS), *args, '--keep'],
+                                  env=env, pass_fds=(witness_write, release_read),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    self.assertTrue(select.select([witness_read], [], [], 10)[0],
+                                    'Switch never staged history')
+                    self.assertEqual(os.read(witness_read, 32), f'{process.pid}\n'.encode())
+                    self.assertFalse((destination / rollout.name).exists())
+                    self.screen('\x1b[2J\x1b[H› unsent draft', '14:0')
+                    os.write(release_write, b'r')
+                    stdout, stderr = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 1, stdout + stderr)
+                    self.assertIn('draft', stderr.lower())
+                    self.assertNotIn('continued', self.tmux('list-sessions'))
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate(timeout=5)
+        finally:
+            for fd in (witness_read, witness_write, release_read, release_write):
+                os.close(fd)
+
+        self.assertEqual(self.record_path.read_bytes(), source_bytes)
+        self.assertEqual(archive.read_bytes(), archive_bytes)
+        self.assertEqual(self.received(), b'')
+        self.assertEqual(list(destination.iterdir()), [])
 
     def test_resumed_codex_can_pause_before_deferred_session_start(self):
         self.resumed_unconfirmed()
@@ -1298,6 +1630,53 @@ while True: signal.pause()
         self.assertIn("delivery uncertain: Claude recorded no submission of this message", err)
         receipt = self.receipt_file(payload)
         self.assertEqual((receipt["status"], receipt["delivery"]), ("in_progress", "uncertain"))
+        self.assertEqual(self.received().count(b"\r"), 1)
+
+    def test_claude_does_not_confirm_a_split_queued_offer_during_send(self):
+        from datetime import datetime, timezone
+
+        self.claude_ready()
+        transcript = Path(self.record["transcript"])
+        transcript.touch()
+        (self.root / "claude-swallow").touch()
+        payload = self.payload(text="One guarded Claude offer", only_when_idle=True)
+        proc = self.background_send(payload)
+        self.wait_until(lambda: self.received().endswith(b"\r") or proc.poll() is not None, 5)
+        self.assertTrue(self.received().endswith(b"\r"), proc.stderr.read() if proc.poll() is not None else "")
+        arrived = time.time()
+        millis = int(arrived * 1000)
+
+        def append(*rows):
+            with transcript.open("a") as file:
+                for row in rows:
+                    file.write(json.dumps(dict(row, sessionId=self.conversation_id)) + "\n")
+
+        def stamp(unix):
+            return datetime.fromtimestamp(unix, timezone.utc).isoformat(timespec="milliseconds")
+
+        append(dict(type="queue-operation", operation="enqueue", timestamp=stamp(arrived)),
+               dict(type="user", promptSource="queued", sentAtMs=millis, timestamp=stamp(arrived),
+                    origin={"kind": "human"}, uuid=str(uuid.uuid4()), promptId=str(uuid.uuid4()),
+                    message={"role": "user", "content": payload["text"]}))
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        second_enqueue = time.time()
+        append(dict(type="queue-operation", operation="enqueue", timestamp=stamp(second_enqueue)))
+
+        out, err = proc.communicate(timeout=10)
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Claude recorded no submission", err)
+        receipt = self.receipt_file(payload)
+        self.assertEqual((receipt["status"], receipt["delivery"]), ("in_progress", "uncertain"))
+        anchor = receipt["claude_outbox_transcript"]
+        self.assertLessEqual(receipt["submitted_at"], anchor["enter_at"])
+        self.assertLessEqual(anchor["enter_at"], arrived)
+        self.assertLess(second_enqueue, anchor["deadline_at"])
+        self.assertLessEqual(anchor["deadline_at"], anchor["enter_at"] + 8)
+        self.assertEqual(anchor["path"], str(transcript))
+        self.assertIn("delivery uncertain", self.send(payload, success=False))
         self.assertEqual(self.received().count(b"\r"), 1)
 
     def test_claude_nbsp_prompt_accepts_docx_without_overwriting_drafts(self):

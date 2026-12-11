@@ -4,7 +4,9 @@
 use super::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions, ReadDir};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, ReadDir};
 use std::time::{Duration, Instant};
 
 const DATABASE_BUSY_TIME: Duration = Duration::from_millis(200);
@@ -69,19 +71,30 @@ fn database() -> Result<Connection> {
     private_dir(&directory())?;
     let path = directory().join("queue.sqlite3");
     // Create privately before SQLite opens it, and refuse links/foreign files.
-    match crate::platform::private_open(OpenOptions::new().write(true).create_new(true)).open(&path)
+    #[cfg(unix)]
+    let identity = {
+        crate::sqlite_file::create(&path).map_err(|e| e.to_string())?;
+        crate::sqlite_file::private(&path).map_err(|e| e.to_string())?
+    };
+    #[cfg(not(unix))]
     {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.to_string()),
+        match crate::platform::private_open(OpenOptions::new().write(true).create_new(true))
+            .open(&path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let file = crate::platform::refuse_link(OpenOptions::new().read(true))
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {
+            return Err("Worktree maintenance database must be private".into());
+        }
     }
-    let file = crate::platform::refuse_link(OpenOptions::new().read(true))
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    if !crate::platform::verify_private_file(&file).map_err(|e| e.to_string())? {
-        return Err("Worktree maintenance database must be private".into());
-    }
-    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    let db = Connection::open(&path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    crate::sqlite_file::bind_private(&db, &path, identity).map_err(|e| e.to_string())?;
     db.busy_timeout(DATABASE_BUSY_TIME)
         .map_err(|e| e.to_string())?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS checkouts (

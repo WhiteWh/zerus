@@ -278,6 +278,150 @@ describe("applyBatch", () => {
   });
 });
 
+describe("sessionRowId", () => {
+  it("indexes each durable identity once, first arrival winning, by computer", () => {
+    createRoot((dispose) => {
+      const { applyBatch, sessionRowId } = createCatalog();
+      applyBatch(batchOf({
+        upserts: [
+          row("run:a", "codex/p/a", { session_id: "sid-a", conversation_id: "conv-a" }),
+          row("run:b", "codex/p/b", { session_id: "sid-b", conversation_id: "conv-b" }),
+          // The same identity on a peer computer is a separate entry.
+          row("run:peer", "codex/p/peer", { session_id: "sid-a", conversation_id: "conv-a" }, "peer"),
+          // A row without a durable session ID is not indexed.
+          row("run:c", "codex/p/c", { conversation_id: "conv-c" }),
+          // A duplicate identity on this computer: the first arrival wins.
+          row("run:a2", "codex/p/a-renamed", { session_id: "sid-a", conversation_id: "conv-a" }),
+        ],
+        computers: [
+          { computer: "", status: "live", attempt: 0 },
+          { computer: "peer", status: "live", attempt: 0 },
+        ],
+      }));
+      const index = sessionRowId();
+      expect(index.get("\nsid-a\nconv-a")).toBe(rowId("", "run:a"));
+      expect(index.get("\nsid-b\nconv-b")).toBe(rowId("", "run:b"));
+      expect(index.get("peer\nsid-a\nconv-a")).toBe(rowId("peer", "run:peer"));
+      // Only the three distinct durable identities are indexed: the
+      // session-ID-less row is skipped and the duplicate does not replace the
+      // first arrival.
+      expect(index.size).toBe(3);
+      expect([...index.values()]).not.toContain(rowId("", "run:c"));
+      expect([...index.values()]).not.toContain(rowId("", "run:a2"));
+      dispose();
+    });
+  });
+  it("re-indexes when the catalog changes", () => {
+    createRoot((dispose) => {
+      const { applyBatch, sessionRowId } = createCatalog();
+      applyBatch(batchOf({
+        upserts: [row("run:a", "codex/p/a", { session_id: "sid-a", conversation_id: "conv-a" })],
+        computers: [{ computer: "", status: "live", attempt: 0 }],
+      }));
+      const first = sessionRowId();
+      expect(first.get("\nsid-a\nconv-a")).toBe(rowId("", "run:a"));
+      expect(first.size).toBe(1);
+      // A later batch that adds a row is indexed by the next read; the earlier
+      // snapshot is unchanged.
+      applyBatch(batchOf({
+        upserts: [row("run:b", "codex/p/b", { session_id: "sid-b", conversation_id: "conv-b" })],
+      }));
+      expect(sessionRowId().get("\nsid-b\nconv-b")).toBe(rowId("", "run:b"));
+      expect(sessionRowId().size).toBe(2);
+      expect(first.size).toBe(1);
+      dispose();
+    });
+  });
+  it("does not rebuild the index for an unrelated revision", () => {
+    createRoot((dispose) => {
+      const { applyBatch, sessionRowId, revision } = createCatalog();
+      applyBatch(batchOf({
+        upserts: [row("run:a", "codex/p/a", { session_id: "sid-a", conversation_id: "conv-a" })],
+        computers: [{ computer: "", status: "live", attempt: 0 }],
+      }));
+      const first = sessionRowId();
+      const rev = revision();
+      // A computer status change bumps the catalog's revision like any batch,
+      // but touches no indexed row's identity.
+      applyBatch(batchOf({ computers: [{ computer: "", status: "reconnecting", attempt: 1 }] }));
+      expect(revision()).toBe(rev + 1);
+      // The index is the same snapshot: an unrelated revision never rebuilds it.
+      expect(sessionRowId()).toBe(first);
+      // An identity change does rebuild it — into a new snapshot that keeps
+      // the indexed row's place, while the earlier snapshot stays stable.
+      applyBatch(batchOf({
+        upserts: [row("run:b", "codex/p/b", { session_id: "sid-b", conversation_id: "conv-b" })],
+      }));
+      const second = sessionRowId();
+      expect(second).not.toBe(first);
+      expect(second.size).toBe(2);
+      expect(second.get("\nsid-a\nconv-a")).toBe(rowId("", "run:a"));
+      expect(first.size).toBe(1);
+      dispose();
+    });
+  });
+  it("moves a row that takes a new durable identity", () => {
+    createRoot((dispose) => {
+      const { applyBatch, sessionRowId } = createCatalog();
+      applyBatch(batchOf({
+        upserts: [
+          row("run:a", "codex/p/a", { session_id: "sid-a", conversation_id: "conv-a" }),
+          row("run:a2", "codex/p/a2", { session_id: "sid-a", conversation_id: "conv-a" }),
+        ],
+      }));
+      expect(sessionRowId().get("\nsid-a\nconv-a")).toBe(rowId("", "run:a"));
+      // The same row reports a different durable identity: the old key loses
+      // it and its next arrival stays, the new one takes the row.
+      applyBatch(batchOf({
+        upserts: [row("run:a", "codex/p/a", { session_id: "sid-b", conversation_id: "conv-b" })],
+      }));
+      const moved = sessionRowId();
+      expect(moved.get("\nsid-a\nconv-a")).toBe(rowId("", "run:a2"));
+      expect(moved.get("\nsid-b\nconv-b")).toBe(rowId("", "run:a"));
+      dispose();
+    });
+  });
+  it("promotes the next arrival when the indexed first one is removed", () => {
+    createRoot((dispose) => {
+      const { applyBatch, sessionRowId } = createCatalog();
+      applyBatch(batchOf({
+        upserts: [
+          row("run:a", "codex/p/a", { session_id: "sid-a", conversation_id: "conv-a" }),
+          row("run:a2", "codex/p/a2", { session_id: "sid-a", conversation_id: "conv-a" }),
+        ],
+      }));
+      expect(sessionRowId().get("\nsid-a\nconv-a")).toBe(rowId("", "run:a"));
+      // The first arrival is removed: the next arrival of the identity wins,
+      // exactly as an ordered scan's first match would.
+      applyBatch(batchOf({ removes: [{ computer: "", key: "run:a", reason: null }] }));
+      expect(sessionRowId().get("\nsid-a\nconv-a")).toBe(rowId("", "run:a2"));
+      dispose();
+    });
+  });
+  it("keeps the catalog's arrival order when a row takes a held identity", () => {
+    createRoot((dispose) => {
+      const { applyBatch, sessionRowId } = createCatalog();
+      applyBatch(batchOf({
+        upserts: [
+          row("run:x", "codex/p/x", { session_id: "sid-x", conversation_id: "conv-x" }),
+          row("run:y", "codex/p/y", { session_id: "sid-k", conversation_id: "conv-k" }),
+        ],
+      }));
+      expect(sessionRowId().get("\nsid-k\nconv-k")).toBe(rowId("", "run:y"));
+      // The earlier-arrived row takes the held identity: the catalog's
+      // arrival order — not the identity's own arrival — decides the first
+      // match, as an ordered scan's first match did.
+      applyBatch(batchOf({
+        upserts: [row("run:x", "codex/p/x", { session_id: "sid-k", conversation_id: "conv-k" })],
+      }));
+      const index = sessionRowId();
+      expect(index.get("\nsid-k\nconv-k")).toBe(rowId("", "run:x"));
+      expect(index.get("\nsid-x\nconv-x")).toBeUndefined();
+      dispose();
+    });
+  });
+});
+
 describe("toSession", () => {
   it("carries the background count independently of the presentation status", () => {
     expect(toSession("", "run:a", view("a", { status: "paused", background: 3, activity: "idle", phase: "idle" })).backgroundJobs).toBe(3);

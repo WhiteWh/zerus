@@ -14,10 +14,23 @@ fn wal_budget(dir: &Directory) -> anyhow::Result<()> {
     }
     Ok(())
 }
-fn index_file(dir: &Directory) -> anyhow::Result<File> {
-    checked(dir.read_private_optional("index.sqlite3"))?.ok_or_else(|| {
-        PublicationPending("The session listing index is still being built. Try again shortly.").into()
-    })
+#[cfg(unix)]
+fn index_metadata(dir: &Directory) -> anyhow::Result<Option<(crate::platform::FileIdentity, u64)>> {
+    checked(dir.private_file_metadata("index.sqlite3"))
+}
+
+#[cfg(windows)]
+pub(super) fn verification_index_metadata(
+    dir: &Directory,
+) -> anyhow::Result<crate::platform::FileIdentity> {
+    let Some(file) = checked(dir.read_private_optional("index.sqlite3"))? else {
+        return Err(index_pending());
+    };
+    Ok(crate::platform::FileIdentity::of(&file)?)
+}
+
+fn index_pending() -> anyhow::Error {
+    PublicationPending::Rebuilding("The session listing index is still being built. Try again shortly.").into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,9 +47,7 @@ impl Index {
             Self::Shared => Ok(directory),
             Self::Certified => {
                 match std::fs::symlink_metadata(directory.path.join(Self::CERTIFIED)) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
-                        PublicationPending("The session listing index is still being built. Try again shortly.").into(),
-                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(index_pending()),
                     Err(error) => Err(error.into()),
                     Ok(_) => checked(directory.child(Self::CERTIFIED)),
                 }
@@ -51,7 +62,9 @@ pub(super) struct Store {
     pub index: Index,
     selected: PathBuf,
     dir: Directory,
-    file: File,
+    object: (u64, u64),
+    #[cfg(windows)]
+    _file: File,
     _gate: Option<File>,
 }
 /// Only this exact failure precedes every native-feed read in a repair step.
@@ -117,15 +130,39 @@ impl Store {
         if !checkpoint {
             wal_budget(&dir)?;
         }
-        let (file, new) = match checked(dir.read_private_optional("index.sqlite3"))? {
-            Some(f) => (f, false),
+        #[cfg(unix)]
+        let ((object, _), new) = match index_metadata(&dir)? {
+            Some(found) => (found, false),
             None => {
                 anyhow::ensure!(
                     checked(dir.read_private_optional("index.sqlite3-wal"))?.is_none()
                         && checked(dir.read_private_optional("index.sqlite3-shm"))?.is_none(),
                     "Orphaned display journal files"
                 );
-                (checked(dir.write_new_file("index.sqlite3", &[]))?, true)
+                let file = checked(dir.write_new_file("index.sqlite3", &[]))?;
+                let found = (
+                    crate::platform::FileIdentity::of(&file)?,
+                    file.metadata()?.len(),
+                );
+                drop(file);
+                (found, true)
+            }
+        };
+        #[cfg(windows)]
+        let (file, object, new) = match checked(dir.read_private_optional("index.sqlite3"))? {
+            Some(file) => {
+                let object = crate::platform::FileIdentity::of(&file)?;
+                (file, object, false)
+            }
+            None => {
+                anyhow::ensure!(
+                    checked(dir.read_private_optional("index.sqlite3-wal"))?.is_none()
+                        && checked(dir.read_private_optional("index.sqlite3-shm"))?.is_none(),
+                    "Orphaned display journal files"
+                );
+                let file = checked(dir.write_new_file("index.sqlite3", &[]))?;
+                let object = crate::platform::FileIdentity::of(&file)?;
+                (file, object, true)
             }
         };
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -191,13 +228,27 @@ impl Store {
             index,
             selected: path.to_path_buf(),
             dir,
-            file,
+            object: (object.device, object.inode),
+            #[cfg(windows)]
+            _file: file,
             _gate: Some(gate),
         };
         store.verify()?;
         #[cfg(target_os = "linux")]
-        Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
+        {
+            point::initialize(&store)?;
+            Self::trim_changes(&store.db, CHANGE_ITEMS, CHANGE_BYTES)?;
+        }
         Ok(store)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn point_wal_headroom(&self) -> anyhow::Result<bool> {
+        // Reserve room for the snapshot, closed interval, locator, revision
+        // row and its bounded log reclamation before touching any of them.
+        let wal = checked(self.dir.read_private_optional("index.sqlite3-wal"))?;
+        Ok(wal.map(|file| file.metadata().map(|m| m.len())).transpose()?.unwrap_or(0)
+            <= WAL_LIMIT - (4 << 20))
     }
 
     /// A pinned reader never takes the advisory writer gate or initializes
@@ -207,25 +258,51 @@ impl Store {
     }
 
     pub(super) fn read_index(path: &Path, index: Index) -> anyhow::Result<Self> {
-        Self::read_with_busy_timeout(path, index, Duration::ZERO)
+        Self::read_with_busy_timeout(path, index, Duration::ZERO, None)
     }
 
     pub(super) fn read_listing(path: &Path, index: Index) -> anyhow::Result<Self> {
         // SQLite can briefly hold an exclusive lock during WAL recovery.
         // Give the foreground admission read time to obtain its snapshot.
-        Self::read_with_busy_timeout(path, index, Duration::from_millis(100))
+        Self::read_with_busy_timeout(path, index, Duration::from_millis(100), None)
     }
 
-    fn read_with_busy_timeout(path: &Path, index: Index, timeout: Duration) -> anyhow::Result<Self> {
+    pub(super) fn read_watch_index(path: &Path, object: Option<(u64, u64)>) -> anyhow::Result<Self> {
+        Self::read_with_busy_timeout(path, Index::Certified, Duration::ZERO, object)
+    }
+
+    fn read_with_busy_timeout(
+        path: &Path,
+        index: Index,
+        timeout: Duration,
+        expected: Option<(u64, u64)>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(enabled(path), "Display index is disabled");
         let root = checked(Directory::open(&crate::platform::canonical(path)?))?;
         let dir = index.directory(checked(root.child("listing-metadata"))?)?;
         wal_budget(&dir)?;
-        let file = index_file(&dir)?;
+        #[cfg(unix)]
+        let Some((object, len)) = index_metadata(&dir)? else {
+            return Err(index_pending());
+        };
+        #[cfg(windows)]
+        let (file, object, len) = {
+            let Some(file) = checked(dir.read_private_optional("index.sqlite3"))? else {
+                return Err(index_pending());
+            };
+            let object = crate::platform::FileIdentity::of(&file)?;
+            let len = file.metadata()?.len();
+            (file, object, len)
+        };
+        let object = (object.device, object.inode);
+        anyhow::ensure!(
+            expected.is_none_or(|expected| expected == object),
+            "Watch listing store was replaced"
+        );
         // Leave the empty database to its creator. A SQLite reader can hold
         // a lock which prevents that writer from first switching to WAL.
-        if file.metadata()?.len() == 0 {
-            return Err(PublicationPending("The session listing index is still being built. Try again shortly.").into());
+        if len == 0 {
+            return Err(index_pending());
         }
         let db = Connection::open_with_flags(
             dir.path.join("index.sqlite3"),
@@ -237,7 +314,7 @@ impl Store {
         db.execute_batch("BEGIN DEFERRED")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version == 0 {
-            return Err(PublicationPending("Listing metadata is still rebuilding").into());
+            return Err(PublicationPending::Rebuilding("Listing metadata is still rebuilding").into());
         }
         anyhow::ensure!(matches!(version, 3 | 4), "Display snapshot requires metadata repair");
         let identity: String =
@@ -254,7 +331,9 @@ impl Store {
             index,
             selected: path.to_path_buf(),
             dir,
-            file,
+            object,
+            #[cfg(windows)]
+            _file: file,
             _gate: None,
         };
         store.verify()?;
@@ -269,8 +348,10 @@ impl Store {
             );
         }
         checked(self.dir.verify())?;
-        let current = index_file(&self.dir)?;
-        let at = crate::platform::FileIdentity::of(&current)?;
+        #[cfg(unix)]
+        let at = index_metadata(&self.dir)?.ok_or_else(index_pending)?.0;
+        #[cfg(windows)]
+        let at = verification_index_metadata(&self.dir)?;
         anyhow::ensure!(
             self.object()? == (at.device, at.inode),
             "Display index namespace changed"
@@ -278,8 +359,7 @@ impl Store {
         Ok(())
     }
     pub fn object(&self) -> anyhow::Result<(u64, u64)> {
-        let held = crate::platform::FileIdentity::of(&self.file)?;
-        Ok((held.device, held.inode))
+        Ok(self.object)
     }
     #[cfg(target_os = "linux")]
     pub(super) fn record_change(
@@ -420,6 +500,13 @@ pub(super) fn version(file: &File) -> anyhow::Result<String> {
     let (id, m) = crate::platform::FileIdentity::with_metadata(file)?;
     stamp(&id, &m)
 }
+
+type NativeStamp = (u64, u64, i64, i64, u64, (i64, i64));
+
+pub(super) fn valid_version(stamp: &str) -> bool {
+    stamp.len() <= 1024 && serde_json::from_str::<NativeStamp>(stamp).is_ok()
+}
+
 pub(super) fn publication_version(file: &File) -> anyhow::Result<(String, String)> {
     let (id, m) = crate::platform::FileIdentity::with_metadata(file)?;
     let stamp = stamp(&id, &m)?;
@@ -439,14 +526,15 @@ fn stamp(id: &crate::platform::FileIdentity, m: &std::fs::Metadata) -> anyhow::R
     };
     #[cfg(not(unix))]
     let changed = (0, 0);
-    Ok(serde_json::to_string(&(
+    let version: NativeStamp = (
         id.device,
         id.inode,
         id.modified,
         id.modified_nanos,
         m.len(),
         changed,
-    ))?)
+    );
+    Ok(serde_json::to_string(&version)?)
 }
 
 impl Store {

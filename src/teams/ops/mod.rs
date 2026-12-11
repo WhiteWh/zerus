@@ -15,6 +15,7 @@ pub(super) mod handout;
 pub(crate) use handout::handout_admissible;
 mod integration;
 mod journal;
+pub(crate) mod land;
 pub(crate) mod lead_queue;
 mod members;
 pub(crate) mod observed_timing;
@@ -46,6 +47,7 @@ mod unstaffed;
 pub use unstaffed::{unstaffed_changes, unstaffed_of, unstaffed_stages};
 mod validation;
 use super::store::{self, rows, DecisionState, Store};
+pub(super) use apply::apply_with_cli_person;
 #[cfg(test)]
 pub(crate) use apply::apply_with_native;
 #[cfg(test)]

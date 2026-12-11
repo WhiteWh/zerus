@@ -21,7 +21,7 @@ mod wait_policy;
 use io_workers::{Drain, Writer};
 
 const LIMIT: usize = 16;
-const INPUT_BYTES: usize = 1 << 20;
+pub(super) const INPUT_BYTES: usize = 1 << 20;
 const STDOUT_BYTES: usize = 1 << 20;
 const STDERR_BYTES: usize = 16 << 10;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -66,12 +66,26 @@ pub fn physically_idle() -> bool {
 pub struct Admission {
     charge: Charge,
     until: Instant,
+    input_bound: usize,
 }
 impl Admission {
     pub fn reserve(source: Arc<dyn Send + Sync>, until: Instant) -> Result<Self, Failure> {
+        Self::reserve_with_input_bound(source, until, INPUT_BYTES)
+    }
+
+    pub(super) fn reserve_with_input_bound(
+        source: Arc<dyn Send + Sync>,
+        until: Instant,
+        input_bound: usize,
+    ) -> Result<Self, Failure> {
         reap();
         let now = Instant::now();
-        if until <= now || until.duration_since(now) > Duration::from_secs(30) {
+        let ceiling =
+            crate::desktop::verified_send::envelope_bytes(true) + super::rendezvous::PREFIX_BYTES;
+        if input_bound > ceiling
+            || until <= now
+            || until.duration_since(now) > Duration::from_secs(30)
+        {
             return Err(Failure::Invalid);
         }
         if !wait_policy::waitable() {
@@ -96,6 +110,7 @@ impl Admission {
         Ok(Self {
             charge: Charge { _source: source },
             until,
+            input_bound,
         })
     }
 
@@ -137,6 +152,7 @@ impl Admission {
             stopped: false,
             failure: None,
             until: self.until,
+            input_bound: self.input_bound,
             _charge: self.charge,
         };
         if missing {
@@ -166,6 +182,7 @@ impl Admission {
             stopped: false,
             failure: Some(Failure::SourceChanged),
             until: self.until,
+            input_bound: self.input_bound,
             _charge: self.charge,
         };
         original.stop(Failure::SourceChanged);
@@ -238,7 +255,7 @@ impl Exchange {
         original.wait();
         let failure = if original.failure.is_some() {
             original.failure
-        } else if input.len() > INPUT_BYTES {
+        } else if input.len() > original.input_bound {
             Some(Failure::Input)
         } else if original.exit.is_some() {
             Some(Failure::SourceChanged)
@@ -332,6 +349,7 @@ struct Original {
     stopped: bool,
     failure: Option<Failure>,
     until: Instant,
+    input_bound: usize,
     _charge: Charge,
 }
 impl Original {

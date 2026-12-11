@@ -2,10 +2,10 @@ Phase corrections (hgs guide team-rework)
 
 The person, or the exact lead with Lead acceptance and accept_results,
 can send a waiting phase back: phase, publication and a required comment.
-The person confirms in the Zerus window; Person CLI writes, including @host,
-return person_gesture_required. The exact delegated lead may use
-send-back-phase through its existing session authority. Keep the phase's
-acceptance gate, barrier and policy.
+The person may confirm in the Zerus window or their own local terminal.
+A session may use a proved direct person request in its own conversation.
+The exact delegated lead can use send-back-phase under its existing role.
+@host remains refused. Keep the phase's acceptance gate, barrier and policy.
 Accepted tasks and commits are not reopened. Phase 0 remains intake.
 
 Read the same phase again. Its rework.id and base_publication identify the
@@ -31,8 +31,8 @@ publication means the BASE approved publication, not the new correction
 publication. Preserve the exact episode, generation and revision shown by
 the read. On stale_revision read again; do not silently rebase an old form.
 
-Only the person approves/rejects corrections or undoes a rejection. Auto
-uses the service under the existing policy. Do not approve yourself. The
+Approving or rejecting corrections and undoing rejection require the
+person's authority. Auto uses the service under the existing policy. The
 phase returns to Approved only after every named correction task is saved
 and publication is confirmed. Unknown delivery uses Check with its original
 request; never recreate or replay it. Earlier unreturned versions are

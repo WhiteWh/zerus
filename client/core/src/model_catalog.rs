@@ -26,6 +26,8 @@ pub struct Catalog {
     pub defaults: Defaults,
     pub provider_defaults: Defaults,
     pub effort_supported: bool,
+    #[serde(default)]
+    pub catalog_unavailable: bool,
 }
 
 fn short(value: &Value, limit: usize) -> String {
@@ -97,6 +99,7 @@ impl Catalog {
             defaults: defaults(&value["defaults"]),
             provider_defaults: defaults(&value["provider_defaults"]),
             effort_supported: value["effort_supported"] == true,
+            catalog_unavailable: value["catalog_unavailable"] == true,
         })
     }
 }

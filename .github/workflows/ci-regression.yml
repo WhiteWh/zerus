@@ -1,33 +1,43 @@
 name: CI regression
 
-# Start after the build so testing cannot occupy its critical-path runners.
-# Publication observes CI independently and never waits for this workflow.
+# Dev completion is a wake-up signal, even when the build or tail was cancelled.
+# The catch-up tick also covers a quiet main and incomplete candidate attempts.
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
     branches: [main]
+  schedule:
+    - cron: '13,43 * * * *'
 
 permissions:
   contents: read
 
-# workflow_run may not write build caches or obtain publication credentials.
 cache-mode: read
 
 concurrency:
-  # An older build can complete after a newer one. It must not cancel the
-  # newer source's tests; only duplicate tests of the same source may replace it.
-  group: ci-regression-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
+  # Keep one running matrix and one replaceable pending wake-up. A foreign
+  # event must not acquire the slot or displace a trusted pending wake-up.
+  group: >-
+    ${{ github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' &&
+    github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+    (github.event_name == 'schedule' || (github.event_name == 'workflow_run' &&
+    github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+    github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+    github.event.workflow_run.head_repository.full_name == 'ufna/zerus')) &&
+    'ci-regression-main' || format('ci-regression-unused-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   overlap:
-    name: Check for same-SHA candidate verification
+    name: Select latest main regression
     if: >-
-      github.event_name == 'workflow_run' && github.repository == 'ufna/zerus' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+      github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == 'ufna/zerus' &&
-      github.event.workflow_run.conclusion != 'cancelled'
+      github.event.workflow_run.head_repository.full_name == 'ufna/zerus'))
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     cache-mode: none
@@ -35,34 +45,68 @@ jobs:
       contents: read
       actions: read
     outputs:
-      covered: ${{ steps.candidate.outputs.covered }}
+      source: ${{ steps.selection.outputs.source }}
+      run_checks: ${{ steps.selection.outputs.run_checks }}
     steps:
-      # workflow_run uses the trusted main workflow, never the triggering
-      # run's code or an external PR's scripts with a token.
+      # Use the trusted workflow checkout for admission, never the trigger's SHA.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Observe only exact main candidate verification
-        id: candidate
+      - name: Resolve main and observe exact-source coverage
+        id: selection
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: python3 scripts/ci/regression-overlap.py
+      - name: Pin main regression source ${{ steps.selection.outputs.source }}
+        if: steps.selection.outputs.run_checks == 'true'
+        env:
+          SOURCE: ${{ steps.selection.outputs.source }}
+        run: printf '%s\n' "$SOURCE"
   checks:
     name: Main regression tests
     needs: overlap
     if: >-
-      !cancelled() && !(needs.overlap.result == 'success' && needs.overlap.outputs.covered == 'true') &&
-      github.event_name == 'workflow_run' && github.repository == 'ufna/zerus' && github.event.repository.private == false && vars.DEV_UPDATES_ENABLED == 'true' &&
-      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == 'ufna/zerus' &&
-      github.event.workflow_run.conclusion != 'cancelled'
+      !cancelled() && needs.overlap.result == 'success' &&
+      needs.overlap.outputs.run_checks == 'true' && needs.overlap.outputs.source != ''
     uses: ./.github/workflows/checks.yml
     with:
-      ref: ${{ github.event.workflow_run.head_sha }}
+      ref: ${{ needs.overlap.outputs.source }}
       run_linux: true
       run_arch: true
       run_macos: true
       run_windows: false
       run_ios: false
       save_caches: false
+  index:
+    name: Retain complete regression coverage
+    needs: [overlap, checks]
+    if: >-
+      !cancelled() && needs.overlap.outputs.run_checks == 'true' &&
+      (needs.checks.result == 'success' || needs.checks.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    cache-mode: none
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Inspect the completed matrix attempt
+        id: coverage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ needs.overlap.outputs.source }}
+        run: python3 scripts/ci/regression-overlap.py --index
+      # Keep only complete attempts in the index, so retries do not accumulate
+      # rows for an uncovered SHA. The observer still verifies the actual jobs.
+      - name: Index exact-source coverage
+        if: steps.coverage.outputs.complete == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: main-regression-source-${{ needs.overlap.outputs.source }}
+          path: ${{ runner.temp }}/main-regression-source.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90

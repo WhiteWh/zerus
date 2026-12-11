@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createRoot, createSignal, mapArray } from "solid-js";
 import type { Folder } from "../../types";
-import type { AccountRow, ComputerRow } from "./newsession-ui";
+import type { ComputerRow } from "./newsession-ui";
 import { command, handlerFor, onCommand, portableDefaults, route, sequenceState, type Platform } from "../../store/shortcuts";
 
 // The New session dialog's entry points and its view logic
@@ -222,9 +222,9 @@ describe("the local Windows-session warning (LocalLaunchWarning.h 18-28)", () =>
   });
 });
 
-describe("row keys (NewSessionDialog.cpp 503-509, 908-911)", () => {
-  // An open list keeps its hovered row while fleet polls and limits relabel it in place.
-  it("keep each computer and account row across relabels, and only those", () => {
+describe("computer row keys (NewSessionDialog.cpp 503-509)", () => {
+  // An open list keeps its hovered row while fleet polls relabel it in place.
+  it("keeps each computer row across relabels", () => {
     createRoot((dispose) => {
       const [computers, setComputers] = createSignal<ComputerRow[]>([{ label: "pc", target: "", online: true }, { label: "mac", target: "mac", online: true }]);
       const nodes = mapArray(() => computers().map(view.computerKey), (k) => ({ k }));
@@ -236,13 +236,6 @@ describe("row keys (NewSessionDialog.cpp 503-509, 908-911)", () => {
       expect(nodes()[0]).toBe(before[0]);
       expect(nodes()[1]).not.toBe(before[1]);
 
-      const row = (k: string, name: string) => ({ key: k, name } as AccountRow);
-      const [accounts, setAccounts] = createSignal([row("codex\nwork", "a@example.invalid"), row("sh\n", "Run shell")]);
-      const accountNodes = mapArray(() => accounts().map(view.accountKey), (k) => ({ k }));
-      const shown = accountNodes();
-      setAccounts([row("codex\nwork", "Account n/a"), row("sh\n", "Run shell")]);
-      expect(accountNodes()[0]).toBe(shown[0]);
-      expect(accountNodes()[1]).toBe(shown[1]);
       dispose();
     });
   });

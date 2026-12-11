@@ -16,6 +16,8 @@ pub enum GuardedChild {
 /// check runs after pipe-owner setup and before the sole input handoff; it
 /// supplies no new registration or executable selection.
 pub struct JoinedSpawn<S, C> {
+    /// Maximum original stdin size, including a rendezvous prefix when used.
+    pub input_bound: usize,
     pub spawn: S,
     pub before_input: C,
 }
@@ -72,7 +74,7 @@ fn exchange(
     let Some(input) = invocation
         .stdin
         .as_ref()
-        .filter(|input| input.len() <= 1 << 20)
+        .filter(|input| input.len() <= guard.input_bound)
     else {
         return Err(OwnedError::InvalidInput);
     };
@@ -81,7 +83,8 @@ fn exchange(
     }
     let until = Instant::now() + invocation.timeout;
     let drain = until + DRAIN;
-    let admission = Admission::reserve(resources, until).map_err(owned_error)?;
+    let admission = Admission::reserve_with_input_bound(resources, until, guard.input_bound)
+        .map_err(owned_error)?;
     // Same command/attribution setup as the original non-frozen owned runner;
     // the host may still apply its exact FrozenEnvironment in the spawn hook.
     let mut command = Command::new(program);

@@ -301,6 +301,19 @@ pub struct CurrentAttempt {
     pub legacy: bool,
 }
 
+/// Bounded point-observation input for native receipts. No log, report text,
+/// attachments or journal is copied into this identity projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedIdentity {
+    pub project: String,
+    pub uuid: String,
+    pub stage: Stage,
+    pub cancelled: bool,
+    pub managed: bool,
+    pub writable: bool,
+    pub execution: Option<Execution>,
+}
+
 /// A task's execution as every replica projects it from the same records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Execution {
@@ -983,6 +996,7 @@ mod tests {
             person_request: None,
             quick_review: None,
             technical_review: None,
+            advisor_consultation: None,
         }
     }
 

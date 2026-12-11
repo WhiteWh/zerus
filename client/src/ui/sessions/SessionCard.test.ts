@@ -9,6 +9,7 @@ vi.hoisted(() => {
 const mocks = vi.hoisted(() => ({ online: vi.fn() }));
 vi.mock("../../store/catalog", async (orig) => ({
   ...(await orig<object>()),
+  computerConnected: mocks.online,
   computerFresh: mocks.online,
   computerOffline: (computer: string) => !mocks.online(computer),
 }));
@@ -77,7 +78,7 @@ describe("session tree item names", () => {
 
   it("names native children using their current or recorded status, and names creation rows", () => {
     const parent = row({ title: "Parent", cwd: "/fixture/project", machine: "Fixture PC", activity: "idle" });
-    const child: Row = { type: "child", id: "child", parent, child: { id: "child", name: "Helper", state: "attention", summary: "" }, first: true, last: true };
+    const child: Row = { type: "child", id: "child", parent, child: { id: "child", name: "Helper", state: "attention", summary: "" }, depth: 1, first: true, last: true };
     expect(sessionRowName(child)).toBe("Helper, Needs input, project, Fixture PC");
     expect(sessionRowName(card({ subagents: [child.child] }))).toContain("Subagents: 1");
     mocks.online.mockReturnValue(false);

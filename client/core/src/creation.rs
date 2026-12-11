@@ -71,7 +71,7 @@ pub const PROJECT_CHANGED: &str =
     "The selected project changed. Prepared files are kept. Choose a project before continuing.";
 
 /// The states of an operation.
-pub const STATES: [&str; 16] = [
+pub const STATES: [&str; 17] = [
     "saving",
     "queued",
     "checking",
@@ -87,6 +87,7 @@ pub const STATES: [&str; 16] = [
     "stopped",
     "failed",
     "storage_error",
+    "store_ready",
     "bound",
 ];
 
@@ -125,9 +126,12 @@ fn style_of(path: &str) -> Style {
     }
 }
 
-/// Settled: bound, failed or stopped.
+/// Settled: bound, failed, stopped or ready for a separate recreation.
 pub fn terminal(operation: &Value) -> bool {
-    matches!(text(operation, "state"), "bound" | "failed" | "stopped")
+    matches!(
+        text(operation, "state"),
+        "bound" | "failed" | "stopped" | "store_ready"
+    )
 }
 
 fn uuid_digits(text: &str) -> Option<&str> {
@@ -351,10 +355,16 @@ pub fn valid_operation(id: &str, value: &Value) -> bool {
         "new_project",
         "implicit_inbox",
         "worktree_receipts",
+        "worktree_store_ready",
     ] {
         if value.get(key).is_some_and(|field| !field.is_boolean()) {
             return false;
         }
+    }
+    if (text(value, "state") == "store_ready") != flag(value, "worktree_store_ready")
+        && !(text(value, "state") == "storage_error" && flag(value, "worktree_store_ready"))
+    {
+        return false;
     }
     if array_len(value, "history") > HISTORY
         || array_len(value, "previous_launches") > PREVIOUS
@@ -379,6 +389,9 @@ pub fn valid_operation(id: &str, value: &Value) -> bool {
         if has(value, key) && !uuid(text(value, key)) {
             return false;
         }
+    }
+    if flag(value, "worktree_store_ready") && !canonical_uuid(text(value, "worktree_refusal_id")) {
+        return false;
     }
     !flag(value, "repository") || safe_repository_url(text(value, "url"))
 }
@@ -422,6 +435,7 @@ pub fn caption(state: &str) -> &'static str {
         "confirming" => "Confirming session…",
         "stopping" => "Stopping setup…",
         "stopped" => "Setup stopped",
+        "store_ready" => "Store ready",
         "recover" => "Continue setup",
         "unknown" => "Creation result unknown",
         "storage_error" => "Could not save creation",
@@ -509,12 +523,14 @@ pub fn details(operation: &Value, now: i64, time: &dyn Fn(i64, Stamp) -> String)
 /// Whether Continue setup may queue the operation again: it failed, was
 /// stopped, could not be saved or recovered, and nothing it sent is
 /// unconfirmed (no dispatched launch, no clone or worktree without its
-/// result).
+/// result). A receipt-store refusal instead requires a separate Recreate.
 pub fn can_resume(operation: &Value) -> bool {
     matches!(
         text(operation, "state"),
         "failed" | "recover" | "stopped" | "storage_error"
     ) && !flag(operation, "launch_dispatched")
+        && !flag(operation, "worktree_store_ready")
+        && !has(operation, "worktree_refusal_id")
         && (!has(operation, "clone_id") || flag(operation, "clone_done"))
         && (!has(operation, "worktree_id") || flag(operation, "worktree_done"))
 }
@@ -1006,6 +1022,22 @@ pub fn run_call(hgs: &Path, call: &Call) -> Answer {
 /// A creation's answer; a receipt that names this request without
 /// `created` keeps its data, which says whether its effects started.
 pub const WORKTREE_STORE_REFUSED: &str = "Worktree creation did not start. Zerus could not verify its worktree records on this computer.";
+pub const WORKTREE_STORE_READY: &str = "The separate worktree receipt store is ready. Earlier results stay unconfirmed. Use Recreate to review a new session.";
+
+/// Only this exact refused operation can ask its desktop for store recovery.
+pub fn receipt_recovery_eligible(operation: &Value) -> bool {
+    text(operation, "state") == "failed"
+        && text(operation, "error") == WORKTREE_STORE_REFUSED
+        && canonical_uuid(text(operation, "worktree_refusal_id"))
+        && !flag(operation, "worktree_store_ready")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreRecovery {
+    pub id: String,
+    pub refusal_id: String,
+    pub result: Result<Value, String>,
+}
 
 /// A live invocation refused before admission. This neither is nor settles an
 /// original receipt, even when the request ID is the same.
@@ -1462,7 +1494,10 @@ impl Creations {
                     continue;
                 }
                 let mut value = value;
-                if !terminal(&value) {
+                if !terminal(&value)
+                    && !(text(&value, "state") == "storage_error"
+                        && flag(&value, "worktree_store_ready"))
+                {
                     value["interrupted_stage"] = value["state"].clone();
                     value["state"] = Value::from("recover");
                     value["error"] = Value::from(INTERRUPTED);
@@ -2234,6 +2269,46 @@ impl Creations {
         }
     }
 
+    /// Records one confirmed desktop recovery; no answer can settle the old request.
+    pub fn recover_receipts(&mut self, recovery: StoreRecovery) -> Vec<Effect> {
+        let Some(operation) = self.operations.get(&recovery.id) else {
+            return Vec::new();
+        };
+        if !receipt_recovery_eligible(operation)
+            || text(operation, "worktree_refusal_id") != recovery.refusal_id
+        {
+            return Vec::new();
+        }
+        let id = recovery.id;
+        match recovery.result {
+            Ok(data)
+                if data["schema"] == 1
+                    && data["status"] == "fresh_ready"
+                    && data["past_outcome"] == "unknown" =>
+            {
+                let mut value = self.get(&id);
+                value["worktree_store_ready"] = Value::Bool(true);
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("worktree_recovery_error");
+                }
+                self.put(&id, value);
+                self.stage(&id, "store_ready", WORKTREE_STORE_READY);
+            }
+            result => {
+                let error = match result {
+                    Err(error) => error,
+                    Ok(_) => "The computer did not open a separate worktree receipt store.".into(),
+                };
+                let mut value = self.get(&id);
+                value["worktree_recovery_error"] = Value::from(diagnostic(&error));
+                self.put(&id, value);
+                self.stage(&id, "failed", WORKTREE_STORE_REFUSED);
+            }
+        }
+        self.persist(&id, After::Nothing);
+        self.finish()
+    }
+
     /// Continue setup: queues a resumable operation again.
     pub fn resume(&mut self, id: &str) -> Vec<Effect> {
         let Some(value) = self.operations.get(id).cloned() else {
@@ -2265,7 +2340,12 @@ impl Creations {
                     || (text(value, "state") == "failed"
                         && !text(value, "launch_id").is_empty()
                         && text(value, "failed_launch") == text(value, "launch_id")))
-                && (matches!(text(value, "state"), "failed" | "stopped") || can_resume(value))
+                && (!flag(value, "worktree_store_ready")
+                    || canonical_uuid(text(value, "worktree_refusal_id")))
+                && (matches!(text(value, "state"), "failed" | "stopped" | "store_ready")
+                    || (text(value, "state") == "storage_error"
+                        && flag(value, "worktree_store_ready"))
+                    || can_resume(value))
         })
     }
 
@@ -2318,7 +2398,10 @@ impl Creations {
         let Some(mut value) = self.operations.get(id).cloned() else {
             return Vec::new();
         };
-        if text(&value, "state") == "bound" || flag(&value, "launch_dispatched") {
+        if text(&value, "state") == "bound"
+            || flag(&value, "launch_dispatched")
+            || flag(&value, "worktree_store_ready")
+        {
             return Vec::new();
         }
         value["stop_requested"] = Value::Bool(true);

@@ -409,6 +409,9 @@ impl CatalogDelivery {
                 if let (Some(keys), Some(_)) = (keys, through) {
                     pump.service_catalog_finish(&computer, &keys);
                 }
+                if computer.is_local() && through.is_some() {
+                    pump.local_catalog_current();
+                }
                 // A contiguous delta range remains live even when a newer head
                 // needs another catch-up. Pending display changes do not mean
                 // this computer lost its connection, and neither does a still
@@ -515,10 +518,11 @@ pub struct Service {
 }
 
 impl Service {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn verified_send_source(&self, source: &(String, u64, u64)) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn verified_send_source(&self, source: &(String, u64, u64), fresh: bool) -> bool {
         let snapshot = self.snapshot();
-        snapshot.connected && snapshot.verified_send_supported
+        let supported = if fresh { snapshot.verified_fresh_send_supported } else { snapshot.verified_send_supported };
+        snapshot.connected && supported
             && self.notification_scope("").is_some_and(|scope| {
                 source == &(scope.epoch, scope.incarnation, scope.generation)
             })
@@ -2330,6 +2334,7 @@ async fn connection(
                         if state.snapshot().executable_upgrade == Some(service::ExecutableUpgrade::ManualRefreshRequired) {
                             return Err("manual_refresh_required");
                         }
+                        if frame["t"] == "hello" { shared.pump.local_service_ready(); }
                         #[cfg(test)]
                         shared.report_frame_finished.fetch_add(1, Ordering::Release);
                         if frame["t"] == "hello" && notification_worker.is_none()

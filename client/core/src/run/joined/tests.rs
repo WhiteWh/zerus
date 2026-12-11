@@ -2,6 +2,7 @@ use super::*;
 
 fn guard<S>(spawn: S) -> JoinedSpawn<S, fn(&mut Child, Instant) -> bool> {
     JoinedSpawn {
+        input_bound: writer_custody::INPUT_BYTES,
         spawn,
         before_input: |_, _| true,
     }
@@ -103,11 +104,13 @@ fn cancellation_and_invalid_input_do_not_spawn() {
     let _serial = writer_custody::TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for cancelled in [false, true] {
-        let mut call = invocation(b"private");
-        if !cancelled {
-            call.stdin = None;
-        }
+    for (cancelled, input) in [
+        (true, Some(b"private".to_vec())),
+        (false, None),
+        (false, Some(vec![0; writer_custody::INPUT_BYTES + 1])),
+    ] {
+        let mut call = invocation(b"");
+        call.stdin = input;
         let source = Arc::new(());
         let weak = Arc::downgrade(&source);
         let expected = if cancelled {
@@ -184,6 +187,7 @@ fn changed_source_at_the_original_handoff_refuses_empty_and_private_input() {
             &[],
             &AtomicBool::new(false),
             JoinedSpawn {
+                input_bound: writer_custody::INPUT_BYTES,
                 spawn: move |command: &mut Command, input: InputSpawn| {
                     let child = input.spawn(command)?;
                     started.store(child.id(), Ordering::Release);

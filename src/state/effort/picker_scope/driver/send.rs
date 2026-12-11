@@ -180,6 +180,7 @@ pub(super) fn observe(owner: &Arc<owner::Owner>, kind: context::Kind) -> Result<
     let record = match kind {
         context::Kind::SendReady => {
             let record = input::checked_bound_record(record, &h.run, &h.conversation, true)?;
+            clear_context::send::check(&record)?;
             compact_context::check_continuation(&record, &h.compaction)?;
             if !input::native_send::ready(&record) {
                 return Err("agent became busy before pending Settings input; refresh".into());
@@ -543,6 +544,9 @@ pub(super) fn parent_ready(owner: &Arc<owner::Owner>, phase: Phase) -> Result<()
     owner.actor()?;
     owner.check()?;
     let (record, version) = owner.snapshot()?;
+    if clear_context::send::pending(&record) {
+        return Err(clear_context::send::WAIT.into());
+    }
     with(owner, |held| {
         if held.phase != phase || held.child.is_some() {
             return Err("Send effect belongs to another phase".into());

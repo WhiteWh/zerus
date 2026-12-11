@@ -128,7 +128,8 @@ jobs:
           persist-credentials: false
       - name: Reclaim unused hosted Ubuntu tools
         run: python3 scripts/ci/ubuntu-disk.py prepare
-      - run: python3 scripts/ci/check-source.py
+      - name: Source and privacy contracts
+        run: python3 scripts/ci/check-source.py
       - name: No dot separators in the web UI
         run: python3 scripts/check-ui-separators.py
       - name: Desktop client measurement page
@@ -225,7 +226,8 @@ jobs:
       - name: Disk usage after cache restore
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-cache-restore
-      - run: cargo +1.100.1 test --locked
+      - name: Root Rust tests
+        run: cargo +1.100.1 test --locked
       - name: Disk usage after root tests
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/ubuntu-disk.py report after-root-tests
@@ -1478,10 +1480,12 @@ jobs:
           SOURCE_CHECK_COMMIT: ${{ inputs.arch_check_in_source && github.sha || '' }}
         shell: bash
         run: |
+          set -o pipefail
           if [ -n "$SOURCE_CHECK_COMMIT" ]; then
             runuser -u user -- bash scripts/build-arch-package.sh --checked-source "$SOURCE_CHECK_COMMIT"
           else
-            runuser -u user -- bash scripts/build-arch-package.sh
+            runuser -u user -- bash scripts/build-arch-package.sh 2>&1 |
+              runuser -u user -- python3 scripts/ci/arch-package-evidence.py
           fi
       - name: ccache statistics
         id: ccache
@@ -1611,10 +1615,30 @@ jobs:
         run: |
           mkdir -p artifacts/test-results
           cargo +1.100.1 clippy --locked --all-targets -- -D warnings 2>&1 | tee artifacts/test-results/clippy.log
-      - name: Root unit tests
+      - name: Root unit tests (notification module excluded)
+        id: root-tests
         run: |
           mkdir -p artifacts/test-results
-          cargo test --locked </dev/null 2>&1 | tee artifacts/test-results/rust.log
+          cargo test --locked -- --skip desktop::notifications::windows::native::tests </dev/null 2>&1 \
+            | tee artifacts/test-results/rust.log
+      - name: Windows notification tests (isolated process)
+        if: ${{ !cancelled() && steps.root-tests.conclusion != 'skipped' }}
+        run: |
+          mkdir -p artifacts/test-results
+          set +e
+          cargo test --locked --bin hgs desktop::notifications::windows::native::tests -- --nocapture </dev/null 2>&1 \
+            | tee artifacts/test-results/notifications.log
+          status=("${PIPESTATUS[@]}")
+          set -e
+          code=${status[0]}
+          tee_code=${status[1]}
+          if [ "$code" -ne 0 ] || [ "$tee_code" -ne 0 ]; then
+            echo "NOTIFICATION_TESTS exit_code=$code tee_exit=$tee_code last_reported=$(grep -oE '^test [^ ]+' artifacts/test-results/notifications.log | tail -1 || true)"
+            if [ "$code" -ne 0 ]; then
+              exit "$code"
+            fi
+            exit "$tee_code"
+          fi
       - name: Windows connector filesystem contracts
         run: |
           cargo +1.100.1 clippy --locked --manifest-path services/mobile/connector/Cargo.toml --target-dir target --all-targets -- -D warnings

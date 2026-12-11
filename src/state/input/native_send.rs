@@ -495,23 +495,29 @@ fn snapshot(name: &str, raw: &[u8]) -> Option<Candidate> {
         return None;
     }
     let request_id = uuid::Uuid::parse_str(&guard.request_id).ok()?.to_string();
-    let direct = crate::state::storage::read_metadata(name);
-    if direct.as_ref().is_ok_and(|r| {
+    let deferred = session_id::has_deferred(name);
+    let selected = session_id::selected();
+    // An unselected shared label would refuse this optional read and leave
+    // an ambiguity report that overrides Send's later request-guard result.
+    let direct = if deferred && selected.as_ref().is_none_or(|route| route.name != name) {
+        None
+    } else {
+        storage::read_metadata(name).ok()
+    };
+    if direct.as_ref().is_some_and(|r| {
         string(r, "run_id") == guard.expected_run_id
             && string(r, "conversation_id") == guard.expected_conversation_id
             && (!r["pending_settings"].is_object() || !ready(r))
     }) {
         return None;
     }
-    let mut records = if !crate::state::session_id::has_deferred(name)
-        && crate::state::session_id::selected().is_some()
-    {
-        vec![direct.ok()?]
+    let mut records = if !deferred && selected.is_some() {
+        vec![direct?]
     } else {
         let candidates = labels::candidates_metadata(name).ok()?;
         let mut records = candidates.by_id;
         if candidates.first {
-            let first = direct.ok()?;
+            let first = direct?;
             if !crate::state::storage::in_id_layout(&first) {
                 records.push(first);
             }
@@ -669,6 +675,63 @@ mod tests {
         // any gate also fails this guard. before_input owns the common
         // post-publication refusal persistence for both kinds of gate.
         let mut original = format!("fn submit_core({body}");
+        // Project only the exact additional Clear checks and scoped receipt
+        // fields away before checking the pre-existing input body's seal.
+        for addition in [
+            "    let codex = clear_context::send::ENABLED && agent == \"codex\";\n",
+            r#"    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let ProcessCheck::Fresh(input) = &process {
+        receipt["fresh_clear_id"] = json!(input.clear.id);
+        receipt["conversation_id"] = json!("");
+        clear_context::send::reserve(&mut record, &request_id);
+    }
+"#,
+            r#"            if codex {
+                clear_context::send::check(&read(name)?)?;
+            }
+"#,
+            r#"        if codex && !process.fresh_clear() {
+            clear_context::send::check(&read(name)?)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let ProcessCheck::Fresh(input) = &process {
+            if !input.ready(&read(name)?) || !admit.is_some_and(|check| check().is_ok()) {
+                return Err(clear_context::send::WAIT.into());
+            }
+        }
+"#,
+            r#"        if codex && !process.fresh_clear() && clear_context::send::pending(&read(name)?) {
+            return Err(clear_context::send::WAIT.into());
+        }
+"#,
+            r#"        if process.fresh_clear() && !admit.is_some_and(|check| check().is_ok()) {
+            return Err("The native desktop fresh-send authority expired before Enter".into());
+        }
+"#,
+        ] {
+            assert_eq!(original.matches(addition).count(), 1);
+            original = original.replacen(addition, "", 1);
+        }
+        for (now, before) in [
+            ("if let Some(target) = (!process.fresh_clear()).then(|| session_graph::target_receipt(&record)).flatten() {",
+             "if let Some(target) = session_graph::target_receipt(&record) {"),
+            ("let codex_activity = (matches!(origin, Origin::Person) && !process.fresh_clear())",
+             "let codex_activity = matches!(origin, Origin::Person)"),
+            (r#"            if process.fresh_clear() {
+                receipt["fresh_clear_entered"] = json!(true);
+            } else {
+                receipt["status"] = json!("submitted");
+            }"#, r#"            receipt["status"] = json!("submitted");"#),
+            (r#"        if !process.fresh_clear() {
+            crate::analytics::adapters::delivery(&root, &record, receipt, crate::analytics::adapters::Delivery::Uncertain);
+        }"#, r#"        crate::analytics::adapters::delivery(&root, &record, receipt, crate::analytics::adapters::Delivery::Uncertain);"#),
+            (r#"    if !process.fresh_clear() {
+        crate::analytics::adapters::delivery(&root, &record, &receipt, crate::analytics::adapters::Delivery::Submitted);
+    }"#, r#"    crate::analytics::adapters::delivery(&root, &record, &receipt, crate::analytics::adapters::Delivery::Submitted);"#),
+        ] {
+            assert_eq!(original.matches(now).count(), 1);
+            original = original.replacen(now, before, 1);
+        }
         // Restore the two original exhaustive arms before the earlier
         // technical-review projection checks them by their exact spelling.
         let local_origin = "Origin::Person | Origin::NamespaceLocal | Origin::Answer";
@@ -704,19 +767,36 @@ mod tests {
             "    if let Some(floor) = kimi_turn_floor {\n        receipt[\"kimi_outbox\"] = json!(true);\n        receipt[\"kimi_activity_binding\"] = json!(true);\n        receipt[\"kimi_turn_floor\"] = json!(floor);\n    }\n",
             "    if receipt[\"kimi_outbox\"] == true {\n        record[\"input_pending_kimi_outbox\"] = json!(request_id);\n    }\n",
             "        if string(&record, \"agent\") == \"kimi\" && mode == SendMode::DesktopNativeAccept {\n            mode.check_send_gate(&record).map_err(Gate::reason)?;\n        }\n",
+            "    let previous_codex_input = journal::codex_busy::previous_input(&record, &receipt);\n",
             r#"        let codex_activity = matches!(origin, Origin::Person)
             .then(|| acceptance::codex_terminal::BeforeEnter::capture(&record))
             .flatten();
+        let cutoff = now();
+        let mut deferred = codex_activity.as_ref().and_then(|witness| witness.deferred(cutoff));
+        let fenced = string(&record, "agent") == "codex"
+            && journal::codex_busy::fence_before_enter(
+                &record, &receipt, cutoff, deferred.as_ref(), previous_codex_input.as_ref(),
+            )
+                .unwrap_or(false);
         let enter_clock = std::time::Instant::now();
         let enter_at = now();
+        if let Some(witness) = &mut deferred {
+            witness.enter_at = enter_at;
+        }
 "#,
             "    let mut codex_append = None;\n",
             r#"            if let Some(mut witness) = codex_activity {
                 if let Some(turn) = witness.turn_after(enter_at, enter_clock) {
                     receipt["codex_terminal_turn_id"] = turn;
-                } else if let Some(turn) = witness.active_turn().cloned() {
+                } else if let Some(turn) = witness.active_turn().filter(|_| fenced).cloned() {
                     codex_append = Some((witness, turn, enter_at, enter_clock));
                 }
+            }
+"#,
+            r#"            if codex_append.is_some() && !deferred.as_ref().is_some_and(|witness| {
+                journal::codex_busy::remember(&record, &receipt, witness).unwrap_or(false)
+            }) {
+                codex_append = None;
             }
 "#,
             r#"    if let Some((witness, turn, enter_at, enter_clock)) = codex_append {
@@ -1054,6 +1134,39 @@ mod tests {
 "#;
         assert_eq!(original.matches(claude_outbox).count(), 1);
         original = original.replacen(claude_outbox, "", 1);
+        // zerus-36zyb stores the Enter window on uncertain Claude outbox
+        // receipts. Project only those metadata writes away. The original
+        // terminal send and live proof stay covered by the body seal.
+        for metadata in [
+            r#"    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut claude_outbox_window = None;
+"#,
+            r#"        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if receipt["claude_outbox"] == true {
+            // Put the existing monotonic proof deadline on Claude's clock
+            // using the wall-clock observation taken at this Enter.
+            claude_outbox_window = deadline.checked_duration_since(enter_clock)
+                .map(|remaining| (enter_at, enter_at + remaining.as_secs_f64()));
+        }
+"#,
+            r#"                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(anchor) = claude_outbox_window.and_then(|(enter_at, deadline_at)| {
+                    transcript.as_ref()?.outbox_anchor(enter_at, deadline_at)
+                }) {
+                    receipt["claude_outbox_transcript"] = anchor;
+                }
+"#,
+        ] {
+            assert_eq!(original.matches(metadata).count(), 1);
+            original = original.replacen(metadata, "", 1);
+        }
+        let uncertain_reason = "settle::NO_SUBMISSION.into()";
+        assert_eq!(original.matches(uncertain_reason).count(), 1);
+        original = original.replacen(
+            uncertain_reason,
+            r#""Claude recorded no submission of this message".into()"#,
+            1,
+        );
         // zerus-46l1q review D2: a writer at the person's request checks it
         // under Root before anything is typed; project that addition away.
         let admit = "    admit: Option<&dyn Fn() -> std::result::Result<(), String>>,\n";
@@ -1068,6 +1181,10 @@ mod tests {
             "    #[cfg(any(test, debug_assertions))]\n    session_graph::receipt_pause();\n";
         assert_eq!(original.matches(pause).count(), 1);
         original = original.replacen(pause, "", 1);
+        // Advisor attribution adds receipt metadata after the input guards.
+        let sender_identity = "    delivery::bind_sender(&mut receipt);\n";
+        assert_eq!(original.matches(sender_identity).count(), 1);
+        original = original.replacen(sender_identity, "", 1);
         assert_eq!(
             format!("{:x}", Sha256::digest(original.as_bytes())),
             "59613e90dd2487deb1c88ce9820f0194714dcbab6ea0f7b580cf9f50598f36bd"

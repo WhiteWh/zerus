@@ -11,6 +11,7 @@ pub(super) struct Context<'a> {
     pub provider_stop: Option<ProviderStopProof<'a>>,
     pub closed_confirmation_card: Option<u64>,
     pub task_custody: Option<&'a Result<store::phase_controls::task_custody::TaskCustody>>,
+    pub land_prepared: Option<&'a Result<land::Prepared>>,
     pub now: i64,
     pub reply: Reply,
     pub event: Option<&'static str>,

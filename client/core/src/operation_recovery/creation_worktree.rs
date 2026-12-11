@@ -798,15 +798,37 @@ mod tests {
         for state in creation::STATES {
             let mut v = record();
             v["state"] = json!(state);
+            if state == "store_ready" {
+                v["worktree_store_ready"] = json!(true);
+                v["worktree_refusal_id"] = json!(id(9));
+            }
             let (b, raw) = fixture(v);
             let mut o = original(b, &raw);
-            assert_eq!(
-                matches!(
-                    o.step(Input::LookupRequested, false, false),
-                    Decision::Proposed(_)
-                ),
-                matches!(state, "worktree" | "unknown")
-            );
+            let decision = o.step(Input::LookupRequested, false, false);
+            if state == "store_ready" {
+                assert!(matches!(
+                    decision,
+                    Decision::NeedsReview(Review::Historical)
+                ));
+            } else {
+                assert_eq!(
+                    matches!(decision, Decision::Proposed(_)),
+                    matches!(state, "worktree" | "unknown")
+                );
+            }
+        }
+        for present in [false, true] {
+            let mut v = record();
+            v["state"] = json!("store_ready");
+            v["worktree_refusal_id"] = json!(id(9));
+            if present {
+                v["worktree_store_ready"] = json!(false);
+            }
+            let (b, raw) = fixture(v);
+            assert!(matches!(
+                Original::verify(b, &raw),
+                Err(Review::InvalidRecord)
+            ));
         }
         for (key, value) in [
             ("worktree_receipts", json!(false)),

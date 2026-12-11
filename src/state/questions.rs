@@ -802,10 +802,17 @@ fn startup_question_id(id: &str) -> bool {
     ["codex-sandbox:", "codex-hooks-trust:", "codex-update:", "codex-goal-resume:", "codex-trust:", "kimi-trust:", "claude-trust:", "claude-bypass:", "claude-permissions:", "claude-resume:", "claude-usage-limit:"].iter().any(|prefix| id.starts_with(prefix))
 }
 
+const ANSWER_TARGET_CHANGED: &str = "session identity changed; refresh before answering";
+
 fn matching_record(name: &str, request: &AnswerRequest) -> Result<Value> {
     // zerus-ucck P3c: the request's identities select among sessions that
     // share the label.
-    expect(name, &request.expected_run_id, &request.expected_conversation_id)?;
+    expect_or(
+        name,
+        &request.expected_run_id,
+        &request.expected_conversation_id,
+        ANSWER_TARGET_CHANGED,
+    )?;
     let record = read(name)?;
     terminating::check_mutation(&record)?;
     if !names_session(
@@ -813,7 +820,7 @@ fn matching_record(name: &str, request: &AnswerRequest) -> Result<Value> {
         &request.expected_run_id,
         &request.expected_conversation_id,
     ) {
-        return Err("session identity changed; refresh before answering".into());
+        return Err(ANSWER_TARGET_CHANGED.into());
     }
     if !matches(&record, panes_of(&live()?, &record))
         || !process_alive(&record)

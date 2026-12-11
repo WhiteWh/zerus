@@ -1,5 +1,5 @@
-//! Read one original send outcome. Names are original receipt data, never a
-//! mutable route to a live session or a reason to initialize a provider.
+//! Observe one original send outcome without initializing a provider or
+//! granting input authority. Late Claude proof also checks the bound record.
 use super::*;
 use std::io::Read;
 
@@ -94,7 +94,7 @@ fn read_claude_outbox_status(config: &crate::config::Config, name: &str, bytes: 
         return Err("Claude outbox computer changed".into());
     }
     let input = serde_json::to_vec(&query).map_err(|_| "Invalid Claude outbox status query")?;
-    receipt_index::observe_claude_outbox(&config.state, name, &input)
+    receipt_index::observe_claude_outbox(&config.state, name, &input, &query.expected_machine_id)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -174,5 +174,17 @@ mod tests {
 pub(super) fn bind(receipt: &mut Value, record: &Value, target: &Value) {
     if let Some(binding) = receipt_index::delivery_binding(record, target) {
         receipt["delivery_binding"] = binding;
+    }
+}
+
+/// Record the local caller's proved identity when reserving a guarded send.
+pub(super) fn bind_sender(receipt: &mut Value) {
+    if let Some(sender) = session_graph::caller_record() {
+        receipt["sender"] = json!({
+            "session_id": sender["session_id"],
+            "conversation_id": sender["conversation_id"],
+            "run_id": sender["run_id"],
+            "agent": sender["agent"],
+        });
     }
 }

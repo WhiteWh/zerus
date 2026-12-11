@@ -34,6 +34,8 @@ fn terminal_identity(
 #[serde(deny_unknown_fields)]
 struct Request { request_id: String, expected_run_id: String, expected_conversation_id: String, expected_turn_started: f64 }
 
+const TURN_CHANGED: &str = "The session or turn changed; nothing was stopped";
+
 pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if args.len()!=2 || args[1]!="--json" { return Err("usage: hgs interrupt <session> --json".into()); }
     let mut bytes=Vec::new(); io::stdin().take(8193).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
@@ -42,7 +44,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     let uuid=uuid::Uuid::parse_str(&request.request_id).map_err(|_|"Invalid request identity")?;
     let uncertain =
         |e: String| format!("Interrupt delivery uncertain: {e}. Check Terminal before retrying");
-    expect(&args[0], &request.expected_run_id, &request.expected_conversation_id)?;
+    expect_or(&args[0], &request.expected_run_id, &request.expected_conversation_id, TURN_CHANGED)?;
     // A native DeepSeek RPC belongs only to its stable conversation. Wait for
     // that guard before taking any machine-wide metadata/receipt lock.
     let dsh_session=if dsh::exists(&args[0]) {Some(dsh::dispatch_lock::acquire(&args[0])?.0)} else {None};
@@ -52,7 +54,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     if request.expected_run_id.is_empty() || record["run_id"]!=request.expected_run_id
         || record["conversation_id"]!=request.expected_conversation_id
         || record["turn_started"].as_f64().unwrap_or(0.0)!=request.expected_turn_started {
-        return Err("The session or turn changed; nothing was stopped".into());
+        return Err(TURN_CHANGED.into());
     }
     let path=absolute_root()?.join("interrupt_receipts").join(format!("{uuid}.json"));
     let pending_guard=if dsh_session.is_some() {Some(lock(None)?)} else {None};
@@ -79,6 +81,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
     atomic(&path,&json!({"status":"in_progress"}).to_string())?;
     drop(pending_guard);
     let mut seen=None;
+    let mut confirmed = false;
     if open_native {opencode::interrupt(&record)?;}
     else if native { dsh::interrupt(&record)?; }
     else {
@@ -88,25 +91,33 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
             original.as_ref(),
         )?;
         if !eligible(&current) || current["turn_started"]!=record["turn_started"] {return Err("The turn changed before interruption".into());}
-        if current["agent"]=="claude" {seen=kimi_tui_choice::capture(&current).ok().map(|screen|interruptions(&screen));}
-        // Codex returns ordinary queued follow-ups to its input on Escape.
-        if current["agent"]=="codex" {input_queue::note_stop(&mut current);}
         compact_context::observe(&mut current,&json!({"hook_event_name":"Interrupt"}));
-        write(&mut current)?;
-        let send_escape = || backend::current()
-            .send(string(&current, "pane"), &[backend::Key::Named("Escape")]);
-        #[cfg(target_os = "linux")]
-        match &original {
-            Some(original) => original.interrupt_terminal(&current),
-            None => send_escape(),
-        }.map_err(uncertain)?;
-        #[cfg(not(target_os = "linux"))]
-        send_escape().map_err(uncertain)?;
+        if current["agent"] == "claude" && recovery_returned(&current) {
+            // A previous Escape may have returned the automatic prompt without
+            // settling Activity. Record the native result without another key.
+            record_claude_interrupt(&mut current)?;
+            confirmed = true;
+        } else {
+            if current["agent"]=="claude" {seen=kimi_tui_choice::capture(&current).ok().map(|screen|interruptions(&screen));}
+            // Codex returns ordinary queued follow-ups to its input on Escape.
+            if current["agent"]=="codex" {input_queue::note_stop(&mut current);}
+            write(&mut current)?;
+            let send_escape = || backend::current()
+                .send(string(&current, "pane"), &[backend::Key::Named("Escape")]);
+            #[cfg(target_os = "linux")]
+            match &original {
+                Some(original) => original.interrupt_terminal(&current),
+                None => send_escape(),
+            }.map_err(uncertain)?;
+            #[cfg(not(target_os = "linux"))]
+            send_escape().map_err(uncertain)?;
+        }
     }
     let mut receipt=json!({"request_id":request.request_id,"name":name,"run_id":request.expected_run_id,
         "conversation_id":request.expected_conversation_id,"status":"submitted"});
     // The interrupt was delivered or may have been (zerus-1wchz).
     let _receipt_guard=if dsh_session.is_some() {Some(lock(None)?)} else {None};
+    if confirmed { receipt["confirmed"] = json!(true); }
     atomic(&path, &receipt.to_string()).map_err(uncertain)?;
     if let Some(seen)=seen {
         // Hooks must not wait while Claude redraws.
@@ -128,7 +139,7 @@ fn settle_claude(original:&Value,seen:usize)->bool {
     while std::time::Instant::now()<deadline {
         std::thread::sleep(std::time::Duration::from_millis(60));
         let Ok(screen)=kimi_tui_choice::capture(original) else {continue};
-        if interruptions(&screen)<=seen {
+        if interruptions(&screen)<=seen && !recovery_returned(original) {
             if !rewound(&screen,string(original,"prompt")) {continue;}
             // Activity restores the prompt, so it leaves Terminal; a draft that
             // cannot be taken safely stays there.
@@ -137,16 +148,42 @@ fn settle_claude(original:&Value,seen:usize)->bool {
         let settled=(||->Result<bool>{
             let _guard=lock(None)?;
             let Some(mut record)=read_run(string(original,"name"),string(original,"run_id"))? else {return Ok(false)};
-            if record["turn_started"]!=original["turn_started"] || !eligible(&record) {return Ok(false);}
-            let event=json!({"hook_event_name":"Interrupt"});
-            journal::update_activity(&mut record,&event);
-            questions::observe(&mut record,&event);
-            journal::log_event(&record,&event)?;
-            write(&mut record)?;Ok(true)
+            if record["turn_started"]!=original["turn_started"] || record["conversation_id"]!=original["conversation_id"] || !eligible(&record) {return Ok(false);}
+            record_claude_interrupt(&mut record)?;
+            Ok(true)
         })();
         return settled.unwrap_or(false);
     }
     false
+}
+
+fn record_claude_interrupt(record: &mut Value) -> Result<()> {
+    let event = json!({"hook_event_name": "Interrupt"});
+    journal::update_activity(record, &event);
+    questions::observe(record, &event);
+    journal::log_event(record, &event)?;
+    write(record)
+}
+
+fn recovery_returned(record: &Value) -> bool {
+    if record["prompt"] != recovery::CONTINUATION || input::send_in_flight(record) {
+        return false;
+    }
+    let Some((x, y)) = cursor(record) else { return false };
+    let Ok(screen) = kimi_tui_choice::capture(record) else { return false };
+    cursor(record) == Some((x, y)) && recovery_composer(&screen, y)
+}
+
+fn recovery_composer(screen: &str, cursor_y: usize) -> bool {
+    let Some((start, rows)) = claude_input(screen) else { return false };
+    let end = start + rows.len();
+    if !(start..end).contains(&cursor_y) || squash(&rows.concat()) != squash(recovery::CONTINUATION) {
+        return false;
+    }
+    let mut lines = screen.lines().skip(end + 1).map(str::trim).filter(|line| !line.is_empty());
+    let Some(footer) = lines.next() else { return false };
+    lines.next().is_none() && !footer.contains("esc to interrupt")
+        && (footer.ends_with("(shift+tab to cycle)") || footer.ends_with("? for shortcuts"))
 }
 
 /// Claude rewinds a turn stopped before its first reply: the turn leaves the

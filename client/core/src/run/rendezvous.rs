@@ -11,6 +11,8 @@ use std::{
 
 pub const ARG: &str = "--desktop-helper-rendezvous-v1";
 const RELEASE: &[u8] = b"HGS-ORIGINAL-CHILD-V1\n";
+/// Transport bytes outside the caller's envelope.
+pub const PREFIX_BYTES: usize = RELEASE.len();
 const WAIT: Duration = Duration::from_secs(5);
 
 /// Keep the original command, input, request identity and timeout unchanged

@@ -1219,7 +1219,7 @@ const REFERENCE_CHARS: usize = 8192;
 const FAILURE_STDERR_CHARS: usize = 4000;
 
 /// `failureDetail` (`HgsClient.cpp:466`): why a call failed.
-pub(crate) fn failure_detail(exit: Exit) -> String {
+pub fn failure_detail(exit: Exit) -> String {
     let (stderr, code) = match exit {
         Exit::TimedOut => return "timed out".to_owned(),
         Exit::StartFailed(error) => {
@@ -1256,6 +1256,52 @@ pub fn parse_reference(exit: Exit) -> Result<String, String> {
         .and_then(|value| value.get("uri")?.as_str().map(str::to_owned))
         .filter(|uri| uri.starts_with(REFERENCE_PREFIX) && uri.chars().count() <= REFERENCE_CHARS);
     uri.ok_or_else(|| "Could not read a session reference. Update hgs on this computer.".to_owned())
+}
+
+/// The session Advisor settings call: `hgs [@computer] task advisor-binding
+/// --json` with `body` on stdin. `computer` is "" locally, else the SSH alias.
+pub fn advisor_invocation(computer: &str, body: Value) -> Invocation {
+    let mut args = vec![
+        "task".to_owned(),
+        "advisor-binding".to_owned(),
+        "--json".to_owned(),
+    ];
+    prepend_alias(&mut args, computer);
+    Invocation {
+        args,
+        stdin: Some(serde_json::to_vec(&body).unwrap_or_default()),
+        timeout: Duration::from_secs(15),
+        request_id: None,
+    }
+}
+
+/// The JSON `hgs task advisor-binding` printed, or why it could not be read.
+pub fn parse_advisor_json(exit: Exit) -> Result<Value, String> {
+    let Exit::Code {
+        code: 0,
+        ref stdout,
+        ..
+    } = exit
+    else {
+        return Err(failure_detail(exit));
+    };
+    serde_json::from_slice::<Value>(stdout)
+        .map_err(|_| "Could not read the advisor binding. Update hgs on this computer.".to_owned())
+}
+
+/// The advisor pilot's manual-continuation call: `hgs [@computer] wait
+/// cancel --json` with `body` on stdin. `computer` is "" for this computer,
+/// else the SSH alias. A deliberate owner operation on the exact dependency:
+/// it changes only that one wait, never another, and needs no producer ticket.
+pub fn wait_cancel_invocation(computer: &str, body: Value) -> Invocation {
+    let mut args = vec!["wait".to_owned(), "cancel".to_owned(), "--json".to_owned()];
+    prepend_alias(&mut args, computer);
+    Invocation {
+        args,
+        stdin: Some(serde_json::to_vec(&body).unwrap_or_default()),
+        timeout: Duration::from_secs(15),
+        request_id: None,
+    }
 }
 
 const NOTIFICATIONS_MARKER: &str = "session-notifications-v1";
@@ -2707,12 +2753,23 @@ fn classify_settings_check(exit: Exit) -> Outcome {
     }
 }
 
-/// A switch that was stopped or ended abnormally may already have archived
-/// the session or started its successor: never a definite failure.
-/// A switch's receipt says whether the conversation itself continues with
-/// the other account (`moved`) or a new agent studies it (`studied`).
+/// Switch may have started its exact target without verifying readiness or exit.
+pub const SWITCH_STARTUP_UNKNOWN: i32 = 75;
+
+/// A switch that stopped abnormally may already have archived the session or
+/// started its successor. A completed switch reports whether the conversation
+/// continues with the other account (`moved`) or a new agent studies it (`studied`).
 fn classify_switch(exit: Exit) -> Outcome {
     match exit {
+        Exit::Code {
+            code: SWITCH_STARTUP_UNKNOWN,
+            stderr,
+            ..
+        } => Outcome::Uncertain {
+            detail: trimmed_stderr(&stderr).unwrap_or_else(|| {
+                "The switch target is unconfirmed. Check its sessions before trying again.".into()
+            }),
+        },
         Exit::TimedOut | Exit::Abnormal { .. } => Outcome::Uncertain {
             detail: "The switch did not report back. Check its sessions before trying again."
                 .into(),
@@ -3647,6 +3704,52 @@ mod tests {
         }
     }
 
+    /// The advisor pilot's IPC lane: `advisor_invocation` builds the
+    /// `hgs task advisor-binding --json` call with the op body on stdin, and
+    /// `parse_advisor_json` reads only the JSON that command printed. These
+    /// are the argument casing and the parse the interface depends on, so a
+    /// regression fails here at the IPC layer instead of surfacing as an
+    /// unreadable binding.
+    #[test]
+    fn the_advisor_invocation_builds_the_binding_call_and_parses_only_its_json() {
+        // This computer: no alias is prepended, the op body is the stdin.
+        let local = advisor_invocation("", json!({"op": "status"}));
+        assert_eq!(
+            local.args,
+            vec![
+                "task".to_owned(),
+                "advisor-binding".to_owned(),
+                "--json".to_owned()
+            ]
+        );
+        assert_eq!(
+            local.stdin,
+            Some(serde_json::to_vec(&json!({"op": "status"})).unwrap())
+        );
+        assert_eq!(local.timeout, Duration::from_secs(15));
+        assert_eq!(local.request_id, None);
+        // A peer: the SSH alias is prepended exactly once and the argument
+        // casing behind it is the same.
+        let peer = advisor_invocation(
+            "studio",
+            json!({"op": "resolve", "reference": "zerus://session?name=x"}),
+        );
+        assert_eq!(peer.args.first().map(String::as_str), Some("@studio"));
+        assert_eq!(peer.args.len(), local.args.len() + 1);
+        assert_eq!(&peer.args[1..], local.args.as_slice());
+        // The parse accepts only a successful exit carrying valid JSON.
+        let ok = parse_advisor_json(exit(0, br#"{"binding":null}"#, "")).unwrap();
+        assert_eq!(ok, json!({"binding": null}));
+        // A non-zero exit is a failure, never a parsed binding.
+        assert!(parse_advisor_json(exit(1, b"", "boom")).is_err());
+        // A successful exit whose stdout is not JSON is the read failure that
+        // carries the update hint.
+        let bad = parse_advisor_json(exit(0, b"not json", "")).unwrap_err();
+        assert!(bad.contains("Could not read the advisor binding"), "{bad}");
+        // A timed-out call reports the timeout.
+        assert_eq!(parse_advisor_json(Exit::TimedOut).unwrap_err(), "timed out");
+    }
+
     #[test]
     fn a_send_cannot_come_from_webview_json() {
         let refused = serde_json::from_value::<Action>(json!({
@@ -4466,6 +4569,24 @@ mod tests {
                 Outcome::Uncertain { .. }
             ));
         }
+        let unconfirmed = Exit::Code {
+            code: SWITCH_STARTUP_UNKNOWN,
+            stdout: Vec::new(),
+            stderr: "hgs: codex/p/target startup unconfirmed for run exact-run".into(),
+        };
+        assert!(matches!(
+            classify(&target(""), &switch(None, false), &inv, unconfirmed),
+            Outcome::Uncertain { detail } if detail.contains("exact-run")
+        ));
+        let exited = Exit::Code {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: "hgs: codex/p/target exited before Codex was ready (exit code 7)".into(),
+        };
+        assert!(matches!(
+            classify(&target(""), &switch(None, false), &inv, exited),
+            Outcome::Failed { detail } if detail.contains("exit code 7")
+        ));
         // The receipt says whether the conversation itself moved to the other account.
         let ok = |stdout: &str| Exit::Code {
             code: 0,

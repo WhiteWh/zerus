@@ -11,6 +11,8 @@
 //! tests can use a fake tree.
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+mod gpu_memory;
 #[cfg(any(target_os = "linux", test))]
 mod observation;
 #[cfg(target_os = "linux")]
@@ -500,14 +502,21 @@ async fn observe(window: tauri::WebviewWindow) -> Result<serde_json::Value, Stri
         .map_err(|_| "native renderer observation unavailable".to_owned())?
 }
 
-/// Read-only startup evidence, separate from the renderer selection request.
+/// Read-only startup evidence and an optional current GPU memory sample.
 #[tauri::command]
 pub async fn renderer_diagnostics(
     window: tauri::WebviewWindow,
 ) -> Result<serde_json::Value, String> {
     #[cfg(target_os = "linux")]
     {
-        observe(window).await
+        let mut snapshot = observe(window).await?;
+        if let Some(fields) = snapshot.as_object_mut() {
+            fields.insert(
+                "gpu_memory".to_owned(),
+                serde_json::json!(gpu_memory::sample().await),
+            );
+        }
+        Ok(snapshot)
     }
     #[cfg(not(target_os = "linux"))]
     {

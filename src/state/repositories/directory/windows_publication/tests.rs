@@ -197,15 +197,7 @@ fn a_no_delete_reader_refuses_then_the_same_source_replaces_after_it_closes() {
         .unwrap();
     // This SAME original source is used before/after the refusal. It has the
     // production access, no-reparse/write-through and sharing state.
-    let mut source = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | SYNCHRONIZE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
-        .share_mode(FILE_SHARE_READ)
-        .open(path.join("controlled-source"))
-        .unwrap();
+    let mut source = create_private_source(&directory, "controlled-source").unwrap();
     source.write_all(b"replacement").unwrap();
     source.sync_all().unwrap();
     let identity = crate::platform::FileIdentity::of(&source).unwrap();

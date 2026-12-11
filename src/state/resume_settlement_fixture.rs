@@ -63,7 +63,7 @@ impl Fixture {
             "worktree_owner":{"id":"owner-1"},"session_end":{"run_id":run,"conversation_id":conversation,
             "reason":"prompt_input_exit","at":now()}});
         write(&mut raw).unwrap();
-        let mut spawned = supervisor::spawn(&[program], &name, &run).unwrap();
+        let mut spawned = supervisor::spawn(&[program], &name, &run, None).unwrap();
         let pid = spawned.child.id();
         let status = supervisor::wait(&mut spawned.child).unwrap();
         supervisor::finish(&name, &run, pid, status).unwrap();

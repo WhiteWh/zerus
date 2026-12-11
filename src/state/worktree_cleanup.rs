@@ -155,6 +155,10 @@ struct Context {
     bindings_complete: bool,
     archives: Vec<Reference>,
     archives_complete: bool,
+    /// Only the command-line review and remove may demote permission-denied
+    /// unreadable processes to a note; the sweep, policy and desktop keep the
+    /// blocking reason.
+    manual: bool,
 }
 
 fn reason(code: &str, message: impl Into<String>) -> Value {
@@ -299,13 +303,14 @@ pub(super) fn bindings() -> Result<Vec<Reference>> {
 }
 
 fn context(common: &Path, trees: &[Value], deadline: Instant) -> Context {
-    context_with_processes(common, trees, deadline, None)
+    context_with_processes(common, trees, deadline, None, false)
 }
 fn context_with_processes(
     common: &Path,
     trees: &[Value],
     deadline: Instant,
     native: Option<ProcessReview>,
+    manual: bool,
 ) -> Context {
     let mut bases = Vec::new();
     if let Some(main) = trees.first().filter(|tree| tree["kind"] == "main") {
@@ -343,6 +348,7 @@ fn context_with_processes(
         bindings_complete,
         archives,
         archives_complete,
+        manual,
     }
 }
 
@@ -686,6 +692,8 @@ fn occupants(
     bindings: &[Reference],
     row: &mut Value,
     reasons: &mut Vec<Value>,
+    notes: &mut Vec<Value>,
+    manual: bool,
 ) {
     // Without the running processes' folders, nothing may count as unused.
     let mut samples: Vec<_> = match processes {
@@ -721,10 +729,20 @@ fn occupants(
             });
             row["unreadable_processes"] = json!(processes.unreadable);
             if !processes.unreadable.is_empty() {
-                reasons.push(reason("processes_unavailable", format!(
-                    "Zerus cannot check whether some running programs use this folder ({} with hidden paths).",
-                    plural(processes.unreadable.len(), "process")
-                )));
+                if manual && processes.membership_complete {
+                    notes.push(reason(
+                        "unreadable_processes",
+                        format!(
+                            "{} could not be inspected: permission denied; ignored for the explicit review and removal.",
+                            plural(processes.unreadable.len(), "process")
+                        ),
+                    ));
+                } else {
+                    reasons.push(reason("processes_unavailable", format!(
+                        "Zerus cannot check whether some running programs use this folder ({} with hidden paths).",
+                        plural(processes.unreadable.len(), "process")
+                    )));
+                }
             }
             processes
                 .paths
@@ -787,7 +805,8 @@ pub(super) fn observe_blockers(path: &Path, until: Instant) -> Value {
         reasons.push(reason("sessions_unavailable", "Saved sessions could not be checked."));
     }
     let mut row = json!({});
-    occupants(path, &processes, &records.unwrap_or_default(), &mut row, &mut reasons);
+    let mut notes = Vec::new();
+    occupants(path, &processes, &records.unwrap_or_default(), &mut row, &mut reasons, &mut notes, false);
     let fields = row.as_object_mut().expect("blocker view");
     if let Some(coverage) = fields.remove("process_coverage") {
         if coverage["complete"] != true {
@@ -861,7 +880,7 @@ fn assess(tree: &Value, trees: &[Value], context: &Context, total: Instant) -> V
         return finish(row, reasons, notes);
     }
 
-    occupants(&path, &context.processes, &context.bindings, &mut row, &mut reasons);
+    occupants(&path, &context.processes, &context.bindings, &mut row, &mut reasons, &mut notes, context.manual);
     let archived = uses(&context.archives, &path).len();
     row["archived_sessions"] = json!(archived);
     if !context.archives_complete {
@@ -1356,7 +1375,7 @@ fn leftover(
             "Saved sessions could not be checked. Review again before removal.",
         ));
     }
-    occupants(&path, &context.processes, &context.bindings, &mut row, &mut reasons);
+    occupants(&path, &context.processes, &context.bindings, &mut row, &mut reasons, &mut notes, false);
     let scan = scan_leftover(&path, step(total, WALK_TIME.as_secs()));
     #[cfg(test)]
     AFTER_LEFTOVER_SCAN.with(|hook| {
@@ -1715,8 +1734,8 @@ pub(super) fn program_stop_check(
     Ok(())
 }
 
-pub(super) fn review(path: &Path, only: Option<&Path>, total: Instant) -> Value {
-    review_with_processes(path, only, total, None)
+pub(super) fn review(path: &Path, only: Option<&Path>, total: Instant, manual: bool) -> Value {
+    review_with_processes(path, only, total, None, manual)
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)] // Read-only prerequisite; the private executing adapter follows.
@@ -1740,6 +1759,7 @@ pub(super) fn program_cleanup_review(
         Some(Path::new(&intent.input.stop.manifest.capture.root)),
         loan.deadline(),
         Some(scope),
+        false,
     );
     loan.current_cleanup(intent)
         .map_err(|error| error.to_string())?;
@@ -1751,6 +1771,7 @@ fn review_with_processes(
     only: Option<&Path>,
     total: Instant,
     native: Option<ProcessReview>,
+    manual: bool,
 ) -> Value {
     let machine = crate::config::Config::load()
         .map(|c| c.host().to_owned())
@@ -1771,7 +1792,7 @@ fn review_with_processes(
         let common = crate::platform::canonical(text(common))
             .map_err(|e| error("metadata_error", e.to_string()))?;
         let (trees, partial) = list(&path, &common, step(total, 3))?;
-        let context = context_with_processes(&common, &trees, step(total, 3), native);
+        let context = context_with_processes(&common, &trees, step(total, 3), native, manual);
         let wanted = only.map(|only| (only.to_path_buf(), resolved(only)));
         let mut reviewed = 0;
         let mut cut = false;
@@ -1857,6 +1878,7 @@ pub(super) fn review_command(args: &[String]) -> Result<Value> {
         &path,
         only.as_deref(),
         Instant::now() + Duration::from_secs(20),
+        !super::guarded(),
     ))
 }
 
@@ -2809,7 +2831,16 @@ fn remove_inner(
 
     let data = match native {
         Some(adapter) => adapter.review()?,
-        None => review(&common, Some(target), deadline(if automatic { AUTOMATIC_REVIEW_TIME } else { REMOVE_REVIEW_TIME })),
+        None => review(
+            &common,
+            Some(target),
+            deadline(if automatic {
+                AUTOMATIC_REVIEW_TIME
+            } else {
+                REMOVE_REVIEW_TIME
+            }),
+            !automatic && !super::guarded(),
+        ),
     };
     if data["state"] != "ok" {
         return Err(format!(
@@ -3070,10 +3101,12 @@ mod tests {
                     programs, until: if expired { Instant::now() } else { Instant::now() + Duration::from_secs(5) },
                 },
                 bindings: vec![], bindings_complete: true, archives: vec![], archives_complete: true,
+                manual: false,
             };
             let mut row = json!({});
             let mut reasons = vec![];
-            occupants(root, &context.processes, &context.bindings, &mut row, &mut reasons);
+            let mut notes = vec![];
+            occupants(root, &context.processes, &context.bindings, &mut row, &mut reasons, &mut notes, false);
             let projected = finish(row, reasons, vec![]);
             assert_eq!(projected["verdict"], "blocked");
             if observed == root && !expired {
@@ -3125,15 +3158,70 @@ mod tests {
                 paths: vec![(7, file, "known-holder".into())],
                 unreadable: vec![crate::platform::UnreadableWorktreeProcess { pid:7, identity:"original-birth".into(), command:"known-holder".into(),
                     cwd:true, executable:false, files:false, invocation_ancestor:false }], membership_complete:true })),
-            bindings:vec![], bindings_complete:true, archives:vec![], archives_complete:true };
-        let mut row = json!({}); let mut reasons = vec![];
-        occupants(dir.path(), &context.processes, &context.bindings, &mut row, &mut reasons);
+            bindings:vec![], bindings_complete:true, archives:vec![], archives_complete:true, manual: false };
+        let mut row = json!({}); let mut reasons = vec![]; let mut notes = vec![];
+        occupants(dir.path(), &context.processes, &context.bindings, &mut row, &mut reasons, &mut notes, false);
         assert_eq!(row["process_count"], 1);
         assert_eq!(row["processes"][0]["pid"], 7);
         assert!(reasons.iter().any(|r| r["code"] == "processes"));
         assert!(reasons.iter().any(|r| r["code"] == "processes_unavailable"));
         assert!(zerus_client_core::worktree_review::permission_denials_complete(&row));
         assert!(row.get("process_fingerprint").is_none(), "known use is not process-uncertainty consent");
+    }
+
+    #[test]
+    fn manual_review_demotes_denied_processes_to_a_note_while_the_automatic_path_keeps_the_reason() {
+        let denied = vec![crate::platform::UnreadableWorktreeProcess {
+            pid: 9,
+            identity: "system-identity".into(),
+            command: "system-service".into(),
+            cwd: true,
+            executable: false,
+            files: true,
+            invocation_ancestor: false,
+        }];
+        let processes = ProcessReview::Ordinary(Ok(crate::platform::WorktreeProcesses {
+            paths: vec![],
+            unreadable: denied,
+            membership_complete: true,
+        }));
+        let mut row = json!({});
+        let mut reasons = vec![];
+        let mut notes = vec![];
+        occupants(
+            Path::new("/fixture/generated"),
+            &processes,
+            &[],
+            &mut row,
+            &mut reasons,
+            &mut notes,
+            true,
+        );
+        assert!(
+            reasons.iter().all(|r| r["code"] != "processes_unavailable"),
+            "manual review kept the denial reason: {reasons:?}"
+        );
+        assert!(notes.iter().any(|n| n["code"] == "unreadable_processes"));
+        assert_eq!(row["unreadable_processes"].as_array().unwrap().len(), 1);
+        let projected = finish(row, reasons, notes);
+        assert_ne!(projected["verdict"], "blocked");
+
+        let mut row = json!({});
+        let mut reasons = vec![];
+        let mut notes = vec![];
+        occupants(
+            Path::new("/fixture/generated"),
+            &processes,
+            &[],
+            &mut row,
+            &mut reasons,
+            &mut notes,
+            false,
+        );
+        assert!(reasons.iter().any(|r| r["code"] == "processes_unavailable"));
+        assert!(notes.is_empty());
+        let projected = finish(row, reasons, notes);
+        assert_eq!(projected["verdict"], "blocked");
     }
 
     #[test]
@@ -3208,6 +3296,7 @@ mod tests {
             bindings_complete: true,
             archives: Vec::new(),
             archives_complete: true,
+            manual: false,
         };
         MEASURED_PATHS.with(|paths| *paths.borrow_mut() = Some(BTreeMap::new()));
         let row = leftover(

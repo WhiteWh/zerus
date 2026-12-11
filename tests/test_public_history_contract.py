@@ -6,12 +6,15 @@ exercise indexing and wire identity, not lifecycle execution or model traffic.
 import base64
 import hashlib
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -70,6 +73,307 @@ class PublicHistoryContract(unittest.TestCase):
         with self.transcript.open("a", encoding="utf-8") as stream:
             for row in rows:
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def paginated_rollout(self, thread, rows, base=None):
+        home = Path(self.binding["agent_home"])
+        directory = home / "sessions"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = directory / f"rollout-{thread}.jsonl"
+        metadata = dict(id=thread)
+        if base is not None:
+            metadata.update(history_mode="paginated", history_base=base,
+                            forked_from_id=base["thread_id"],
+                            forked_from_ordinal_exclusive=base.get("end_ordinal_exclusive"))
+        with path.open("wb") as stream:
+            for row in [dict(type="session_meta", payload=metadata), *rows]:
+                stream.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
+            cut = dict(thread_id=thread, end_ordinal_exclusive=len(rows) + 1,
+                       end_byte_offset=stream.tell())
+        path.chmod(0o600)
+        with closing(sqlite3.connect(home / "state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, rollout_path TEXT)")
+            db.execute("INSERT OR REPLACE INTO threads VALUES(?,?)", (thread, str(path)))
+        return path, cut
+
+    def inspect_activity(self):
+        result = subprocess.run([str(HGS), "inspect", self.name, "--skip-processes"], env=self.env,
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def parent_journal(self, name, thread, rows):
+        self.journal([])
+        with closing(sqlite3.connect(self.state / "events.sqlite3")) as db, db:
+            db.executemany("INSERT INTO events(name,conversation,payload) VALUES(?,?,?)",
+                           [(name, thread, json.dumps(row)) for row in rows])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux rollout object identity")
+    def test_activity_does_not_claim_a_later_equal_append_while_registration_is_held(self):
+        body = "Equal input in a held turn"
+        earlier = time.time() - 7
+        later = earlier + 1
+        def stamp(at):
+            return datetime.fromtimestamp(at, timezone.utc).isoformat()
+
+        self.write_source([dict(type="event_msg", timestamp=stamp(earlier - 1),
+                                payload=dict(type="task_started", turn_id="same-turn"))])
+        prefix = self.transcript.read_bytes()
+        identity = self.transcript.stat()
+        witness = dict(path=str(self.transcript), device=identity.st_dev, inode=identity.st_ino,
+                       offset=len(prefix), prefix=list(hashlib.sha256(prefix[-4096:]).digest()),
+                       turn="same-turn", enter_at=earlier)
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        receipts = self.state / "input_receipts"
+        receipts.mkdir(mode=0o700)
+        originals = {}
+        for request, entered in [(first, earlier), (second, later)]:
+            path = receipts / f"{request}.json"
+            original = json.dumps(dict(request_id=request, submitted_at=entered - 0.1, text=body,
+                                       submitted_text=body, status="submitted", transport="terminal",
+                                       attachments=[], name=self.name, run_id=self.run,
+                                       conversation_id=self.conversation)).encode()
+            path.write_bytes(original)
+            path.chmod(0o600)
+            originals[path] = original
+        # The newer reservation and receipts are durable. The auxiliary
+        # cutoff and later witness are absent, as after SQLite contention.
+        self.write_binding(input_pending_request=second, input_pending_at=later - 0.1)
+        self.journal([dict(type="UserPromptSubmit", at=later + 2.8, run_id=self.run,
+                          codex_activity_turn="same-turn", message_text=body, message_text_truncated=False)])
+        self.append_source([dict(type="response_item", timestamp=stamp(later + 3),
+                                 payload=dict(type="message", role="user",
+                                              content=[dict(type="input_text", text=body)]))])
+        with closing(sqlite3.connect(self.state / "events.sqlite3")) as db, db:
+            db.execute("CREATE TABLE codex_busy_pending (request TEXT PRIMARY KEY, name TEXT, run TEXT, "
+                       "conversation TEXT, submitted_at REAL, has_files INTEGER, digest BLOB, enter_at REAL, "
+                       "until REAL, witness TEXT)")
+            db.execute("CREATE TABLE codex_busy_activity (seq INTEGER PRIMARY KEY, request TEXT UNIQUE, "
+                       "name TEXT, run TEXT, conversation TEXT, submitted_at REAL, has_files INTEGER)")
+            db.execute("INSERT INTO codex_busy_pending VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (first, self.name, self.run, self.conversation, earlier - 0.1, 0,
+                        hashlib.sha256(body.encode()).digest(), earlier, earlier + 30, json.dumps(witness)))
+        activity = self.inspect_activity()
+        self.assertEqual(activity["message_events"][0]["message_text"], body)
+        self.assertEqual(activity["codex_busy_activity_matches"], [])
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_paginated_codex_fork_inherits_native_history_through_the_cut(self):
+        parent = str(uuid.uuid4())
+        source, cut = self.paginated_rollout(parent, [
+            self.message(0, incoming=False, text="Before the switch"),
+            self.message(1, text="Reply before the switch ✓"),
+        ])
+        with source.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(self.message(2, text="Parent after the cut")) + "\n")
+        child, _ = self.paginated_rollout(self.conversation, [self.message(3, text="Child reply")], cut)
+        self.write_binding(transcript=str(child), fork_parent_id=parent, created=1_700_000_003)
+
+        with self.subTest(path="Activity"):
+            activity = self.inspect_activity()["provider_messages"]
+            self.assertEqual([row["detail"] for row in activity],
+                             ["Before the switch", "Reply before the switch ✓", "Child reply"])
+            self.assertTrue(all(row.get("inherited_from") for row in activity[:2]))
+            self.assertEqual([row["type"] for row in activity], ["Inherited", "Inherited", "AgentMessage"])
+        with self.subTest(path="history"):
+            history = self.complete()
+            self.assertEqual([row["detail"] for row in history["events"]],
+                             ["Before the switch", "Reply before the switch ✓", "Child reply"])
+            self.assertEqual([row["type"] for row in history["events"]],
+                             ["Inherited", "Inherited", "AgentMessage"])
+            for recent, paged in zip(activity[:2], history["events"][:2]):
+                self.assertIn(recent["original_id"], paged["original_ids"])
+
+    def test_paginated_codex_fork_finds_copied_parent_before_native_indexing(self):
+        thread = str(uuid.uuid4())
+        _, cut = self.paginated_rollout(thread, [self.message(0)])
+        child, _ = self.paginated_rollout(self.conversation, [self.message(1)], cut)
+        (Path(self.binding["agent_home"]) / "state_5.sqlite").unlink()
+        self.write_binding(transcript=str(child), fork_parent_id=thread, created=1_700_000_001)
+        self.assertEqual([row["detail"] for row in self.complete()["events"]],
+                         ["literal public message 0", "literal public message 1"])
+
+    def test_paginated_codex_chain_keeps_paging_cursor_after_parent_and_child_appends(self):
+        ancestor, parent = (str(uuid.uuid4()) for _ in range(2))
+        older, cut = self.paginated_rollout(ancestor, [self.message(i) for i in range(520)])
+        middle, middle_cut = self.paginated_rollout(parent, [self.message(600, message_id="shared")], cut)
+        middle_cut["end_byte_offset"] = None  # Older metadata has only a physical row cut.
+        child, _ = self.paginated_rollout(self.conversation, [self.message(700, message_id="shared")], middle_cut)
+        self.write_binding(transcript=str(child), fork_parent_id=parent, created=1_700_000_700)
+        first = self.history(limit=2)
+        self.assertTrue(first["indexing"], first["source_status"])
+        self.assertEqual(first["source_status"]["inherited_provider"], "indexing")
+        complete = self.complete(limit=2)
+        self.assertGreater(complete["source_status"]["inherited_provider_bytes"],
+                           first["source_status"]["inherited_provider_bytes"])
+        self.assertEqual([item["detail"] for item in complete["events"]],
+                         ["literal public message 600", "literal public message 700"])
+        before = complete["next_before"]
+        for path, index in [(older, 521), (middle, 601), (child, 701)]:
+            with path.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(self.message(index)) + "\n")
+        after = self.complete(limit=2)
+        self.assertEqual(after["history_epoch"], complete["history_epoch"])
+        self.assertEqual(after["events"][0]["history_id"], complete["events"][1]["history_id"])
+        self.assertEqual([row["detail"] for row in self.history(before=before, limit=2)["events"]],
+                         ["literal public message 518", "literal public message 519"])
+        self.assertEqual([row["detail"] for row in self.history(after=complete["events"][-1]["history_cursor"])["events"]],
+                         ["literal public message 701"])
+        activity = self.inspect_activity()["provider_messages"]
+        self.assertTrue(any(row["detail"] == "literal public message 600" for row in activity))
+        self.assertFalse(any(row["detail"] in ["literal public message 521", "literal public message 601"] for row in activity))
+
+    def test_paginated_codex_empty_cut_excludes_the_whole_parent_chain(self):
+        thread = str(uuid.uuid4())
+        _, grandparent_cut = self.paginated_rollout(str(uuid.uuid4()), [self.message(0)])
+        self.paginated_rollout(thread, [self.message(1)], grandparent_cut)
+        child, _ = self.paginated_rollout(self.conversation, [self.message(2)],
+                                         dict(thread_id=thread, end_ordinal_exclusive=0, end_byte_offset=0))
+        self.write_binding(transcript=str(child), fork_parent_id=thread, created=1_700_000_002)
+        self.assertEqual([row["detail"] for row in self.inspect_activity()["provider_messages"]],
+                         ["literal public message 2"])
+        self.assertEqual([row["detail"] for row in self.complete()["events"]], ["literal public message 2"])
+
+    def test_paginated_codex_unavailable_ancestor_keeps_readable_history_and_notice(self):
+        missing, parent = (str(uuid.uuid4()) for _ in range(2))
+        source, cut = self.paginated_rollout(missing, [self.message(0)])
+        _, middle_cut = self.paginated_rollout(parent, [self.message(1)], cut)
+        child, _ = self.paginated_rollout(self.conversation, [self.message(2)], middle_cut)
+        self.write_binding(transcript=str(child), fork_parent_id=parent, created=1_700_000_002)
+        source.unlink()
+        for status in ("missing", "unreadable as a regular file"):
+            with self.subTest(status=status):
+                activity = self.inspect_activity()
+                self.assertIn("inherited Codex history", activity["provider_history_notice"])
+                self.assertEqual([row["detail"] for row in activity["provider_messages"]],
+                                 ["literal public message 1", "literal public message 2"])
+                history = self.complete()
+                self.assertTrue(history["truncated"])
+                self.assertEqual(history["source_status"]["notice"], activity["provider_history_notice"])
+                self.assertEqual([row["detail"] for row in history["events"]],
+                                 ["literal public message 1", "literal public message 2"])
+            if status == "missing":
+                source.mkdir()
+
+    def test_paginated_codex_parent_terminal_send_keeps_its_original_receipt_once(self):
+        parent, parent_run, request_id = (str(uuid.uuid4()) for _ in range(3))
+        parent_name = "codex/history-fixture/original"
+        text = "Review [File #1] before the switch"
+        submitted = text + '\n\nRead the attached file at "/fixture/attachments/01-note.txt"'
+        _, cut = self.paginated_rollout(parent, [self.message(0, incoming=False, text=submitted)])
+        child, _ = self.paginated_rollout(self.conversation, [self.message(2, text="Child reply")], cut)
+        self.parent_journal(parent_name, parent, [
+            dict(type="UserPromptSubmit", detail=submitted, at=1_700_000_000.1, run_id=parent_run,
+                 conversation_id=parent, agent_id="", codex_terminal_request_id=request_id),
+        ])
+        directory = self.state / "input_receipts"
+        directory.mkdir(mode=0o700)
+        receipt = directory / f"{request_id}.json"
+        value = dict(status="submitted", request_id=request_id, transport="terminal",
+                     conversation_id=parent, run_id=parent_run, text=text, submitted_text=submitted,
+                     attachments=[dict(name="note.txt", mime="text/plain", bytes=11, reference="[File #1]")])
+        receipt.write_text(json.dumps(value), encoding="utf-8")
+        receipt.chmod(0o600)
+        self.write_binding(transcript=str(child), fork_parent_id=parent, fork_lineage=[[parent_name, parent, 1]],
+                           created=1_700_000_002)
+
+        activity = self.inspect_activity()
+        self.assertEqual([row["detail"] for row in activity["provider_messages"]], ["Child reply"])
+        [send] = [row for row in activity["message_events"] if row["type"] == "UserPromptSubmit"]
+        self.assertEqual((send["run_id"], send["conversation_id"]), (parent_run, parent))
+        self.assertEqual(send["detail"], text)
+        self.assertEqual(send["attachments"][0]["request_id"], request_id)
+        self.assertFalse(activity["attachment_messages"])
+        history = self.complete()
+        self.assertEqual([row["detail"] for row in history["events"]], [text, "Child reply"])
+        send = history["events"][0]
+        self.assertEqual(send["type"], "Inherited")
+        self.assertEqual(send["inherited_type"], "UserPromptSubmit")
+        self.assertEqual(send["attachments"][0]["request_id"], request_id)
+        self.assertIsNone(send["incoming_seq"])
+
+    def test_paginated_codex_joins_an_inherited_stop_without_discarding_its_full_body(self):
+        parent = str(uuid.uuid4())
+        name = "codex/history-fixture/original"
+        detail = "Before the switch I examined all 22 worktrees and preserved the branch."
+        _, cut = self.paginated_rollout(parent, [self.message(1, text=detail)])
+        child, _ = self.paginated_rollout(self.conversation, [self.message(2, text="Child reply")], cut)
+        self.parent_journal(name, parent, [
+            dict(type="Stop", detail="Before the switch…", at=1_700_000_001.1, agent_id=""),
+        ])
+        self.write_binding(transcript=str(child), fork_parent_id=parent, fork_lineage=[[name, parent, 1]],
+                           created=1_700_000_002)
+        activity = self.inspect_activity()
+        self.assertEqual([row["detail"] for row in activity["provider_messages"]], ["Child reply"])
+        self.assertEqual([(row["seq"], row["detail"]) for row in activity["message_events"]], [(1, detail)])
+        self.assertEqual([(row["seq"], row["detail"]) for row in activity["events"]], [(1, detail)])
+        history = self.complete()
+        self.assertEqual([row["detail"] for row in history["events"]], [detail, "Child reply"])
+        self.assertEqual(history["events"][0]["seq"], 1)
+
+    def test_paginated_codex_stop_enrichment_obeys_activity_byte_budget(self):
+        parent = str(uuid.uuid4())
+        name = "codex/history-fixture/original"
+        details = [f"Native final reply {index}: " + "猫" * 11_000 for index in range(9)]
+        details[-1] += "猫" * 90_000
+        _, cut = self.paginated_rollout(parent, [
+            self.message(index, text=detail) for index, detail in enumerate(details)
+        ])
+        child, _ = self.paginated_rollout(self.conversation, [], cut)
+        self.parent_journal(name, parent, [
+            dict(type="Stop", detail=f"Native final reply {index}: …", at=1_700_000_000 + index + 0.1, agent_id="")
+            for index in range(len(details))
+        ])
+        self.write_binding(transcript=str(child), fork_parent_id=parent, fork_lineage=[[name, parent, len(details)]],
+                           created=1_700_000_009)
+        activity = self.inspect_activity()
+        messages = activity["message_events"]
+        wire = json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertLessEqual(len(wire), activity["message_events_max_bytes"])
+        self.assertTrue(activity["message_events_truncated"])
+        self.assertLess(len(messages), len(details))
+        latest = messages[-1]
+        self.assertEqual(latest["seq"], len(details))
+        self.assertTrue(latest["detail_truncated"])
+        self.assertGreater(len(latest["detail"]), 10_000)
+        self.assertTrue(details[-1].startswith(latest["detail"].removesuffix("…")))
+        self.assertEqual(activity["events"][-1]["detail"], latest["detail"])
+        history = self.complete()["events"][-1]
+        self.assertEqual(history["seq"], latest["seq"])
+        self.assertLessEqual(len(history["detail"].encode()), 32_768)
+        self.assertEqual(history["detail"], latest["detail"])
+
+    def test_paginated_codex_reports_journal_progress_while_a_full_child_page_hides_it(self):
+        parent = str(uuid.uuid4())
+        name = "codex/history-fixture/original"
+        _, cut = self.paginated_rollout(parent, [self.message(0, text="Native parent only")])
+        child, _ = self.paginated_rollout(self.conversation, [self.message(4_000 + i) for i in range(120)], cut)
+        self.parent_journal(name, parent, [
+            dict(type="Stop", detail=f"Parent journal {i}", at=1_700_000_001 + i, agent_id="")
+            for i in range(2_050)
+        ])
+        self.write_binding(transcript=str(child), fork_parent_id=parent, fork_lineage=[[name, parent, 2_050]],
+                           created=1_700_004_000)
+        first, second = self.history(), self.history()
+        for page in [first, second]:
+            self.assertTrue(page["indexing"])
+            self.assertEqual(len(page["events"]), 100)
+            self.assertEqual(page["source_status"]["inherited"], "indexing")
+            self.assertNotIn("inherited_provider", page["source_status"])
+        self.assertEqual(first["events"], second["events"])
+        self.assertEqual(first["source_status"]["progress"]["inherited_journal_seq"], 1_000)
+        self.assertEqual(second["source_status"]["progress"]["inherited_journal_seq"], 2_000)
+        final = self.complete()
+        self.assertEqual(final["source_status"]["progress"]["inherited_journal_seq"], 2_050)
+        inherited = self.history(inherited_only=True)
+        seen = []
+        for _ in range(24):
+            seen += [row["detail"] for row in inherited["events"]]
+            cursor = inherited["next_before"]
+            if cursor is None:
+                break
+            inherited = self.history(inherited_only=True, before=cursor)
+        self.assertEqual(len(seen), 2_051)
+        self.assertIn("Native parent only", seen)
 
     def journal(self, rows):
         path = self.state / "events.sqlite3"

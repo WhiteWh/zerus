@@ -14,7 +14,8 @@ pub(crate) mod drive_footprint;
 mod launch_project;
 mod infer_project;
 pub(crate) use infer_project::{
-    directory_project, infer_new_session, inherit_fork_project, place_child_session, placing_parent,
+    directory_project, infer_new_session, inherit_fork_project, place_child_session,
+    place_created_id, placing_parent, CreatedFrom, SwitchProject, SWITCH_PROJECT_ENV,
 };
 pub(crate) mod parent_project;
 mod session_project;

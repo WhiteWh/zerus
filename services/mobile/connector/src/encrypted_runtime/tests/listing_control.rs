@@ -283,6 +283,422 @@ impl Drop for Receiver {
     }
 }
 
+fn enroll_inventory_devices(f: &Fixture, profile: &mut Profile, devices: &[&Identity]) {
+    let computer = Identity::from_record(&profile.identity).unwrap();
+    for device in devices {
+        let statement = MembershipStatement {
+            workspace_id: profile.membership.workspace_id.clone(),
+            revision: profile.membership.revision + 1,
+            previous_head: profile.membership.head.clone(),
+            issuer_device_id: computer.public().device_id.clone(),
+            issuer_key_generation: computer.public().key_generation,
+            action: MembershipAction::Add,
+            device: Some(device.public().clone()),
+            revoked_device_id: None,
+        };
+        profile
+            .membership
+            .apply_next(&SignedMembership::sign(statement, &computer).unwrap())
+            .unwrap();
+        profile
+            .historical_heads
+            .insert(profile.membership.revision, profile.membership.head.clone());
+    }
+    let store = Store::lock(&f.private_dir, false).unwrap();
+    let old = store.read("active.json").unwrap().unwrap();
+    store
+        .replace(
+            "active.json",
+            &Store::revision(Some(&old)),
+            &encoded(profile).unwrap(),
+        )
+        .unwrap();
+}
+
+fn inventory_wire(
+    f: &Fixture,
+    profile: &Profile,
+    sender: &Identity,
+    id: &str,
+    operation: &str,
+    payload: Value,
+) -> Value {
+    let me = &profile.identity.device;
+    let mut header = f.request(profile, id, &me.device_id, "").header;
+    header.sender_device_id = sender.public().device_id.clone();
+    header.sender_key_generation = sender.public().key_generation;
+    let body = json!({
+        "request_id": id, "computer_id": MACHINE, "operation": operation,
+        "session": "", "payload": payload,
+        "encrypted_transport": {
+            "gateway_id": me.device_id, "route_id": me.device_id, "machine_id": MACHINE,
+        },
+    });
+    serde_json::to_value(crypto::seal(sender, me, header, &encoded(&body).unwrap()).unwrap())
+        .unwrap()
+}
+
+fn inventory_receipt(f: &Fixture, profile: &Profile, id: &str) -> (String, Value) {
+    let (_, _, sealed) = f
+        .connector
+        .journal
+        .encrypted_pending()
+        .unwrap()
+        .into_iter()
+        .find(|(request, _, _)| request == id)
+        .unwrap();
+    let sealed = sealed.unwrap();
+    let envelope: EncryptedEnvelope = serde_json::from_str(&sealed).unwrap();
+    let bytes = crypto::open(
+        &f.phone,
+        &profile.identity.device,
+        &envelope.header,
+        &envelope,
+    )
+    .unwrap();
+    (sealed, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn inventory_is_per_phone_and_only_pages_a_retained_local_revision() {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let mut profile = receiver.bind(&mut f);
+    let legacy =
+        Identity::generate("00000000-0000-4000-8000-000000000004".into(), Role::Phone).unwrap();
+    let expired =
+        Identity::generate("00000000-0000-4000-8000-000000000005".into(), Role::Phone).unwrap();
+    let computer = Identity::generate(
+        "00000000-0000-4000-8000-000000000006".into(),
+        Role::Computer,
+    )
+    .unwrap();
+    enroll_inventory_devices(&f, &mut profile, &[&legacy, &expired, &computer]);
+    let me = &profile.identity.device;
+    let workspace = &profile.membership.workspace_id;
+    let journal = &f.connector.journal;
+    let engine = f.engine();
+    let broken = inventory_wire(
+        &f,
+        &profile,
+        &computer,
+        REQUEST,
+        inventory::READER,
+        json!({"schema":1,"request_id":REQUEST}),
+    );
+    assert!(matches!(
+        engine.receive(&profile, broken).await,
+        Err(Failure::Retry)
+    ));
+    assert!(journal.encrypted_pending().unwrap().is_empty());
+    assert!(journal
+        .inventory_reader_until(
+            workspace,
+            me,
+            &computer.public().device_id,
+            1,
+            crate::now() as u64
+        )
+        .unwrap()
+        .is_none());
+    let small = json!({"host":"test","sessions":[]});
+    let rows: Vec<_> = (0..400).map(|i| json!({
+        "name":format!("codex/fixture/{i:05}"), "run_id":format!("fixture-run-{i}"),
+        "conversation_id":format!("fixture-conversation-{i}"), "phase":"ready","activity":"idle",
+        "last_event_at":i,"allowed_actions":["inspect"], "details":"x".repeat(4000)
+    })).collect();
+    let publish = |snapshot| {
+        engine.snapshot(
+            &profile,
+            MACHINE,
+            &me.device_id,
+            "Private computer",
+            snapshot,
+            Value::Null,
+        )
+    };
+    let mut big = json!({"host":"test","sessions":rows});
+    big["sessions"][0]["mobile_attention"] = json!([{"question_id":"muted-question"}]);
+    big["sessions"][0]["notification_preferences"] = json!({
+        "conversation_id":"fixture-conversation-0","muted":true,"revision":0,"suppressed":{}
+    });
+    big["sessions"][1]["phase"] = json!("error");
+    big["sessions"][2]["reply_id"] = json!("active-reply");
+    big["sessions"][3]["phase"] = json!("input");
+    let phone_bytes = |start, id: &Identity| -> Vec<Vec<u8>> {
+        receiver.requests()[start..]
+            .iter()
+            .filter_map(|(line, body)| {
+                if !line.starts_with("POST /v2/node/snapshot ") {
+                    return None;
+                }
+                let envelope: EncryptedEnvelope =
+                    serde_json::from_value(body["envelope"].clone()).unwrap();
+                (envelope.header.recipient_device_id == id.public().device_id).then(|| {
+                    crypto::open(id, me, &envelope.header, &envelope)
+                        .unwrap()
+                        .to_vec()
+                })
+            })
+            .collect()
+    };
+    publish(small.clone()).await.unwrap();
+    assert_eq!(receiver.requests().len(), 4);
+    let original = phone_bytes(0, &f.phone).pop().unwrap();
+    assert_eq!(phone_bytes(0, &legacy), std::slice::from_ref(&original));
+    assert!(matches!(publish(big.clone()).await, Err(Failure::Retry)));
+    assert_eq!(receiver.requests().len(), 4);
+
+    let expired_id = "00000000-0000-4000-8000-000000000009";
+    let opt_in = inventory_wire(
+        &f,
+        &profile,
+        &expired,
+        expired_id,
+        inventory::READER,
+        json!({"schema":1,"request_id":expired_id}),
+    );
+    engine.receive(&profile, opt_in).await.unwrap();
+    journal
+        .encrypted_delivered(expired_id, crate::now())
+        .unwrap();
+    let db = rusqlite::Connection::open(profile.state_dir.join(crate::journal::JOURNAL)).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE encrypted_inventory_readers SET opted_at=1,expires_at=86401 WHERE device=?",
+            [&expired.public().device_id],
+        )
+        .unwrap(),
+        1,
+    );
+    drop(db);
+
+    let opt_in = inventory_wire(
+        &f,
+        &profile,
+        &f.phone,
+        REQUEST,
+        inventory::READER,
+        json!({"schema":1,"request_id":REQUEST}),
+    );
+    engine.receive(&profile, opt_in).await.unwrap();
+    assert_eq!(
+        inventory_receipt(&f, &profile, REQUEST).1["state"],
+        "completed"
+    );
+    publish(small.clone()).await.unwrap();
+    assert_eq!(phone_bytes(4, &f.phone), std::slice::from_ref(&original));
+    assert_eq!(phone_bytes(4, &legacy), std::slice::from_ref(&original));
+    assert_eq!(phone_bytes(4, &expired), std::slice::from_ref(&original));
+    let start = receiver.requests().len();
+    publish(big).await.unwrap();
+    assert!(phone_bytes(start, &legacy).is_empty());
+    assert!(phone_bytes(start, &expired).is_empty());
+    let packet: Value = serde_json::from_slice(&phone_bytes(start, &f.phone)[0]).unwrap();
+    assert_eq!(packet["snapshot"]["inventory"]["total"], 400);
+    let revision = packet["snapshot"]["inventory"]["revision"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        packet["snapshot"]["sessions"][0]["mobile_attention"][0]["question_id"],
+        "muted-question"
+    );
+    assert_eq!(
+        packet["snapshot"]["sessions"][1]["name"],
+        "codex/fixture/00001"
+    );
+    assert_eq!(
+        packet["snapshot"]["sessions"][2]["reply_id"],
+        "active-reply"
+    );
+    assert_eq!(
+        packet["snapshot"]["sessions"][3]["name"],
+        "codex/fixture/00003"
+    );
+    let update = receiver.requests().pop().unwrap().1;
+    let signal_kinds: HashSet<_> = update["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(signal_kinds, HashSet::from(["input", "error", "completed"]));
+
+    let page_request = |id| {
+        inventory_wire(
+            &f,
+            &profile,
+            &f.phone,
+            id,
+            inventory::ROWS,
+            json!({"schema":1,"request_id":id,"revision":revision,"after":null}),
+        )
+    };
+    let id = "00000000-0000-4000-8000-000000000010";
+    let page = page_request(id);
+    engine.receive(&profile, page.clone()).await.unwrap();
+    let (sealed, receipt) = inventory_receipt(&f, &profile, id);
+    assert_eq!(receipt["state"], "completed");
+    assert_eq!(receipt["result"]["revision"], revision);
+    assert!(receipt["result"]["rows"][0]["details"].is_string());
+    publish(small).await.unwrap();
+    engine.receive(&profile, page).await.unwrap();
+    assert_eq!(inventory_receipt(&f, &profile, id).0, sealed);
+    let id = "00000000-0000-4000-8000-000000000011";
+    engine.receive(&profile, page_request(id)).await.unwrap();
+    let mismatch = inventory_receipt(&f, &profile, id).1;
+    assert_eq!(mismatch["state"], "failed");
+    assert_ne!(mismatch["result"]["revision"], revision);
+    assert_eq!(mismatch["result"]["rows"], json!([]));
+    let id = "00000000-0000-4000-8000-000000000012";
+    f.engine()
+        .receive(&profile, page_request(id))
+        .await
+        .unwrap();
+    assert_eq!(
+        inventory_receipt(&f, &profile, id).1["error"],
+        inventory::UNAVAILABLE
+    );
+    assert!(f.connector.native.calls.borrow().is_empty());
+    receiver.finish().await;
+}
+
+#[tokio::test]
+async fn inventory_refuses_a_corrupt_first_opt_in_on_reopen() {
+    assert_inventory_refuses_unproven_lease(|db| {
+        db.execute(
+            "UPDATE metadata SET value=json_set(value,'$.signature', ?2) WHERE key=?1",
+            rusqlite::params![crate::journal::INVENTORY_OPT_IN, crypto::encode(&[0; 64])],
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn inventory_refuses_a_missing_first_opt_in_on_reopen() {
+    assert_inventory_refuses_unproven_lease(|db| {
+        db.execute(
+            "DELETE FROM metadata WHERE key=?",
+            [crate::journal::INVENTORY_OPT_IN],
+        )
+    })
+    .await;
+}
+
+async fn assert_inventory_refuses_unproven_lease(
+    change_proof: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<usize>,
+) {
+    let mut f = Fixture::new();
+    let receiver = Receiver::new();
+    let profile = receiver.bind(&mut f);
+    let gateway = &profile.identity.device;
+    let rows: Vec<_> = (0..300)
+        .map(|i| {
+            json!({
+                "name":format!("codex/fixture/{i:05}"), "run_id":format!("run-{i}"),
+                "conversation_id":format!("conversation-{i}"), "phase":"ready",
+                "last_event_at":i, "details":"x".repeat(4_000),
+            })
+        })
+        .collect();
+    let snapshot = json!({"host":"test","sessions":rows});
+    let retained = {
+        let engine = f.engine();
+        let opt_in = inventory_wire(
+            &f,
+            &profile,
+            &f.phone,
+            REQUEST,
+            inventory::READER,
+            json!({"schema":1,"request_id":REQUEST}),
+        );
+        engine.receive(&profile, opt_in).await.unwrap();
+        assert_eq!(
+            inventory_receipt(&f, &profile, REQUEST).1["state"],
+            "completed"
+        );
+        engine
+            .snapshot(
+                &profile,
+                MACHINE,
+                &gateway.device_id,
+                "Private computer",
+                snapshot.clone(),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        engine.inventory.take().unwrap()
+    };
+    let snapshots = || {
+        receiver
+            .requests()
+            .into_iter()
+            .filter(|(line, _)| line.starts_with("POST /v2/node/snapshot "))
+            .collect::<Vec<_>>()
+    };
+    let published = snapshots();
+    assert_eq!(published.len(), 1);
+    let wire: EncryptedEnvelope =
+        serde_json::from_value(published[0].1["envelope"].clone()).unwrap();
+    let plain = crypto::open(&f.phone, gateway, &wire.header, &wire).unwrap();
+    let packet: Value = serde_json::from_slice(&plain).unwrap();
+    let revision = packet["snapshot"]["inventory"]["revision"]
+        .as_str()
+        .unwrap();
+    assert!(packet["snapshot"]["inventory"]["light"].as_u64().unwrap() > 0);
+
+    drop(f.connector);
+    let db = rusqlite::Connection::open(profile.state_dir.join(crate::journal::JOURNAL)).unwrap();
+    assert_eq!(change_proof(&db).unwrap(), 1);
+    drop(db);
+    f.connector = Fixture::open_connector(&profile);
+    let engine = f.engine();
+    let published_again = engine
+        .snapshot(
+            &profile,
+            MACHINE,
+            &gateway.device_id,
+            "Private computer",
+            snapshot,
+            Value::Null,
+        )
+        .await;
+    // Exercise the page's own lease gate even when a prior verified listing
+    // remains in memory. An empty cache alone would also refuse a page.
+    engine.inventory.replace(Some(retained));
+    let id = "00000000-0000-4000-8000-000000000022";
+    let page = inventory_wire(
+        &f,
+        &profile,
+        &f.phone,
+        id,
+        inventory::ROWS,
+        json!({"schema":1,"request_id":id,"revision":revision,"after":null}),
+    );
+    engine.receive(&profile, page).await.unwrap();
+    let (_, receipt) = inventory_receipt(&f, &profile, id);
+    assert_eq!(
+        (
+            matches!(published_again, Err(Failure::Retry)),
+            snapshots().len(),
+            receipt["state"].as_str(),
+            receipt["error"].as_str(),
+            receipt["result"].is_null(),
+        ),
+        (
+            true,
+            1,
+            Some("failed"),
+            Some("Inventory reader opt-in is required"),
+            true
+        ),
+        "a live lease without its first authenticated opt-in granted inventory access",
+    );
+    assert!(f.connector.native.calls.borrow().is_empty());
+    receiver.finish().await;
+}
+
 #[tokio::test]
 async fn native_task_edits_are_advertised_only_from_the_canonical_configuration() {
     use crate::capabilities::{
