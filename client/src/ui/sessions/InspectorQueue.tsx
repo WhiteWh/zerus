@@ -19,11 +19,16 @@ export function inspectorQueueRows(session: Session | undefined, view: ComposerV
     session_id: session.sessionId ?? null, archive_id: null });
   if (view.key !== key) return [];
   const bounded = waiting.slice(0, QUEUED_ORIGINAL_LIMIT);
-  return bounded.filter(row => !!row.request_id && !row.target_changed && row.run_id === session.runId
-    && row.conversation_id === session.conversationId && bounded.filter(other => other.request_id === row.request_id).length === 1)
-    .map(row => ({ original: { sessionKey: session.key, draftKey: key, handle: view.handle,
-      runId: session.runId!, conversationId: session.conversationId!, requestId: row.request_id },
-      text: row.text ?? row.preview, state: row.state }));
+  const runId = session.runId, conversationId = session.conversationId;
+  return bounded.flatMap(row => {
+    if (!row.request_id || !row.run_id || !row.conversation_id
+      || (!row.target_changed && (row.run_id !== runId || row.conversation_id !== conversationId))
+      || bounded.filter(other => other.request_id === row.request_id).length !== 1) return [];
+    return [{ original: { sessionKey: session.key, draftKey: key, handle: view.handle, runId, conversationId,
+      requestId: row.request_id, previousTarget: row.target_changed
+        ? { runId: row.run_id, conversationId: row.conversation_id } : undefined },
+      text: row.text ?? row.preview, state: row.state }];
+  });
 }
 const stateLabel = (state: WaitingMessage["state"]) => state === "unknown" ? tr("Delivery not confirmed")
   : state === "reserved" ? tr("Sending…") : state === "failed" ? tr("Not sent") : tr("Queued in Zerus");
@@ -32,7 +37,9 @@ export function InspectorQueue() {
   const rows = createMemo(() => inspectorQueueRows(selected(), composer.view(), composer.waitingMessages(), composer.opening(), subagentOpen()));
   let jump: QueuedOriginalJump | undefined;
   const current = (original: QueuedOriginal) => !shownSearchPreview() && rows().some(row => row.original.requestId === original.requestId
-    && sameQueueSelection(row.original, original));
+    && sameQueueSelection(row.original, original)
+    && row.original.previousTarget?.runId === original.previousTarget?.runId
+    && row.original.previousTarget?.conversationId === original.previousTarget?.conversationId);
   createEffect(() => {
     rows(); const preview = shownSearchPreview();
     if (jump && (preview || !current(jump.original))) jump.cancel();
@@ -54,7 +61,8 @@ export function InspectorQueue() {
           <button type="button" class="irow" disabled={!!shownSearchPreview()} title={tr("Activity")} aria-label={`${tr("Activity")}: ${index() + 1}: ${row.text || tr("Message with files")}`}
             onClick={() => open(row.original)}>
             <span class="irow-ico">{index() + 1}</span><span class="irow-val">{row.text || tr("Message with files")}</span>
-            <span class="irow-label">{stateLabel(row.state)}</span><Icon name="arrow-up-right" size={13} />
+            <span class="irow-label">{row.original.previousTarget ? tr("The original session changed.") : stateLabel(row.state)}</span>
+            <Icon name="arrow-up-right" size={13} />
           </button>
         </li>}</For>
       </ol></div>
