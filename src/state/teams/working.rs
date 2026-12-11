@@ -121,6 +121,9 @@ fn bound_of(message: &Message, urgent: f64) -> f64 {
 /// rung once (or put into a turn by the hook) past its bound. None: it rang
 /// twice (the lead's stall takes it from there).
 pub(crate) fn next_ring(message: &Message, last_ring: Option<f64>, urgent: f64) -> Option<f64> {
+    if message.safe_point == STARVED_DELIVERY {
+        return None;
+    }
     match (message.rings, message.injected_at) {
         (0, None) if message.urgent() => Some(message.at),
         (0, None) => Some(last_ring.map_or(message.at, |last| message.at.max(last + COALESCE_SECONDS))),
@@ -291,6 +294,29 @@ pub(crate) fn by_request(db: &Connection, request_id: &str) -> anyhow::Result<Op
         Err(error) if missing_table(&error) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Suppress automatic rings until the original starved notification is checked.
+pub(crate) const STARVED_DELIVERY: &str = "starved_delivery";
+
+pub(crate) fn hold_starved_delivery(tx: &Transaction, request_id: &str) -> anyhow::Result<()> {
+    tx.execute("UPDATE working_messages SET safe_point=?2 WHERE request_id=?1",
+        params![request_id, STARVED_DELIVERY])?;
+    Ok(())
+}
+
+pub(crate) fn settle_starved_delivery(tx: &Transaction, request_id: &str, delivered: bool, now: f64) -> anyhow::Result<bool> {
+    if delivered {
+        tx.execute("UPDATE working_messages SET rings=rings+1,rung_at=?2,safe_point='idle',state='rung'
+                    WHERE request_id=?1 AND safe_point=?3 AND state='queued'",
+                   params![request_id, now, STARVED_DELIVERY])?;
+        return Ok(true);
+    }
+    withdraw(tx, request_id)?;
+    // A receiver could read the queued text through an independent turn.
+    // Preserve that evidence and refuse to send again in that case.
+    Ok(!tx.query_row("SELECT EXISTS(SELECT 1 FROM working_messages WHERE request_id=?1)",
+         params![request_id], |row| row.get::<_, bool>(0))?)
 }
 
 /// A message whose doorbell was refused before anything reached the member,

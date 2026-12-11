@@ -46,3 +46,30 @@ fn a_git_answer_stays_while_the_head_stands() {
     // A read that fails is not remembered as a success.
     assert_eq!(git_at(path, &["rev-parse", "no-such-branch"]), None);
 }
+
+#[test]
+fn folder_facts_skip_git_until_a_checkout_appears() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let checkout = temp.path().join("member");
+    let folder = checkout.to_str().unwrap();
+    take_git_calls();
+
+    assert_eq!(folder_facts(folder), (String::new(), String::new()));
+    assert_eq!(folder_facts(folder), (String::new(), String::new()));
+    std::fs::write(&checkout, "not a folder").unwrap();
+    assert_eq!(folder_facts(folder), (String::new(), String::new()));
+    assert!(take_git_calls().is_empty());
+
+    std::fs::remove_file(&checkout).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"]);
+    git(&repo, &["worktree", "add", "-qb", "member", folder]);
+    let (project, branch) = folder_facts(folder);
+    assert!(same_path(&project, repo.to_str().unwrap()));
+    assert_eq!(branch, "member");
+
+    git(&checkout, &["switch", "-qc", "next"]);
+    assert_eq!(folder_facts(folder).1, "next");
+}
