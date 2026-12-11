@@ -757,7 +757,7 @@ fn normalize(record: &Value, observed: Option<&Observed>) -> Value {
     if let Some(parent) = parent_link::listed(record) { value["parent"] = parent; }
     let controls = json!({"send_available":idle,"send_supported":idle,"settings_change_supported":idle && !active,"interrupt_supported":available && active,
         "terminal_supported":false,"terminal_reason":backend::OPENCODE_TERMINAL_REASON.text(),
-        "terminal_attach_supported":cfg!(unix) && available && record["service"] == "opencode2",
+        "terminal_attach_supported":available && record["service"] == "opencode2",
         "terminal_attach_reason":if available { "" } else { "Refresh this session after its OpenCode service reconnects." },
         "native_ui_available":false,"bulk_lifecycle_supported":false,"attachments_supported":false,
         "clear_context_supported":false,"clear_context_reason":"OpenCode cannot reset this conversation. Start a new session to begin with empty context.",

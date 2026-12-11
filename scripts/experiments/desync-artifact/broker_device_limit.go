@@ -90,6 +90,27 @@ func endOverdueDeviceJobs(cfg *BrokerConfig) []string {
 	return ended
 }
 
+// holdingJob adds to a busy device the running job that holds it: its
+// progress, when it last reported, how long it has been silent and when the
+// broker ends it.
+func holdingJob(cfg *BrokerConfig, d *BrokerDevice, st *DeviceState) {
+	if st.State != "busy" || !jobID.MatchString(st.Job) {
+		return
+	}
+	var j BrokerJob
+	if readJSONFile(filepath.Join(jobsDir(cfg), st.Job+".json"), MiB, &j) != nil || j.State != "running" {
+		return
+	}
+	st.Progress = j.Fields["progress"]
+	if t, err := time.Parse(time.RFC3339, j.Updated); err == nil {
+		silent := int(time.Since(t) / time.Minute)
+		st.JobUpdated, st.JobSilentMinutes = j.Updated, &silent
+	}
+	if t, err := time.Parse(time.RFC3339, j.Started); err == nil {
+		st.EndsBy = t.Add(jobLimit(d, j)).UTC().Format(time.RFC3339)
+	}
+}
+
 // releaseJobDevice releases a device if the job still holds it.
 func releaseJobDevice(cfg *BrokerConfig, device, job string) {
 	d, err := cfg.device(device)

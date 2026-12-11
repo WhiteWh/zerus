@@ -147,3 +147,47 @@ func TestDeviceJobPastItsLimitIsEndedAndTheDeviceReleased(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A busy device shows how long its job has been silent and when the broker
+// ends it, so a script that was killed by force shows up before its limit.
+func TestBusyDeviceShowsHowLongItsJobHasBeenSilent(t *testing.T) {
+	f := newBrokerFixture(t, "store")
+	f.cfg.Devices = []BrokerDevice{{Name: "console-a", Kind: "console", JobLimitMinutes: 90}}
+	old := os.Stdout
+	_, w, _ := os.Pipe()
+	os.Stdout = w
+	err := jobCommand(f.cfg, []string{"start", "smoke", "kind=test", "device=console-a", "progress=40"})
+	w.Close()
+	os.Stdout = old
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _ := f.cfg.device("console-a")
+	st := readDevice(f.cfg, d)
+	path := filepath.Join(jobsDir(f.cfg), st.Job+".json")
+	var j BrokerJob
+	if err := readJSONFile(path, MiB, &j); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().Add(-50 * time.Minute).UTC()
+	j.Started = started.Format(time.RFC3339)
+	j.Updated = time.Now().Add(-35 * time.Minute).UTC().Format(time.RFC3339)
+	if err := writeJSONFile(path, j); err != nil {
+		t.Fatal(err)
+	}
+	holdingJob(f.cfg, d, &st)
+	if st.JobSilentMinutes == nil || *st.JobSilentMinutes != 35 || st.JobUpdated != j.Updated || st.Progress != "40" {
+		t.Fatalf("silence: %+v", st)
+	}
+	if want := started.Add(90 * time.Minute).Format(time.RFC3339); st.EndsBy != want {
+		t.Fatalf("ends by %s, want %s", st.EndsBy, want)
+	}
+	// A finished job adds nothing.
+	j.State = "failed"
+	_ = writeJSONFile(path, j)
+	free := readDevice(f.cfg, d)
+	holdingJob(f.cfg, d, &free)
+	if free.JobSilentMinutes != nil || free.EndsBy != "" {
+		t.Fatalf("a finished job: %+v", free)
+	}
+}

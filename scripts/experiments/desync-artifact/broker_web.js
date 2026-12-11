@@ -425,7 +425,11 @@ function renderDevices(b) {
       const end = d.expected_end ? new Date(d.expected_end) : null;
       const pct = d.progress ? Number(d.progress) : (started && end ? (Date.now() - started) / (end - started) * 100 : 0);
       const eta = end ? (left >= 0 ? `until ${clock(d.expected_end)}, ${span(left)} left` : `${span(left)} late`) : `since ${clock(d.since)}`;
-      who = `<b>${esc(d.holder)}</b>${d.purpose ? ` <span class="dim">${esc(d.purpose)}</span>` : ""} <span class="dim">${esc(eta)}</span>`;
+      // A job that has not reported for a while may belong to a script that was killed.
+      const silent = d.job_silent_minutes >= 15
+        ? ` <span class="changed" title="The job holding this device last reported at ${esc(clock(d.job_updated))}; the broker ends it at ${esc(clock(d.ends_by))}">no update for ${esc(span(d.job_silent_minutes))}</span>`
+        : "";
+      who = `<b>${esc(d.holder)}</b>${d.purpose ? ` <span class="dim">${esc(d.purpose)}</span>` : ""} <span class="dim">${esc(eta)}</span>${silent}`;
       bar = `<div class="progress mini${d.overdue ? " fail" : ""}"><i data-pct="${Math.max(2, Math.min(100, pct || 0)).toFixed(1)}"></i></div>`;
     } else if (d.state !== "free") {
       who = `<span class="dim">${esc(d.purpose || "")}</span>`;

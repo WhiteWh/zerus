@@ -653,7 +653,11 @@ the start) is ended as failed with a message saying so, and the device is
 released: a script that died or never reached its cleanup does not keep the
 device from everyone. The running broker checks every minute; a reservation and
 `broker-device list` check first. A device still held by a finished or missing
-job is released the same way. The
+job is released the same way. For a busy device, `broker-device list` and the
+page also show the holding job's `job_updated` and `job_silent_minutes` (its
+last start, update or finish and how long ago) and `ends_by` (when its limit
+ends it); the page marks a job silent for 15 minutes or more, the usual sign of
+a script that was killed before its cleanup. The
 Tests Broker tab shows the devices, the latest result per tested build and
 every run.
 
