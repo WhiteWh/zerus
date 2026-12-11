@@ -374,7 +374,7 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
         return Err(fail("usage: hgs task advisor-binding --json"));
     };
     let req: Configure =
-        serde_json::from_slice(&bounded(std::io::stdin().lock(), LIMIT)?).map_err(fail)?;
+        serde_json::from_slice(crate::state::without_bom(&bounded(std::io::stdin().lock(), LIMIT)?)).map_err(fail)?;
     let here = crate::swarm::local_node_id(config).map_err(fail)?;
     match req {
         Configure::Status { requester } => {
@@ -1251,7 +1251,7 @@ pub(super) fn consult(config: &Config, args: &[String]) -> Result<Value> {
     }
     let attempt = validate_consult(args)?;
     let req: ConsultRequest =
-        serde_json::from_slice(&bounded(std::io::stdin().lock(), CONSULT_JSON_LIMIT)?).map_err(fail)?;
+        serde_json::from_slice(crate::state::without_bom(&bounded(std::io::stdin().lock(), CONSULT_JSON_LIMIT)?)).map_err(fail)?;
     one_line(&req.checkpoint, "checkpoint")?;
     one_line(&req.wait_id, "wait ID")?;
     if req.summary.chars().count() > SUMMARY_CHARS {
