@@ -1,4 +1,5 @@
 //! Named, per-machine native agent profiles. The catalog contains labels, never credentials.
+pub(crate) mod budget;
 mod inspection;
 mod claude_usage;
 mod model_defaults;
@@ -1137,6 +1138,8 @@ pub fn dispatch(config: &Config, args: &[String], dry: bool) -> Result<i32> {
             println!("{}",listing(config,only)?);
         },
         "inspect"=>{println!("{}",inspection::inspect(config,args)?);},
+        "automatic-budget"=>{println!("{}",budget::configure(config,args,dry)?);},
+
         "model-settings"=>{println!("{}",model_defaults::inspect(config,id)?);},
         "model-defaults"=>{println!("{}",model_defaults::set(config,args,dry)?);},
         // Task 115: the owner's explicit opt-in for a Kimi account's read-only

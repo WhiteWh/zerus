@@ -19,6 +19,7 @@ use zerus_replica::{
 };
 
 mod answers;
+pub(crate) mod advisor;
 mod cancel_attempt;
 mod reports;
 pub(crate) mod controls;
@@ -71,7 +72,7 @@ fn paste_uncertain(message: &str) -> bool {
     message.starts_with(SENT_UNRECORDED) || message.starts_with("delivery uncertain")
 }
 
-const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --project P --stage S --limit 1..200 [--after CURSOR|--before CURSOR] [--if-revision R] [--session ID [--host ALIAS]] [--query TEXT] [--review-lane all|person|technical|triage|team] [--quick-review work|all|ready|check|rework|parked|unclassified|unresolved] | get REF [--history-limit 1..80 [--history-before CURSOR] [--attachments metadata]] | attachment REF --file N [--entry ID] | add --project P [--backlog] [--start] [--team TEAM [--role ROLE] [--pipeline PIPELINE]] [--target SESSION|any [--host ALIAS]] [--title TITLE [--request-id UUID]] [--position N] | add-technical --start --criterion TEXT [--project P] [--title TITLE [--request-id UUID]] | edit REF | review-owner REF person|technical|unspecified [--expect-revision R] | quick-review REF --json (guard JSON on stdin) | rename REF | move REF --top|--before REF|--after REF|--position N | stage REF backlog|todo|done | target REF SESSION|any|new-session|subagent|team TEAM [--role ROLE] [--pipeline PIPELINE] [--parent SESSION] [--host ALIAS] | send REF [--session SESSION [--host ALIAS]] | team-deliver REF --json [--recover-only] | team-done REF --json | team-clear REF --json | team-cancel REF --json | team-stage --json | team-planned --json | start-plan REF --json | start-deliver REF --json [--recover-only] | cancel REF [--reason TEXT] | cancel-attempt REF --attempt UUID [--reason TEXT] | cancel-execution REF --json (guard JSON on stdin) | handoff REF --session SESSION [--host ALIAS] | start REF | report REF [--progress|--ready] [--considered REV] | report-attempt REF --attempt UUID [--progress|--ready] [--considered REV] | comment REF [--content-json] | message REF --request-id UUID --mode queue|send|reopen|note [--expect-dispatch ID] [--content-json] | message-reviewed REF --request-id UUID --mode reopen --expect-dispatch ID --expect-history-revision REV --expect-report-id ID [--content-json] | worker REF --subagent ID --request-id REQUEST | settings --project P [--set] | review-copy --project P --uuid UUID [--confirm FINGERPRINT] --json | cutover --project P [--hold on|off [--confirm]] | digests --json | exchange --json | mobile-send|mobile-cancel|mobile-done --json
+const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --project P --stage S --limit 1..200 [--after CURSOR|--before CURSOR] [--if-revision R] [--session ID [--host ALIAS]] [--query TEXT] [--review-lane all|person|technical|triage|team] [--quick-review work|all|ready|check|rework|parked|unclassified|unresolved] | get REF [--history-limit 1..80 [--history-before CURSOR] [--attachments metadata]] | attachment REF --file N [--entry ID] | add --project P [--backlog] [--start] [--team TEAM [--role ROLE] [--pipeline PIPELINE]] [--target SESSION|any [--host ALIAS]] [--title TITLE [--request-id UUID]] [--position N] | add-technical --start --criterion TEXT [--project P] [--title TITLE [--request-id UUID]] | edit REF | review-owner REF person|technical|unspecified [--expect-revision R] | quick-review REF --json (guard JSON on stdin) | rename REF | move REF --top|--before REF|--after REF|--position N | stage REF backlog|todo|done | target REF SESSION|any|new-session|subagent|team TEAM [--role ROLE] [--pipeline PIPELINE] [--parent SESSION] [--host ALIAS] | send REF [--session SESSION [--host ALIAS]] | team-deliver REF --json [--recover-only] | team-done REF --json | team-clear REF --json | team-cancel REF --json | team-stage --json | team-planned --json | start-plan REF --json | start-deliver REF --json [--recover-only] | cancel REF [--reason TEXT] | cancel-attempt REF --attempt UUID [--reason TEXT] | cancel-execution REF --json (guard JSON on stdin) | handoff REF --session SESSION [--host ALIAS] | start REF | report REF [--progress|--ready] [--considered REV] | report-attempt REF --attempt UUID [--progress|--ready] [--considered REV] | comment REF [--content-json] | message REF --request-id UUID --mode queue|send|reopen|note [--expect-dispatch ID] [--content-json] | message-reviewed REF --request-id UUID --mode reopen --expect-dispatch ID --expect-history-revision REV --expect-report-id ID [--content-json] | worker REF --subagent ID --request-id REQUEST | settings --project P [--set] | advisor-binding --json | advisor REF --attempt UUID [--project P] --json | review-copy --project P --uuid UUID [--confirm FINGERPRINT] --json | cutover --project P [--hold on|off [--confirm]] | digests --json | exchange --json | mobile-send|mobile-cancel|mobile-done --json
   REF is T-xxxxxx with --project P, or PROJECT/T-xxxxxx; texts and --set settings are read from stdin;
   a change an agent makes prints one line, and --json prints the task";
 
@@ -671,6 +672,10 @@ fn with_answer(who: &Actor, action: &str, mut out: Value, place: usize, destinat
             if out["reporting"] == "legacy" { answer.push_str(" This is a legacy execution; no attempt UUID was created."); }
             answer.push_str(&format!(" Report with `{command}`."));
         }
+        if let Some(advisor) = out["advisor_instruction"].as_str() {
+            answer.push(' ');
+            answer.push_str(advisor);
+        }
         out["answer"] = json!(answer);
     }
     out
@@ -846,6 +851,8 @@ fn execute(config: &Config, args: &[String]) -> Result<Value> {
         }
         "settings" => settings(config, args),
         "technical-review-policy" => technical_review::configure(config, args),
+        "advisor-binding" => advisor::configure(config, args),
+        "advisor" => advisor::consult(config, args),
         "cutover" => cutover::cutover(config, args),
         "review-copy" => copy_review::execute(config, args),
         // The phone's exchange through the relay; both take exactly --json.
@@ -2065,6 +2072,9 @@ fn change_guarded(
     }
     if action == "start" {
         reports::started(&mut out, &task, project_name)?;
+        if let Some(instruction) = advisor::started_context(config, &who, &out) {
+            out["advisor_instruction"] = json!(instruction);
+        }
     }
     let out = with_answer(
         &who,

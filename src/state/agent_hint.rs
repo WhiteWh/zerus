@@ -166,12 +166,12 @@ pub(super) fn output_event(writer: &mut impl Write, context: &str, event_name: &
         },
     };
     let mut bytes =
-        serde_json::to_vec(&output).map_err(|_| "Could not encode SessionStart context")?;
+        serde_json::to_vec(&output).map_err(|_| format!("Could not encode {event_name} context"))?;
     bytes.push(b'\n');
     writer
         .write_all(&bytes)
         .and_then(|()| writer.flush())
-        .map_err(|_| "Could not write SessionStart context; delivery is unknown".into())
+        .map_err(|_| format!("Could not write {event_name} context; delivery is unknown"))
 }
 
 pub(super) fn output_for(agent: &str, writer: &mut impl Write, context: &str) -> Result<()> {

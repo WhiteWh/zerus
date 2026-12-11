@@ -236,6 +236,10 @@ fn request_id(input: &Value) -> Result<&str> {
     Ok(id)
 }
 pub(super) fn session_report(name: &str, input: &Value) -> Result<Value> {
+    session_report_with_context(name, input, false)
+}
+
+fn session_report_with_context(name: &str, input: &Value, include_context: bool) -> Result<Value> {
     exact_keys(
         input,
         &["request_id", "expected_run_id", "expected_conversation_id"],
@@ -317,8 +321,61 @@ pub(super) fn session_report(name: &str, input: &Value) -> Result<Value> {
     value["name"] = json!(name);
     value["run_id"] = record["run_id"].clone();
     value["conversation_id"] = record["conversation_id"].clone();
+    if include_context {
+        value["context_diagnostics"] = context_report(&record, &directory, provider);
+    }
     Ok(value)
 }
+
+fn context_report(record: &Value, directory: &Path, provider: &str) -> Value {
+    let mut sources = Vec::new();
+    let cwd = Path::new(string(record, "cwd"));
+    let candidates: Vec<(&str, PathBuf)> = match provider {
+        "codex" => vec![("account", directory.join("hooks.json")), ("project", cwd.join(".codex/hooks.json"))],
+        "claude" => vec![("account", directory.join("settings.json")), ("project", cwd.join(".claude/settings.json")),
+            ("project_local", cwd.join(".claude/settings.local.json"))],
+        "kimi" => vec![("account", directory.join("config.toml"))],
+        _ => vec![],
+    };
+    for (scope, path) in candidates {
+        if scope.starts_with("project") && !cwd.is_absolute() {
+            continue;
+        }
+        let bytes = match read_bounded(&path, CONFIG_MAX) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(_) => {
+                sources.push(json!({"scope":scope,"path":path,"state":"unreadable"}));
+                continue;
+            }
+        };
+        let mut events = serde_json::Map::new();
+        if provider == "kimi" {
+            if let Ok(doc) = String::from_utf8_lossy(&bytes).parse::<toml_edit::DocumentMut>() {
+                if let Some(hooks) = doc.get("hooks").and_then(|value| value.as_array_of_tables()) {
+                    for event in ["SessionStart", "UserPromptSubmit", "PostCompact"] {
+                        let count = hooks.iter().filter(|hook| hook.get("event").and_then(|value| value.as_str()) == Some(event)).count();
+                        if count > 0 { events.insert(event.into(), json!(count)); }
+                    }
+                }
+            }
+        } else if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+            for event in ["SessionStart", "UserPromptSubmit", "PostCompact"] {
+                let count = doc["hooks"][event].as_array().into_iter().flatten()
+                    .filter_map(|group| group["hooks"].as_array()).map(Vec::len).sum::<usize>();
+                if count > 0 { events.insert(event.into(), json!(count)); }
+            }
+        }
+        sources.push(json!({"scope":scope,"path":path,"events":events,"file_bytes":bytes.len(),"state":"configured"}));
+    }
+    let generated = &record["generated_context"];
+    let managed = (generated["run_id"] == record["run_id"] && generated["conversation_id"] == record["conversation_id"])
+        .then(|| generated["bytes"].as_u64()).flatten();
+    let usage = usage::read(record);
+    json!({"configuration_sources":sources,"managed_context_generated_bytes":managed,
+        "native_context_observations":usage["context_inputs"],"effective":"unknown"})
+}
+
 fn repair(config: &Config, account: &str, input: &Value) -> Result<Value> {
     exact_keys(
         input,
@@ -447,6 +504,9 @@ pub(crate) fn dispatch(config: &Config, args: &[String], dry: bool) -> cli::Resu
             }
             [name, json] if json == "--json" && !name.starts_with('-') && name.len() <= 512 => {
                 session_report(name, &request()?)
+            }
+            [name, flag, json] if flag == "--context" && json == "--json" && !name.starts_with('-') && name.len() <= 512 => {
+                session_report_with_context(name, &request()?, true)
             }
             _ => Err(
                 "usage: hgs hooks <session> --json | hgs hooks --account ID [--repair] --json"

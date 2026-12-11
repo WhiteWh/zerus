@@ -402,15 +402,85 @@ pub(super) fn graph_receipt(record: &Value, id: &str) -> Result<Value> {
 /// Body-free proof that a result was actually submitted to the exact waiter.
 /// A scoped reply ticket declares its meaning; this receipt proves delivery.
 pub(super) fn wait_result(waiter: &Value, id: &str, after: f64) -> Result<Value> {
+    let (_, at) = result_receipt(waiter, id, after)?;
+    Ok(json!({"request_id": id, "submitted_at": at}))
+}
+
+fn result_receipt(waiter: &Value, id: &str, after: f64) -> Result<(Value, f64)> {
     let request = uuid::Uuid::parse_str(id).map_err(|_| "Invalid result request UUID")?;
-    if request.is_nil() || request.to_string()!=id {return Err("Invalid result request UUID".into());}
-    let record=json!({"agent":waiter["endpoint"]["provider"],"run_id":waiter["run_id"],"conversation_id":waiter["endpoint"]["conversation"]});
-    let value=receipt(&directory(&record).join(format!("{id}.json")))?;
-    let at=value.get("submitted_at").or_else(||value.get("at")).and_then(Value::as_f64).filter(|at|at.is_finite() && *at>=after);
-    if !belongs(&value,&record,"") || value["request_id"]!=id || value["run_id"]!=record["run_id"] || at.is_none() {
-        return Err("Result delivery is not confirmed for this exact wait; preserve the wait and check the original send".into());
+    if request.is_nil() || request.to_string() != id {
+        return Err("Invalid result request UUID".into());
     }
-    Ok(json!({"request_id":id,"submitted_at":at}))
+    let record = json!({
+        "agent": waiter["endpoint"]["provider"], "run_id": waiter["run_id"],
+        "conversation_id": waiter["endpoint"]["conversation"],
+    });
+    let value = receipt(&directory(&record).join(format!("{id}.json")))?;
+    let at = value.get("submitted_at").or_else(|| value.get("at"))
+        .and_then(Value::as_f64).filter(|at| at.is_finite() && *at >= after);
+    if !belongs(&value, &record, "") || value["request_id"] != id || value["run_id"] != record["run_id"] {
+        return Err("Result delivery is not confirmed for this exact wait; check the original send".into());
+    }
+    let at = at.ok_or("Result delivery time is outside this wait's reply window")?;
+    Ok((value, at))
+}
+
+/// The reservation supplies the reply operation UUID. The guarded send must
+/// prove delivery from the reserved advisor run to the original requester.
+pub(crate) fn advisor_result(wait: &Value, id: &str, after: f64) -> Result<Value> {
+    if wait["advisor_result_request_id"].as_str() != Some(id) {
+        return Err("This delivery was not reserved for this advisor consultation".into());
+    }
+    let (receipt, at) = result_receipt(&wait["waiter"], id, after)?;
+    let sender = &receipt["sender"];
+    let producer = &wait["producer"];
+    let session_id = string(&wait["advisor_binding"], "session_id");
+    if session_id.is_empty() || string(producer, "run_id").is_empty()
+        || sender["session_id"].as_str() != Some(session_id)
+        || sender["agent"] != producer["provider"]
+        || sender["conversation_id"] != producer["conversation_id"]
+        || sender["run_id"] != producer["run_id"]
+    {
+        return Err("The delivery is not from this consultation's reserved advisor run".into());
+    }
+    Ok(json!({"request_id": id, "submitted_at": at}))
+}
+
+/// Prove that the original requester sent the reserved excerpt and ticket to
+/// the advisor run. Sender envelope labels are display data; the receipt's
+/// proved caller and recipient supply the identity.
+pub(crate) fn advisor_request_delivery(wait: &Value) -> Result<Value> {
+    let id = string(wait, "advisor_request_id");
+    let producer = &wait["producer"];
+    let destination = json!({
+        "endpoint": {"provider": producer["provider"], "conversation": producer["conversation_id"]},
+        "run_id": producer["run_id"],
+    });
+    let after = wait["created_at"].as_f64().unwrap_or(f64::MAX);
+    let (receipt, at) = result_receipt(&destination, id, after)?;
+    let deadline = wait["deadline"].as_f64().unwrap_or_default();
+    let cutoff = wait["cancelled_at"].as_f64().map_or(deadline, |cancelled| cancelled.min(deadline));
+    if at > cutoff {
+        return Err("The Advisor request was sent after the consultation closed".into());
+    }
+    let sender = &receipt["sender"];
+    let waiter = &wait["waiter"];
+    let requester_session = string(&wait["advisor_task"], "session_id");
+    if sender["run_id"] != waiter["run_id"]
+        || sender["conversation_id"] != waiter["endpoint"]["conversation"]
+        || sender["agent"] != waiter["endpoint"]["provider"]
+        || (!requester_session.is_empty() && sender["session_id"].as_str() != Some(requester_session))
+        || receipt["attachments"].as_array().is_some_and(|files| !files.is_empty())
+    {
+        return Err("The Advisor request was not delivered by this consultation's requester".into());
+    }
+    let text = string(&receipt, "text");
+    let envelope = crate::session_reference::sender_message(text);
+    let body = envelope.as_ref().map_or(text, |(_, _, body)| body.as_str());
+    if wait["advisor_request_digest"] != crate::tasks::advisor::input_digest(body) {
+        return Err("The delivered Advisor request differs from the reserved input".into());
+    }
+    Ok(json!({"request_id": id, "submitted_at": at}))
 }
 
 pub(super) fn stage_native(request: &Value) -> Result<Value> {

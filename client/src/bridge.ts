@@ -513,6 +513,114 @@ export async function sessionReference(target: Target, archiveId: string | null)
   return invoke<string>("session_reference", { target, archiveId });
 }
 
+/** The advisor identity as verified when a computer's binding was selected. */
+export interface AdvisorIdentity {
+  name: string;
+  session_id: string;
+  agent: string;
+  account: string;
+  run: string;
+  conversation: string;
+  /** The `zerus://session?...` reference of this exact binding. */
+  reference: string;
+}
+
+/** The owner-selected advisor for one saved session. */
+export interface AdvisorBinding {
+  id: string;
+  machine: string;
+  at: number;
+  authorized_by: unknown;
+  advisor: AdvisorIdentity;
+}
+
+export async function advisorBinding(computer: string, requester: string): Promise<{ binding: AdvisorBinding | null }> {
+  if (!inTauri()) return { binding: null };
+  return invoke<{ binding: AdvisorBinding | null }>("advisor_binding", { computer, requester });
+}
+
+/** One open wait of a waiter: the in-flight consultation evidence. */
+export interface AdvisorWaitEvidence {
+  wait_id: string;
+  state: string;
+  acknowledged: boolean;
+  label: string;
+  /** The task reference the reservation names, parsed from the label. */
+  task_ref?: string;
+  /** The pinned attempt the reservation names, parsed from the label. */
+  attempt?: string;
+  /** The task's exact current managed attempt, when this read resolved it. */
+  current_attempt?: string;
+  /**
+   * The reservation's attempt is the task's exact current attempt. A
+   * superseded attempt, or a task this read could not resolve, is false: the
+   * wait is stale evidence and never consulting.
+   */
+  binds_current_attempt: boolean;
+  binds_current_turn?: boolean;
+  created: number;
+  deadline?: number;
+  overdue: boolean;
+  /** The wait's label follows the advisor reservation convention. */
+  advisor_wait: boolean;
+  /** The wait's producer is the bound advisor at its bound run. */
+  producer_match: boolean;
+  /** The wait's producer run as the journal holds it. */
+  producer_run: string;
+}
+
+/** The in-flight consultation evidence of a computer: the bounded open waits
+ * of one exact waiter. Consulting comes from this, never from a generic
+ * acknowledgement or a busy flag alone. */
+export async function advisorConsulting(
+  computer: string,
+  requester: string,
+  run: string,
+  conversation: string,
+): Promise<AdvisorWaitEvidence[]> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  const value = await invoke<{ waits: AdvisorWaitEvidence[] }>("advisor_consulting", {
+    computer,
+    requester,
+    waiterRun: run,
+    waiterConversation: conversation,
+  });
+  return value.waits ?? [];
+}
+
+/** Select an advisor for one session by a durable ID or session reference. */
+export async function selectAdvisor(computer: string, requester: string, reference: string): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<void>("select_advisor", { computer, requester, reference });
+}
+
+export async function clearAdvisor(computer: string, requester: string): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<void>("clear_advisor", { computer, requester });
+}
+
+/**
+ * Cancel one exact open wait of one exact waiter: the advisor pilot's
+ * manual-continuation path. A deliberate owner operation on that one
+ * dependency; it changes no other wait and needs no producer ticket.
+ */
+export async function waitCancel(
+  computer: string,
+  machineId: string,
+  waitId: string,
+  run: string,
+  conversation: string,
+): Promise<void> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  await invoke<null>("wait_cancel", {
+    computer,
+    machineId,
+    waitId,
+    run,
+    conversation,
+  });
+}
+
 /** The command that opens the session in a terminal, written for this computer's shell. */
 export async function copyCommand(computer: string, name: string, archiveId: string | null): Promise<string> {
   if (!inTauri()) throw "Actions need the desktop app.";

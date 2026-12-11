@@ -72,8 +72,20 @@ fn main() {
     // CLI dispatch (which can prepare managers, peers and live-session work).
     if std::env::args().nth(1).as_deref() == Some("--opencode-agent-hint") {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        println!("{}", serde_json::json!({"context":state::opencode::hint_context(&args)}));
+        let (context, advisor) = state::opencode::hint_context(&args);
+        println!("{}", serde_json::json!({"context":context,"advisor":advisor}));
         return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args().nth(1).as_deref() == Some("--opencode-advisor") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        match state::opencode::advisor_tool::dispatch(&args) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("hgs: {error}");
+                std::process::exit(1);
+            }
+        }
     }
     #[cfg(windows)]
     let entered = std::time::Instant::now();

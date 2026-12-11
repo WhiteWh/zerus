@@ -82,6 +82,10 @@ jobs:
       # that failed (scripts/ci/cargo-test-retry.py).
       - name: Rust tests
         run: |
+          # Upstream's private-store repair needs a parent this user owns and
+          # nobody else can change; the runner's TEMP is not one (private_tmp.py).
+          tmp=$(python scripts/ci/private_tmp.py "$RUNNER_TEMP/private-tmp")
+          export TMP="$tmp" TEMP="$tmp"
           python scripts/ci/cargo-test-retry.py --log artifacts/test-results/rust.log -- cargo test --locked --features socraticode
           python scripts/ci/cargo-test-retry.py --log artifacts/test-results/connector.log -- cargo test --locked --lib --manifest-path services/mobile/connector/Cargo.toml
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

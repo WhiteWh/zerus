@@ -126,9 +126,9 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs ls --json --local          this box as JSON (for the tray; no ssh)
        hgs [@host] status [--json] [--local]   version, sessions and background services here and on peers
        hgs [@host] version            this hgs version (also --version)
-       hgs [@host] hooks <session> --json   read scoped hook health (hooks-health-v1)
+       hgs [@host] hooks <session> [--context] --json   read scoped hook health (hooks-health-v1)
        hgs [@host] hooks --account ID [--repair] --json   inspect or explicitly repair handlers
-       hgs [@host] inspect <session> [--archive <id>] [--after <cursor>]   activity as JSON
+       hgs [@host] inspect <session> [--archive <id>] [--after <cursor>|--summary]   activity or compact state as JSON
        hgs [@host] inspect <session> --read-observation   raw shared reads for a current journal-backed main session
        hgs [@host] inspect <session> --current-read   with the reply and attention a read mark may acknowledge now
        hgs [@host] reference <session> --json [--archive ID] [--agent ID]   copy a session reference
@@ -152,7 +152,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] host-access share publish|memory|list|read|continue --json   shared project history and memory (JSON stdin)
        hgs [@host] host-access compute --json   one mediated remote file or command call (JSON stdin)
        hgs host-access remote-compute claude-args --host H --root R --json   local agent with remote tools only
-       hgs [@host] wait begin|ack|finish|cancel|list|check-provider --json   explicit independent-agent waits (JSON stdin)
+       hgs [@host] wait begin|begin-external|publish-external|ack|finish|cancel|list|check-provider --json   explicit waits (JSON stdin)
        hgs [@host] team OPERATION --json   agent teams: plan, run, report and decide tasks (JSON stdin or --json-file PATH)
        hgs team outbox take|ack --json   a lead computer's worker collects its remote members' kept reports
        hgs [@host] rules get|set|migrate --json   owner-managed iron rules, iron-rules-v1 (JSON stdin)
@@ -223,6 +223,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] account default [ID]   show or select the default account for new sessions
        hgs [@host] account model-settings ID   inspect this account's native model catalog and launch defaults
        hgs [@host] account model-defaults ID --model MODEL [--effort LEVEL] [--revision REV]   defaults for new sessions
+       hgs [@host] account automatic-budget ID [--max-used PERCENT|--off]   quota reserve for background work
        hgs [@host] account permissions ID --mode bypass|provider|default [--revision REV]   default: bypass for Claude, Codex and Kimi
        hgs [@host] account compact-on-expiry ID --enabled true|false [--revision REV]   compact Kimi before an expired-cache send (default on)
        hgs [@host] account permission-scope ID --scope account|computer [--revision REV]   share the permission mode across the account's computers, or keep it per computer
@@ -1438,8 +1439,9 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         _ => {}
     }
     if args.first().is_some_and(|value| value.starts_with("zerus://")) {
-        let local_only = args.len() == 2 && args[1] == "--local";
-        if command != "inspect" || (args.len() != 1 && !local_only) || dry {
+        let local_only = has(&args[1..], "--local");
+        let summary = has(&args[1..], "--summary");
+        if command != "inspect" || args.len() != 1 + usize::from(local_only) + usize::from(summary) || dry {
             return Err(Error::new(1, "Use hgs inspect '<session reference>' for read-only session references"));
         }
         let reference = crate::session_reference::Reference::parse(&args[0])?;
@@ -1463,7 +1465,8 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             return remote(&config,&target,command,args,false);
         }
         local_sessions()?;
-        println!("{}", crate::session_reference::inspect(&config,&reference)?);
+        let record = crate::session_reference::inspect(&config,&reference)?;
+        println!("{}", if summary { state::inspect_summary::project(&record) } else { record });
         return Ok(0);
     }
     if command == "native-ui" {
@@ -1540,7 +1543,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     }
     if command == "send" && args.len() == 2 && args[1] == "--json" && !dry {
         if let Some(origin) = state::session_graph::send_origin() {
-            return state::session_graph::forward_send(&target, args, origin);
+            return state::session_graph::forward_send(&target, target.is_empty() || config.is_self(&target), args, origin);
         }
     }
     if command == "account" && args.first().is_some_and(|op| op == "claude-gateway") {
@@ -2863,7 +2866,9 @@ fn remote_via(
         return Err(Error::new(1, refusal));
     }
     let mut args = args.to_vec();
-    if command == "inspect" && args.first().is_some_and(|arg| arg.starts_with("zerus://session?")) && args.len()==1 {
+    if command == "inspect" && args.first().is_some_and(|arg| arg.starts_with("zerus://session?"))
+        && !has(&args, "--local")
+    {
         args.push("--local".into());
     }
     if global_dry {
@@ -6588,7 +6593,12 @@ mod tests {
 
     /// A session reference's verified hop is a route to another computer
     /// too: a person-only command is refused there for an agent before any
-    /// ssh, and the person's goes on (zerus-ppd26.12).
+    /// ssh, and the person's goes on (zerus-ppd26.12). The person's path is
+    /// also subject to the real-ancestry refusal person_only_forwarding
+    /// applies (zerus-m7b08): below a marked agent it refuses even a cleared
+    /// caller marker, so the test branches on the real ancestry instead of
+    /// assuming a clean process tree and stays deterministic in any
+    /// environment.
     #[test]
     fn a_reference_hop_checks_person_only_commands_before_ssh() {
         let config = Config {
@@ -6605,6 +6615,15 @@ mod tests {
         };
         let machine = Some("55555555-5555-4555-8555-555555555555");
         let args = ["zerus://session".to_owned(), "--json".to_owned()];
+        // The person's path carries the real-ancestry refusal
+        // (zerus-m7b08) where person_only_forwarding applies it: below a
+        // marked agent it refuses even a cleared caller marker, before any
+        // ssh. Branch on the actual refusal once, so the test is
+        // deterministic in a clean tree and in an agent's process tree.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let below_agent = crate::tasks::person::check().is_err();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let below_agent = false;
         for command in PERSON_ONLY_FORWARDED {
             TEST_AGENT.with(|agent| agent.set(Some(true)));
             let refused = remote_via(&config, "peer", command, &args, true, machine).unwrap_err();
@@ -6615,11 +6634,12 @@ mod tests {
                 refused.message
             );
             TEST_AGENT.with(|agent| agent.set(Some(false)));
-            assert_eq!(
-                remote_via(&config, "peer", command, &args, true, machine).unwrap(),
-                0,
-                "{command}"
-            );
+            let forwarded = remote_via(&config, "peer", command, &args, true, machine);
+            if below_agent {
+                assert_eq!(forwarded.unwrap_err().code, 1, "{command}");
+            } else {
+                assert_eq!(forwarded.unwrap(), 0, "{command}");
+            }
         }
         TEST_AGENT.with(|agent| agent.set(None));
     }

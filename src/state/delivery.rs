@@ -176,3 +176,15 @@ pub(super) fn bind(receipt: &mut Value, record: &Value, target: &Value) {
         receipt["delivery_binding"] = binding;
     }
 }
+
+/// Record the local caller's proved identity when reserving a guarded send.
+pub(super) fn bind_sender(receipt: &mut Value) {
+    if let Some(sender) = session_graph::caller_record() {
+        receipt["sender"] = json!({
+            "session_id": sender["session_id"],
+            "conversation_id": sender["conversation_id"],
+            "run_id": sender["run_id"],
+            "agent": sender["agent"],
+        });
+    }
+}

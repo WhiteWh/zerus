@@ -5,11 +5,11 @@ import { Icon } from "../lib/icons";
 import { MachineTile } from "../components/MachineTile";
 import { MachineLabel } from "../components/MachineLabel";
 import { Actions, Spinner, Status } from "../components/Status";
-import { AccountMarkCircle, AgentBadge, AgentTile } from "../sessions/SessionCard";
+import { AccountMarkCircle, AgentBadge, AgentTile, ProviderGlyph } from "../sessions/SessionCard";
 import { accountAppearance, accountMark } from "../../store/accountMarks";
 import { settings } from "../../store/settings";
 import { ResizeHandle } from "../sessions/SessionList";
-import type { Account, LocalUsage, ModelUsage, Spend } from "../../types";
+import type { Account, AccountHost, LocalUsage, ModelUsage, Spend } from "../../types";
 import { agentKind, catalog } from "../../store/catalog";
 import { machineCards } from "../../store/machines";
 import { accountMachine, accountsPage, activeAccounts, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
@@ -424,14 +424,51 @@ function Detail(props: { a: Account }) {
   );
 }
 
+function AccountFilterLabel(props: { label: string; icon: string; provider?: string }) {
+  return <>
+    <span class="acct-filter-icon" style={{ color: props.provider ? `var(--z-agent-${agentKind(props.provider)})` : undefined }}>
+      <Show when={props.provider} fallback={<Icon name={props.icon} size={14} />}>
+        {(provider) => <ProviderGlyph agent={agentKind(provider())} size={14} />}
+      </Show>
+    </span>
+    <span class="acct-filter-label ell">{props.label}</span>
+  </>;
+}
+
+function AccountConnection(props: { offline: readonly AccountHost[]; allOffline: boolean; notices: readonly string[] }) {
+  const label = () => props.allOffline ? tr("Offline") : props.offline.length ? tr("%1 offline", props.offline.length) : tr("Account updates failed");
+  return <details class="acct-connection" onFocusOut={(event) => {
+    if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+  }} onKeyDown={(event) => {
+    if (event.key !== "Escape" || !event.currentTarget.open) return;
+    event.preventDefault(); event.stopPropagation();
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary")?.focus();
+  }}>
+    <summary class="acct-connection-chip" title={label()}>
+      <Icon name={props.offline.length ? "wifi-off" : "triangle-alert"} size={14} />
+      <span class="ell">{label()}</span>
+      <Icon name="chevron-down" size={12} />
+    </summary>
+    <div class="acct-connection-body">
+      <ul>
+        <For each={props.offline}>{(host) => <li><b>{host.label}</b><span>{tr("Offline")}</span></li>}</For>
+        <For each={props.notices}>{(notice) => <li>{notice}</li>}</For>
+      </ul>
+      <button type="button" class="btn small" onClick={() => setPage("machines")}><Icon name="monitor" size={14} />{tr("Open Machines")}</button>
+    </div>
+  </details>;
+}
+
 export function AccountsScreen() {
   onCleanup(closeManagement);
   const view = accountsPage;
   const [query, setQuery] = createSignal("");
   const [provider, setProvider] = createSignal("*");
   const [sort, setSort] = createSignal<AccountSort>("agent");
+  const accounts = createMemo(() => activeAccounts(view().accounts));
   const providerOptions = createMemo(() => {
-    const values = new Set(activeAccounts(view().accounts).map((a) => a.provider));
+    const values = new Set(accounts().map((a) => a.provider));
     if (provider() !== "*") values.add(provider());
     return [...values].sort((a, b) => providerName(a).localeCompare(providerName(b)));
   });
@@ -441,12 +478,38 @@ export function AccountsScreen() {
   const clearFilters = () => { changed(); setQuery(""); setProvider("*"); setSignFilter("all"); setAccountMachine("*"); };
   const visible = createMemo(() => visibleAccounts(view(), accountMachine(), { query: query(), provider: provider(), sort: sort(), sign: signFilter() }));
   const counts = createMemo(() => signedCounts(view(), accountMachine()));
+  const offline = createMemo(() => view().hosts.filter((host) => !host.online));
+  const allOffline = () => !!offline().length && offline().length === view().hosts.length;
+  const connectionIssue = () => offline().length > 0 || view().notices.length > 0;
+  const unavailable = () => allOffline() || (view().notices.length > 0 && !view().busy);
+  const missingAccounts = () => unavailable() && accounts().length === 0;
+  const controlsDisabled = () => !!view().no_hosts;
+  const cachedMachineName = () => accounts().flatMap((a) => a.members).find((member) => member.host === accountMachine())?.machine;
+  const machineOptions = createMemo(() => {
+    const options = [
+      { value: "*", label: tr("All machines"), icon: "monitor" },
+      ...view().hosts.map((host) => ({ value: host.computer, label: host.label, icon: host.online ? "monitor" : "wifi-off" })),
+    ];
+    const selected = accountMachine();
+    if (!options.some((option) => option.value === selected))
+      options.push({ value: selected, label: cachedMachineName() ?? tr("Unavailable"), icon: "wifi-off" });
+    return options.map(({ value, label, icon }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} icon={icon} /> }));
+  });
+  const agentOptions = createMemo(() => [
+    { value: "*", label: tr("All agents"), provider: undefined },
+    ...providerOptions().map((value) => ({ value, label: providerName(value), provider: value })),
+  ].map(({ value, label, provider }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} icon="users" provider={provider} /> })));
+  const sortOptions = createMemo(() => [
+    { value: "agent", label: tr("Agent type, then name"), icon: "list-tree" },
+    { value: "name", label: tr("Account name"), icon: "arrow-down" },
+  ].map(({ value, label, icon }) => ({ value, textValue: label, label: () => <AccountFilterLabel label={label} icon={icon} /> })));
+  const sortLabel = () => sortOptions().find((option) => option.value === sort())?.textValue;
   // The rows' reset times re-render every 15 s; one timer serves every row.
   const now = useNow(15_000);
   // An Overview card asks for a profile: select its account once it is listed.
   createEffect(() => {
     const key = requestedProfile();
-    const account = key ? activeAccounts(view().accounts).find((a) => a.members.some((m) => m.key === key)) : undefined;
+    const account = key ? accounts().find((a) => a.members.some((m) => m.key === key)) : undefined;
     if (!account) return;
     // Explicit account navigation must not be hidden by this pane's text/agent filters.
     setQuery(""); setProvider("*");
@@ -456,7 +519,7 @@ export function AccountsScreen() {
     setRequestedProfile(undefined);
   });
   const current = () => visible().find((a) => a.key === selectedAccount()) ?? visible()[0];
-  const filterName = () => view().hosts.find((h) => h.computer === accountMachine())?.name ?? accountMachine();
+  const filterName = () => view().hosts.find((h) => h.computer === accountMachine())?.name ?? cachedMachineName() ?? tr("Unavailable");
   // Selection stays in view as the list scrolls or the filter changes; arrow keys move it.
   let list: HTMLDivElement | undefined;
   createEffect(() => {
@@ -476,49 +539,61 @@ export function AccountsScreen() {
   };
   return (
     <div class="acct-page">
-      {/* The Sessions list's pane: its width, border and handle; only the list scrolls under a fixed header. */}
       <section class="acct-pane" style={{ "--pane-w": `${sessionsWidth()}px` }} aria-label={tr("Agent accounts")}>
-        <div class="sp-panel acct-panel">
-          <header class="sp-head acct-head">
-            <h1>{tr("Agent accounts")}</h1>
-            <button class="icon-btn hd" aria-label={tr("Refresh accounts")} disabled={view().busy || managementBusy()} onClick={() => void loadAccounts(true)}
-              title={view().busy ? tr("Updating accounts… %1 remaining", view().pending) : tr("Refresh account usage (automatically every 5 minutes)")}>
-              <Show when={!view().busy} fallback={<Spinner />}><Icon name="refresh-cw" size={15} /></Show>
-            </button>
-            <span class="grow" />
-            {/* The Sessions pane's "+" button: a text button cannot fit the pane in every language. */}
-            <button class="icon-btn hd" aria-label={tr("Add account")} data-tip={view().no_hosts ?? tr("Add account")} disabled={!!view().no_hosts||managementBusy()} onClick={event=>{accountManagement.close();accountManagement.clearNotice();void accountSetup.open("add",event.currentTarget,"","",accountMachine());}}><Icon name="add" size={18} /></button>
-          </header>
-          <p class="muted acct-summary">{tr("Your accounts across all machines. Choose an account to manage where it is available.")}</p>
-          <For each={view().notices}>{(notice) => <Status kind="warn">{notice}</Status>}</For>
-          <Show when={!view().no_hosts}>
-            <div class="acct-filters">
-              <TextInput class="field acct-search" type="search" aria-label={tr("Search accounts")} placeholder={tr("Search accounts")} value={query()} onInput={(event) => { changed(); setQuery(event.currentTarget.value); }} />
-              <Dropdown class="field acct-filter" aria-label={tr("Machine")} value={accountMachine()} onChange={(value) => { changed(); setAccountMachine(value); }} options={[{ value: "*", label: tr("All machines") }, ...((view().hosts) ?? []).map((h) => ({ value: h.computer, label: h.label }))]} />
-              <Dropdown class="field acct-provider-filter" aria-label={tr("Agent")} value={provider()} onChange={(value) => { changed(); setProvider(value); }} options={[{ value: "*", label: tr("All agents") }, ...providerOptions().map((value) => ({ value, label: providerName(value) }))]} />
-              <Dropdown class="field acct-sort" aria-label={tr("Sort accounts")} value={sort()} onChange={(value) => { changed(); setSort(value === "name" ? "name" : "agent"); }} options={[{ value: "agent", label: tr("Agent type, then name") }, { value: "name", label: tr("Account name") }]} />
-              <div class="acct-signs" role="group" aria-label={tr("Sign-in state")}>
-                <button type="button" class="btn small" classList={{ on: signFilter() === "all" }} aria-pressed={signFilter() === "all"}
-                  onClick={() => setSignFilter("all")}>{tr("All")}</button>
-                <button type="button" class="btn small" classList={{ on: signFilter() === "in" }} aria-pressed={signFilter() === "in"}
-                  onClick={() => setSignFilter("in")}>{tr("Signed in %1", counts().in)}</button>
-                <button type="button" class="btn small" classList={{ on: signFilter() === "out" }} aria-pressed={signFilter() === "out"}
-                  onClick={() => setSignFilter("out")}>{tr("Signed out %1", counts().out)}</button>
-              </div>
+        <div class="acct-panel">
+          <div class="acct-toolbar">
+            <header class="acct-head">
+              <h1 class="ell grow">{tr("Agent accounts")}</h1>
+              <button type="button" class="icon-btn acct-refresh" aria-label={tr("Refresh accounts")} aria-busy={view().busy} disabled={view().busy || managementBusy()}
+                title={view().busy ? tr("Updating accounts… %1 remaining", view().pending) : tr("Refresh accounts")} onClick={() => void loadAccounts(true)}>
+                <Show when={!view().busy} fallback={<Spinner />}><Icon name="refresh-cw" size={16} /></Show>
+              </button>
+              <button type="button" class="btn primary acct-header-add" aria-label={tr("Add account")} title={view().no_hosts ?? (allOffline() ? tr("All machines are offline") : tr("Add account"))}
+                disabled={controlsDisabled() || allOffline() || managementBusy()} onClick={event=>{accountManagement.close();accountManagement.clearNotice();void accountSetup.open("add",event.currentTarget,"","",accountMachine());}}>
+                <Icon name="add" size={16} /><span>{tr("Add account")}</span>
+              </button>
+            </header>
+            <div class="acct-search">
+              <Icon name="search" size={16} />
+              <TextInput class="field" type="search" aria-label={tr("Search accounts")} placeholder={tr("Search accounts")} value={query()} disabled={controlsDisabled()}
+                onInput={(event) => { changed(); setQuery(event.currentTarget.value); }} />
             </div>
-            <Show when={view().snapshot}>
-              <div class="row acct-count"><Show when={view().pending}><Spinner size={12} /></Show><span class="muted ell grow">{summaryLine(view(), visible().length)}</span><Show when={filtered()}><button class="btn small" onClick={clearFilters}>{tr("Clear filters")}</button></Show></div>
-            </Show>
-          </Show>
+            <div class="acct-filters">
+              <Dropdown class="acct-filter" aria-label={tr("Machine")} value={accountMachine()} disabled={controlsDisabled()}
+                onChange={(value) => { changed(); setAccountMachine(value); }} options={machineOptions()} />
+              <Dropdown class="acct-provider-filter" aria-label={tr("Agent")} value={provider()} disabled={controlsDisabled()}
+                onChange={(value) => { changed(); setProvider(value); }} options={agentOptions()} />
+              <Dropdown class="acct-sort" aria-label={tr("Sort accounts")} title={sortLabel()} value={sort()} disabled={controlsDisabled()}
+                onChange={(value) => { changed(); setSort(value === "name" ? "name" : "agent"); }} options={sortOptions()} />
+            </div>
+            <div class="acct-signs" role="group" aria-label={tr("Sign-in state")}>
+              <button type="button" class="btn small" classList={{ on: signFilter() === "all" }} aria-pressed={signFilter() === "all"} disabled={controlsDisabled()}
+                onClick={() => setSignFilter("all")}>{tr("All")}</button>
+              <button type="button" class="btn small" classList={{ on: signFilter() === "in" }} aria-pressed={signFilter() === "in"} disabled={controlsDisabled()}
+                onClick={() => setSignFilter("in")}>{tr("Signed in %1", counts().in)}</button>
+              <button type="button" class="btn small" classList={{ on: signFilter() === "out" }} aria-pressed={signFilter() === "out"} disabled={controlsDisabled()}
+                onClick={() => setSignFilter("out")}>{tr("Signed out %1", counts().out)}</button>
+            </div>
+            <div class="acct-count">
+              <span class="muted ell grow tabular" title={view().snapshot ? summaryLine(view(), visible().length) : undefined}>
+                <Show when={view().snapshot && !controlsDisabled() && !missingAccounts()}>
+                  {visible().length === 1 ? tr("1 account") : tr("%1 accounts", visible().length)}
+                </Show>
+              </span>
+              <Show when={view().busy && view().snapshot && !connectionIssue()}><span class="muted ell">{tr("Updating…")}</span></Show>
+              <Show when={connectionIssue()}><AccountConnection offline={offline()} allOffline={allOffline()} notices={view().notices} /></Show>
+              <Show when={filtered() && !controlsDisabled()}><button type="button" class="icon-btn small" aria-label={tr("Clear filters")} title={tr("Clear filters")} onClick={clearFilters}><Icon name="x" size={14} /></button></Show>
+            </div>
+          </div>
           <div class="acct-scroll" ref={list} role="list" aria-label={tr("Agent accounts")} onKeyDown={step}>
             <Show when={!view().no_hosts}>
-              <Show when={view().snapshot} fallback={<div class="acct-loading"><div class="row"><Spinner /><span>{tr("Loading accounts…")}</span></div><p class="muted">{tr("Checking accounts across your machines.")}</p></div>}>
-                <Show when={visible().length} fallback={
+              <Show when={view().snapshot || unavailable()} fallback={<div class="acct-loading muted" role="status">{tr("Loading accounts…")}</div>}>
+                <Show when={visible().length} fallback={<Show when={!missingAccounts()}>
                   <div class="acct-none">
                     <p class="muted">{filtered() && noAccountsMatch(view()) ? tr("No accounts match these filters.") : accountMachine() === "*" ? tr("No accounts.") : tr("No accounts on %1.", filterName())}</p>
                     <Show when={filtered() && noAccountsMatch(view())}><button type="button" class="btn small" onClick={clearFilters}>{tr("Clear filters")}</button></Show>
                   </div>
-                }>
+                </Show>}>
                   <Index each={visible()}>{(a) => <div role="listitem"><AccountRow a={a()} now={now()} selected={current()?.key === a().key} /></div>}</Index>
                 </Show>
                 <Show when={view().truncated > 0}><p class="dim acct-none">{tr("%1 more accounts are not shown.", view().truncated)}</p></Show>
@@ -535,7 +610,12 @@ export function AccountsScreen() {
               <p>{view().no_hosts}</p>
               <button class="btn" onClick={() => setPage("machines")}>{tr("Open Machines")}</button></div>
           }>
-            <Show when={view().snapshot && current()} fallback={<div class="acct-detail"><h2 class="muted">{tr("Choose an account")}</h2></div>}>
+            <Show when={view().snapshot && current()} fallback={<Show when={missingAccounts()}>
+              <div class="empty acct-empty"><Icon name={allOffline() ? "wifi-off" : "triangle-alert"} size={28} />
+                <h3>{allOffline() ? tr("All machines are offline") : tr("Account updates failed")}</h3>
+                <button type="button" class="btn" onClick={() => setPage("machines")}>{tr("Open Machines")}</button>
+              </div>
+            </Show>}>
               {(a) => <Show when={a().key} keyed><Detail a={a()} /></Show>}
             </Show>
           </Show>

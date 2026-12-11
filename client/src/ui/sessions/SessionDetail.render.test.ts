@@ -2131,6 +2131,8 @@ it("Plan queue production Activity reveals the unmounted exact original and canc
   const writes: string[] = [];
   transport.composer = command => { writes.push(command); return undefined; };
   await open(row);
+  // Watch confirms an empty history window before Activity reveals the queue.
+  activity.applyActivity([{ computer: "", key: `run:${row.run_id}`, kind: "replace", payload: { events: [], cursor: 0 } }]);
   const scroller = () => host.querySelector<HTMLElement>(".act-scroll")!;
   const original = () => host.querySelector<HTMLElement>(`#item-local-${one}`);
   const otherOriginal = () => host.querySelector<HTMLElement>(`#item-local-${duplicate}`);

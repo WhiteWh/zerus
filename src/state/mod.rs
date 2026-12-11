@@ -4,6 +4,7 @@
 //! the original helper: an upgrade must never orphan a saved conversation.
 mod answer_channel;
 mod agent_hint;
+pub(crate) mod advisor_settings;
 pub(crate) mod retired_agy;
 mod archive;
 mod native_archive_store;
@@ -19,6 +20,7 @@ mod claude_question;
 mod claude_statusline;
 mod claude_subagents;
 mod attachments;
+pub(crate) use attachments::{advisor_request_delivery, advisor_result};
 mod delivery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use delivery::scoped_claude_outbox_status;
@@ -240,7 +242,8 @@ mod switch;
 mod resume_input;
 mod scan_cache;
 mod schedules;
-mod waits;
+pub(crate) mod waits;
+pub(crate) mod inspect_summary;
 pub(crate) mod watch_source;
 mod search;
 pub(crate) mod search_index;
@@ -1173,6 +1176,7 @@ fn finish_rows(sessions: &mut [Value], marks: &Value, names: &BTreeMap<String, S
     phases.mark("workspace");
     waits::decorate(sessions);
     phases.mark("waits");
+    advisor_settings::decorate(sessions);
     parent_link::decorate(sessions);
     crate::accounts::marks::decorate(sessions);
     phases.mark("parents");
@@ -1532,6 +1536,126 @@ pub(crate) fn inspect_reference(reference: &crate::session_reference::Reference)
     output["session_reference"] = json!({"machine_id":reference.machine,"host":reference.host,"original_name":reference.name,
         "name":name,"conversation_id":reference.conversation,"agent_id":reference.agent});
     Ok(output)
+}
+
+/// The advisor identity as verified at selection time (advisor pilot): the
+/// bounded exact-ID or metadata route of [`resolve_effort_reference`], never
+/// the unbounded collector of [`resolve_reference`]. It returns the name, the
+/// durable session ID, the agent, the account label and the run and
+/// conversation IDs of that exact binding, so a consultation record keeps the
+/// identity verified when the advisor was selected and a later reselection or
+/// rename never rewrites history.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_advisor_reference(
+    reference: &crate::session_reference::Reference,
+) -> Result<AdvisorIdentity> {
+    local_sessions()?;
+    if !reference.archive.is_empty() {
+        return Err(
+            "The advisor reference names an archived conversation; an advisor is a saved session"
+                .into(),
+        );
+    }
+    let records = if reference.session.is_empty() {
+        session_index::metadata_records_unrepaired()?
+    } else {
+        session_index::metadata_records_for_id_unrepaired(&reference.session)?
+    };
+    // The verification reference inspection applies (matches_reference): the
+    // provider, the archive, the durable session ID when the reference carries
+    // one, and the conversation (or run). A renamed session resolves by its
+    // exact ID, a stale binding stays unresolved, and a namesake is told apart
+    // by the exact ID, never by the provider prefix alone.
+    let mut matching = records.iter().filter(|record| {
+        if reference.name.is_empty() && session_id::canonical(&reference.session) {
+            string(record, "session_id") == reference.session
+                && string(record, "archive_id").is_empty()
+        } else {
+            matches_reference(reference, record)
+        }
+    });
+    let Some(first) = matching.next() else {
+        return Err(
+            "The referenced advisor is no longer bound to a saved session; it may have been cleared or forgotten"
+                .into(),
+        );
+    };
+    if matching.next().is_some() {
+        return Err(
+            "Ambiguous advisor reference: multiple saved bindings match this advisor".into(),
+        );
+    }
+    Ok(AdvisorIdentity {
+        name: string(first, "name").to_owned(),
+        journal_name: journal::journal_name(first).to_owned(),
+        session_id: string(first, "session_id").to_owned(),
+        agent: string(first, "agent").to_owned(),
+        account: string(&account_binding(first), "id").to_owned(),
+        run: string(first, "run_id").to_owned(),
+        conversation: string(first, "conversation_id").to_owned(),
+    })
+}
+
+/// The advisor binding is a Linux and macOS feature. The runtime `SUPPORTED`
+/// guard already refuses it elsewhere, but the resolver's type must still
+/// check on every platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn resolve_advisor_reference(
+    _reference: &crate::session_reference::Reference,
+) -> Result<AdvisorIdentity> {
+    Err("The advisor binding is available on Linux and macOS.".into())
+}
+
+/// The verified advisor identity of one binding (advisor pilot).
+pub(crate) struct AdvisorIdentity {
+    pub name: String,
+    pub journal_name: String,
+    pub session_id: String,
+    pub agent: String,
+    pub account: String,
+    pub run: String,
+    pub conversation: String,
+}
+
+/// Project one advisor consultation into the requester session's activity
+/// journal as a notice naming both sides (advisor pilot). The requester's
+/// managed task record is the authoritative consultation metadata; this is the
+/// session Activity projection of that record, so it is advisory only,
+/// best-effort, and changes no stage or satisfies no verdict. The caller builds
+/// the event value from the recorded consultation; the journal supplies the
+/// session name, conversation and arrival order.
+pub(crate) fn advisor_consultation_notice(record: &Value, event: &Value) -> Result<()> {
+    journal::activity_notice(record, event)
+}
+
+pub(crate) fn advisor_turn(config: &crate::config::Config, record: &Value) -> Option<Value> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if record["backend"] == "opencode" {
+        return opencode::advisor_tool::turn(config, record);
+    }
+    person_turn::advisor_scope(config, record)
+}
+
+pub(crate) fn advisor_producer_ready(agent: &str, name: &str, run: &str, conversation: &str) -> bool {
+    if agent != "opencode" {
+        return true;
+    }
+    opencode::binding(name).ok().is_some_and(|record| record["run_id"] == run
+        && record["conversation_id"] == conversation && opencode::advisor_ready(&record))
+}
+
+/// Bounded presentation only. The request's admission independently proved
+/// its native turn; a poll checks that it is still the session's current turn.
+pub(crate) fn current_advisor_turn(id: &str, name: &str, run: &str, conversation: &str) -> Option<Value> {
+    let record = parent_link::read_session(id, name).ok()??;
+    if record["session_id"] != id || record["run_id"] != run || record["conversation_id"] != conversation {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if record["backend"] == "opencode" {
+        return opencode::advisor_tool::current_turn(&record);
+    }
+    person_turn::advisor_identity(&record).map(Value::from)
 }
 
 /// The one person-authority serialization point (zerus-46l1q, review D3):
@@ -2492,6 +2616,22 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
     }
     let explicit_archive = matches!(command.as_str(), "inspect" | "resume" | "rename" | "forget")
         && args.iter().any(|arg| arg == "--archive");
+    if command == "inspect" && args.iter().any(|arg| arg == "--summary") && !explicit_archive {
+        if let Some(name) = args.first() {
+            if opencode::exists(name) || dsh::exists(name) {
+                if args.len() != 2 {
+                    return Err("Hosted inspect --summary takes only the session name".into());
+                }
+                let output = if opencode::exists(name) {
+                    opencode::inspect(name, None)?
+                } else {
+                    dsh::inspect(name, None)?
+                };
+                println!("{}", inspect_summary::project(&output));
+                return Ok(0);
+            }
+        }
+    }
     if !explicit_archive && args.first().is_some_and(|name| opencode::exists(name)) {
         return opencode::dispatch(command, args);
     }
@@ -2535,10 +2675,16 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             let mut archive_id = None;
             let mut agent_id = None;
             let mut include_processes = true;
+            let mut summary = false;
             let mut read_observation = false;
             let mut current_read = false;
             let mut index = 1;
             while index < args.len() {
+                if args[index] == "--summary" {
+                    summary = true;
+                    index += 1;
+                    continue;
+                }
                 if args[index] == "--skip-processes" {
                     include_processes = false;
                     index += 1;
@@ -2570,6 +2716,13 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             if after < 0 {
                 return Err("cursor must be nonnegative".into());
             }
+            if summary {
+                if after != 0 || read_observation {
+                    return Err("--summary omits Activity history and read observations".into());
+                }
+                after = i64::MAX;
+                include_processes = false;
+            }
             let mut output = if let Some(id) = agent_id {
                 subagents::inspection(name, id, archive_id)?
             } else {
@@ -2577,6 +2730,9 @@ pub(crate) fn dispatch_scoped(args: &[String], allow_local_namespace: bool) -> R
             };
             if read_observation && archive_id.is_none() && agent_id.is_none() {
                 read_marks::observation::enrich(&mut output);
+            }
+            if summary {
+                output = inspect_summary::project(&output);
             }
             // #569: this computer's refused private stores, with their fix;
             // empty when none is refused.

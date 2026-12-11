@@ -3637,6 +3637,7 @@ fn submit_core(
         receipt["origin"] = json!("keep_warm");
         record["keep_warm_pending"] = json!({"request_id":request_id,"ping":id,"submitted_at":submitted_at});
     }
+    delivery::bind_sender(&mut receipt);
     // The marker may be published even when its write reports an error.
     if let Err(error) = receipt_index::persist(&receipt_path, &receipt) {
         cleanup();

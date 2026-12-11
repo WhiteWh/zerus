@@ -348,6 +348,9 @@ mod tests {
                 };
                 let mut record = json!({"name":name,"backend":provider.backend(),"agent":provider.backend(),"session_id":id,
                     "run_id":format!("run-{index}"),"conversation_id":conversation,"journal_name":id,"agent_home":"/tmp/example"});
+                if matches!(provider, Provider::OpenCode) {
+                    record["service"] = json!("opencode2");
+                }
                 let path = if index == 0 {
                     provider.label_path(&name)
                 } else {

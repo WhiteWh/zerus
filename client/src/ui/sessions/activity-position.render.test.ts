@@ -64,17 +64,18 @@ function mount() {
   const [target, setTarget] = createSignal("first-" + serial);
   const [rows, setRows] = createSignal(events(1));
   const [loaded, setLoaded] = createSignal(true);
+  const [summary, setSummary] = createSignal<Record<string, unknown>>();
   const [loadingOlder, setLoadingOlder] = createSignal(false);
   const [olderDone, setOlderDone] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const loadOlder = vi.fn();
   const source: ActivitySource = {
     target: () => ({ id: target() }), events: rows, loaded, loadOlder,
-    summary: () => undefined, loadingOlder, olderDone, ended: () => false, error,
+    summary, loadingOlder, olderDone, ended: () => false, error,
   };
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => [createComponent(ActivityView, { source }), createComponent(OwnMessageNavigation, {})], host);
-  return { scroller: host.querySelector<HTMLElement>(".act-scroll")!, source, target, setTarget, setRows, setLoaded, setLoadingOlder, setOlderDone, setError, loadOlder, host };
+  return { scroller: host.querySelector<HTMLElement>(".act-scroll")!, source, target, setTarget, setRows, setLoaded, setSummary, setLoadingOlder, setOlderDone, setError, loadOlder, host };
 }
 async function read(scroller: HTMLElement, top: number) {
   scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }));
@@ -139,6 +140,42 @@ it("waits for a delayed first page and requests the saved window once if it left
   view.setRows([...events(1), ...events(1000)]); await settle();
   expect(view.scroller.scrollTop).toBe(595);
   expect(following()).toBe(false);
+});
+
+it("keeps loading text out of a quick switch and shows it when a first page is delayed", async () => {
+  const view = mount(); await settle();
+  const opening = () => view.host.querySelector('.activity .act-col[role="status"]');
+  batch(() => { view.setTarget("slow-" + serial); view.setRows([]); view.setLoaded(false); });
+  await settle();
+  expect(opening()).toBeNull();
+  await vi.advanceTimersByTimeAsync(150);
+  expect(opening()?.textContent).toContain("Reading activity");
+  batch(() => { view.setRows(events(100)); view.setLoaded(true); });
+  await settle();
+  expect(opening()).toBeNull();
+  expect(view.scroller.querySelector<HTMLElement>(".act-col")?.style.visibility).toBe("visible");
+});
+
+it("keeps submitted receipts behind the opening state until the recorded page is placed", async () => {
+  const view = mount(); await settle();
+  const column = () => view.scroller.querySelector<HTMLElement>(".act-col")!;
+  const request = "00000001-2222-4444-8888-000000000001";
+  batch(() => { view.setTarget("receipts-" + serial); view.setRows([]); view.setLoaded(false); });
+  view.setSummary({ run_id: "r", conversation_id: "c", codex_queued_messages: [{
+    type: "CodexQueueReceipt", status: "submitted", source: "hgs_delivery", transport: "codex_queue",
+    request_id: request, message_id: request, native_queued_message_id: "00000002-2222-4444-8888-000000000002",
+    run_id: "r", conversation_id: "c",
+    at: 1_793_000_002, detail: "Submitted before the page arrived", attachments: [],
+  }] });
+  await vi.advanceTimersByTimeAsync(300); await settle();
+  expect(column().style.visibility).toBe("hidden");
+  expect(view.scroller.getAttribute("aria-busy")).toBe("true");
+  expect(view.host.querySelector('.activity .act-col[role="status"]')?.textContent).toContain("Reading activity");
+
+  batch(() => { view.setRows(events(1)); view.setLoaded(true); }); await settle();
+  expect(column().style.visibility).toBe("visible");
+  expect(column().textContent).toContain("Submitted before the page arrived");
+  expect(view.scroller.scrollTop).toBe(view.scroller.scrollHeight - 400);
 });
 
 it("an explicit Latest request cancels restoration while the first page is pending", async () => {

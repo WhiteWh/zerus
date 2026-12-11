@@ -24,6 +24,7 @@ import { TaskInput } from "./TaskInput";
 import { setMenu } from "../../store/ui";
 import { Icon } from "../lib/icons";
 import { Body } from "../sessions/Activity";
+import { advisorOutcomeLabel } from "../sessions/advisor-view";
 import { messageTimeOf } from "../lib/dates";
 import { assignmentText, assignmentLabel, reviewNext, STAGE_LABEL, stageLabel, type Stage, type Task } from "./tasks-ui";
 import { changeRequest, deliveryError, deliveryText, historyAction } from "./task-history-ui";
@@ -56,6 +57,16 @@ function JournalEntry(props: { entry: TaskEntry; discussion?: boolean; worker: s
       <div class="tv-quick-evidence">{reviewField(entry().disposition.kind)}<div>{reviewDetail(entry().disposition)}</div></div>
       <Show when={props.showReport}><button class="link" type="button"
         onClick={() => props.showReport?.(entry().reportId)}>{tr("View reviewed report")}</button></Show>
+    </>}</Show>
+  </div></div>;
+  // An advisor consultation names both sides with exact identity: the
+  // requesting session (the entry's actor) and the advisor session. Advisory
+  // metadata only: it changes no stage and satisfies no review.
+  if (props.entry.kind === "advisor_consultation") return <div class="tv-event"><i aria-hidden="true" /><div>
+    <b>{props.entry.actor}</b> <time>{date() && messageTimeOf(date()!)}</time> {tr("Advisor consultation")}
+    <Show when={props.entry.advisorConsultation}>{(consultation) => <>
+      <div><b>{advisorOutcomeLabel(consultation().outcome)}</b> — {tr("with %1 (%2)", consultation().advisorName, consultation().advisorAgent)}</div>
+      <div class="tv-quick-evidence">{tr("Account %1", consultation().advisorAccount || tr("Not reported"))}<div>{tr("Checkpoint %1; wait %2", consultation().checkpoint, consultation().waitId)}</div></div>
     </>}</Show>
   </div></div>;
   if (!message()) return <div class="tv-event"><i aria-hidden="true" /><span><b>{props.entry.actor}</b> <time>{date() && messageTimeOf(date()!)}</time> {historyAction(props.entry)}</span></div>;

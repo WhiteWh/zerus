@@ -944,6 +944,12 @@ fn tick() -> Result<()> {
                 && now() >= seconds(&job, "due_at")
                 && !occupied.contains(&account)
             {
+                if let Some(reason) = crate::accounts::budget::hold(&s, now()) {
+                    job["reason"] = json!(reason);
+                    job["due_at"] = json!(now() + 60.0);
+                    save_job(&job, &key)?;
+                    continue;
+                }
                 occupied.insert(account);
                 job["attempt"] = json!(job["attempt"].as_u64().unwrap_or(0) + 1);
                 if job["schedules"].is_object() {

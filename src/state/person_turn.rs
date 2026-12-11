@@ -66,24 +66,11 @@ fn prompt_event(kind: &str) -> bool {
     )
 }
 
-/// The text a prompt hook reports, as `agent` reports it.
-fn prompt_text<'a>(agent: &str, event: &'a Value) -> Option<&'a str> {
-    event["prompt"].as_str().or_else(|| {
-        let parts = event["prompt"].as_array()?;
-        let [part] = parts.as_slice() else {
-            return None;
-        };
-        (agent == "kimi" && part["type"] == "text")
-            .then(|| part["text"].as_str())
-            .flatten()
-    })
-}
-
 /// Whether this hook reports exactly the pending receipt's text.
 fn same_text(agent: &str, event: &Value, receipt: &Value) -> bool {
     let submitted = string(receipt, "submitted_text");
     !submitted.is_empty()
-        && prompt_text(agent, event).is_some_and(|prompt| {
+        && input::acceptance::hook_text(agent, event).is_some_and(|prompt| {
             prompt == submitted || prompt.strip_suffix('\n') == Some(submitted)
         })
 }
@@ -248,6 +235,45 @@ pub(crate) fn delivered(record: &Value, receipt: &Value, native: &Value) -> bool
         }
         _ => false,
     }
+}
+
+/// The indexed record's current turn key. Keep the existing string format
+/// for wait deduplication, including a Kimi wire turn's decimal ID.
+pub(super) fn advisor_identity(record: &Value) -> Option<String> {
+    let turn = &record[FIELD];
+    if !cfg!(any(target_os = "linux", target_os = "macos")) || record["main_done"] != false
+        || string(record, "run_id").is_empty() || string(record, "conversation_id").is_empty()
+        || turn["run_id"] != record["run_id"] || turn["conversation_id"] != record["conversation_id"]
+    {
+        return None;
+    }
+    let native = &turn["native_turn"];
+    match string(record, "agent") {
+        "claude" => native.as_str().filter(|id| receipt_index::claude_prompt_uuid(id)).map(str::to_owned),
+        "codex" => input::acceptance::codex_turn(&json!({"turn_id":native}))?.as_str().map(str::to_owned),
+        "kimi" => native.as_u64().filter(|id| *id <= i64::MAX as u64).map(|id| id.to_string()),
+        _ => None,
+    }
+}
+
+pub(super) fn advisor_scope(config: &crate::config::Config, record: &Value) -> Option<Value> {
+    let identity = advisor_identity(record)?;
+    let turn = &record[FIELD];
+    let (request, receipt, mark) = marked_pending(config, record)?;
+    let now_ms = (now() * 1000.0) as i64;
+    let native = &turn["native_turn"];
+    if turn["request_id"] != request || turn["admitted_at"] != mark.at
+        || !(0..=crate::desktop::person_mark::TURN_MS).contains(&(now_ms - mark.at))
+        || receipt["status"] != "submitted" || !receipt["sender"].is_null() {
+        return None;
+    }
+    let confirmed = match string(record, "agent") {
+        "claude" => delivered(record, &receipt, native),
+        "codex" => input::acceptance::advisor_codex_turn(record, &receipt, native),
+        "kimi" => input::acceptance::advisor_kimi_turn(record, &receipt, native),
+        _ => false,
+    };
+    confirmed.then(|| json!(identity))
 }
 
 /// Binds or ends the person turn for one admitted main hook event, after the
@@ -558,15 +584,16 @@ mod tests {
 
     #[test]
     fn only_a_single_text_part_is_a_kimi_prompt() {
+        use input::acceptance::hook_text;
         let one = json!({"prompt":[{"type":"text","text":"exact"}]});
-        assert_eq!(prompt_text("kimi", &one), Some("exact"));
-        assert_eq!(prompt_text("claude", &one), None);
+        assert_eq!(hook_text("kimi", &one), Some("exact"));
+        assert_eq!(hook_text("claude", &one), None);
         for parts in [
             json!([]),
             json!([{"type":"text","text":"a"},{"type":"text","text":"b"}]),
             json!([{"type":"image","text":"exact"}]),
         ] {
-            assert_eq!(prompt_text("kimi", &json!({"prompt":parts})), None);
+            assert_eq!(hook_text("kimi", &json!({"prompt":parts})), None);
         }
     }
 

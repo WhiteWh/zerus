@@ -2079,6 +2079,28 @@ mod command_guard_tests {
     }
 }
 
+/// Upstream (Advisor): the main-conversation hook events that carry an
+/// assigned Advisor's context.
+fn advisor_context_event(agent: &str, event: &Value, accepts_input: bool) -> Option<&'static str> {
+    let child = string(event, "agent_id");
+    if !(child.is_empty() || agent == "kimi" && child == "main")
+        || !event["keep_warm"].is_null()
+    {
+        return None;
+    }
+    match (agent, string(event, "hook_event_name")) {
+        ("claude" | "codex", "SessionStart") => Some("SessionStart"),
+        ("claude" | "codex", "UserPromptSubmit") if accepts_input => {
+            Some("UserPromptSubmit")
+        }
+        // Kimi confirms queued composer input at TurnStarted. Its earlier
+        // UserPromptSubmit is the hook whose output the model receives.
+        ("kimi", "UserPromptSubmit") => Some("UserPromptSubmit"),
+        ("claude" | "codex", "PostToolUse") => Some("PostToolUse"),
+        _ => None,
+    }
+}
+
 pub(super) fn hook() -> Result<i32> {
     // WhiteWh fork: a Hermes hook runs in Hermes's shared runtime, whose
     // environment may be another session's: its session is found by the
@@ -2224,6 +2246,14 @@ fn team_recall(record: &Value, room: usize) -> Option<String> {
     let items = store.events(&team.id, None, 60).ok().and_then(|page| page["items"].as_array().cloned()).unwrap_or_default();
     let pulses = teams::handoff::pulse_lines(&team, &member, &items, now());
     Some(teams::handoff::build(&team, &member, teams::handoff::Why::Compaction, &pulses, room).text)
+}
+
+/// Two optional hook contexts as one, the first first.
+fn join_context(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}\n\n{second}")),
+        (first, second) => first.or(second),
+    }
 }
 
 fn start_context(hint: Option<String>, tasks: Option<Value>) -> Option<String> {
@@ -2663,7 +2693,32 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
     if own_start && agent == "claude" {
         remember_edit_store(&mut record, rules.as_ref().map_or("", |(project, _)| project.as_str()));
     }
-    if let Some(context) = start_context(hint, tasks) {
+    // Upstream Advisor (merged 2026-12-11): the assigned Advisor's context joins
+    // this event's one hook output; upstream delivers it on Linux and macOS.
+    let advisor_agent = match string(&record, "agent") {
+        "codex" if main_codex => "codex",
+        "claude" if caller.foreground_claude() => "claude",
+        "kimi" => "kimi",
+        _ => "",
+    };
+    let advisor_event = if cfg!(any(target_os = "linux", target_os = "macos"))
+        && !background && !advisor_agent.is_empty() && record["conversation_id"] == sid {
+        let child = string(&event, "agent_id");
+        let reset_context = kind == "PostCompact"
+            || kind == "SessionStart" && matches!(string(&event, "source"), "compact" | "clear");
+        if reset_context && (child.is_empty() || advisor_agent == "kimi" && child == "main")
+            && event["keep_warm"].is_null() {
+            record.as_object_mut().unwrap().remove("advisor_context");
+        }
+        advisor_context_event(advisor_agent, &event, acceptance_allowed)
+    } else { None };
+    let advisor = advisor_event.and_then(|_| crate::tasks::advisor::turn_context(&root(), &record));
+    let mut advisor_text = advisor.as_ref().map(|advisor| advisor.text.clone());
+    let mut generated = 0;
+    let start = start_context(hint, tasks);
+    let start = join_context(start, advisor_text.take_if(|_| advisor_event == Some("SessionStart")));
+    if let Some(context) = start {
+        generated += context.len();
         // A failed write or flush leaves only the early invalidation persisted.
         // Never expose a fresh conversation as started before this succeeds.
         // Kimi reads its start context from its own shape (upstream, `output_for`).
@@ -2680,21 +2735,45 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
     // turn-start hook's added context (the agent reads it; nothing is typed).
     // They stay unread until the member reads them with hgs team inbox.
     hook_mark("start_context");
-    if kind == "UserPromptSubmit" && string(&event, "agent_id").is_empty() && teams::doorbell::turn_hook(&agent) {
-        if let Some(context) = teams::working::turn_context_for(string(&record, "name"), string(&record, "run_id")) {
-            agent_hint::output_event(output, &context, "UserPromptSubmit")?;
+    if kind == "UserPromptSubmit" {
+        let team = (string(&event, "agent_id").is_empty() && teams::doorbell::turn_hook(&agent))
+            .then(|| teams::working::turn_context_for(string(&record, "name"), string(&record, "run_id")))
+            .flatten();
+        let advice = advisor_text.take_if(|_| advisor_event == Some("UserPromptSubmit"));
+        let kimi = advice.is_some() && advisor_agent == "kimi";
+        if let Some(context) = join_context(team, advice) {
+            generated += context.len();
+            if kimi {
+                agent_hint::output_for(advisor_agent, output, &context)?;
+            } else {
+                agent_hint::output_event(output, &context, "UserPromptSubmit")?;
+            }
         }
     }
     // Task 186 (docs/lore.md 11.11): a tool boundary is a safe point for an
     // urgent team message: Claude Code's PostToolUse hook returns it as added
     // context, never typed into the working composer. One file check per
     // tool call until such a message waits.
-    if kind == "PostToolUse" && string(&event, "agent_id").is_empty() && agent == "claude" {
-        if let Some(context) = teams::working::tool_context_for(string(&record, "name"), string(&record, "run_id")) {
+    if kind == "PostToolUse" {
+        let team = (string(&event, "agent_id").is_empty() && agent == "claude")
+            .then(|| teams::working::tool_context_for(string(&record, "name"), string(&record, "run_id")))
+            .flatten();
+        let advice = advisor_text.take_if(|_| advisor_event == Some("PostToolUse"));
+        if let Some(context) = join_context(team, advice) {
+            generated += context.len();
             agent_hint::output_event(output, &context, "PostToolUse")?;
         }
     }
     hook_mark("team_context");
+    // The Advisor's context went out (an output error returned above): its
+    // marker keeps the same revision from being sent again.
+    if let Some(advisor) = advisor.filter(|_| advisor_text.is_none()) {
+        record["advisor_context"] = advisor.marker;
+    }
+    if generated > 0 {
+        record["generated_context"] = json!({"run_id":record["run_id"],
+            "conversation_id":record["conversation_id"],"bytes":generated,"at":now()});
+    }
     let edit_store = edit_store(&record, &event, &agent);
     // The ready conversation and its proof become visible in the same atomic
     // record update; hook() performs no later proof-only binding write.
@@ -2970,6 +3049,27 @@ mod tests {
         assert!(joined.starts_with("Hint for this agent.") && joined.contains("Zerus tasks are this project's shared task list"));
         assert_eq!(start_context(None, None), None);
         assert_eq!(start_context(Some("Only a hint.".into()), None).as_deref(), Some("Only a hint."));
+    }
+
+    #[test]
+    fn advisor_context_uses_only_supported_main_hook_output() {
+        let event = |name, child| json!({"hook_event_name":name, "agent_id":child});
+        for agent in ["claude", "codex"] {
+            assert_eq!(advisor_context_event(agent, &event("SessionStart", ""), true), Some("SessionStart"));
+            assert_eq!(advisor_context_event(agent, &event("PostToolUse", ""), true), Some("PostToolUse"));
+        }
+        assert_eq!(advisor_context_event("kimi", &event("UserPromptSubmit", "main"), true), Some("UserPromptSubmit"));
+        assert_eq!(advisor_context_event("kimi", &event("PostToolUse", "main"), true), None);
+        assert_eq!(advisor_context_event("kimi", &event("UserPromptSubmit", "main"), false), Some("UserPromptSubmit"));
+        for agent in ["claude", "codex"] {
+            assert_eq!(advisor_context_event(agent, &event("UserPromptSubmit", ""), false), None);
+        }
+        for agent in ["claude", "codex", "kimi"] {
+            assert_eq!(advisor_context_event(agent, &event("UserPromptSubmit", "child"), true), None);
+            let mut warming = event("UserPromptSubmit", "");
+            warming["keep_warm"] = json!("prompt");
+            assert_eq!(advisor_context_event(agent, &warming, true), None);
+        }
     }
 
     #[test]

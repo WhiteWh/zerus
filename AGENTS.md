@@ -38,10 +38,14 @@ Product lead and coordinator reviews follow the [product lead operating agreemen
 
 ## Work tracking and memory
 
-Use the `beads` skill in `.agents/skills/beads/SKILL.md` and run `bd prime` at
-session start and after compaction. Use `bd` for all durable tasks and blockers.
-Zerus product tasks received through `hgs task` are separate from Beads engineering
-tracking. For a direct request already being worked on, agents use `hgs task add
+Use one primary card for each deliverable. Use `hgs task` for direct requests
+and ordinary assignments. Use the [Beads skill](.agents/skills/beads/SKILL.md)
+and `bd` for engineering work that needs an epic, dependent subtasks or tracked
+blockers. When a bead needs a separate assignment and acceptance in Zerus,
+reference its ID on the Zerus task. Record execution reports in Zerus and
+engineering dependencies in the existing bead.
+
+For a direct request already being worked on, agents use `hgs task add
 --start` or `hgs task start REF`; plain add queues work for later. Reports by the
 exact pinned agent move its unsent queued task to In review as well.
 Use exactly one acknowledgement command supplied by the original task prompt.
@@ -53,21 +57,22 @@ explicit legacy start prints the ordinary report command and creates no UUID.
 A history-only report succeeded as a history write but did not move the task;
 do not retry a duplicate or infer the latest attempt. Older managed prompts
 without the pinned command need the person's acceptance or a new resend.
-Use `bd remember --key <key> "<decision>"` for concise, shareable project memory.
+Use `bd memories <keyword>` for historical Beads decisions. For a workflow
+refresher, use `bd prime --no-memories`. After compaction, recover the current
+task ID and its latest checkpoint from the handoff or task record.
 Do not create separate TODO or MEMORY files. Read current source before carrying
 forward a historical limitation.
 
 The source of truth is the Dolt database inside `.beads/` (currently
 `.beads/embeddeddolt/` with the embedded backend). Synchronize with `bd dolt push/pull` over
 `refs/dolt/data`; `.beads/issues.jsonl` is a passive export, not a sync protocol.
-New clones should run `bd init --non-interactive --prefix zerus`, then `bd prime`.
+To initialize Beads in a new clone, run `bd init --non-interactive --prefix zerus`.
 Never replace an existing database with a JSONL import during normal operation.
 
-If the optional shared-memory helper is installed, recall the project using
-`python3 "$HOME/.local/lib/hgdev-memory/memory.py" recall --client codex`.
-Use only the returned project wing. Store short verified decisions there; never
-upload credentials, private personal data, transcripts or full prompts.
-Repository documentation owns specifications; Beads owns tasks and blockers.
+Find the MemPalace wing with `python3 "$HOME/.local/lib/hgdev-memory/memory.py" scope`.
+Search that wing for task-specific history and checkpoint short verified decisions.
+Keep credentials, private personal data, transcripts and full prompts out of shared
+memory. Repository documentation owns specifications.
 
 Search code and documentation through CodeLore (owner, 2026-11-10): `lore atlas
 search "what it does"` in a checkout finds code and Markdown by words, terms and

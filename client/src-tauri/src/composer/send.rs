@@ -4109,32 +4109,54 @@ impl Composers {
         self.finish_clear(key, captured.target.clone(), dismiss_prompt, dispatch)
     }
 
-    /// A confirmed successor discards ordinary uncertainty belonging to its
-    /// predecessor, never a marked fresh Send or successor-conversation send.
+    /// Clear retires an ordinary predecessor's uncertainty. A fresh Send also
+    /// needs its own submitted receipt before the original draft can leave.
     pub(super) fn settle_fresh_clear(&self) {
         let mut hub = self.lock();
-        let Some((key, clear)) = self.context(&hub)
-            .and_then(|ctx| ctx.clear_proof().map(|clear| (ctx.key.clone(), clear)))
-            .filter(|(_, clear)| clear.successor.is_some())
+        let Some((key, clear, submitted)) = self.context(&hub).and_then(|ctx| {
+            let clear = ctx.clear_proof().filter(|clear| clear.successor.is_some())?;
+            let submitted = ctx.details.as_deref()
+                .and_then(|details| details["codex_clear_submitted_request_id"].as_str())
+                .map(str::to_owned);
+            Some((ctx.key, clear, submitted))
+        })
         else {
             return;
         };
         let Some(composer) = hub.composers.get_mut(&key) else {
             return;
         };
-        let pre_clear = composer.checkpoint.as_ref().is_some_and(|checkpoint| {
-            checkpoint.fresh_clear_id.is_none()
-                && checkpoint.run_id == clear.run_id
-                && checkpoint.conversation_id == clear.predecessor
-        });
-        if !composer.uncertain || !pre_clear || composer.sending || composer.delivering.is_some() {
+        if !composer.loaded || !composer.uncertain || composer.sending || composer.delivering.is_some() {
             return;
         }
+        let Some(checkpoint) = composer.checkpoint.as_ref().filter(|checkpoint| {
+            checkpoint.run_id == clear.run_id && checkpoint.conversation_id == clear.predecessor
+        }) else {
+            return;
+        };
+        let fresh = checkpoint.fresh_clear_id.as_deref();
+        if fresh.is_some() && (fresh != Some(clear.id.as_str())
+            || submitted.as_deref() != Some(checkpoint.request_id.as_str())
+            || !checkpoint.valid())
+        {
+            return;
+        }
+        let clear_draft = fresh.is_some() && checkpoint.retry_of.is_none()
+            && !composer.attaching && composer.recording_owner.is_none()
+            && message_digest(&composer.draft.text, &composer.draft.attachments) == checkpoint.message_sha256;
         composer.uncertain = false;
         composer.error = false;
         composer.notice.clear();
         composer.checkpoint = None;
         composer.kept = None;
+        if clear_draft {
+            composer.draft = attachments::Draft::default();
+            composer.position = 0;
+            composer.anchor = 0;
+            composer.attachments_changed();
+            composer.text_epoch += 1;
+            composer.confirmed_send_epoch = Some(composer.text_epoch);
+        }
         self.save(composer);
     }
 
@@ -5060,7 +5082,7 @@ pub(crate) mod tests {
         details["codex_clear_send_pending"] = json!(false);
         assert!(details.get("fresh_clear_entered").is_none());
         lock(&fake.row).conversation_id = Some("conv-2".into());
-        update = state(details);
+        update = state(details.clone());
         update.activity[0].computer = ComputerId::local();
         c.observe(&update);
         let after = c.current().unwrap();
@@ -5073,6 +5095,23 @@ pub(crate) mod tests {
         c.tick();
         assert_eq!(offers.load(Ordering::SeqCst), 2);
         assert!(lock(&fake.calls).is_empty());
+
+        details["codex_clear_submitted_request_id"] = json!(uuid::Uuid::new_v4());
+        update = state(details.clone());
+        update.activity[0].computer = ComputerId::local();
+        c.observe(&update);
+        assert!(c.current().unwrap().uncertain);
+
+        details["codex_clear_submitted_request_id"] = json!(original.request_id);
+        update = state(details);
+        update.activity[0].computer = ComputerId::local();
+        c.observe(&update);
+        let confirmed = c.current().unwrap();
+        assert!(!confirmed.uncertain && !confirmed.status_error);
+        assert!(confirmed.text.is_empty() && confirmed.attachments.is_empty());
+        assert_eq!(confirmed.confirmed_send_epoch, Some(confirmed.text_epoch));
+        assert!(c.lock().composers[&key].checkpoint.is_none());
+        assert_eq!(offers.load(Ordering::SeqCst), 2);
     }
 
     #[test]

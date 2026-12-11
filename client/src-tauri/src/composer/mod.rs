@@ -369,6 +369,9 @@ pub struct ComposerView {
     pub loaded: bool,
     pub rev: u64,
     pub text_epoch: u64,
+    /// This epoch removed a confirmed send. The editor may have newer typing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_send_epoch: Option<u64>,
     pub text: String,
     pub position: i64,
     pub anchor: i64,
@@ -501,6 +504,7 @@ pub(crate) struct Composer {
     pub(crate) form_state: Map<String, Value>,
     pub(crate) rev: u64,
     pub(crate) text_epoch: u64,
+    confirmed_send_epoch: Option<u64>,
     pub(crate) sending: bool,
     pub(crate) recording_owner: Option<String>,
     pub(crate) waiting: Option<String>,
@@ -592,6 +596,7 @@ impl Composer {
             form_state: Map::new(),
             rev: 0,
             text_epoch: 0,
+            confirmed_send_epoch: None,
             sending: false,
             recording_owner: None,
             waiting: None,
@@ -1226,8 +1231,13 @@ impl Composers {
         composer.storage_error = loaded.storage_error;
         composer.text_epoch += 1;
         composer.attachments_changed();
+        let fresh = composer.checkpoint.as_ref().is_some_and(|checkpoint| checkpoint.fresh_clear_id.is_some());
         self.trim(&mut hub);
+        let check_receipt = fresh && hub.open_key.as_deref() == Some(key);
         drop(hub);
+        if check_receipt {
+            self.settle_fresh_clear();
+        }
         self.changed();
     }
 
@@ -2172,6 +2182,7 @@ impl Composers {
             loaded: composer.loaded && !composer.renaming,
             rev: composer.rev,
             text_epoch: composer.text_epoch,
+            confirmed_send_epoch: composer.confirmed_send_epoch.filter(|epoch| *epoch == composer.text_epoch),
             text: if composer.sending {
                 String::new()
             } else {

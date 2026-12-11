@@ -1,7 +1,7 @@
-import { For, Show, Switch, Match, Suspense, lazy, createEffect, createMemo, createSignal, onCleanup, onMount, on, type JSX } from "solid-js";
+import { For, Show, Switch, Match, Suspense, lazy, createEffect, createMemo, createResource, createSignal, onCleanup, onMount, on, type JSX } from "solid-js";
 import { Portal, isServer } from "solid-js/web";
 import { Icon } from "../lib/icons";
-import { selected, setSubagentOpen, setDetailTab, setSelectedKey, subagentOpen, setMenu } from "../../store/ui";
+import { selected, setSubagentOpen, setDetailTab, setSelectedKey, subagentOpen, setMenu, now } from "../../store/ui";
 import { inspectorOpen, inspectorTab, inspectorWidth, inspectorClosed, setInspectorOpen, setInspectorTab, setInspectorWidth, toggleInspectorCard, panelGeometry, inspectorHint, INSPECTOR_TABS, type InspectorTab } from "../../store/inspector";
 import { followedFor, detailsFor, copyIdentity, copy, notify, updating } from "../../store/actions";
 import { ironRuleCounts } from "../../store/ironRuleCounts";
@@ -9,7 +9,7 @@ import { newSessionFromWorktree } from "./newsession-view";
 import { KeepWarmRow } from "./KeepWarmRow";
 import { catalogStatus, catalogRoots } from "./worktree-dialogs";
 import { openWorktreeReview, worktreeReviewDialog } from "../../store/worktreeCleanup";
-import { computerOffline, orderedRows } from "../../store/catalog";
+import { catalog, computerOffline, orderedRows, sessionRowId } from "../../store/catalog";
 import { groupOf, grouping, INBOX } from "../../store/organization";
 import { detailsFromInspection, sessionIdentity, snapshotOf, terminal as hasTerminal } from "./actions-ui";
 import { tasks } from "../../store/tasks";
@@ -23,6 +23,8 @@ import { agentKind } from "../../store/catalog";
 import { AgentBadge } from "./SessionCard";
 import { duration, memberStatus, stateLabel, stateTone } from "../teams/team-model";
 import { roleStyle } from "../teams/roles";
+import { advisorFieldOf, advisorOverdue, advisorStateLabel, type AdvisorField } from "./advisor-view";
+import { AdvisorPicker } from "./AdvisorPicker";
 import { machineCards } from "../../store/machines";
 import { flag } from "../../store/settings";
 import { SessionLeadPanel } from "./SessionLeadPanel";
@@ -39,6 +41,8 @@ import { tr, trNoop } from "../../i18n";
 import { accountsPage } from "../../store/accounts";
 import { openFilterAccounts } from "../../store/accountFilters";
 import { sessionUsageView } from "./session-usage-ui";
+import { SessionUsageBreakdown } from "./SessionUsageBreakdown";
+import { InspectorCard as Card } from "./InspectorCard";
 import { composer } from "../../store/composer";
 import * as bridge from "../../bridge";
 import { eventTimeOf } from "../lib/dates";
@@ -64,13 +68,6 @@ const raw = () => selected() ? followedFor(selected()!.key).value : undefined;
 const SHELLS = new Set(["sh", "shell", "bash", "zsh", "pwsh"]);
 /** Computers whose account catalog the Inspector already asked for in this run. */
 const askedCatalogs = new Set<string>();
-function Card(props: { id: string; title: JSX.Element; aside?: JSX.Element; class?: string; classList?: Record<string, boolean>; onContextMenu?: JSX.EventHandler<HTMLElement, MouseEvent>; folded?: boolean; children: JSX.Element }) {
-  const open = () => cardOpen(props.id, !props.folded, inspectorClosed());
-  return <section class={`icard ${props.class ?? ""}`} classList={{ closed: !open(), ...props.classList }} onContextMenu={props.onContextMenu} data-section={props.id}><header class="icard-head">
-    <button class="icard-toggle" aria-expanded={open()} aria-controls={`icard-${props.id}`} onClick={() => toggleInspectorCard(cardKey(props.id, !props.folded))}><span class="icard-title">{props.title}</span><Icon name="chevron-down" size={12} class="icard-chev" /></button>
-    <Show when={props.aside}><span class="icard-aside">{props.aside}</span></Show>
-  </header><Show when={open()}><div class="icard-body" id={`icard-${props.id}`}>{props.children}</div></Show></section>;
-}
 /**
  * A value row. With `copy` the whole row is a button: hover highlights it, the
  * copy mark shows at its right end, and a click copies that text (owner 2026-11-07).
@@ -336,15 +333,185 @@ function useDetails() {
 }
 function Details() {
   const { s, details, identity, value, rows, usage, context, clear, isOpenCode, account, accountText, accountCopy, home, profileId } = useDetails();
+  const advisorScope = createMemo(() => {
+    const row = s();
+    return row?.sessionId && !row.archiveId && row.state !== "archived"
+      ? { computer: row.computer, requester: row.sessionId, online: !computerOffline(row.computer),
+          run: row.runId || "", conversation: row.conversationId || "",
+          bindingId: row.advisorBindingId }
+      : undefined;
+  });
+  // These reads update only the Advisor card. Even the initial pending read
+  // must leave the inspector visible inside its lazy import's Suspense.
+  const [advisorSettings, { refetch: refetchAdvisor }] = createResource(advisorScope, async (scope) => {
+    if (!scope?.online) return undefined;
+    const data = await bridge.advisorBinding(scope.computer, scope.requester).catch(() => undefined);
+    return { scope, data };
+  }, { initialValue: undefined });
+  const advisorRead = () => {
+    const answer = advisorSettings.latest;
+    const scope = advisorScope();
+    if (answer?.scope.requester === scope?.requester && answer?.scope.computer === scope?.computer) return answer?.data;
+  };
+  // The bounded open-wait journal read. A failed read is distinct from an
+  // empty journal: the field then never claims the absence of a wait.
+  const [advisorWaits, { refetch }] = createResource(advisorScope, async (scope) => {
+    if (!scope?.online || !scope.run || !scope.conversation) return undefined;
+    return bridge
+      .advisorConsulting(scope.computer, scope.requester, scope.run, scope.conversation)
+      .then((waits) => ({ scope, waits, failed: false }))
+      .catch(() => ({ scope, waits: [], failed: true }));
+  }, { initialValue: undefined });
+  // The wait journal is durable local state that changes as waits are
+  // acknowledged and settled: a bounded refetch tick keeps the field's
+  // evidence current between selections, and a cancel refetches immediately.
+  const waitTick = useNow(30_000);
+  createEffect(on(waitTick, () => {
+    const scope = advisorScope();
+    if (scope?.online && scope.run && scope.conversation) void refetch();
+  }, { defer: true }));
+  const advisor = createMemo<AdvisorField | undefined>(() => {
+    const scope = advisorScope();
+    if (!scope?.online) return undefined;
+    const read = advisorRead();
+    if (!read) return undefined;
+    const binding = read.binding;
+    if (binding === undefined) return undefined;
+    if (binding === null) return { state: "none" };
+    // The live view is the catalog row of the exact durable session ID and its
+    // bound conversation: one map read through the catalog's durable-identity
+    // index, never a catalog scan — it follows a rename but never resolves a
+    // changed conversation under the same ID. No row: the binding no longer
+    // resolves to a saved session.
+    const rowId = sessionRowId().get(
+      `${scope.computer}\n${binding.advisor.session_id}\n${binding.advisor.conversation}`,
+    );
+    const row = rowId === undefined ? undefined : catalog.rows[rowId];
+    if (!row) return advisorFieldOf(binding, null, now());
+    const result = advisorWaits.latest;
+    const journal = result?.scope === scope ? result : undefined;
+    return advisorFieldOf(binding, {
+      identity: { name: row.name, agent: row.cmd, account: row.accountId || "" },
+      processState: row.processState,
+      activity: row.activity,
+      run: row.runId || "",
+      key: row.key,
+      waits: journal?.waits ?? [],
+      waitsFailed: journal?.failed,
+    }, now());
+  });
+  const [advisorPicker, setAdvisorPicker] = createSignal<{
+    computer: string; requester: string; assigned: boolean;
+  }>();
+  const openAdvisorPicker = () => {
+    const scope = advisorScope();
+    const data = advisorRead();
+    if (scope?.online && data) setAdvisorPicker({ ...scope, assigned: !!data.binding });
+  };
+  const advisorName = () => advisor()?.identity?.name ?? tr(advisor() ? "none" : "Not reported");
+  // The manual continuation path: cancel the exact overdue open wait. The
+  // deliberate owner operation changes only that dependency; the journal is
+  // refetched so the field never replays a cancelled wait.
+  const [waitCancelBusy, setWaitCancelBusy] = createSignal(false);
+  const cancelAdvisorWait = async () => {
+    const scope = advisorScope();
+    const wait = advisor()?.openWait;
+    const machine = machineCards[scope?.computer ?? ""]?.machine_id;
+    if (!scope?.online || !wait || !machine || waitCancelBusy()) return;
+    setWaitCancelBusy(true);
+    try {
+      await bridge.waitCancel(scope.computer, machine, wait.wait_id, scope.run, scope.conversation);
+      await refetch();
+    } catch {
+      // A refusal leaves the wait open and is shown by the field's own
+      // evidence on the next read; it is never replayed automatically.
+    } finally {
+      setWaitCancelBusy(false);
+    }
+  };
+  // The advisor's account through the existing account mechanism: its label,
+  // plan and profile mark when the catalog knows the account, else the
+  // recorded account string alone.
+  const advisorAccount = createMemo(() => {
+    const scope = advisorScope();
+    const binding = advisorRead()?.binding;
+    if (!scope?.online || !binding) return undefined;
+    return sessionAccount(
+      { computer: scope.computer, cmd: binding.advisor.agent, accountProvider: binding.advisor.agent, accountId: binding.advisor.account },
+      accountsPage(),
+    );
+  });
+  const advisorAccountText = () => {
+    const a = advisorAccount()?.account, plan = a?.usage.identity.plan;
+    if (a) return plan ? tr("%1 (%2)", a.label || tr("Unnamed account"), plan) : a.label || tr("Unnamed account");
+    return "";
+  };
   return <div class="insp-body"><Card id="details-id" title={tr(identity().title)}><Row icon="key-round" mono title={tr(identity().title)} copy={identity().value || undefined} copyName={tr("Copy %1: %2", tr(identity().title), identity().value)} onCopy={() => void copyIdentity(snapshotOf(s()), details())}>{value(identity().value)}</Row></Card>
     <Card id="details-session" title={tr("Session")}><Row icon="message-square" label={tr("name")} mono title={s().name} copy={s().name}>{s().name}</Row><Row icon="monitor" label={tr("machine")} copy={s().machine}>{s().machine}</Row><Row icon="folder" label={tr("directory")} mono title={s().cwdPath} copy={s().cwdPath}>{value(s().cwdPath)}</Row><Row icon="git-branch" label={tr("branch")} copy={s().branch}>{value(s().branch)}</Row><Row icon="layers" label={tr("project")} copy={grouping().headers.find((p) => p.id === groupOf(s().key))?.name}>{grouping().headers.find((p) => p.id === groupOf(s().key))?.name ?? tr("Not reported")}</Row><Row icon="clock" label={tr("last event")}>{s().updatedAt ? eventTimeOf(new Date(s().updatedAt! * 1000)) : tr("Not reported")}</Row><Show when={s().state !== "archived"}><KeepWarmRow session={s()} inspected={raw()} online={!computerOffline(s().computer)} /></Show></Card>
     <IronRulesCard session={s()} />
     <ChangesCard session={s()} id="changes" />
     <Card id="details-account" title={tr("Account")}><Row icon="user-round-cog" label={tr("account")} title={profileId() ? tr("Profile %1", profileId()) : undefined} copy={accountCopy()} tail={<Show when={account().tag}><span class="acct-pid tabular" title={tr("Profile %1", profileId())}>{account().tag}</span></Show>}>{accountText()}</Row><Row icon="hard-drive" label={tr("agent home")} mono title={home() || undefined} copy={home() || undefined}>{value(homeShort(home()))}</Row><Row icon="sparkles" label={tr("model")} copy={s().model || undefined}>{value(s().model)} {s().effort}</Row></Card>
     <Card id="details-lead" title={tr("Session lead")}><SessionLeadPanel /></Card>
+    <Card id="details-advisor" title={tr("Advisor")} aside={
+      <Show when={advisor()?.identity}><span class="muted">{advisorStateLabel(advisor()!.state)}</span></Show>
+    }>
+      <Row icon="bot" mono={!!advisor()?.identity} tail={<>
+        <Show when={advisor()?.key}>{(key) => (
+          <button type="button" class="icon-btn small" title={tr("Open the advisor session")}
+            aria-label={tr("Open the advisor session")}
+            onClick={() => { setSelectedKey(key()); setDetailTab("activity"); }}>
+            <Icon name="external-link" size={14} />
+          </button>
+        )}</Show>
+        <Show when={advisor()?.reference}>{(reference) => (
+          <button type="button" class="icon-btn small" title={tr("Copy advisor reference")}
+            aria-label={tr("Copy advisor reference")} onClick={() => void copyValue(reference())}>
+            <Icon name="copy" size={14} />
+          </button>
+        )}</Show>
+      </>}>
+        <Show when={advisorScope()?.online && advisorRead()} fallback={advisorName()}>
+          <button type="button" class="link advisor-value" aria-haspopup="dialog"
+            title={advisor()?.identity?.name || tr("Choose an advisor")} onClick={openAdvisorPicker}>
+            <span class="ell">{advisorName()}</span><Icon name="chevron-down" size={13} />
+          </button>
+        </Show>
+      </Row>
+      <Show when={advisor()}>
+        <Show when={advisor()!.identity}>
+          <Row icon="cpu" label={tr("agent")} copy={advisor()!.identity?.agent}>{value(advisor()!.identity?.agent)}</Row>
+          <Row icon="user-round-cog" label={tr("account")} copy={advisorAccount()?.account?.usage.identity.email || advisorAccount()?.account?.label || advisor()!.identity?.account}
+            tail={<Show when={advisorAccount()?.tag}><span class="acct-pid tabular" title={advisorAccount()?.profile?.id ? tr("Profile %1", advisorAccount()!.profile!.id) : undefined}>{advisorAccount()!.tag}</span></Show>}>
+            {advisorAccountText() || value(advisor()!.identity?.account)}
+          </Row>
+        </Show>
+        <Show when={advisor()!.openWait && advisor()!.state !== "consulting"}>
+          <div class="hint">{advisor()!.openWait!.overdue || advisorOverdue(advisor()!.openWait!, now())
+            ? tr("The advisor's open wait is past its deadline; the manual continuation path applies.")
+            : tr("An open advisor wait is not evidence for this consultation; it stays unknown and is never replayed.")}</div>
+          <Show when={advisor()!.openWait!.overdue || advisorOverdue(advisor()!.openWait!, now())}>
+            <button type="button" class="btn small" disabled={waitCancelBusy()} onClick={() => void cancelAdvisorWait()}>{tr("Cancel the open wait")}</button>
+          </Show>
+        </Show>
+        <Show when={advisor()!.waitsFailed && !advisor()!.openWait}>
+          <div class="hint">{tr("The open-wait journal could not be read; this field shows the live advisor alone.")}</div>
+        </Show>
+      </Show>
+      <Show when={advisorPicker()} keyed>{(scope) => (
+        <AdvisorPicker computer={scope.computer} requester={scope.requester} assigned={scope.assigned}
+          onClose={() => setAdvisorPicker(undefined)}
+          onChanged={() => {
+            setAdvisorPicker(undefined);
+            void refetchAdvisor();
+            void refetch();
+          }} />
+      )}</Show>
+    </Card>
     <Card id="details-usage" title={tr("Session usage")}><Show when={rows().length} fallback={<div class="hint">{tr("No native usage reported for this conversation yet.")}</div>}><table class="usage"><tbody><For each={rows()}>{([label, val]) => <Show when={val !== tr("Not reported")} fallback={<tr><td>{label}</td><td class="tabular">{val}</td></tr>}>
       <tr class="copyable" tabindex="0" role="button" title={tr("Click to copy")} aria-label={tr("Copy %1: %2", label, val)} onClick={() => void copyValue(val)}
-        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void copyValue(val); } }}><td>{label}</td><td class="tabular"><span class="u-val">{val}<CopyMark /></span></td></tr></Show>}</For></tbody></table><Show when={usage().costNote}><div class="hint">{usage().costNote}</div></Show><div class="hint">{usage().footer}</div></Show></Card>
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); void copyValue(val); } }}><td>{label}</td><td class="tabular"><span class="u-val">{val}<CopyMark /></span></td></tr></Show>}</For></tbody></table><Show when={usage().costNote}><div class="hint">{usage().costNote}</div></Show><div class="hint">{usage().footer}</div></Show>
+    </Card>
+    <SessionUsageBreakdown usage={object(raw()).session_usage} wait={object(raw()).coordination_wait} />
     <Show when={!subagentOpen()}><div class="insp-foot"><span class="muted" title={context()?.tooltip}>{tr("Context: %1", context()?.text || tr("Not reported"))}</span><span class="grow" />
       <Show when={isOpenCode()} fallback={<button class="btn small" title={clear()?.reason || undefined} disabled={!clear()?.enabled} onClick={() => composer.openClear()}>{clear()?.running ? tr("Clearing…") : tr("Clear session…")}</button>}>
         <OpenCodeContextActions row={s()} details={details()} offline={computerOffline(s().computer)} busy={updating(s().computer, s().name)} />

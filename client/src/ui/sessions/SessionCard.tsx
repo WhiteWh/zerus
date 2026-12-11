@@ -245,6 +245,21 @@ export function SupervisedMark(props: { session: Session }) {
   );
 }
 
+export function AdvisorMark(props: { session: Session; onOpen?: (session: Session) => void }) {
+  return (
+    <Show when={props.session.advisorBindingId}>
+      <button type="button" class="sc-advisor accent" aria-label={tr("Open the advisor session")}
+        title={tr("Open the advisor session")} disabled={!props.onOpen}
+        onPointerDown={(event) => event.stopPropagation()}
+        onDblClick={(event) => event.stopPropagation()}
+        onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
+        onClick={(event) => { event.stopPropagation(); props.onOpen?.(props.session); }}>
+        <Icon name="message-square-reply" size={14} />
+      </button>
+    </Show>
+  );
+}
+
 // The prototype's agent artwork loads once, outside the entry chunk; until
 // then, and for agents without artwork, tiles show the provider glyph.
 const [agentLogos, setAgentLogos] = createSignal<Readonly<Record<string, readonly LogoPath[]>>>();
@@ -723,6 +738,7 @@ export function SessionCard(props: {
   onChip?: (kind: "services" | "background" | "git") => void;
   onCompact?: () => void;
   onOpenActivity?: () => void;
+  onOpenAdvisor?: (session: Session) => void;
   team?: Team;
   onToggleTeam?: () => void;
   onOpenTeam?: () => void;
@@ -784,6 +800,7 @@ export function SessionCard(props: {
             machine chip after it keep their whole box. */}
         <span class="sc-title ell" style={titleReserve(s().title, props.member ? 0 : 72)} title={s().name}>{s().title}</span>
         <FavoriteMark session={s()} />
+        <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
         <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
         <StatusBadge kind={kind()} caption={statusCaption(s())} heat={state().shown.heat} title={state().kind ? state().shown.tooltip : undefined} />
         <Show when={visibleUnreadReply(s(), computerConnected(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}>
@@ -994,7 +1011,7 @@ export function ContainerCard(props: { container: Container; selected: boolean; 
 
 export function CompactCard(props: { session: Session; selected: boolean; onExpand: () => void; team?: Team; onToggleTeam?: () => void;
   /** A session another one started: it keeps its own row, so no supervised arrow (task 467). */
-  fromParent?: { name: string; key?: string }; onOpenParent?: (key: string) => void; onOpenActivity?: () => void }) {
+  fromParent?: { name: string; key?: string }; onOpenParent?: (key: string) => void; onOpenActivity?: () => void; onOpenAdvisor?: (session: Session) => void }) {
   const s = () => props.session;
   // Tooltips hold still under the pointer (zerus-5ryrx).
   const described = steadyTitle(() => compactDescription(s()));
@@ -1007,6 +1024,7 @@ export function CompactCard(props: { session: Session; selected: boolean; onExpa
       <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
       <span class="sc-title ell" style={titleReserve(s().title, 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{s().title}</span>
       <FavoriteMark session={s()} />
+      <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
       <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} />
       <OptionalQuestionsChip session={s()} />

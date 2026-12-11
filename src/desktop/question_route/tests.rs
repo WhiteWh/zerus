@@ -126,6 +126,9 @@ mod inventory {
         // Context usage provenance and task notifications are not question cards.
         ("opencode", NotACard),
         ("opencode_native_step", NotACard),
+        // The advisor consultation's Activity projection: a task notice in the
+        // requester's own journal naming both sides, never a question card.
+        ("zerus_advisor", NotACard),
         ("zerus_child_policy", NotACard),
         ("process_tree", NotACard),
         ("provider_hook", NotACard),

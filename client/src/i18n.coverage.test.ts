@@ -28,6 +28,7 @@ const DYNAMIC_FILES: Record<string, string> = {
   "./ui/sessions/SessionList.tsx": "its filter and scope tables",
   "./ui/sessions/SessionCard.tsx": "the core's closed caption vocabulary and child states",
   "./ui/sessions/keep-warm.ts": "the host's keep-warm reasons, registered with trNoop",
+  "./ui/sessions/SessionUsageBreakdown.tsx": "the observed trigger and context source tables, registered with trNoop",
   "./ui/sessions/organization-ui.ts": "its selection-move counts and notice, registered with trNoop",
   "./ui/sessions/KeepWarmRow.tsx": "the core's keep-warm refusals, registered in keep-warm.ts",
   "./store/questionRouting.ts": "the core's question routing refusals, registered with trNoop",

@@ -59,6 +59,8 @@ const _: [(); 1200] = [(); size_of::<VnodeFile>()];
 // libc does not bind either flavor.
 const PROC_PIDLISTTHREADS: i32 = 6;
 const PROC_PIDTHREADPATHINFO: i32 = 10;
+// proc_info.h: the short BSD info exports the kernel's P_THCWD bit.
+const PROC_FLAG_THCWD: u32 = 0x100;
 #[repr(C)]
 struct ThreadPath {
     _thread: libc::proc_threadinfo,
@@ -322,6 +324,15 @@ fn thread_handles(pid: u32) -> io::Result<Option<Vec<u64>>> {
 /// native reported-no-vnode observation is accepted, not perpetual absence.
 /// A reported vnode survives a failed vn_getpath and must remain evidence.
 fn thread_cwds(pid: u32, deadline: Instant) -> io::Result<(Vec<libc::vnode_info_path>, bool)> {
+    bounded(0, deadline)?;
+    // Both thread chdir syscalls set P_THCWD when they install a cwd. The
+    // clear bit is evidence from the kernel even when multiple threads share
+    // a TSD handle. A set or unreadable bit still needs the ordinary scan.
+    if info::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO)
+        .is_ok_and(|short| short.pbsi_pid == pid && short.pbsi_flags & PROC_FLAG_THCWD == 0)
+    {
+        return Ok((Vec::new(), false));
+    }
     'attempt: for _ in 0..ATTEMPTS {
         bounded(0, deadline)?;
         let handles = match thread_handles(pid) {
@@ -411,11 +422,6 @@ fn member_with_holder(
         Err(e) if denied(&e) && root.is_none() => {}
         Err(e) => return Err(e),
     }
-    let (cwds, threads_denied) = thread_cwds(pid, deadline)?;
-    found |= cwds.iter().any(|cwd| inventory.contains(vnode_object(cwd)));
-    if threads_denied && root.is_some() {
-        return Err(limit());
-    }
     // Known native membership wins even when the cwd or another FD was denied.
     let denied = vnode_files(pid, deadline, |number, file| {
         let id = vnode_object(&file.vnode);
@@ -434,6 +440,11 @@ fn member_with_holder(
     if root.is_some() && (denied || !skipped) {
         return Err(limit());
     }
+    let (cwds, threads_denied) = thread_cwds(pid, deadline)?;
+    if threads_denied && root.is_some() {
+        return Err(limit());
+    }
+    found |= cwds.iter().any(|cwd| inventory.contains(vnode_object(cwd)));
     Ok(found)
 }
 
@@ -599,9 +610,7 @@ pub(super) fn programs_with_holder(
 pub(in crate::platform) fn sample(deadline: Instant) -> Result<WorktreeProcesses, String> {
     let deadline = deadline.min(Instant::now() + std::time::Duration::from_secs(2));
     let uid = unsafe { libc::getuid() };
-    let error = |detail: &str| {
-        format!("Running process coverage is incomplete: {detail}; review the worktree manually")
-    };
+    let error = |detail: &str| format!("Zerus could not finish checking running programs ({detail})");
     let mut pids = BTreeSet::new();
     for kind in [4, 5] {
         // Kernel effective-UID and real-UID rosters.
@@ -1004,11 +1013,12 @@ mod tests {
         assert!(error.contains("thread inspection is incomplete"));
     }
 
-    /// Native PATHINFO addresses only the first zero-TSD thread. A second
-    /// raw Mach thread can hold the checkout without that read showing it.
+    /// PATHINFO addresses only the first zero-TSD thread. The short BSD
+    /// flags distinguish processes without any private cwd from those for
+    /// which the alias prevents a complete observation.
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn a_unique_zero_is_read_but_aliased_zero_threads_never_prove_absence() {
+    fn aliased_thread_handles_need_the_kernel_flag_to_exclude_private_cwds() {
         use crate::test_process::macos_raw_threads::RawChild;
         let checkout = tempfile::tempdir().unwrap();
         let root = checkout.path().canonicalize().unwrap();
@@ -1031,7 +1041,29 @@ mod tests {
             assert_eq!(used, size_of::<ThreadPath>() as i32);
             unsafe { value.assume_init() }.cwd
         };
-        let single = RawChild::start(&outside, &root, 1);
+        let clear = RawChild::start(&outside, None, 2);
+        assert!(thread_handles(clear.pid()).unwrap().is_none());
+        assert!(thread_cwds(clear.pid(), soon()).unwrap().0.is_empty());
+        let process_cwd = RawChild::start(&root, None, 2);
+        assert!(thread_handles(process_cwd.pid()).unwrap().is_none());
+        {
+            let _owned = roster::owned(&[clear.pid(), process_cwd.pid()]);
+            let rows = programs(&inventory, soon()).unwrap();
+            assert!(!rows.iter().any(|row| row.pid == clear.pid()));
+            assert!(rows.iter().any(|row| row.pid == process_cwd.pid()));
+            let sampled = sample(soon()).unwrap();
+            assert!(sampled.membership_complete);
+            assert!(
+                sampled
+                    .paths
+                    .iter()
+                    .any(|(pid, path, _)| *pid == process_cwd.pid() && path == &root)
+            );
+        }
+        clear.finish();
+        process_cwd.finish();
+
+        let single = RawChild::start(&outside, Some(&root), 1);
         let handles = read_thread_handles(single.pid()).unwrap().unwrap();
         assert_eq!(handles.iter().filter(|h| **h == 0).count(), 1);
         assert!(thread_handles(single.pid()).unwrap().is_some());
@@ -1051,7 +1083,7 @@ mod tests {
         }
         single.finish();
 
-        let aliased = RawChild::start(&outside, &root, 2);
+        let aliased = RawChild::start(&outside, Some(&root), 2);
         let handles = read_thread_handles(aliased.pid()).unwrap().unwrap();
         assert_eq!(handles.iter().filter(|h| **h == 0).count(), 2);
         assert!(thread_handles(aliased.pid()).unwrap().is_none());

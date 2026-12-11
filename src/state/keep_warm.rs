@@ -946,7 +946,18 @@ fn round(owner: &str, entry: &Entry, panes: &Snapshot, now: f64,
             }
             save_runtime(owner, &next, verify)
         }
-        Step::Send => send(owner, entry, record.as_ref().unwrap(), if runtime.is_object() { runtime } else { json!({}) }, now, verify),
+        Step::Send => {
+            let record = record.as_ref().unwrap();
+            let mut runtime = if runtime.is_object() { runtime } else { json!({}) };
+            if let Some(reason) = crate::accounts::budget::hold(record, now) {
+                runtime["state"] = json!("waiting");
+                runtime["reason"] = json!(reason);
+                runtime["next_at"] = json!(now + 60.0);
+                return save_runtime(owner, &runtime, verify);
+            }
+            send(owner, entry, record, runtime, now, verify)
+        }
+
     }
 }
 

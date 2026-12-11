@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
+pub(super) mod economy;
+
 const MAX_READ: u64 = 32 * 1024 * 1024;
 
 /// Test seam for the lock race: signals when a scan of this exact cache is
@@ -272,6 +274,7 @@ fn has_numbers(value: &Value) -> bool {
 }
 
 fn observe(state: &mut Value, event: &Value, provider: &str, conversation: &str) {
+    economy::observe(state, event, provider, conversation);
     match provider {
         "codex" if event["type"] == "event_msg" && event["payload"]["type"] == "token_count" => {
             let info = &event["payload"]["info"];
@@ -421,6 +424,10 @@ fn output(state: &Value, provider: &str, partial: bool) -> Value {
         || state["context"]["used"].is_number();
     json!({"status":if available {"ok"} else {"unavailable"},"source":provider,
         "scope":"conversation","includes_subagents":false,"partial":partial,
+        "usage_by_trigger":state["traffic"]["by_trigger"],
+        "last_trigger":state["traffic"]["active"]["origin"],
+        "trigger_usage_partial":partial || state["trigger_usage_partial"] == true,
+        "context_inputs":state["context_inputs"],
         "totals":state["totals"],"last_request":state["last"],"requests":state["requests"],
         "prompt_cache":settled_cache(state),"context":state["context"],"model":state["model"],"cost_usd":state["cost_usd"],"cost_stale":state["cost_stale"],
         "cost_incomplete":state["cost_incomplete"],"extras":state["extras"]})
@@ -499,8 +506,10 @@ fn scanned(path: &Path, cache_path: &Path, provider: &str, conversation: &str) -
     let stamp = json!([identity.modified, identity.modified_nanos]);
     // Version 6 (2026-10-31): older samples fold per minute instead of being
     // dropped; a version-5 cache lost them, so it is read again from the start.
-    let rescan = state["version"] != 6;
-    if state["version"] != 6
+    // Version 7 (2026-12-11, upstream merge): the per-trigger economy (upstream's
+    // version 5) is counted from the start too.
+    let rescan = state["version"] != 7;
+    if state["version"] != 7
         || state["fingerprint"] != fingerprint
         || offset > meta.len()
         || (state["size"] == meta.len() && state["stamp"] != stamp)
@@ -509,7 +518,7 @@ fn scanned(path: &Path, cache_path: &Path, provider: &str, conversation: &str) -
         // span across the restart still reads both runs.
         let carried = state["history"].as_array().filter(|history| !history.is_empty() && !rescan).cloned();
         let truncated = state["history_truncated"] == true && !rescan;
-        state = json!({"version":6,"fingerprint":fingerprint,"totals":{},"seen":{},"context":{},"history":[],"codex_seen":{},"skipping":false});
+        state = json!({"version":7,"fingerprint":fingerprint,"totals":{},"seen":{},"context":{},"history":[],"codex_seen":{},"skipping":false});
         if let Some(history) = carried {
             state["history"] = Value::Array(history);
         }
@@ -519,6 +528,7 @@ fn scanned(path: &Path, cache_path: &Path, provider: &str, conversation: &str) -
         offset = 0;
         // Codex's last snapshot is cumulative; no need to replay its full log.
         if provider == "codex" && meta.len() > 8 * 1024 * 1024 {
+            state["trigger_usage_partial"] = json!(true);
             offset = meta.len() - 8 * 1024 * 1024;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|e| e.to_string())?;
@@ -719,7 +729,7 @@ pub(super) fn watch_seed(record: &Value, file: &mut File, identity: crate::platf
     let mut prefix = vec![0;size.min(256) as usize];
     file.read_exact(&mut prefix).ok()?;
     let fingerprint = format!("{}:{}:{:x}",identity.device,identity.inode,Sha256::digest(&prefix));
-    (state["version"] == 6 && state["fingerprint"] == fingerprint && state["offset"] == size
+    (state["version"] == 7 && state["fingerprint"] == fingerprint && state["offset"] == size
         && state["size"] == size && state["stamp"] == json!([identity.modified,identity.modified_nanos])
         && state["skipping"] != true).then_some(state)
 }

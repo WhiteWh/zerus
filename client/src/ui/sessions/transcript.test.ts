@@ -296,6 +296,73 @@ it("displays a typed child policy advisory as a system notice", () => {
     .toBe("Провайдер заблокировал запрос в сеансе " + child + ".");
 });
 
+it("displays a typed advisor consultation as a system notice naming both sides", () => {
+  const requester = "claude/zerus-work-a5495212/advisor";
+  const name = "codex/zerus-work-a5495212/advisor-review";
+  // The production notice constructor's wire format, asserted in Rust
+  // (the_notice_constructor_writes_the_wire_format_the_transcript_reads): a
+  // seconds `at`, a bare outcome word, and both sides' exact identity. The
+  // fixture mirrors those bytes so a wire-format regression cannot hide here.
+  const notice: ActivityEvent = {
+    seq: 1, type: "Notification", source: "zerus_advisor", origin: "task_notification",
+    detail: "Advisor consultation consulted by " + requester + " with " + name + " (codex) at checkpoint before-report-attempt.",
+    at: 11,
+    advisor_consultation: {
+      outcome: "consulted", requester_name: requester,
+      requester_reference: "zerus://session?machine=m1&name=claude%2Fexample%2Frequester&conversation=q1&run=rq1",
+      advisor_name: name, advisor_agent: "codex",
+      advisor_account: "advisor@example.invalid", checkpoint: "before-report-attempt", wait_id: "wa1",
+    },
+  };
+  const [item] = buildTranscript([notice]) as ActivityItem[];
+  expect(item.kind).toBe("system");
+  expect(item.sender).toBe("Advisor consultation");
+  const body = item.body ?? "";
+  expect(body).toContain("consulted");
+  // Both sides with their exact identity: the advisor and the requesting session.
+  expect(body).toContain("with " + name + " (codex)");
+  expect(body).toContain("Requested by " + requester);
+  expect(body).toContain("Account advisor@example.invalid");
+  expect(body).toContain("Checkpoint before-report-attempt; wait wa1");
+  // A different event type is never this notice.
+  expect(buildTranscript([{ type: "UserPromptSubmit", detail: notice.detail, at: 11 }]))
+    .toMatchObject([{ kind: "user" }]);
+  expect(translateWithCatalog(catalog, "ru", "Advisor consultation")).toBe("Консультация советника");
+  expect(translateWithCatalog(catalog, "ru", "consulted")).toBe("консультация состоялась");
+  expect(translateWithCatalog(catalog, "ru", "Requested by %1", requester)).toBe("Запрошено сессией " + requester);
+});
+
+it("displays Advisor assignment changes as system notices", () => {
+  const name = "codex/example/advisor";
+  const notices = (["assigned", "changed", "removed"] as const).map((change, seq): ActivityEvent => ({
+    seq, at: seq + 1, type: "Notification", source: "zerus_advisor", origin: "task_notification",
+    detail: `Advisor ${change} ${name}`,
+    advisor_assignment: { change, advisor_name: name },
+  }));
+  expect(buildTranscript(notices)).toMatchObject([
+    { kind: "system", sender: "Advisor", body: `Assigned ${name}` },
+    { kind: "system", sender: "Advisor", body: `Changed to ${name}` },
+    { kind: "system", sender: "Advisor", body: `Removed advisor ${name}` },
+  ]);
+});
+
+it("places delayed Advisor notices before a newer local terminal submission", () => {
+  const projection = createTranscriptProjection();
+  const previous: ActivityEvent = { seq: 1, at: 10, type: "Stop", detail: "Earlier response" };
+  const message = local("sent", false, { text: "Continue", submitted_at: 40, source: "zerus_terminal_status" });
+  expect(projection.build([previous], undefined, [message])).toMatchObject([{ body: "Earlier response" }, { body: "Continue" }]);
+
+  const notices = [20, 30].map((at, index): ActivityEvent => ({
+    seq: index + 2, at, type: "Notification", detail: "Advisor changed", source: "zerus_advisor",
+    origin: "task_notification", message_id: `assignment-${index}`,
+    advisor_assignment: { change: "changed", advisor_name: `codex/example/advisor-${index}` },
+  }));
+  expect(projection.build([previous, ...notices], undefined, [message])).toMatchObject([
+    { body: "Earlier response" }, { body: "Changed to codex/example/advisor-0" },
+    { body: "Changed to codex/example/advisor-1" }, { body: "Continue" },
+  ]);
+});
+
 describe("OpenCode inbox messages (ActivityView.cpp:1036-1038, 1072-1087; zerus-5wmh.13.6)", () => {
   const row = (delivery: string, message_id = "msg_queued01"): ActivityEvent =>
     ({ type: "UserPromptSubmit", at: 10, detail: "later", source: "opencode_native", message_id, delivery_state: delivery });
@@ -1162,6 +1229,28 @@ it("retires only the native message whose removal returned a confirmed receipt",
   projection.build([], scope, [], [], [outbox]);
   expect(projection.build([event], scope, [], [], [])).toMatchObject([{ id: "local-remove", receipt: "Not delivered" }]);
   expect(projection.build([event], scope, [], [], [], { removed: ["remove"], removedNative: ["msg_Removable"] })).toEqual([]);
+});
+
+it("keeps submitted receipts chronological when their earlier Activity window is replaced", () => {
+  const projection = createTranscriptProjection();
+  const scope = { run_id: "run", conversation_id: "conversation" };
+  const receipt = (id: string, queued_at: number) => ({
+    ...scope, request_id: id, preview: id, queued_at, attachments: [],
+  });
+  const terminalOnly = [receipt("second", 130), receipt("first", 110)];
+  const reply = (seq: number, at: number): ActivityEvent => ({ ...scope, type: "AgentMessage", seq, at, detail: `Reply ${seq}` });
+  const rows = (events: ActivityEvent[]) => projection.build(events, scope, [], [], [], { terminalOnly });
+
+  expect(rows([reply(1, 90), reply(2, 100), reply(3, 120)]).map(row => row.id))
+    .toEqual(["s1", "s2", "local-first", "s3", "local-second"]);
+  rows([reply(4, 140), reply(5, 150)]);
+  expect(rows([reply(4, 140), reply(5, 150), reply(6, 160)])).toMatchObject([
+    { id: "local-first", receipt: "Submitted to terminal" },
+    { id: "local-second", receipt: "Submitted to terminal" },
+    { id: "s4" }, { id: "s5" }, { id: "s6" },
+  ]);
+  expect(rows([reply(3, 120), reply(4, 140), reply(5, 150), reply(6, 160)]).map(row => row.id))
+    .toEqual(["local-first", "s3", "local-second", "s4", "s5", "s6"]);
 });
 
 it.each(["newer reply", "recorded context"] as const)("inserts the restored queue before later traffic starting with %s", start => {

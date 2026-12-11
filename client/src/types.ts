@@ -82,6 +82,7 @@ export interface ViewRow {
   notification_revision?: number | null;
   /** The host's Keep cache warm state (`hgs keep-warm`), when it reports one. */
   keep_warm?: KeepWarmState | null;
+  advisor_binding_id?: string;
   /** The host's per-child question route switch (zerus-sa9qn.32). */
   question_routing?: { send_to_parent: boolean; revision: number } | null;
   /** `created`, in whole seconds (it keys a conversation-less attention mark). */
@@ -471,6 +472,24 @@ export interface ActivityEvent {
     scope: "session";
     child: { name: string; session_id: string; run_id: string; conversation_id: string };
     event: { kind: "provider_policy"; source: string; event_id: string; turn_id: string; at: number };
+  };
+  /** The session Activity projection of one advisor consultation record: the
+   * outcome fact and both sides' exact identity — the requesting session and
+   * the advisor session — so Activity names the consultation the same way the
+   * task history does. Advisory metadata only. */
+  advisor_consultation?: {
+    outcome: string;
+    requester_name: string;
+    requester_reference: string;
+    advisor_name: string;
+    advisor_agent: string;
+    advisor_account: string;
+    checkpoint: string;
+    wait_id: string;
+  };
+  advisor_assignment?: {
+    change: "assigned" | "changed" | "removed";
+    advisor_name: string;
   };
   /** OpenCode's inbox: a waiting message is `queued`, and after Stop it stays `not_delivered` until it is sent or removed. */
   delivery_state?: string;
@@ -1115,6 +1134,7 @@ export interface TerminalOutboxReceipt {
 
 export interface ComposerView {
   handle: number; key: string; subagent?: { agent_id: string; send_supported: boolean; hint: string } | null; loaded: boolean; rev: number; text_epoch: number; text: string; position: number; anchor: number;
+  confirmed_send_epoch?: number;
   attachments: AttachmentView[]; removed: string | null; attaching: boolean; sending: boolean; recording?: boolean; waiting: string | null; uncertain: boolean;
   /** The desktop service still sends this draft's message: no Allow retry, and its status is not an error. */
   delivery_pending?: boolean;

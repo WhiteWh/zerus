@@ -1,35 +1,42 @@
 Wait for another session's result (hgs guide wait)
 
-Declare a wait when your work depends on a result from an independent
-session. Prose, an idle agent or a native Stop never completes one. Requests
-need a lowercase canonical UUID: uuidgen | tr A-F a-f.
+Declare a wait before assigning independent work. Prose, idleness and native
+Stop never finish it. Use a fresh lowercase UUID for each operation.
 
-Waiter, before sending the assignment:
-  echo '{"request_id":"UUID","producer_reference":"zerus://...","label":"Review the patch"}' |
-    hgs wait begin --json
-  The producer reference comes from hgs [@h] reference SESSION --json | jq -r .uri
-  Keep request_id to retry the same declaration. Send the producer the
-  response's reply_ticket, your host and your session name with the task.
+Waiter
+  Send request_id, producer_reference and label to hgs wait begin --json.
+  Get the reference from hgs [@h] reference SESSION --json | jq -r .uri.
+  Send the returned reply_ticket, your host and session name to the producer.
+  Use the original request_id to recover the same declaration.
 
-Producer, after receiving a ticket:
-  acknowledge:  ticket fields + new request_id | hgs @WAITER_HOST wait ack --json
-  deliver the result with hgs send to the waiter's session (hgs guide send),
-  then finish:  ticket fields + new request_id + result_request_id (that
-                send's request_id) | hgs @WAITER_HOST wait finish --json
+Producer
+  Acknowledge with ticket fields + new request_id | hgs @WAITER_HOST wait ack --json.
+  Deliver the result with hgs send (see hgs guide send).
+  Finish with ticket fields + new request_id + the send's request_id as result_request_id |
+    hgs @WAITER_HOST wait finish --json.
 
-Check a missing result from the waiting session on the producer's computer:
-  hgs wait check-provider --json with the wait_id.
-  Use an acknowledged wait with an exact producer run. A verified provider
-  policy refusal records one observation for the parent. The wait stays open
-  for its original result. Preserve prior results and continue independent work.
-  A transient error or an unreadable result cannot prove non-delivery.
+Check a missing result with hgs wait check-provider --json and wait_id on
+its producer's computer. Use an acknowledged wait with the exact producer
+run. A verified provider refusal records evidence and keeps the wait open.
+An unreadable result cannot prove non-delivery.
 
-For a fresh, locally supervised Codex child, its verified parent can read one
-session-level policy_advisory with hgs parent CHILD --json and
-action "read", expected_run_id and expected_conversation_id for the child.
-The advisory identifies a native event. It leaves all waits as they are.
+A verified parent can read a fresh local Codex child's policy_advisory
+with hgs parent CHILD --json and action "read", expected_run_id and
+expected_conversation_id. This leaves the waits open.
 
-Cancel an abandoned wait: hgs wait cancel --json with request_id, wait_id,
-waiter_machine, expected_run_id and expected_conversation_id.
-List open and settled waits: hgs wait list --json with expected_run_id and
-expected_conversation_id; pass next_cursor as before for older entries.
+Cancel an abandoned wait with hgs wait cancel --json and request_id,
+wait_id, waiter_machine, expected_run_id and expected_conversation_id.
+List with hgs wait list --json and expected_run_id and
+expected_conversation_id. Pass next_cursor as before for older entries.
+
+For Advisor, send the reserved advisor_request unchanged. The producer uses
+its ticket's result_request_id for the guarded send. See docs/agent-coordination.md.
+
+External CI, build and Ops results
+  From the waiter, send request_id and label to hgs wait begin-external --json.
+  Give only the reply_ticket to the job. Finish the turn or leave the job in the background.
+  Publish ticket fields + result | hgs @WAITER_HOST wait publish-external --json.
+  Send up to 2048 bytes of plain text. The exact conversation receives one
+  guarded input. Repeating the same result reads its status.
+  On budget_deferred, retain the result until usage refreshes, then retry it.
+  On unconfirmed delivery, inspect the original before opening another wait.

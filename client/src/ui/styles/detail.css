@@ -85,6 +85,7 @@
   .activity-wrap { --col: calc(900px * var(--content-scale, 1)); flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .activity { flex: 1; min-height: 0; display: flex; }
   .act-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scroll-behavior: smooth; will-change: transform; }
+  .act-scroll[aria-busy="true"] { visibility: hidden; }
   /* It takes the focus only from code (a toolbar chip that hides), as Qt's browser does; no ring. */
   .act-scroll:focus { outline: none; }
   .act-col { position: relative; box-sizing: border-box; min-height: 100%; width: min(var(--col), calc(100% - 32px)); margin: 0 auto; padding: 10px 0 18px; display: flex; flex-direction: column; gap: 10px; font-size: calc(var(--fs-base) * var(--content-scale, 1)); }
@@ -497,6 +498,7 @@
     border-radius: var(--z-radius-dialog); background: var(--z-color-pane); overflow: hidden;
     animation: insp-in var(--insp-motion) var(--ease) both; }
   .inspector.leaving { position: absolute; z-index: 2; top: 0; right: 0; bottom: 8px; pointer-events: none; animation: insp-out var(--insp-motion) var(--ease) both; }
+  .inspector-space { flex: 0 0 auto; margin: 0 8px 8px 0; }
   :root[data-skin] .app:has(.layout-right) .inspector { margin-left: 0; }
   /* Width handle: the panel's left 8 px; only the centred grip shows (shared
      rule with the session list's handle in sessions.css). */

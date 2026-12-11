@@ -13,7 +13,26 @@ export interface TaskEntry {
   /** The attempt the entry's request names: its origin and its own phase (A4). */
   attempt?: { origin: string; phase: string };
   quickReview?: { reportId: string; disposition: QuickDisposition };
+  /** One advisor consultation's durable facts: the exact identity of both
+   *  sides and the outcome fact. Advisory metadata, never a verdict. */
+  advisorConsultation?: {
+    outcome: string;
+    checkpoint: string;
+    waitId: string;
+    advisorName: string;
+    advisorAgent: string;
+    advisorAccount: string;
+  };
 }
+const advisorConsultationOf = (e: Record<string, unknown>) => {
+  const c = object(e.advisor_consultation);
+  if (!c || e.kind !== "advisor_consultation") return undefined;
+  const outcome = text(c.outcome), checkpoint = text(c.checkpoint);
+  const name = text(c.advisor_name), agent = text(c.advisor_agent);
+  return outcome && checkpoint && name
+    ? { outcome, checkpoint, waitId: text(c.wait_id), advisorName: name, advisorAgent: agent, advisorAccount: text(c.advisor_account) }
+    : undefined;
+};
 export interface TaskDetail extends Task { files: Fetched[]; log: TaskEntry[]; total: number; next?: string; started: boolean; dispatch: string; unknownAttempts: string[] }
 const actor = (v: unknown) => { const a = object(v); return a.kind === "agent" ? text(a.session) + (a.host ? ` @${text(a.host)}` : "") : "You"; };
 const files = (v: unknown): Fetched[] => Array.isArray(v) ? v.slice(0, 8) as Fetched[] : [];
@@ -31,9 +50,11 @@ export function taskDetail(raw: unknown, project: string, uuid: string): TaskDet
       const verdict = object(e.quick_review), disposition = readDisposition(verdict.disposition);
       const quickReview = e.kind === "quick_review" && reportId(verdict.report_id) && disposition
         ? { reportId: verdict.report_id, disposition } : undefined;
+      const advisorConsultation = advisorConsultationOf(e);
       return { ...(reportId(e.id) ? { id: e.id } : {}), kind: text(e.kind), text: text(e.text), at: typeof e.at === "number" ? e.at : 0,
         actor: actor(e.actor), session: text(object(e.session).session), requestId: text(e.request_id), files: files(e.attachments),
         ...(quickReview ? { quickReview } : {}),
+        ...(advisorConsultation ? { advisorConsultation } : {}),
         delivery: { mode: text(delivery.mode), state: text(delivery.state), error: text(delivery.error) },
         ...(text(e.stale) ? { stale: text(e.stale) } : {}),
         ...(e.attempt !== undefined ? { attempt: { origin: text(object(e.attempt).origin), phase: text(object(e.attempt).phase) } } : {}) };

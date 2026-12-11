@@ -32,8 +32,9 @@ mod read_barrier;
 pub(crate) use program_termination::dispatch_program_termination;
 pub(crate) use read_barrier::{CapturedReads, FrozenReads};
 use zerus_client_core::actions::{
-    change_notifications, classify, invocation, parse_reference, recovery_preflight,
-    reference_invocation, ALREADY_ANSWERING, ALREADY_SENDING,
+    advisor_invocation, change_notifications, classify, failure_detail, invocation,
+    parse_advisor_json, parse_reference, recovery_preflight, reference_invocation,
+    wait_cancel_invocation, ALREADY_ANSWERING, ALREADY_SENDING,
 };
 use zerus_client_core::details::{
     details_invocation, parse_details, parse_subagent_identity, subagent_identity_invocation,
@@ -2360,6 +2361,101 @@ pub async fn session_reference(
         .await
         .map_err(|error| error.to_string())?;
     parse_reference(exit)
+}
+
+async fn advisor_call(computer: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    if blocked() {
+        return Err(REPLAY_NEEDS_HGS.to_owned());
+    }
+    let inv = advisor_invocation(computer, body);
+    let hgs = default_hgs();
+    let exit = tauri::async_runtime::spawn_blocking(move || run(&hgs, &inv))
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_advisor_json(exit)
+}
+
+/// The advisor assignment of one saved session on its own computer.
+#[tauri::command]
+pub async fn advisor_binding(
+    computer: String,
+    requester: String,
+) -> Result<serde_json::Value, String> {
+    advisor_call(&computer, serde_json::json!({"op": "status", "requester": requester})).await
+}
+
+/// The in-flight consultation evidence of one waiter on a computer: the open
+/// waits of the private wait journal for that exact waiter, bounded, each with
+/// its state, acknowledgement, label, deadline and producer match. The Advisor
+/// field restores consulting from this, never from a generic acknowledgement.
+/// A read, so it needs no in-flight guard.
+#[tauri::command]
+pub async fn advisor_consulting(
+    computer: String,
+    requester: String,
+    waiter_run: String,
+    waiter_conversation: String,
+) -> Result<serde_json::Value, String> {
+    advisor_call(
+        &computer,
+        serde_json::json!({"op": "consulting", "requester": requester,
+            "run": waiter_run, "conversation": waiter_conversation}),
+    ).await
+}
+
+/// Assign an advisor to one saved session. The CLI verifies owner admission.
+#[tauri::command]
+pub async fn select_advisor(
+    computer: String,
+    requester: String,
+    reference: String,
+) -> Result<(), String> {
+    advisor_call(
+        &computer,
+        serde_json::json!({"op": "select", "requester": requester, "reference": reference}),
+    ).await.map(|_| ())
+}
+
+/// Clear one saved session's advisor assignment.
+#[tauri::command]
+pub async fn clear_advisor(computer: String, requester: String) -> Result<(), String> {
+    advisor_call(&computer, serde_json::json!({"op": "clear", "requester": requester}))
+        .await.map(|_| ())
+}
+
+/// The advisor pilot's manual-continuation path: cancel one exact open wait
+/// of one exact waiter on one computer. The deliberate owner operation needs
+/// no producer ticket and changes only that dependency; the operation request
+/// is fresh here, so a retry is a new deliberate cancellation, never a replay.
+#[tauri::command]
+pub async fn wait_cancel(
+    computer: String,
+    machine_id: String,
+    wait_id: String,
+    run: String,
+    conversation: String,
+) -> Result<(), String> {
+    if blocked() {
+        return Err(REPLAY_NEEDS_HGS.to_owned());
+    }
+    let inv = wait_cancel_invocation(
+        &computer,
+        serde_json::json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "wait_id": wait_id,
+            "waiter_machine": machine_id,
+            "expected_run_id": run,
+            "expected_conversation_id": conversation,
+        }),
+    );
+    let hgs = default_hgs();
+    let exit = tauri::async_runtime::spawn_blocking(move || zerus_client_core::run(&hgs, &inv))
+        .await
+        .map_err(|error| error.to_string())?;
+    if !matches!(exit, zerus_client_core::Exit::Code { code: 0, .. }) {
+        return Err(failure_detail(exit));
+    }
+    Ok(())
 }
 
 /// The archive page requests in flight: per computer the newest one's

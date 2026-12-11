@@ -80,9 +80,12 @@ export function createActions(
   function report(action: Action, out: Outcome, row: ActionRow, cleanupHandled = false, key?: string) {
     const notify: NoticeBus["notify"] = (tone, text, sticky, _key, title, options) => bus.notify(tone, text, sticky, key ?? _key, title, options);
     if (action.kind === "interrupt") {
-      // Qt's Stop notices (SessionsWindow.cpp 1206-1211).
       const target = `${row.name} (${row.machine})`;
-      if (out.outcome === "done") notify("info", tr("Interrupt sent to %1. Waiting for the agent to stop…", target));
+      if (out.outcome === "done") {
+        const receipt = out.receipt;
+        const confirmed = !!receipt && typeof receipt === "object" && "confirmed" in receipt && receipt.confirmed === true;
+        notify("info", confirmed ? tr("Turn stopped for %1.", target) : tr("Interrupt sent to %1. Waiting for the agent to stop…", target));
+      }
       else if (ALREADY_STOPPED.includes(out.detail.trim())) notify("info", tr("Stop %1: the turn already ended or is waiting for input. No action needed.", target));
       else notify("error", tr("Stop %1 failed: %2\nOpen Terminal to check the agent before trying again.", target, out.detail), true);
       return;
