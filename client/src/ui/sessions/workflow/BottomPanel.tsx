@@ -5,7 +5,7 @@
 import { For, Match, Show, Switch, createMemo, createSignal } from "solid-js";
 import { tr } from "../../../i18n";
 import { Icon } from "../../lib/icons";
-import { TextArea } from "../../lib/TextField";
+import { TextArea, TextInput } from "../../lib/TextField";
 import { outcomesOf, sentToAgent, type Definition } from "../../../store/sessionWorkflow";
 import type { Visit } from "../../../store/workflowStatus";
 import { KIND } from "./kinds";
@@ -248,7 +248,7 @@ function PreviewView(props: { w: Workflow }) {
                 <For each={outcomesOf(node()!.kind)}>{(o) => <option value={o}>{o}</option>}</For>
               </select></Show></td>
             <td class="inputs-cell"><Show when={next.next === "wait"}>
-              <input class="field mono" value={result()} title={tr("The result decisions and lists read, as JSON")} onClick={(e) => e.stopPropagation()}
+              <TextInput class="field mono" value={result()} title={tr("The result decisions and lists read, as JSON")} onClick={(e) => e.stopPropagation()}
                 onChange={(e) => { setResult(e.currentTarget.value); if (sample()) { let parsed: unknown = {}; try { parsed = JSON.parse(e.currentTarget.value || "{}"); } catch { return; } void w.choose(i(), sample()!.outcome, parsed); } }} />
             </Show></td>
             <td><span class="hint">{iterations(i())}</span></td>
