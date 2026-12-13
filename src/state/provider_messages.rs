@@ -580,10 +580,18 @@ fn claude_thinking(event: &Value) -> Option<Value> {
     if text.trim().is_empty() {
         return None;
     }
-    Some(json!({"type":"AgentThinking","source":"claude_transcript",
+    let mut message = json!({"type":"AgentThinking","source":"claude_transcript",
         "at":search::timestamp(&event["timestamp"]),
         "message_id":format!("{}:thinking",string(event,"uuid")),"agent_id":"",
-        "detail":journal::clipped(&json!(text),32_000)}))
+        "detail":journal::clipped(&json!(text),32_000)});
+    // WhiteWh fork: with `thinkingDisplay: "updates"` Claude Code shows these
+    // blocks in the terminal as the agent's own lines (`· summary`), and the
+    // model may answer a mid-turn question there. Activity shows them as the
+    // agent's text; they stay thinking events, so they are never replies.
+    if event["thinkingDisplay"] == "updates" {
+        message["display"] = json!("updates");
+    }
+    Some(message)
 }
 
 #[cfg(test)]
@@ -704,6 +712,7 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["type"], "AgentThinking");
         assert_eq!(messages[0]["detail"], "Read all 24 pages.");
+        assert!(messages[0].get("display").is_none());
         assert_eq!(messages[1]["type"], "AgentMessage");
         assert_eq!(messages[1]["detail"], "Still working.");
         assert_ne!(messages[0]["message_id"], messages[1]["message_id"]);
@@ -713,6 +722,17 @@ mod tests {
         assert!(!serde_json::to_string(&messages)
             .unwrap()
             .contains("REDACTED"));
+        // WhiteWh fork: a block Claude Code shows in its terminal as an update.
+        let mut shown = claude.clone();
+        shown["thinkingDisplay"] = json!("updates");
+        fs::write(&path, shown.to_string() + "\n").unwrap();
+        let messages =
+            read(&json!({"agent":"claude","conversation_id":id,"transcript":path})).unwrap();
+        assert_eq!(messages[0]["type"], "AgentThinking");
+        assert_eq!(messages[0]["display"], "updates");
+        assert_eq!(messages[1]["type"], "AgentMessage");
+        assert!(messages[1].get("display").is_none());
+        fs::write(&path, claude.to_string() + "\n" + &other.to_string() + "\n").unwrap();
         for flag in ["isMeta", "isSidechain"] {
             let mut hidden = claude.clone();
             hidden[flag] = json!(true);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTranscript, mergeAttachmentMessages, createActivityProjections, localFileAvailable, mergeLocal, createTranscriptProjection, timeText, toolPreview, TOOL_PREVIEW_SCAN } from "./transcript";
+import { buildTranscript, isDetailedActivityEvent, mergeAttachmentMessages, createActivityProjections, localFileAvailable, mergeLocal, createTranscriptProjection, timeText, toolPreview, TOOL_PREVIEW_SCAN } from "./transcript";
 import type { ActivityEvent, EventAttachment, LocalMessage, TerminalOutboxReceipt } from "../../types";
 import type { ActivityItem, MediaMessage } from "./types";
 import { cardTarget, rowScope } from "./attachment-card";
@@ -1662,4 +1662,23 @@ it.each(["settled", "watch", "detached"])("retains inherited prompts around an i
     .toEqual(["pcodex_transcript:parent:UserPromptSubmit:msg_first",
       "pcodex_transcript:parent:AgentMessage:parent-reply",
       "pcodex_transcript:parent:UserPromptSubmit:parent:420"]);
+});
+
+// WhiteWh fork: Claude Code's `thinkingDisplay: "updates"` shows these blocks in
+// the terminal as the agent's own lines; a mid-turn answer can be one of them.
+describe("Claude thinking shown as updates", () => {
+  const update: ActivityEvent = { seq: 2, type: "AgentThinking", source: "claude_transcript", display: "updates",
+    detail: "All 5274 objects are downloaded; the VPN can go back on.\n\n" };
+  const thinking: ActivityEvent = { seq: 3, type: "AgentThinking", source: "claude_transcript", detail: "Internal reasoning" };
+  it("an update is the agent's text, private thinking stays folded", () => {
+    const items = buildTranscript([update, thinking]).filter((item) => item.kind !== "context");
+    expect(items.map((item) => [item.kind, (item as ActivityItem).body])).toEqual([
+      ["agent", "All 5274 objects are downloaded; the VPN can go back on."],
+      ["thinking", "Internal reasoning"],
+    ]);
+  });
+  it("the concise view keeps an update and hides private thinking", () => {
+    expect(isDetailedActivityEvent(update)).toBe(false);
+    expect(isDetailedActivityEvent(thinking)).toBe(true);
+  });
 });

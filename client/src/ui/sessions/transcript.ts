@@ -98,8 +98,11 @@ const DETAIL_EVENTS = new Set([
   "SessionStart", "SessionEnd", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "TaskStarted",
 ]);
 
+/** WhiteWh fork: Claude's thinking shown in its terminal as the agent's own update. */
+export const isThinkingUpdate = (e: ActivityEvent) => e.type === "AgentThinking" && e.display === "updates";
+
 export const isDetailedActivityEvent = (e: ActivityEvent) =>
-  DETAIL_EVENTS.has(e.type ?? "") || (e.type === "Stop" && !messageRole(e));
+  (DETAIL_EVENTS.has(e.type ?? "") && !isThinkingUpdate(e)) || (e.type === "Stop" && !messageRole(e));
 
 const openCodeCompaction = (e: ActivityEvent) => e.source === "opencode_native"
   && (e.type === "PreCompact" || e.type === "PostCompact" || e.type === "CompactFailure" || e.type === "CompactCancelled");
@@ -931,7 +934,8 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       i++; continue;
     }
     if (e.type === "AgentThinking") {
-      if ((e.detail ?? "").trim()) items.push({ id, kind: "thinking", at, body: e.detail });
+      // The terminal shows an update as the agent's text; Activity does too.
+      if ((e.detail ?? "").trim()) items.push(isThinkingUpdate(e) ? { id, kind: "agent", at, body: e.detail!.trim() } : { id, kind: "thinking", at, body: e.detail });
       i++; continue;
     }
     if (role === "notice") {
