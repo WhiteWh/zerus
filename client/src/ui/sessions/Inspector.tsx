@@ -28,7 +28,7 @@ import { AdvisorPicker, usageLabel } from "./AdvisorPicker";
 import { showInSessionList } from "./ShowInList";
 import { machineCards } from "../../store/machines";
 import { flag, setSetting } from "../../store/settings";
-import { activityDetails, setActivityDetails } from "./activity-prefs";
+import { activityDetails, setActivityDetails, activityShows, setActivityShows, ACTIVITY_FILTERS, type ActivityFilter } from "./activity-prefs";
 import { SessionLeadPanel } from "./SessionLeadPanel";
 import { privateStoreNotices } from "../../store/privateStoreNotices";
 import { toast } from "../../store/notices";
@@ -663,6 +663,29 @@ function SideTeamCard() {
 }
 
 /** Task 206: the Compact skins' side panel, Qt's InspectorCards: one scroll of collapsible sections. */
+/** WhiteWh fork (owner, 2026-12-14): the side panel's Activity card, what Activity shows. */
+function ActivityChoices() {
+  const shown = createMemo(() => ACTIVITY_FILTERS.filter((filter) => !filter.detailed));
+  const detailed = createMemo(() => ACTIVITY_FILTERS.filter((filter) => filter.detailed));
+  const choice = (filter: ActivityFilter, disabled?: boolean) => (
+    <label class="check" classList={{ disabled }} title={tr(filter.hint)} data-activity-filter={filter.category}>
+      <input type="checkbox" checked={activityShows(filter.category)} disabled={disabled} onChange={(e) => setActivityShows(filter.category, e.currentTarget.checked)} /> {tr(filter.label)}
+    </label>
+  );
+  return <div class="side-checks">
+    <div class="side-checks-group">{tr("Layout")}</div>
+    <label class="check">
+      <input type="checkbox" checked={flag("workspace/activityFullWidth")} onChange={(e) => void setSetting("workspace/activityFullWidth", e.currentTarget.checked)} /> {tr("Full-width Activity")}
+    </label>
+    <div class="side-checks-group">{tr("Show in Activity")}</div>
+    <For each={shown()}>{(filter) => choice(filter)}</For>
+    <label class="check" title={tr("Show tool activity and collapsed reasoning alongside messages.")}>
+      <input type="checkbox" checked={activityDetails()} onChange={(e) => setActivityDetails(e.currentTarget.checked)} /> {tr("Detailed output")}
+    </label>
+    <div class="side-checks-sub"><For each={detailed()}>{(filter) => choice(filter, !activityDetails())}</For></div>
+  </div>;
+}
+
 function Sections() {
   const { s, details, identity, value, rows, usage, context, clear, accountText, accountCopy, home } = useDetails();
   const plan = createMemo(() => sessionPlan(raw())), goal = createMemo(() => sessionGoal(raw()));
@@ -690,14 +713,7 @@ function Sections() {
     </Card>
     {/* WhiteWh fork: how Activity shows a session, beside the session itself. */}
     <Card id="sec-activity" title={tr("Activity")}>
-      <div class="side-checks">
-        <label class="check" title={tr("Show tool activity and collapsed reasoning alongside messages.")}>
-          <input type="checkbox" checked={activityDetails()} onChange={(e) => setActivityDetails(e.currentTarget.checked)} /> {tr("Detailed output")}
-        </label>
-        <label class="check">
-          <input type="checkbox" checked={flag("workspace/activityFullWidth")} onChange={(e) => void setSetting("workspace/activityFullWidth", e.currentTarget.checked)} /> {tr("Full-width Activity")}
-        </label>
-      </div>
+      <ActivityChoices />
     </Card>
     <Show when={selectedTeam()}><Card id="sec-team" title={tr("Team")}><SideTeamCard /></Card></Show>
     <Card id="sec-tasks" title={tr("Tasks")} aside={<Show when={plan().length}><span class="dim">{tr("%1 of %2 completed (last recorded)", plan().filter((p) => p.status === "completed").length, plan().length)}</span></Show>}>

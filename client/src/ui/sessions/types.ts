@@ -358,6 +358,10 @@ export interface ActivityItem {
   excerpt?: boolean;
   /** A submitted question route's line (kind `receipt`). */
   route?: RouteLine;
+  /** WhiteWh fork: an agent row that is Claude's terminal update (a thinking block it shows). */
+  thinkingUpdate?: boolean;
+  /** WhiteWh fork: a background task's notice (kind `system`). */
+  background?: boolean;
 }
 
 export type VoiceState =

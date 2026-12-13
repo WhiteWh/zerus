@@ -142,6 +142,17 @@ pub const KEYS: &[Key] = &[
     // unless the person turns Detailed output off (it always did before).
     key("workspace/activityDetailedOutput", Kind::Flag(true)),
     key("workspace/activityFullWidth", Kind::Flag(false)),
+    // WhiteWh fork: the kinds of Activity rows the person hides (side panel).
+    key("workspace/activityHideUpdates", Kind::Flag(false)),
+    key("workspace/activityHideThinking", Kind::Flag(false)),
+    key("workspace/activityHideTools", Kind::Flag(false)),
+    key("workspace/activityHideWarm", Kind::Flag(false)),
+    key("workspace/activityHideTeam", Kind::Flag(false)),
+    key("workspace/activityHideZerusNotices", Kind::Flag(false)),
+    key("workspace/activityHideBackground", Kind::Flag(false)),
+    key("workspace/activityHideSubagents", Kind::Flag(false)),
+    key("workspace/activityHideSystem", Kind::Flag(false)),
+    key("workspace/activityHideReceipts", Kind::Flag(false)),
     key("workspace/alwaysOnTop", Kind::Flag(false)),
     // Sessions (SettingsPage.h:97-107, QuestionNotificationSettings.h).
     key("workspace/compact", Kind::Flag(false)),

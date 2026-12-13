@@ -154,7 +154,11 @@
   .side-member .role-badge { max-width: 45%; }
   .side-actions { display: flex; align-items: center; gap: 8px; margin: 2px 0 4px; padding-left: calc(var(--insp-row-ico) + var(--insp-row-gap)); }
   /* WhiteWh fork: the Activity card's display choices. */
-  .side-checks { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 4px; font-size: var(--fs-sm); }
+  .side-checks { display: flex; flex-direction: column; gap: 5px; margin: 2px 0 4px; font-size: var(--fs-sm); }
+  .side-checks-group { margin-top: 4px; color: var(--z-color-muted); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.04em; }
+  .side-checks-group:first-child { margin-top: 0; }
+  .side-checks-sub { display: flex; flex-direction: column; gap: 5px; padding-left: 20px; }
+  .side-checks .check.disabled { opacity: 0.5; }
   .side-finished { display: flex; align-items: center; gap: 6px; padding: 2px 0 2px calc(var(--insp-row-ico) + var(--insp-row-gap)); font-size: var(--fs-xs); }
   .side-tasks { height: 440px; display: flex; flex-direction: column; min-height: 0; }
   /* Qt parity (I3): the Changes card's files, each path elided in its middle (head shrinks, file name stays). */

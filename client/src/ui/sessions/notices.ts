@@ -28,6 +28,8 @@ export interface SystemNotice {
   full: string;
   /** The literal header line, shown under the body as Qt does. */
   header: string;
+  /** WhiteWh fork: Zerus's own paste without a sender (a doorbell, a task envelope). */
+  zerus?: boolean;
 }
 
 const ENVELOPE = /^<zerus-message[^>]*>\s*([\s\S]*?)\s*<\/zerus-message>$/;
@@ -45,7 +47,7 @@ export function systemNotice(raw: string): SystemNotice | undefined {
     const zerus = ZERUS.exec(text);
     if (!zerus) return undefined;
     const rest = text.slice(zerus[0].length).trim();
-    return { kind: tr("Zerus notice"), from: zerus[1] === "team" ? tr("Zerus team") : "Zerus", to: "", task: 0, attempt: 0, title: "", body: rest || text, full: text, header: zerus[0] };
+    return { kind: tr("Zerus notice"), from: zerus[1] === "team" ? tr("Zerus team") : "Zerus", to: "", task: 0, attempt: 0, title: "", body: rest || text, full: text, header: zerus[0], zerus: true };
   }
   const notice: SystemNotice = { kind: "", from: match[1].trim(), to: "", task: 0, attempt: 0, title: "", body: "", full: text, header: match[0] };
   let planning = false, decided = false;

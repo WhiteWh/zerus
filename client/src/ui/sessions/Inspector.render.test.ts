@@ -141,7 +141,9 @@ describe("the side panel (task 206)", () => {
     expect(text).toContain("Detailed output");
     expect(text).toContain("Full-width Activity");
     const activityCard = /data-section="sec-activity"[\s\S]*?<\/section>/.exec(html)![0];
-    expect(activityCard.match(/<input[^>]*>/g)!.map((input) => /\bchecked\b/.test(input))).toEqual([true, false]);
+    // Full width off, every kind shown, Detailed output on with its own kinds enabled.
+    expect(activityCard.match(/<input[^>]*>/g)!.map((input) => /\bchecked\b/.test(input))).toEqual([false, ...Array(11).fill(true)]);
+    for (const label of ["Team members' messages", "Zerus notices", "Background tasks", "Other notifications", "Agent's terminal updates"]) expect(plain(activityCard)).toContain(label);
     // Environment: the session ID with its copy button, machine, folder, branch, model and effort, last event.
     for (const row of ["Environment", "5f0c2a1e-7d3b-4c8e-9a61-2b7e4d9c0f13", "workstation", "/work/orbit", "feat/checkout-v2", "gpt-5.5 high", "27 Oct 01:40"]) expect(text).toContain(row);
     expect(html).toContain('aria-label="Copy Session ID: 5f0c2a1e-7d3b-4c8e-9a61-2b7e4d9c0f13"');

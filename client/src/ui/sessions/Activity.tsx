@@ -88,7 +88,7 @@ const [dragColumn, setDragColumn] = createSignal<number | undefined>();
 const columnWidth = () => dragColumn() ?? clamp(Math.round(num("workspace/activityWidth")), COLUMN.min, COLUMN.max);
 const fullWidth = () => flag("workspace/activityFullWidth");
 const setFullWidth = (full: boolean) => { if (full !== fullWidth()) void setSetting("workspace/activityFullWidth", full); };
-import { activityDetails, setActivityDetails } from "./activity-prefs";
+import { activityDetails, setActivityDetails, filterActivity } from "./activity-prefs";
 export { activityDetails, setActivityDetails };
 export { columnWidth, fullWidth };
 
@@ -1139,7 +1139,8 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
       });
     // Task 244: a lead session shows team notices and its replies to them as its mode says.
     const row = s();
-    return row && !subagentOpen() && isLeadSession(row) ? foldNoticeTurns(items, leadNoticeMode(row)) : items;
+    // WhiteWh fork: the kinds of rows the person chose to hide (the side panel's Activity card).
+    return filterActivity(row && !subagentOpen() && isLeadSession(row) ? foldNoticeTurns(items, leadNoticeMode(row)) : items);
   });
   createEffect(() => {
     const items = built(), loaded = source().loaded();
