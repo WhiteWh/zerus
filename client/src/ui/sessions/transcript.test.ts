@@ -787,6 +787,13 @@ describe("delayed Claude replies in desktop Activity", () => {
     expect(rows(render([prompt, stop(body, 2)], [final])).map(item => item.id)).toEqual(["s104"]);
   });
 
+  it("joins a reply to its Stop thirteen seconds later (WhiteWh fork)", () => {
+    const body = "The result is ready.";
+    expect(rows(render([prompt, stop(body, 14)], [reply("reply", 1, body)])).map(item => item.id)).toEqual(["s104"]);
+    expect(rows(render([prompt, stop(body, 62)], [reply("reply", 1, body)])).map(item => item.id))
+      .toEqual(["pclaude_transcript:AgentMessage:reply", "s104"]);
+  });
+
   it("joins the delayed reply with explicit same-run final metadata", () => {
     const body = "The result is ready.";
     const final = { ...reply("reply", 1, body), run_id: "run", message_phase: "final" };
@@ -852,7 +859,7 @@ describe("delayed Claude replies in desktop Activity", () => {
       [[], stop(body)],
       [[prompt], { ...stop(body), run_id: "another-run" }],
       [[prompt], { ...stop(body), message_text_truncated: true }],
-      [[prompt], stop(body, 12)],
+      [[prompt], stop(body, 62)],
     ] as const) {
       expect(rows(render([...events, complete], [earlier])).map(item => item.id))
         .toEqual(["pclaude_transcript:AgentMessage:reply", "s104"]);

@@ -666,7 +666,10 @@ const eventAt = (e: ActivityEvent) => {
 };
 
 const NEARBY_STOP_SECONDS = 2;
-const DELAYED_CLAUDE_STOP_SECONDS = 10;
+// WhiteWh fork: Claude Code 2.1.34x runs its Stop hook up to tens of seconds
+// after it writes the final reply (13 s seen with a background job), which
+// showed the answer twice. The turn checks below keep the match exact.
+const DELAYED_CLAUDE_STOP_SECONDS = 60;
 type ClaudeReply = { event: ActivityEvent; insertedAt?: number };
 const CLAUDE_TURN_BOUNDARIES = new Set([
   "SessionStart", "SessionEnd", "SessionCleared", "UserPromptQueued", "UserMessage", "TurnStarted",
@@ -935,7 +938,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     if (e.type === "AgentThinking") {
       // The terminal shows an update as the agent's text; Activity does too.
-      if ((e.detail ?? "").trim()) items.push(isThinkingUpdate(e) ? { id, kind: "agent", at, body: e.detail!.trim() } : { id, kind: "thinking", at, body: e.detail });
+      if ((e.detail ?? "").trim()) items.push(isThinkingUpdate(e) ? { id, kind: "agent", at, body: e.detail!.trim(), thinkingUpdate: true } : { id, kind: "thinking", at, body: e.detail });
       i++; continue;
     }
     if (role === "notice") {
@@ -984,7 +987,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
         const notice = systemNotice(report || e.detail || "");
         items.push({ id, kind: "system", at, tone: "peer", mentions, mentionsInHeader: true, sender: notice?.from ?? tr("Message from %1", e.sender ?? tr("another session")), body: report || e.detail, notice,
           teamNotice: notice ? notice.from !== "You" : true });
-      } else items.push({ id, kind: "system", at, sender: tr("Background task"), body: report || e.detail, teamNotice: false });
+      } else items.push({ id, kind: "system", at, sender: tr("Background task"), body: report || e.detail, teamNotice: false, background: e.origin !== "cache_keepalive" });
       i++; continue;
     }
     if (role === "user" && e.source === "hgs_voice") {
