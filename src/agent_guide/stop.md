@@ -18,22 +18,22 @@ nothing about archive or terminate. Check each requested action separately.
       sessions are not touched.
   hgs [@h] terminate SESSION --with-children
   hgs [@h] archive SESSION --with-children
-      Only when the person asks: after the session itself, the same
-      action for every live child session under it on that computer, at every
-      level. A parent link names them, not who started them, so they may not
+      Only when the person asks: after the session, the same action for
+      every live child under it on that computer, at every level.
+      A parent link names them, not who started them, so they may not
       be yours; add --dry-run first to list them. Each child keeps its own
       rules (terminate also moves a stopped or paused child to Archive); a
       refused child is reported, never retried.
   hgs [@h] kill SESSION
       Last resort: ends the terminal session at once and forgets its binding.
-      Native history stays, but Zerus no longer lists the session.
+      Native history stays; Zerus no longer lists it.
 
 Retire a finished sub-session
 
 Reuse an idle child for its own follow-up. Retire a sub-session you started
 as soon as its result is accepted (report read or PR merged or closed) and
-it has no next task planned. Also retire a child you started after 24 hours
-idle with no task planned. Never retire a session you did not start, one
+it has no next task planned. Also retire one idle 24 hours with no task
+planned. Never retire a session you did not start, one
 still working, or one the owner uses.
 
 1. Finish or cancel its open hgs wait first.

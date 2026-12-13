@@ -456,7 +456,10 @@ fn a_tab_and_a_space_are_one_whitespace_run() {
     assert_eq!(parse("claude", &fixture(LIMITS).replace("  What do you want to do?", "\tWhat do you want to do?")).unwrap().fingerprint, choice.fingerprint);
 }
 
-const ANSWERABLE: [&str; 32] = [
+const ANSWERABLE: [&str; 34] = [
+    // WhiteWh fork fixtures: the Chrome extension chooser and the Windows
+    // read-outside-folders approval (claude_approval).
+    "claude-chrome-detected.txt", "claude-read-outside-windows.txt",
     "claude-approval-bash-2.1.341.txt", "claude-approval-denied-nudge.txt", "claude-approval-fetch-2.1.341.txt",
     "claude-approval-read-2.1.341.txt", "claude-auto-mode-2.1.341.txt", "claude-auto-mode-after-reply.txt",
     "claude-auto-mode-home-windows.txt", "claude-auto-mode-home.txt", "claude-auto-mode.txt",
@@ -494,7 +497,10 @@ const READ_ONLY: [(&str, &str); 37] = [
     ("claude-question-tabs-review-long-2.1.341.txt", "sectioned"), ("claude-question-tabs-review-unanswered-2.1.341.txt", "sectioned"),
     ("claude-question-tabs-single-2.1.341.txt", "sectioned"),
 ];
-const NONE: [&str; 31] = [
+const NONE: [&str; 32] = [
+    // WhiteWh fork: the Bypass Permissions warning is answered by
+    // claude_bypass from its own card, not by this parser (#466).
+    "claude-bypass-permissions.txt",
     "claude-approval-denied.txt", "claude-approval-running-tip.txt", "claude-approval-running.txt", "claude-approval-starting.txt",
     "claude-composer-blank-cut-2.1.327.txt", "claude-composer-blank-hidden-below-2.1.327.txt",
     "claude-composer-blank-hidden-below-under-2.1.327.txt", "claude-composer-blank-message.txt", "claude-composer-blank-short-2.1.327.txt",
