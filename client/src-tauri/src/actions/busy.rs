@@ -100,6 +100,7 @@ pub(super) fn action(action: &Action) -> &'static str {
 pub(super) fn lane(lane: Lane) -> &'static str {
     match lane {
         Lane::Write => zerus_client_core::source!("Change parent session"),
+        Lane::Favorite => zerus_client_core::source!("Add to favorites"),
         Lane::Notifications => zerus_client_core::source!("Change notifications"),
         Lane::KeepWarm => zerus_client_core::source!("Change cache warm settings"),
         Lane::QuestionRouting => zerus_client_core::source!("Change question routing"),

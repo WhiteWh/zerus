@@ -26,7 +26,7 @@ export function CacheChip(props: { compact: boolean }) {
   return (
     <Show when={v().cache.visible}>
       <span class="att-anchor">
-        <button ref={chip} type="button" class={`tchip ${toneClass(v().cache.tone)}`} classList={{ on: open() }} aria-haspopup="dialog" aria-expanded={open()}
+        <button ref={chip} type="button" class={`tchip cache-chip ${toneClass(v().cache.tone)}`} classList={{ on: open() }} aria-haspopup="dialog" aria-expanded={open()}
           aria-label={v().cache.label} title={detail()}
           onClick={(e) => {
             const r = chip.getBoundingClientRect();

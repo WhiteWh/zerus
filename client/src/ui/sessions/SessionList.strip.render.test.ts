@@ -20,12 +20,8 @@ vi.mock("../lib/pointerDrag", async (original) => ({
   get POINTER_DRAG() { return fixture.pointerDrag; },
 }));
 vi.mock("./model", async (original) => ({ ...await original<object>(), listRows: () => fixture.rows() }));
-vi.mock("@tanstack/solid-virtual", () => ({
-  createVirtualizer: (options: { count: number; getItemKey(n: number): string }) => ({
-    measure() {}, _willUpdate() {}, scrollToIndex() {}, getTotalSize: () => options.count * 94,
-    getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ key: options.getItemKey(index), start: index * 94, index })),
-  }),
-}));
+import { useSessionViewport } from "./list-viewport.testing";
+useSessionViewport();
 import { SessionList } from "./SessionList";
 import { applyBatch, catalog } from "../../store/catalog";
 import { emptyBatch } from "../../types";
@@ -33,6 +29,7 @@ import { menu, selectedKey, setMenu, setPage, setPeek, setSelectedKey, setStripM
 import { dragItem, setDragItem } from "./organize";
 import { receive } from "../../store/session";
 import { advisorBinding, moveToProject } from "../../bridge";
+import { listReveal, listRevealPulse } from "../../store/listReveal";
 
 const KEY = "\nrun:tile";
 let dispose: (() => void) | undefined;
@@ -101,8 +98,12 @@ it.each(["regular", "compact", "strip"] as const)("opens the exact Advisor from 
   const badge = host.querySelector<HTMLButtonElement>("button.sc-advisor")!;
   expect(badge.parentElement?.closest("button")).toBeNull();
   expect(advisorBinding).not.toHaveBeenCalled();
+  badge.dispatchEvent(new Event("pointerenter"));
+  await vi.waitFor(() => expect(badge.title).toContain("codex/fixture/advisor"));
+  vi.mocked(advisorBinding).mockClear();
   badge.click();
   await vi.waitFor(() => expect(selectedKey()).toBe("\nrun:advisor"));
+  expect((listReveal() ?? listRevealPulse())?.row).toBe("\nrun:advisor");
   expect(advisorBinding).toHaveBeenCalledExactlyOnceWith("", requester);
 });
 

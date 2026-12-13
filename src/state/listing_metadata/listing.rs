@@ -846,7 +846,9 @@ pub(in crate::state) fn merge(
                     let stamp = seed["native_stamp"].as_str().ok_or_else(|| {
                         anyhow::anyhow!(source!("Missing public native version"))
                     })?;
-                    if reader.source_matches(source, stamp)? {
+                    if seed["record"]["_listing"]["subagents_deferred"] != true
+                        && reader.source_matches(source, stamp)?
+                    {
                         Some(witnesses.push(source, stamp, None, witness_limit)?)
                     } else {
                         match selected_record_at(&root, source, seed, (&mut canonical_bytes, &mut canonical_files), overlay_files, until, allow_newer)

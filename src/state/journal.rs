@@ -2054,7 +2054,7 @@ pub(super) fn inspection_with(
             output["kimi_turns_complete"] = json!(complete);
             (messages, false, false)
         })
-    } else { provider_messages::recent(&record) };
+    } else { provider_messages::recent(&record, &mut output) };
     match messages {
         Ok((messages, inherited_unavailable, fork_history)) => {
             // Display-only body candidates never become extra user rows in
@@ -2096,6 +2096,7 @@ pub(super) fn inspection_with(
         output["last_message"] = json!("");
         output["provider_messages"] = json!([]);
         output["user_message_bodies"] = json!([]);
+        output.as_object_mut().unwrap().remove("provider_window");
         output["kimi_turns"] = json!([]);
         output["kimi_turns_complete"] = json!(false);
         output["cache_hint"] = Value::Null;
@@ -2730,17 +2731,28 @@ pub(super) fn update_activity_at(record: &mut Value, event: &Value, timestamp: f
                 "error"
             });
             tools.clear();
-            record["last_error"] = json!(detail(event));
+            let detail = detail(event);
+            record["last_error"] = json!(detail);
             if kind == "StopFailure" {
                 let mut failure = provider_errors::event(
                     &format!("{}:{timestamp}", string(record, "run_id")),
                     timestamp,
-                    &detail(event),
+                    &detail,
                     "provider_hook",
                 );
-                // Keep native type/code evidence when the rolling-window text
-                // would otherwise erase a permanent refusal during projection.
-                if provider_errors::rolling_rate_limit(&detail(event))
+                let zai_quota = session_limits::zai_reset(&failure).is_some();
+                if zai_quota {
+                    // The generic detail also accepts prose from StopFailure.
+                    // Only a Claude native error field can attest this envelope.
+                    failure["zai_hook_evidence"] = json!(string(record, "agent") == "claude"
+                        && ["error_message", "error_details"].into_iter().any(|key| {
+                            !string(event, key).is_empty() && clipped(&event[key], 1200) == detail
+                        }));
+                }
+                // Keep native type/code evidence when quota text could
+                // otherwise erase a permanent refusal during projection.
+                if provider_errors::rolling_rate_limit(&detail)
+                    || zai_quota
                     || (string(record, "agent") == "kimi"
                         && string(event, "error_type") == provider_errors::KIMI_RATE_LIMIT_TYPE) {
                     for (source, target) in [("error_type", "native_error_type"), ("error", "native_error_code")] {
@@ -2757,7 +2769,7 @@ pub(super) fn update_activity_at(record: &mut Value, event: &Value, timestamp: f
                     "{} {} {}",
                     string(event, "error_type"),
                     string(event, "error"),
-                    detail(event)
+                    detail
                 )));
                 if category != "provider" || provider_errors::native_kind(&failure).is_some() {
                     failure["error_kind"] = json!(category);

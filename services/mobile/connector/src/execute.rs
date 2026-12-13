@@ -767,6 +767,9 @@ impl<N: Native + 'static> Connector<N> {
         if crate::capabilities::WORKTREES.contains(&operation) && !flags.worktree {
             return Err(Failure::text("native mobile worktree ABI is unavailable"));
         }
+        if operation == crate::session_favorite::OPERATION && !self.session_favorite_supported() {
+            return Err(Failure::text("native session favorite ABI is unavailable"));
+        }
         if operation == crate::session_notifications::OPERATION && !flags.session_notifications {
             return Err(Failure::text(
                 "native shared notification ABI is unavailable",
@@ -889,6 +892,33 @@ impl<N: Native + 'static> Connector<N> {
             "process_output" => {
                 self.processes("--output", session, payload.expect("validated"), request_id)
                     .await
+            }
+            crate::session_favorite::OPERATION => {
+                let payload = payload.expect("validated");
+                // The listed run supplies the optional argv selector. Never
+                // rewrite the phone's own binding to make a stale request fit.
+                if crate::runtime::SESSION_LABEL_SELECTION
+                    .try_with(Clone::clone)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|selected| payload["session_id"] != selected.id)
+                {
+                    return Err(Failure::text(crate::session_selector::CHANGED));
+                }
+                mutation_started.set(true);
+                let result = self
+                    .call(
+                        Call::new(["favorite", session, "--json"])
+                            .payload(payload.clone())
+                            .failure_json(),
+                    )
+                    .await?;
+                if !crate::session_favorite::result_valid(&result, payload) {
+                    return Err(Failure::text(
+                        "native session favorite acknowledgement did not match",
+                    ));
+                }
+                Ok(result)
             }
             "session_notifications" => {
                 let payload = payload.expect("validated");

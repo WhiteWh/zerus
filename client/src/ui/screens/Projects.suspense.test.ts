@@ -15,7 +15,7 @@ vi.mock("../../store/projects", async () => {
 });
 vi.mock("../../store/organization", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../store/organization")>()), grouping: () => ({ ready: true, headers: [] }), projectToShow: () => undefined, setProjectToShow: vi.fn(), setDefaultProject: vi.fn() }));
 vi.mock("../../store/settings", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../store/settings")>()), flag: () => false, num: () => 240, setSetting: vi.fn(), settingsLoaded: () => true }));
-vi.mock("../../store/ui", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../store/ui")>()), setMenu: vi.fn() }));
+vi.mock("../../store/ui", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../store/ui")>()), setMenu: vi.fn(), sessionsWidth: () => 320 }));
 vi.mock("../../store/machines", () => ({ machineCards: {}, applyMachines: vi.fn() }));
 vi.mock("../../store/actions", async (importOriginal) => ({ ...(await importOriginal<typeof import("../../store/actions")>()), copy: vi.fn() }));
 vi.mock("../../store/notices", () => ({ bus: { notify: vi.fn() } }));
@@ -53,7 +53,7 @@ it("keeps the Projects page attached when a project appears before the first fol
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => createComponent(Suspense, { get children() { return createComponent(ProjectsScreen, {}); } }), host);
   await flush();
-  const page = host.querySelector(".su-page.projects")!; expect(page).not.toBeNull();
+  const page = host.querySelector(".catalog-layout.projects")!; expect(page).not.toBeNull();
   // Records-based probe: a removal that is undone a microtask later still counts.
   let detached = false;
   const scan = (records: MutationRecord[]) => { for (const record of records) for (const node of record.removedNodes) if (node === page || node.contains(page)) detached = true; };
@@ -81,7 +81,7 @@ it("keeps the last folder answer while another folder is checked, without detach
   await flush();
   const launch = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("New session…"))!;
   expect(launch().disabled).toBe(true); // The first folder's answer: missing.
-  const page = host.querySelector(".su-page.projects")!;
+  const page = host.querySelector(".catalog-layout.projects")!;
   let detached = false;
   const scan = (records: MutationRecord[]) => { for (const record of records) for (const node of record.removedNodes) if (node === page || node.contains(page)) detached = true; };
   const observer = new MutationObserver(scan);
@@ -94,4 +94,27 @@ it("keeps the last folder answer while another folder is checked, without detach
   expect(launch().disabled).toBe(false);
   scan(observer.takeRecords()); observer.disconnect();
   expect(detached || !page.isConnected).toBe(false);
+});
+
+it("bounds the mounted list and reaches all 5,000 projects in catalog order", async () => {
+  const many = Array.from({ length: 5000 }, (_, i) => ({
+    ...project, id: `catalog-${i}`, name: `Project ${i}`, folders: [], is_default: !i,
+  }));
+  setProjectsPage(view(many));
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(ProjectsScreen, {}), host);
+  await flush();
+  const options = () => host.querySelectorAll<HTMLElement>(".proj-list [role=option]");
+  const next = () => host.querySelector<HTMLButtonElement>(".proj-pages button:last-child")!;
+  expect(options()).toHaveLength(200);
+  expect(options()[0].getAttribute("aria-setsize")).toBe("5000");
+  for (let i = 1; i < 25; ++i) next().click();
+  expect(next().disabled).toBe(true);
+  expect(options()[199].dataset.id).toBe("catalog-4999");
+  expect(options()[0].getAttribute("aria-selected")).toBe("true");
+  host.querySelector<HTMLButtonElement>(".proj-pages button:first-child")!.click();
+  expect(options()[0].dataset.id).toBe("catalog-4600");
+  setProjectsPage(view(many.slice(0, 501)));
+  await flush();
+  expect(options()[0].dataset.id).toBe("catalog-0");
 });

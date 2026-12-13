@@ -645,10 +645,21 @@ pub(super) fn visit_metadata(
 /// bodies before the first callback. Caller retains repository -> state locks
 /// through durable restore preparation. The per-record bound matches live
 /// records; the count, aggregate byte and deadline bounds remain unchanged.
+#[cfg(test)]
 pub(super) fn visit_related(
     until: Instant,
     target: &Path,
     owner: &str,
+    visit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    visit_for_removal(until, target, owner, None, visit)
+}
+
+pub(super) fn visit_for_removal(
+    until: Instant,
+    target: &Path,
+    owner: &str,
+    required_archive: Option<&str>,
     mut visit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let snapshot = snapshot(until, Some(target))?;
@@ -705,6 +716,20 @@ pub(super) fn visit_related(
         .is_some_and(|prior| directory_stamp(&root().join("archives")).as_ref() != Ok(prior))
     {
         return Err(INVALID.into());
+    }
+    if let Some(required) = required_archive {
+        let mut related = records.iter().map(|(_, _, r)| r).chain(native.iter());
+        if required.is_empty()
+            || !related.any(|record| {
+                record["archive_id"] == required
+                    && record["worktree_owner"]["id"] == owner
+                    && ["cwd", "launch_dir"]
+                        .iter()
+                        .any(|key| Path::new(string(record, key)).starts_with(target))
+            })
+        {
+            return Err("The original archive is no longer available for Restore.".into());
+        }
     }
     for (id, expected, record) in records {
         live(until)?;

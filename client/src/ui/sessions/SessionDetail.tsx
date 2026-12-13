@@ -1,3 +1,4 @@
+import { sessionTitle } from "../../store/rename";
 import { For, Match, Show, Suspense, Switch, createEffect, createMemo, createRoot, createResource, createSignal, lazy, on, onCleanup, untrack } from "solid-js";
 import { tr } from "../../i18n";
 import * as bridge from "../../bridge";
@@ -153,7 +154,7 @@ function Header() {
   return (
     <header class="detail-head">
       <div class="dh-row1">
-        <h1 class="ell" title={s().name}>{s().project} / {s().title}<Show when={subagentOpen()}> / {s().subagents?.find((k) => k.id === subagentOpen())?.name}</Show></h1>
+        <h1 class="ell" title={s().name}>{s().project} / {sessionTitle(s())}<Show when={subagentOpen()}> / {s().subagents?.find((k) => k.id === subagentOpen())?.name}</Show></h1>
         <LazyBoundary><LeadTitleBadge /></LazyBoundary>
         <ShowInListButton />
         <Show when={s().computer !== "" && statusOf(s()) === "working" && !activity.loaded()}><span class="busy-arc" title={tr("Waiting for the remote read")} /></Show>
@@ -441,7 +442,7 @@ export function SessionDetail() {
                           answers it, and one click to its team or the full list. */}
                       <LazyBoundary><WaitingBanner /></LazyBoundary>
                       <Show when={goal().objective && !subagentOpen()}><button class="goal-pill" onClick={() => openInspector("plan")}><Icon name="circle-dot" size={13} /><b>{goal().caption}</b><span class="ell">{goal().objective}</span><span class="grow" /><span>{tr("Details")}</span><Icon name="chevron-right" size={12} /></button></Show>
-                      <ActivityView source={activitySourceFor(selected()!.key)} />
+                      <ActivityView source={activitySourceFor(selected()!.key)}>
                       {/* Child Activity stays read-only; its own composer opens only when the inspection supports send. */}
                       <Show when={!subagentOpen()}>
                         <Show when={signIn()}><div class="cmp-col"><div class="qcard">
@@ -452,6 +453,7 @@ export function SessionDetail() {
                         <WorkflowChatPanel session={selected()} />
                       </Show>
                       <div class="cmp-col"><Composer /></div>
+                      </ActivityView>
                     </div>
                   </Match>
                   <Match when={detailTab() === "taskview"}><Suspense><TaskView /></Suspense></Match>

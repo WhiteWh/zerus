@@ -134,7 +134,8 @@ class SessionReferenceSmokeInstrumentation : Instrumentation() {
         val background=JSONObject(raw.toString()).put("tracked",true).put("runtime_state","live").put("process_state","running")
             .put("activity","idle").put("phase","idle").put("process_work",JSONObject().put("count",1))
         main { session.value=session.value.copy(agent="Codex",raw=background);set(model,"setActivity",background) }
-        node("Background / Last known");node("Codex")
+        // Freshness lives in the conversation status strip. This fixture mounts the header alone.
+        node("Background");node("Codex")
         screenshot("background-parent-header")
         main { session.value=session.value.copy(agent="Claude",raw=raw);set(model,"setActivity",raw) }
         main { set(model,"setMachines",listOf(machine.copy(machineId=""))) }

@@ -3,11 +3,15 @@ use super::*;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-const INTERVAL: u64 = 60;
+// The failure retry and the reservation before each request. The GLM Coding
+// Plan cache (`zai_usage`) keeps the same two through these.
+pub(super) const INTERVAL: u64 = 60;
 const FRESH_INTERVAL: u64 = 300;
-const UNKNOWN_RETRY: u64 = 300;
+pub(super) const UNKNOWN_RETRY: u64 = 300;
 const ACCOUNTS: usize = 256;
 const MAX_CACHE: u64 = 1024 * 1024;
+// This cache's files are `<STEM>.json` and `<STEM>.lock`.
+const STEM: &str = "claude-usage";
 
 pub(super) enum Reply {
     Usage(Value),
@@ -88,7 +92,7 @@ pub(super) fn key(home: &Path, observed: &Value, credentials: &Value, signed_in:
 
 // Opening must itself be bounded: a byte/read timeout cannot protect a FIFO's
 // open handshake. The held handle must be a private regular file, never a link.
-fn open_regular(path: &Path, lock: bool) -> std::io::Result<fs::File> {
+pub(super) fn open_regular(path: &Path, lock: bool) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(!lock).write(lock).create(lock).truncate(false);
     platform::private_open(&mut options);
@@ -150,7 +154,9 @@ fn snapshot(value: &Value) -> Value {
         "attempted_at":value["attempted_at"].as_u64(),"retry_at":value["retry_at"].as_u64()})
 }
 
-fn ready_at(data: &Value) -> u64 {
+// The first moment a new request may be made for this entry: the later of its
+// persisted cooldown and the interval after its last attempt.
+pub(super) fn ready_at(data: &Value) -> u64 {
     let interval = if data["status"] == "ok" {
         FRESH_INTERVAL
     } else {
@@ -164,16 +170,80 @@ fn ready_at(data: &Value) -> u64 {
     )
 }
 
-fn store(dir: &Path, entries: &serde_json::Map<String, Value>) -> Result<()> {
+// The cache mechanics below serve this cache and the GLM Coding Plan cache
+// (`zai_usage`) alike: each owns the pair of private files named by its stem.
+
+// The bounded wait for `<stem>.lock`. The caller holds it across its request.
+pub(super) fn lock(dir: &Path, stem: &str) -> Result<platform::FileLock> {
+    let file = open_regular(&dir.join(format!("{stem}.lock")), true)?;
+    let started = Instant::now();
+    while file.try_lock_exclusive().is_err() {
+        if started.elapsed() >= Duration::from_secs(8) {
+            return Err(Error::new(
+                1,
+                "Account usage is already updating; try again shortly.",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(platform::FileLock::held(file))
+}
+
+// The entries of `<stem>.json`: none while the file is absent, and never more
+// than the limit. A file beyond it was not written by this code.
+pub(super) fn entries(dir: &Path, stem: &str) -> Result<serde_json::Map<String, Value>> {
+    let entries = match read_cache(&dir.join(format!("{stem}.json")))? {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(entries) => entries,
+        _ => return Err(Error::new(1, "Account usage cache is unreadable.")),
+    };
+    if entries.len() > ACCOUNTS {
+        return Err(Error::new(1, "Account usage cache has too many accounts."));
+    }
+    Ok(entries)
+}
+
+// A key without an entry takes a place in a full cache only from the oldest
+// entry whose cooldown has ended; one still waiting is never evicted.
+pub(super) fn admit(
+    entries: &mut serde_json::Map<String, Value>,
+    key: &str,
+    now: u64,
+) -> Result<()> {
+    if !entries.contains_key(key) && entries.len() == ACCOUNTS {
+        let oldest = entries
+            .iter()
+            .filter(|(_, v)| ready_at(v) <= now)
+            .min_by_key(|(_, v)| v["attempted_at"].as_u64().unwrap_or(0))
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            entries.remove(&oldest);
+        } else {
+            return Err(Error::new(
+                1,
+                "Account usage cache is busy; wait for its cooldowns.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+// A private temporary file replaces `<stem>.json` whole, so a reader never
+// meets a half-written cache.
+pub(super) fn store(
+    dir: &Path,
+    stem: &str,
+    entries: &serde_json::Map<String, Value>,
+) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     platform::make_private(f.as_file())?;
     let bytes = Value::Object(entries.clone()).to_string().into_bytes();
     if bytes.len() > MAX_CACHE as usize {
-        return Err(Error::new(1, "Claude usage cache is too large."));
+        return Err(Error::new(1, "Account usage cache is too large."));
     }
     f.write_all(&bytes)?;
-    platform::persist(f, dir.join("claude-usage.json"))
-        .map_err(|_| Error::new(1, "Could not cache Claude usage."))?;
+    platform::persist(f, dir.join(format!("{stem}.json")))
+        .map_err(|_| Error::new(1, "Could not cache account usage."))?;
     Ok(())
 }
 
@@ -189,54 +259,21 @@ pub(super) fn get(
 ) -> Result<Value> {
     let dir = config_dir.join("account-status");
     private_dir(&dir)?;
-    let file = open_regular(&dir.join("claude-usage.lock"), true)?;
-    let started = Instant::now();
-    while file.try_lock_exclusive().is_err() {
-        if started.elapsed() >= Duration::from_secs(8) {
-            return Err(Error::new(
-                1,
-                "Claude usage is already updating; try again shortly.",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _lock = platform::FileLock::held(file);
+    let _lock = lock(&dir, STEM)?;
     let now = clock();
-    let path = dir.join("claude-usage.json");
-    let mut entries = match read_cache(&path)? {
-        Value::Null => serde_json::Map::new(),
-        Value::Object(entries) => entries,
-        _ => return Err(Error::new(1, "Claude usage cache is unreadable.")),
-    };
-    if entries.len() > ACCOUNTS {
-        return Err(Error::new(1, "Claude usage cache has too many accounts."));
-    }
+    let mut entries = entries(&dir, STEM)?;
     let mut data = snapshot(entries.get(key).unwrap_or(seed));
     if ready_at(&data) > now {
         return Ok(data);
     }
-    if !entries.contains_key(key) && entries.len() == ACCOUNTS {
-        let oldest = entries
-            .iter()
-            .filter(|(_, v)| ready_at(v) <= now)
-            .min_by_key(|(_, v)| v["attempted_at"].as_u64().unwrap_or(0))
-            .map(|(key, _)| key.clone());
-        if let Some(oldest) = oldest {
-            entries.remove(&oldest);
-        } else {
-            return Err(Error::new(
-                1,
-                "Claude usage cache is busy; wait for its cooldowns.",
-            ));
-        }
-    }
+    admit(&mut entries, key, now)?;
     // Reserve a conservative cooldown before the request. A killed inspector
     // cannot cause another process to repeat an unknown request immediately.
     data["attempted_at"] = json!(now);
     data["retry_at"] = json!(now.saturating_add(UNKNOWN_RETRY));
     data["status"] = json!("unavailable");
     entries.insert(key.into(), data.clone());
-    store(&dir, &entries)?;
+    store(&dir, STEM, &entries)?;
     match fetch() {
         Reply::Usage(usage) => {
             let mut windows = Vec::new();
@@ -272,7 +309,7 @@ pub(super) fn get(
     }
     data = snapshot(&data);
     entries.insert(key.into(), data.clone());
-    store(&dir, &entries)?;
+    store(&dir, STEM, &entries)?;
     Ok(data)
 }
 
@@ -432,7 +469,7 @@ mod tests {
         for i in 0..ACCOUNTS {
             entries.insert(i.to_string(), json!({"retry_at":300,"attempted_at":100}));
         }
-        store(&cache, &entries).unwrap();
+        store(&cache, STEM, &entries).unwrap();
         assert!(get(
             dir.path(),
             "extra",

@@ -6,6 +6,7 @@ import type { Session } from "./types";
 import type { ArchivePage, DesktopService, GroupingOut, ViewRow } from "../../types";
 
 const fixture = vi.hoisted(() => ({
+  preview: vi.fn(async () => ["codex/example/local"]),
   scroll: vi.fn(), index: (): number => 0, move: (_n: number) => {}, saved: undefined as Session | undefined,
   media: undefined as ((event: { matches: boolean }) => void) | undefined,
   inspect: vi.fn(async () => null), archive: vi.fn(async (): Promise<ArchivePage> => ({ rows: [], next_cursor: "", previous_cursor: null, total: 0, position: 0 })),
@@ -13,25 +14,25 @@ const fixture = vi.hoisted(() => ({
 }));
 vi.hoisted(() => {
   vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query,
-    addEventListener: (_name: string, run: (event: { matches: boolean }) => void) => { fixture.media = run; },
+    // The fork's skin also listens (to the colour scheme): keep the reduced-motion listener.
+    addEventListener: (_name: string, run: (event: { matches: boolean }) => void) => { if (query.includes("reduced-motion")) fixture.media = run; },
     removeEventListener() {},
   }));
 });
 vi.mock("../../bridge", async (original) => ({ ...await original<object>(),
-  inspectSession: fixture.inspect, archivePage: fixture.archive, gitRows: vi.fn(async () => undefined),
+  sessionListPreview: fixture.preview, inspectSession: fixture.inspect, archivePage: fixture.archive, gitRows: vi.fn(async () => undefined),
   windowVisibility: { hidden: () => false, onChange: () => () => {} },
   setProjectCollapsed: vi.fn(async (id: string, collapsed: boolean) => { fixture.collapse(id, collapsed); }),
 }));
 vi.mock("./SearchResults", () => ({ SearchResults: () => null }));
-vi.mock("@tanstack/solid-virtual", async () => {
+vi.mock("./list-viewport", async (original) => {
+  const view = await original<typeof import("./list-viewport")>();
   const { createSignal } = await import("solid-js");
   const [index, setIndex] = createSignal(0); fixture.index = index; fixture.move = setIndex;
-  return { createVirtualizer: (options: { count: number; getItemKey(n: number): string }) => ({
-    measure() {}, measureElement() {}, _willUpdate() {}, getTotalSize: () => options.count * 94,
+  return { ...view, listViewport: (layout: Parameters<typeof view.listViewport>[0]) => ({
+    ...view.listViewport(layout),
     scrollToIndex: (n: number, alignment: unknown) => { fixture.scroll(n, alignment); setIndex(n); },
-    getVirtualItems: () => Array.from({ length: Math.min(6, Math.max(0, options.count - index())) }, (_, offset) => {
-      const n = index() + offset; return { key: options.getItemKey(n), start: n * 94, index: n };
-    }),
+    keys: () => Array.from({ length: Math.min(6, Math.max(0, layout().count - index())) }, (_, i) => layout().keyAt(index() + i)),
   }) };
 });
 
@@ -100,6 +101,60 @@ afterEach(() => {
   dispose?.(); dispose = undefined; forgetListReveal(); setSelectedKey(undefined); fixture.saved = undefined;
   setMenu(undefined); setHiddenFormerParentKey(undefined);
   document.body.replaceChildren(); vi.useRealTimers(); vi.unstubAllGlobals();
+});
+
+describe("cold local list", () => {
+  const local = (status: string) => applyBatch({ ...emptyBatch(), computers: [{ computer: "", status, attempt: 0 }] });
+  it("shows loading labels outside the catalog and removes them on a filtered or complete view", async () => {
+    local("probing");
+    mount();
+    await vi.advanceTimersByTimeAsync(249);
+    expect(fixture.preview).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(host.querySelector(".sp-preview-name")?.textContent).toBe("codex/example/local");
+    expect(host.querySelector(".rowhit")).toBeNull();
+    expect(catalog.order).toHaveLength(0);
+    expect(selectedKey()).toBeUndefined();
+    setProjectFilter(["alpha"]);
+    expect(host.querySelector(".sp-preview-name")).toBeNull();
+    setProjectFilter([]);
+    expect(host.querySelector(".sp-preview-name")).toBeTruthy();
+    local("live");
+    expect(host.querySelector(".sp-preview-name")).toBeNull();
+    expect(host.textContent).toContain("No sessions yet");
+  });
+  it("skips a warm start and discards late results after a real row", async () => {
+    local("probing");
+    mount();
+    local("live");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fixture.preview).not.toHaveBeenCalled();
+    let finish!: (names: string[]) => void;
+    fixture.preview.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    local("probing");
+    await vi.advanceTimersByTimeAsync(250);
+    put([row(29)]);
+    finish(["codex/example/late"]);
+    await flush();
+    expect(host.textContent).not.toContain("codex/example/late");
+    expect(catalog.order).toHaveLength(1);
+  });
+  it("uses the service catalog delay independently of its live transport and skips passive sources", async () => {
+    const service = (delayed: boolean, ready: boolean) => desktopService.apply({
+      connected: true, epoch: "fixture", generation: 1, background: { fleet: { ready, code: ready ? "" : "not_started" } },
+      local_catalog_delayed: delayed, attention_counts: null, automatic_approvals: null, details_available: true, code: "",
+    });
+    local("live");
+    service(true, false);
+    mount();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fixture.preview).not.toHaveBeenCalled();
+    service(true, true);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(host.querySelector(".sp-preview-name")).toBeTruthy();
+    service(false, true);
+    expect(host.querySelector(".sp-preview-name")).toBeNull();
+  });
 });
 
 describe("former-parent containers in Sessions", () => {

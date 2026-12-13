@@ -79,6 +79,7 @@ mod swarm_windows;
 pub(crate) mod compact_to_send;
 pub(crate) mod deferred_answer;
 pub(crate) mod deferred_send;
+pub(crate) mod advisor_input;
 /// The resume-then-send leaf (zerus-5wmh.66.4.9, slice 3).
 pub(crate) mod session_resume;
 pub(crate) mod task_message;
@@ -1229,6 +1230,18 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                                     ),
                                 }
                             }
+                            (Some(authority), _) if authority.operation() == "person_composer_input" => {
+                                match authority.into_request(&mut frontend_order) {
+                                    Ok(permit) => person_mark::register(&location, &mut store, &epoch, permit),
+                                    Err(_) => frontend_refused(hello.request.as_ref(), "frontend_identity_expired"),
+                                }
+                            }
+                            (Some(authority), _) if authority.operation() == "advisor_composer_input" => {
+                                match authority.into_request(&mut frontend_order) {
+                                    Ok(permit) => advisor_input::register(&location, &mut store, &epoch, permit),
+                                    Err(_) => frontend_refused(hello.request.as_ref(), "frontend_identity_expired"),
+                                }
+                            }
                             (Some(authority), Some(runtime)) => {
                                 match authority.into_request(&mut frontend_order) {
                                     Ok(request) if request.operation() == "activation_wait" => {
@@ -1587,6 +1600,8 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                                         | "task_message"
                                         | "task_message_input_release"
                                         | "deferred_send"
+                                        | "advisor_composer_input"
+                                        | "person_composer_input"
                                         | "deferred_answer"
                                         | "compact_to_send"
                                         | "session_resume"
@@ -1799,6 +1814,11 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                 Ok(Event::FeedData(data)) => {
                     let outcome = feed.apply(&mut store, &data.producer, &data.packet);
                     let accepted = outcome.is_ok();
+                    let code = match &outcome {
+                        Ok(_) => "observed",
+                        Err(e) if feed::capacity_error(e) => "catalog_capacity",
+                        Err(_) => "feed_item_refused",
+                    };
                     if let Ok(Some(change)) = outcome {
                         seq += 1;
                         let mut change = change;
@@ -1812,7 +1832,7 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
                         feed.failed(&data.producer);
                     }
                     let value = json!({"accepted":accepted,"durable":false,"feed_abi":feed::ABI,"display_only":true,
-                    "incarnation":data.producer.incarnation,"code":if accepted{"observed"}else{"feed_item_refused"}});
+                    "incarnation":data.producer.incarnation,"code":code});
                     let _ = data.reply.send(frame(&epoch, seq, "feed_receipt", value));
                 }
                 Ok(Event::ListenerFailed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1830,7 +1850,7 @@ fn serve(config: &Config, location: Location, background_mode: bool) -> Result<(
             }
             if Instant::now() >= collect_at {
                 let delay = if store.collect_catalog() {
-                    Duration::from_millis(250)
+                    Duration::from_millis(50)
                 } else {
                     HEARTBEAT
                 };

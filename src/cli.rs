@@ -188,6 +188,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] read <session> --json   mark the current reply/attention read (JSON stdin)
        hgs [@host] subagent retire <session> --json   retire an exact stale child record (JSON stdin)
        Subagent retirement ABI: subagent-retire-v1
+       hgs [@host] favorite <session> --json   shared star (session-favorite-v1)
        hgs [@host] notifications <session> --json   shared mute preference (session-notifications-v1)
        hgs [@host] keep-warm <session> --json   keep the prompt cache warm for 1-7 hours or always (session-keep-warm-v1)
        hgs [@host] question-routing <session> --json   send this child's questions to its parent, the person's switch (session-question-routing-v1)
@@ -231,11 +232,20 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs [@host] account set-key native-dsh --json   save API key from private JSON stdin
        hgs machine file-proof <alias> --json   verify a scoped WSL file before explicit local mapping (wsl-file-proof-v1)
        hgs [@host] account bind-existing native-opencode --json   preview and bind one native conversation (opencode-bind-existing-v1)
+       hgs [@host] account usage-key set zai --json   save a usage key from private JSON stdin once Z.ai answers its plan
+       hgs [@host] account usage-key set zai --key new|ID [--expect MARKER] --json   add or replace a plan key
+       hgs [@host] account usage-key accounts zai --json   list eligible Claude profiles without their keys
+       hgs [@host] account usage-key set zai --key new --from-account PROFILE [--label NAME]   copy a key locally
+       hgs [@host] account usage-key rm zai [--key ID] [--expect MARKER] --revision REV   remove a saved usage key
+       hgs [@host] account usage-key use zai --key ID [--expect MARKER] --revision REV   choose the limits shown for OpenCode
+       hgs [@host] account inspect --session NAME --plan-key ID --refresh   show these limits on a matching OpenCode session
+       hgs [@host] account inspect --usage-key zai --key ID [--refresh]   the exact key's plan limits
        hgs [@host] account start native-opencode   start the shared OpenCode service if none runs; inspection never starts it
        hgs [@host] account favorite native-opencode --model PROVIDER/MODEL --favorite on|off --request-id UUID   star an OpenCode model on that computer
        hgs [@host] account models native-opencode [--location DIR]   every OpenCode model of that computer and folder as JSON; never starts OpenCode
        hgs [@host] account install codex|claude|kimi|dsh   install an agent in this terminal
        hgs [@host] account inspect --session SESSION [--refresh]
+       hgs [@host] account inspect --usage-key zai [--refresh]   the plan's limits of the saved usage key
        hgs account copy ID --from MACHINE --to MACHINE --as NEW_ID [--label NAME]
        hgs [@host] claude-app ls | resume ID [-n NAME] [-d] [--force]   continue a Claude desktop app session (JSON list)
        hgs [@host] socraticode status|start|stop|connect PATH [--qdrant native|docker] | install | install-qdrant   a folder's SocratiCode index (JSON; extension, cargo feature socraticode)
@@ -279,6 +289,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        Mobile Git status ABI: git-status-v1
        Mobile project assignment ABI: session-project-v1
        Mobile clear-context ABI: dismiss-prompt-v1
+       session-favorite-v1
        session-notifications-v1
        session-keep-warm-v1
        delivery-receipt-v1
@@ -316,7 +327,7 @@ pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [
        hgs task list --project P --stage S --limit N [--after|--before CURSOR] [--if-revision R]   one indexed page
        hgs task attachment REF --file N [--entry ID]   one task file's bytes, for metadata-only history pages
        hgs task exchange|digests --json                 the phone's task exchange (mobile)
-       hgs task report-attempt REF --attempt UUID [--progress|--ready] [--considered REV]   pinned execution report (report-attempt-v1)
+       hgs task report-attempt REF --attempt UUID [--progress|--ready|--blocked] [--considered REV]   pinned execution report (report-attempt-v1)
        hgs task begin-attempt REF --attempt UUID [--json]   inactive task-scoped acknowledgement
        hgs task control plan|execute|status --json   inactive task controls (JSON stdin)
        hgs task mobile-send|mobile-cancel|mobile-done --json   the phone's task actions (mobile)
@@ -1694,7 +1705,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             // Keep the ordinary native writer, caller guard and session-ID selector.
             dispatch_normal(send)
         }
-        "inspect" | "processes" | "worktrees" | "git-status" | "git-diff" | "repository" | "dirs" | "send" | "send-now" | "send-cancel" | "session-action" | "session-action-status" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "read" | "notifications" | "keep-warm" | "question-routing"
+        "inspect" | "processes" | "worktrees" | "git-status" | "git-diff" | "repository" | "dirs" | "send" | "send-now" | "send-cancel" | "session-action" | "session-action-status" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing"
         | "attachment" | "file-read" | "recovery" | "voice" | "schedules" | "graph" | "wait" | "team" | "rules" | "switch-account" | "parent" | "delivery" => {
             if command == "rules" && dry { return Err(Error::new(1,"Rules operations do not support --dry-run")); }
             if command == "delivery" && dry { return Err(Error::new(1,"Delivery receipt reads do not support --dry-run")); }
@@ -1710,7 +1721,7 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
             if command == "worktrees" && args.first().is_some_and(|s| s == "create" || s == "cancel" || s == "remove" || s == "sweep" || s == "policy" && args.get(1).is_some_and(|s|s=="set")) && dry {
                 return Err(Error::new(1, "worktree creation, removal and policy changes do not support --dry-run"));
             }
-            if (matches!(command.as_str(), "processes" | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "recovery" | "read" | "notifications" | "keep-warm" | "question-routing" | "voice" | "schedules" | "parent") || (command=="attachment" && has(args,"--stage"))) && dry {
+            if (matches!(command.as_str(), "processes" | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "recovery" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing" | "voice" | "schedules" | "parent") || (command=="attachment" && has(args,"--stage"))) && dry {
                 return Err(Error::new(1, "message input does not support --dry-run"));
             }
             state_command(command, args)
@@ -2102,6 +2113,7 @@ fn selector_markers(command: &str, args: &[String]) -> Result<Option<Vec<Marker>
         markers.push(Marker::Line(STOP_SAVED));
     }
     match inner {
+        "favorite" => markers.push(Marker::Line("session-favorite-v1")),
         "notifications" => markers.push(Marker::Line("session-notifications-v1")),
         "keep-warm" => markers.push(Marker::Line("session-keep-warm-v1")),
         "question-routing" => markers.push(Marker::Line("session-question-routing-v1")),
@@ -2183,7 +2195,7 @@ fn is_reference_call(command: &str, args: &[String]) -> bool {
 const SESSION_COMMANDS: &[&str] = &[
     "inspect", "reference", "processes", "send", "send-now", "send-cancel", "switch-account", "history", "history-projection",
     "terminal", "session-action", "session-action-status", "compact-context", "clear-context",
-    "interrupt", "attachment", "file-read", "answer", "read", "notifications", "keep-warm", "question-routing", "fork", "effort",
+    "interrupt", "attachment", "file-read", "answer", "read", "favorite", "notifications", "keep-warm", "question-routing", "fork", "effort",
     "settings", "schedules", "voice", "hooks", "a", "kill", "rename", "archive", "terminate",
     "pause", "resume", "native-ui", "__dsh-ui-url", "parent", "switch",
 ];
@@ -2291,7 +2303,7 @@ fn resolves_label_first(command: &str, args: &[String], here: bool, local: bool)
 const REQUEST_GUARDED: &[&str] = &[
     "send", "send-now", "history", "history-projection", "terminal", "session-action",
     "compact-context", "clear-context", "interrupt", "attachment", "file-read", "answer", "read",
-    "notifications", "keep-warm", "question-routing", "effort", "settings", "schedules", "voice", "parent",
+    "favorite", "notifications", "keep-warm", "question-routing", "effort", "settings", "schedules", "voice", "parent",
 ];
 /// Its guard is on its command line (`--expected-run-id`, `--run`, `--run-id`,
 /// `--expected-conversation-id`, `--conversation`).
@@ -2942,7 +2954,7 @@ fn remote_via(
         }
         "session-action-status" if machine.is_none() => return Err(Error::new(2,"A remote lifecycle receipt read requires --expect-machine ID before session-action-status")),
         "archives" | "session-action-status" | "kill" | "terminate" | "pause" | "inspect" | "reference" | "processes" | "worktrees" | "git-status" | "git-diff" | "repository" | "dirs" | "listing-index" | "project" | "archive" | "rename"
-        | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "schedules" | "graph" | "wait" | "team" | "rules" | "guide" | "dsh" | "opencode" | "attachment" | "file-read" | "recovery" | "swarm" | "read" | "notifications" | "keep-warm" | "question-routing" | "speech" | "analytics" | "voice" | "hooks" | "parent" | "delivery" | "path-info" | "test" | "--help" => {
+        | "send" | "send-now" | "send-cancel" | "session-action" | "terminal" | "history" | "history-projection" | "interrupt" | "clear-context" | "compact-context" | "answer" | "effort" | "settings" | "search" | "schedules" | "graph" | "wait" | "team" | "rules" | "guide" | "dsh" | "opencode" | "attachment" | "file-read" | "recovery" | "swarm" | "read" | "favorite" | "notifications" | "keep-warm" | "question-routing" | "speech" | "analytics" | "voice" | "hooks" | "parent" | "delivery" | "path-info" | "test" | "--help" => {
             flags = vec![
                 "-o".into(),
                 "BatchMode=yes".into(),
@@ -3077,6 +3089,8 @@ fn remote_via(
     } else if command == "parent" {
         // An older peer would read an unknown command as an agent launch.
         parent_peer_script(&remote_args)
+    } else if command == "favorite" {
+        platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*session-favorite-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to change favorites' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "notifications" {
         platform::remote_sh(&format!("if ~/.local/bin/hgs --help 2>/dev/null | grep -qEx '[[:space:]]*session-notifications-v1[[:space:]]*'; then exec ~/.local/bin/hgs {}; else echo 'hgs: update the selected computer to change notification preferences' >&2; exit 1; fi",platform::join(&remote_args)))
     } else if command == "archives" && has(&args, "--bounded") {
@@ -3148,6 +3162,7 @@ fn remote_via(
             "wait" => vec![("hgs [@host] wait", false)],
             "rules" => vec![("iron-rules-v1", false)],
             "team" => vec![("hgs [@host] team OPERATION", false)],
+            "favorite" => vec![("session-favorite-v1", true)],
             "notifications" => vec![("session-notifications-v1", true)],
             "keep-warm" => vec![("session-keep-warm-v1", true)],
             "question-routing" => vec![("session-question-routing-v1", true)],
@@ -3494,7 +3509,10 @@ pub(crate) fn local_status_counts(_config: &Config) -> Result<Value> {
 // This rank rides only the internal page rows. The complete catalog strips it.
 const WATCH_TERMINAL_RANK: &str = "_watch_terminal_rank";
 
-pub(crate) fn local_indexed_listing(config: &Config) -> anyhow::Result<(Value, state::WatchCut)> {
+pub(crate) fn local_indexed_listing(
+    config: &Config,
+    mut save: impl FnMut(&mut Value) -> anyhow::Result<()>,
+) -> anyhow::Result<(Value, state::WatchCut)> {
     const MAX_PAGES: usize = 4096;
     const MAX_BYTES: usize = 512 << 20;
     let root = state::watch_source::state_root();
@@ -3528,7 +3546,7 @@ pub(crate) fn local_indexed_listing(config: &Config) -> anyhow::Result<(Value, s
         {
             anyhow::bail!("Session listing returned an incomplete replacement");
         }
-        let rows = page["sessions"]
+        let mut rows = page["sessions"]
             .as_array_mut()
             .map(std::mem::take)
             .ok_or_else(|| anyhow::anyhow!("Invalid indexed session listing"))?;
@@ -3543,6 +3561,16 @@ pub(crate) fn local_indexed_listing(config: &Config) -> anyhow::Result<(Value, s
             let remaining = state::DISPLAY_ISSUE_LIMIT - issues.len();
             issues_truncated |= page_issues.len() > remaining;
             issues.extend(page_issues.into_iter().take(remaining));
+        }
+        // Charge the complete public row first. Keep only the fields needed
+        // for catalog assembly in memory while fetching subsequent pages.
+        for row in &mut rows {
+            if row.get(state::WATCH_SAVED_SOURCE).is_some()
+                && row.get(WATCH_TERMINAL_RANK).is_none()
+                && row.get(state::watch_source::UNCLAIMED_TERMINAL).is_none()
+            {
+                save(row)?;
+            }
         }
         sessions.extend(rows);
         if result.is_none() {
@@ -3669,11 +3697,6 @@ fn local_json_archives_attempt(
     // Task 193: where a listing's time goes; over SLOW_MS it is one slow-calls
     // line (`hgs inspect` already has the same phases).
     let mut phases = crate::state::slow_calls::Phases::start();
-    let mut projects = serde_json::Map::new();
-    for project in config.projects()? {
-        projects.insert(project.name, json!(project.dir));
-    }
-    phases.mark("projects");
     // Before the terminal lists: a launch's session that this listing does not
     // show existed before it began and has ended.
     let launches = watch_terminal.is_none().then(state::launches::Evidence::read);
@@ -3693,6 +3716,21 @@ fn local_json_archives_attempt(
             row[WATCH_TERMINAL_RANK] = json!(rank);
         }
     }
+    // Only the first internal Watch page supplies metadata. Every later
+    // page still resolves terminal claims and verifies its own rows, but
+    // rebuilding the project map, metrics and archive revision for each
+    // continuation would multiply that work by the number of pages.
+    if let Some(query) = ordinary.filter(|q| q.watch.is_some() && q.cursor.is_some()) {
+        let ids = state::listed_ids(listing);
+        let mut raw = json!({});
+        raw["sessions"] = Value::Array(sessions);
+        return state::merge_ordinary_listing(raw, &ids, archives, query, until, replies);
+    }
+    let mut projects = serde_json::Map::new();
+    for project in config.projects()? {
+        projects.insert(project.name, json!(project.dir));
+    }
+    phases.mark("projects");
     let mut raw = json!({"host":config.host(),"ok":true,"hgs_version":env!("CARGO_PKG_VERSION"),"projects":projects,"sessions":sessions,"peers":config.peers,"metrics":crate::metrics::snapshot(&config.state)});
     phases.mark("raw");
     // Phone alerts wait while the owner is active here; see src/presence.rs.
@@ -3713,8 +3751,15 @@ fn local_json_archives_attempt(
     // A session renamed before merge_listing reads the panes keeps its ID.
     let ids = state::listed_ids(listing);
     let mut merged = match ordinary {
+        // The Mac public list has no certified index. It can still read
+        // canonical bindings without performing lifecycle reconciliation.
+        Some(query) if cfg!(target_os = "macos") && query.watch.is_none() => {
+            state::merge_canonical_listing(raw, &ids, archives, until, replies, state::CanonicalListing::Display)
+        }
         Some(query) => state::merge_ordinary_listing(raw, &ids, archives, query, until, replies),
-        None => state::merge_canonical_listing(raw, &ids, archives, until, replies),
+        None => state::merge_canonical_listing(
+            raw, &ids, archives, until, replies, state::CanonicalListing::Reconcile,
+        ),
     }?;
     phases.mark("merge");
     merged["archive_paging"] = json!(true);
@@ -3870,7 +3915,7 @@ fn list(config: &Config, args: &[String], global_dry: bool) -> Result<i32> {
             watch: None,
         };
         let local = || {
-            if cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") || (cfg!(target_os = "macos") && !paged) {
                 local_json_archives_with(config, archives, Some(&query))
             } else if paged {
                 Err(Error::new(
@@ -6538,6 +6583,15 @@ mod tests {
         ), "{usage}");
         assert!(usage.contains(
             "\n       hgs [@host] account models native-opencode [--location DIR]   every OpenCode model of that computer and folder as JSON; never starts OpenCode\n"
+        ), "{usage}");
+    }
+
+    #[test]
+    fn usage_lists_the_usage_key_inspection() {
+        let usage = usage_text(true);
+        // The inspection of the saved key's limits sits beside the session inspection.
+        assert!(usage.contains(
+            "\n       hgs [@host] account inspect --usage-key zai [--refresh]   the plan's limits of the saved usage key\n"
         ), "{usage}");
     }
 

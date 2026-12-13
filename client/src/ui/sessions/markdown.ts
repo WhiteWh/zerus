@@ -1,3 +1,4 @@
+import { parseActivityReference } from "./activity-reference";
 import { createSignal } from "solid-js";
 import type { Lexer as MarkedLexer, Token, Tokens } from "marked";
 import { fenceUnfencedDiffs } from "./unfenced-diff";
@@ -14,7 +15,7 @@ export type Inline =
   | { kind: "text" | "code"; text: string }
   | { kind: "br" }
   | { kind: "bold" | "em" | "del"; children: Inline[] }
-  | { kind: "external" | "file"; href: string; children: Inline[] };
+  | { kind: "external" | "file" | "session"; href: string; children: Inline[] };
 
 export type Alignment = "left" | "center" | "right";
 export interface ListItem { number?: number; task: boolean; checked: boolean; blocks: MarkdownBlock[] }
@@ -35,7 +36,8 @@ const MAX_TABLE_COLUMNS = 64;
 const MAX_TABLE_CELLS = 4096;
 
 /** The Activity's link rule: HTTP(S) opens outside, a path or file: URL is a file reference. */
-export function linkKind(href: string): "external" | "file" | undefined {
+export function linkKind(href: string): "external" | "file" | "session" | undefined {
+  if (parseActivityReference(href)) return "session";
   if (/^https?:\/\//i.test(href)) return "external";
   if (!/^[a-z][a-z0-9+.-]*:/i.test(href) || /^file:/i.test(href) || /^[a-z]:[\\/]/i.test(href)) return "file";
   return undefined;

@@ -63,6 +63,7 @@ impl Reconcile {
             let hint = &seed["record"];
             if hint["phase"] != "ended"
                 && hint["completion_reason"] != "clean_exit"
+                && hint["completion_reason"] != archive::EMPTY_CODEX_EXIT
                 && !archive::known_exit(hint)
             {
                 continue;

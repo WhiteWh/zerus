@@ -200,6 +200,7 @@ mod live {
 
     pub struct Live {
         pub pump: Pump,
+        preview_started: OnceLock<()>,
         source: Mutex<Option<Source>>,
         pub organization: OnceLock<Organization>,
         pub creations: OnceLock<crate::creations::CreationHost>,
@@ -221,6 +222,7 @@ mod live {
             use zerus_client_core::desktop::drain::Gate;
             Self {
                 pump: Pump::default(),
+                preview_started: OnceLock::new(),
                 source: Mutex::new(None),
                 organization: OnceLock::new(),
                 creations: OnceLock::new(),
@@ -686,6 +688,35 @@ mod live {
             Ok(mode.into())
         }
 
+        pub(super) fn preview(&self) -> Vec<String> {
+            // A reloaded window, repeated requests and slow children cannot
+            // multiply startup work. Do not retain names in the native cache.
+            if std::env::var_os("ZERUS_CLIENT_REPLAY").is_some_and(|v| !v.is_empty())
+                || !matches!(&*self.source.lock().unwrap_or_else(PoisonError::into_inner),
+                    Some(Source::Fleet(_) | Source::Service(_)))
+                || !self.pump.loading_local_catalog()
+                || self.preview_started.set(()).is_err()
+            {
+                return Vec::new();
+            }
+            let call = zerus_client_core::Invocation {
+                args: vec!["__state".into(), "session-list-preview".into()],
+                stdin: None,
+                timeout: Duration::from_secs(1),
+                request_id: None,
+            };
+            let Ok(zerus_client_core::Exit::Code { code: 0, stdout, .. }) =
+                zerus_client_core::run_limited(&default_hgs(), &call, &[], 8192)
+            else {
+                return Vec::new();
+            };
+            if self.pump.loading_local_catalog() {
+                super::preview_names(&stdout)
+            } else {
+                Vec::new()
+            }
+        }
+
         pub fn desktop_service(&self) -> Option<Arc<crate::desktop_service::Service>> {
             match self
                 .source
@@ -1086,6 +1117,47 @@ struct Envelope<'a> {
     /// Notices and Terminal requests that arrived after their call (A2).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     composer_events: Vec<crate::composer::ComposerEvent>,
+}
+
+#[cfg(feature = "live")]
+fn preview_names(bytes: &[u8]) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Preview {
+        preview: Vec<String>,
+    }
+    let Ok(Preview { preview }) = serde_json::from_slice(bytes) else {
+        return Vec::new();
+    };
+    if preview.len() > 8 || preview.iter().any(|name| {
+        name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control)
+    }) {
+        return Vec::new();
+    }
+    preview
+}
+
+#[cfg(feature = "live")]
+#[tauri::command]
+pub async fn session_list_preview(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let live = Arc::clone(&state.live);
+    blocking(move || Ok(live.preview())).await
+}
+
+#[cfg(all(test, feature = "live"))]
+#[test]
+fn preview_accepts_only_short_display_names() {
+    let decode = |names: Value| preview_names(serde_json::json!({"preview": names}).to_string().as_bytes());
+    assert_eq!(decode(serde_json::json!(["agent/p/s"])), ["agent/p/s"]);
+    for bad in [
+        serde_json::json!(["bad\nname"]),
+        serde_json::json!(["x".repeat(257)]),
+        serde_json::json!(vec!["name"; 9]),
+        serde_json::json!([{"name":"agent/p/s"}]),
+    ] {
+        assert!(decode(bad).is_empty());
+    }
+    assert!(preview_names(br#"{"preview":["ok"],"other":"unexpected"}"#).is_empty());
 }
 
 /// Everything pending since the last call; parks up to 250 ms while nothing is.

@@ -1,3 +1,4 @@
+import { importLocalFavorites } from "./store/importLocalFavorites";
 import { connectionLine } from "./ui/components/MachinesStatus";
 import { worktreeReviewDialog } from "./store/worktreeCleanup";
 import { cleanupDialog } from "./store/terminationCleanup";
@@ -15,13 +16,12 @@ import { ActionDialogs } from "./ui/sessions/ActionDialogs";
 import { ResumeBehindDialog } from "./ui/sessions/ResumeBehindDialog";
 import { newSessionFromShortcut, newSessionOpened } from "./ui/sessions/newsession-view";
 import { OrganizationDialogs } from "./ui/sessions/OrganizationDialogs";
-import { SessionList } from "./ui/sessions/SessionList";
 import { SessionDetail } from "./ui/sessions/SessionDetail";
 import { CreationPanel } from "./ui/sessions/CreationPanel";
 import { selectedCreation } from "./store/creations";
 import { applySkin, skin } from "./skin/runtime";
 import { catalog } from "./store/catalog";
-import { contentScale, page, selectedKey, setContentScale, setPage, setUnifiedChrome, toast } from "./store/ui";
+import { contentScale, page, selectedKey, sessionsWidth, setContentScale, setPage, setUnifiedChrome, stripMode, STRIP_WIDTH, toast } from "./store/ui";
 import { num, setSetting } from "./store/settings";
 import { installShortcutRouter, onCommand } from "./store/shortcuts";
 import { openGoTo, openShortcutHelp, goToOrigin, shortcutHelpOrigin } from "./store/goTo";
@@ -39,6 +39,7 @@ import { SandboxWarning } from "./ui/SandboxWarning";
 import { BootSplash } from "./ui/BootSplash";
 import { lazyView } from "./ui/lazy-view";
 import { LazyBoundary } from "./ui/lazy-boundary";
+const SessionList = lazyView(() => import("./ui/sessions/SessionList"), (m) => m.SessionList);
 const ParentDialogs = lazyView(() => import("./ui/sessions/ParentDialogs"), (m) => m.ParentDialogs);
 // Task #61 (CI #22): the team pages load on first use, outside the entry chunk.
 const WaitingPage = lazyView(() => import("./ui/teams/Waiting"), (m) => m.WaitingPage);
@@ -80,6 +81,7 @@ function zoom(scale: number) {
 
 export function App(props: { mode: () => BridgeMode | "starting" }) {
   const staleSince = createMemo(() => staleNote(catalog.stale));
+  importLocalFavorites(() => props.mode() === "tauri");
   installUiLanguage();
   createEffect(() => { document.documentElement.lang = uiLanguage(); });
   createEffect(() => applySkin(skin()));
@@ -152,7 +154,10 @@ export function App(props: { mode: () => BridgeMode | "starting" }) {
         <Switch>
           <Match when={page() === "sessions"}>
             <div class="sessions-page" classList={{ "layout-right": skin().layout["sessions-pane"] === "right" }}>
-              <SessionList />
+              <LazyBoundary loading={
+                <section class="sessions-pane" aria-busy="true" aria-label={tr("Sessions")}
+                  style={{ "--pane-w": `${stripMode() ? STRIP_WIDTH : sessionsWidth()}px` }} />
+              }><SessionList /></LazyBoundary>
               <Show when={selectedCreation() !== undefined} fallback={<SessionDetail />}><CreationPanel /></Show>
             </div>
           </Match>

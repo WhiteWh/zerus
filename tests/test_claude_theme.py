@@ -98,14 +98,13 @@ class ClaudeTheme(Base):
         compact = header + '\n\n Security notes:' + rest.split(' Security notes:', 1)[1]
         (self.root/'theme-screen').write_text(compact)
         record = self.launch('compact-security-notes')
-        state = json.loads(self.hgs('inspect', self.name))
-        card, = state['pending_questions']
+        card, = json.loads(self.hgs('inspect', self.name))['pending_questions']
+        self.assertEqual((card['source'], card['can_answer'], card['run_id']), ('native_prompt', True, record['run_id']))
         self.assertEqual(card['questions'][0]['question'], 'Security notes:')
-        self.assertEqual(card['run_id'], record['run_id'])
-        self.assertFalse(state['first_message_can_send'])
+        self.assertFalse(json.loads(self.hgs('inspect', self.name))['first_message_can_send'])
         self.assertEqual(self.received(), b'')
 
-    def test_security_notes_are_one_manual_card_until_the_live_screen_advances(self):
+    def test_the_security_notice_is_one_card_until_the_live_screen_advances(self):
         screen = (test_pause.REPO/'tests/fixtures/claude-security-notes-first-run.txt').read_text()
         (self.root/'theme-screen').write_text(screen)
         record = self.launch('security-notes', height=40)
@@ -121,59 +120,44 @@ class ClaudeTheme(Base):
                 env=self.env, text=True, timeout=5))
 
         def notice(state):
-            return [card for card in state['pending_questions']
-                    if card['questions'][0]['question'] == 'Security notes:']
+            return [card for card in state['pending_questions'] if card['questions'][0]['question'] == 'Security notes:']
 
         first = inspect()
-        self.assertEqual(len(first['pending_questions']), 1, first['pending_questions'])
         card, = notice(first)
         self.assertEqual(card['run_id'], record['run_id'])
-        self.assertEqual((card['source'], card['can_answer'], card['answer_transport']),
-                         ('startup_terminal_choice', False, ''))
-        self.assertEqual(card['questions'][0]['id'], 'terminal')
-        self.assertEqual(card['questions'][0]['options'], [])
+        self.assertEqual((card['source'], card['can_answer'], card['answer_transport'], card['question_id']),
+                         ('native_prompt', True, 'claude_tui', 'native-prompt:' + card['question_hash']))
+        self.assertEqual(card['questions'][0]['options'], [dict(id='continue', label='Continue')])
         self.assertEqual((first['phase'], first['attention_id']), ('input', card['question_id']))
         self.assertFalse(first['first_message_can_send'])
-        self.assertTrue(first['terminal_supported'])
-        answer = subprocess.run(
-            [str(test_pause.HGS), 'answer', self.name, '--json'], env=self.env,
-            input=json.dumps(dict(request_id=str(uuid.uuid4()), expected_run_id=record['run_id'],
-                                  expected_conversation_id='', question_id=card['question_id'],
-                                  expected_question_hash=card['question_hash'], answers=[])),
-            text=True, capture_output=True, timeout=5)
-        self.assertNotEqual(answer.returncode, 0, answer.stdout)
-        self.assertIn('refresh before answering', answer.stderr)
-        self.assertEqual(self.received(), b'')
-        listing = json.loads(self.hgs('ls', '--local', '--json'))
-        row = next(row for row in listing['sessions'] if row['name'] == self.name)
-        self.assertEqual((row['phase'], row['attention_id']), ('input', card['question_id']))
 
-        # Repaint artwork and wrap the same words at a different column.
-        redraw = screen.replace('█████▓▓░', '░░░░')
-        redraw = redraw.replace('only use it with code you trust', 'only use it with\n    code you trust')
+        # Repaint artwork and wrap the same words at a different column: one card.
+        redraw = screen.replace('█████▓▓░', '░░░░░░').replace('only use it with code you trust', 'only use it with\n    code you trust')
         repaint(redraw, '\n    code you trust')
-        self.assertEqual(notice(inspect()), [card])
+        again, = notice(inspect())
+        self.assertEqual((again['question_id'], again['question_hash'], again['can_answer']), (card['question_id'], card['question_hash'], True))
+        # The card shows the same words in the same rows, each trimmed of its indentation.
+        self.assertIn('only use it with\ncode you trust', again['questions'][0]['body'])
 
-        # Lookalikes before a conversation: even the whole notice embedded in
-        # a log, a different footer, or a login page must not mint this card.
-        for frame, marker in [
-            ('Previous terminal output:\n'+screen, 'Previous terminal output:'),
-            (screen.replace('Learn more:', 'Unrelated:'), 'Unrelated:'),
-            (screen.replace('Press Enter to continue', 'Press Enter to open settings'), 'open settings'),
-            ('Welcome to Claude Code v2.1.332\n\nSelect login method:\n\n❯ 1. Claude account\n  2. Anthropic Console',
-             'Select login method:'),
-        ]:
-            repaint(frame, marker)
-            self.assertEqual(notice(inspect()), [], marker)
+        # Lookalikes: the notice inside a log, a changed word, another Enter action, a login page.
+        repaint('Previous terminal output:\n'+screen, 'Previous terminal output:')
+        self.assertEqual(notice(inspect()), [])
+        repaint(screen.replace('Learn more:', 'Unrelated:'), 'Unrelated:')
+        other, = notice(inspect())
+        self.assertNotEqual(other['question_hash'], card['question_hash'])
+        repaint(screen.replace('Press Enter to continue', 'Press Enter to open settings'), 'open settings')
+        settings, = notice(inspect())
+        self.assertEqual((settings['can_answer'], settings['questions'][0]['options']), (False, []))
+        repaint('Welcome to Claude Code v2.1.332\n\nSelect login method:\n\n❯ 1. Claude account\n  2. Anthropic Console', 'Select login method:')
+        self.assertEqual(notice(inspect()), [])
 
-        # The old notice can remain visible above a real empty composer. It
-        # is no longer the active frame, and a verified composer is Ready.
+        # The notice can remain visible above a real empty composer: no card, and Ready.
         rule = '─' * 60
-        composer = f'\n{rule}\n❯ \n{rule}\n  ? for shortcuts\x1b[2A\x1b[3G'
+        # The composer's marker is followed by U+00A0, as Claude prints it.
+        composer = f'\n{rule}\n❯\u00a0\n{rule}\n  ? for shortcuts\x1b[2A\x1b[3G'
         repaint(screen+composer, '? for shortcuts')
         after = inspect()
         self.assertEqual(notice(after), [])
-        self.assertNotEqual(after.get('attention_id'), card['question_id'])
         self.assertTrue(after['first_message_can_send'], after.get('first_message_reason'))
         self.assertEqual(self.received(), b'')
         self.assertEqual(self.claims(), [])

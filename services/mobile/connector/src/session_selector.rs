@@ -145,6 +145,7 @@ pub fn auxiliary_argv(argv: &[String], selection: &Selection) -> Option<Vec<Stri
         "terminal",
         "hooks",
         "read",
+        "favorite",
         "notifications",
         "question-routing",
         "file-read",
@@ -373,6 +374,7 @@ mod tests {
             "history",
             "inspect",
             "terminal_input",
+            "session_favorite",
             "session_notifications",
         ] {
             assert!(!selects(operation, &json!({})), "{operation}");

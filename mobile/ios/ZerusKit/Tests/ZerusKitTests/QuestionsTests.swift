@@ -163,6 +163,14 @@ final class QuestionPoliciesTests: XCTestCase {
                                                                      "conversation_id": "conversation", "questions": .array(items.map(JSON.object))]]]).first)
     }
 
+    func testUniversalNativePromptStaysLiteral() throws {
+        let item: JSONObject = ["id": "prompt", "question": "Security notes:", "body": "**Notes**", "options": [["id": "continue", "label": "Continue"]], "allow_other": false]
+        XCTAssertTrue(QuestionPolicies.terminalPanel(try card("native_prompt", items: [item])))
+        for source in ["hook", "startup_terminal_choice", "claude_tool_approval", ""] {
+            XCTAssertFalse(QuestionPolicies.terminalPanel(try card(source, items: [item])), source)
+        }
+    }
+
     func testCommandLikeAnswersStayOnTheComputerOutsideOpenCodeForms() throws {
         let item: JSONObject = ["id": "q", "question": "Name", "options": [["id": "a", "label": "A"]], "allow_other": true]
         let command = "Enter command-like answers on your computer."

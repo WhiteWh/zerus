@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import helper_custody
 import tempfile
 import unittest
 
@@ -32,6 +33,7 @@ class EndChildren(unittest.TestCase):
         self.env.update(HOME=str(self.home), USERPROFILE=str(self.home), TMUX_TMPDIR=str(sockets),
                         HGS_CONFIG_DIR=str(self.root / 'config'), HGS_STATE_DIR=str(self.state),
                         HGS_SELF='fixture', HGS_PEERS='')
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
         (self.state / 'local-sessions').touch()
         self.start = subprocess.check_output(['ps', '-p', str(os.getpid()), '-o', 'lstart='],
                                              env=dict(self.env, LC_ALL='C', TZ='UTC'), text=True).strip()
@@ -63,7 +65,7 @@ class EndChildren(unittest.TestCase):
         return self.state / (hashlib.sha256(record['name'].encode()).hexdigest() + '.json')
 
     def hgs(self, *args):
-        return subprocess.run([str(HGS), *args], env=self.env, capture_output=True, text=True, timeout=60)
+        return self.run_fixture([str(HGS), *args], env=self.env, capture_output=True, text=True, timeout=60)
 
     def archived(self):
         directory = self.state / 'archives'
@@ -103,6 +105,9 @@ class EndChildren(unittest.TestCase):
         self.assertEqual(result.returncode, 1, out)
         ended = [self.parent, self.first, self.second, self.grandchild]
         self.assertEqual(self.archived(), sorted(r['name'] for r in ended), out)
+        # A fresh batch publishes its own complete metadata. A repair
+        # launched in the middle competes with the next single-shot writer.
+        self.assertFalse((self.state / 'archive-catalog-v2/attempt.json').exists(), out)
         for record in ended:
             self.assertFalse(self.path(record).exists(), record['name'])
         self.assert_untouched(self.busy, self.forwarded, self.stranger)

@@ -16,6 +16,7 @@ pub(crate) use damage::LIMIT as DISPLAY_ISSUE_LIMIT;
 pub(super) mod listing;
 mod model;
 mod point;
+pub(super) mod preview;
 mod publication;
 mod publisher_trace;
 mod reconcile;

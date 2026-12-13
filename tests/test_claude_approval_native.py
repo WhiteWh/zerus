@@ -283,7 +283,8 @@ class NativeClaudeApprovalChannel(unittest.TestCase):
             self.viewed_height = self.tmux('display-message', '-p', '-t', '=' + self.name + ':', '#{window_height}').strip()
         self.tmux('send-keys', '-t', self.pane, '-l', 'Use the tool now.'); time.sleep(.3)
         self.tmux('send-keys', '-t', self.pane, 'Enter')
-        self.wait_for(lambda: 'Esc to cancel' in self.screen())
+        # Claude Code 2.1.341 prints the hint in lowercase.
+        self.wait_for(lambda: 'esc to cancel' in self.screen().lower())
         self.keys_before = len(self.keys())
         self.settings_before = (self.root / '.claude/settings.json').read_text()
 
@@ -403,7 +404,7 @@ class NativeClaudeApprovalChannel(unittest.TestCase):
     def test_terminal_yes_first_leaves_nothing_to_answer(self):
         card = self.channel_card()
         self.key('Enter')
-        self.wait_for(lambda: 'Esc to cancel' not in self.screen())
+        self.wait_for(lambda: 'esc to cancel' not in self.screen().lower())
         self.assertEqual(self.inspect()['pending_questions'], [])
         error = self.answer(self.payload(card, 'No'), success=False)
         self.assertIn('no longer pending', error)
@@ -459,7 +460,7 @@ class NativeClaudeApprovalChannel(unittest.TestCase):
         self.wait_for(lambda: (directory / 'closed.json').exists())
         closed = json.loads((directory / 'closed.json').read_text())
         self.assertEqual((closed['reason'], closed['emitted']), ('terminated', False))
-        self.assertIn('Esc to cancel', self.screen())
+        self.assertIn('esc to cancel', self.screen().lower())
         self.assertFalse(self.approved())
 
     def mutate(self, **fields):
@@ -529,7 +530,7 @@ class NativeClaudeApprovalChannel(unittest.TestCase):
         self.assertIn('permission hook', locked['answer_unavailable_reason'])
         self.assertIn('already handed', self.answer(self.payload(card, 'Yes'), success=False))
         self.assertEqual(self.keys()[self.keys_before:], [])
-        self.assertIn('Esc to cancel', self.screen())
+        self.assertIn('esc to cancel', self.screen().lower())
         self.assertFalse(self.approved())
 
 if __name__ == '__main__': unittest.main()

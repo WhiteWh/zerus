@@ -136,19 +136,23 @@ pub(super) fn finish(name: &str, run_id: &str, child_id: u32, status: ExitStatus
     }
     record["completion_source"] = json!("supervisor");
     let paused = record.get("pausing").is_some() || record["paused"].as_bool().unwrap_or(false);
-    let clean = status.success()
+    let successful = status.success()
         && signal == 0
         && !paused
         && string(&record, "expected_id").is_empty()
+        && string(&record, "error").is_empty();
+    let clean = successful
         && !string(&record, "conversation_id").is_empty()
-        && string(&record, "error").is_empty()
         && archive::known_exit(&record);
+    let empty = successful && archive::empty_codex(&record);
     record["completion_reason"] = json!(if paused {
         "pause"
     } else if signal != 0 || exit.signal.is_some() {
         "signal"
     } else if clean {
         "clean_exit"
+    } else if empty {
+        archive::EMPTY_CODEX_EXIT
     } else {
         "unconfirmed_exit"
     });
@@ -161,10 +165,13 @@ pub(super) fn finish(name: &str, run_id: &str, child_id: u32, status: ExitStatus
     if archive::failed_restore(&mut record)? {
         return Ok(());
     }
-    if clean {
+    if clean || empty {
         let archive_id = archive::save(&record)?;
         drop(_guard);
-        super::worktree_lifecycle::after_archive(&record, &archive_id);
+        // A launch without a confirmed conversation cannot restore a checkout.
+        if clean {
+            super::worktree_lifecycle::after_archive(&record, &archive_id);
+        }
     }
     Ok(())
 }

@@ -96,7 +96,12 @@ impl Queue {
             .ok_or("Codex process identity is unavailable")?;
         let process = crate::platform::process_identity(pid).ok_or("Codex process exited")?;
         let image = crate::platform::describe(pid).ok_or("Codex executable is unavailable")?;
-        let executable = PathBuf::from(image.executable);
+        let mapped_image = cfg!(target_os = "linux") && busy_outbox;
+        let executable = PathBuf::from(if mapped_image {
+            image.executable.strip_suffix(" (deleted)").unwrap_or(&image.executable)
+        } else {
+            &image.executable
+        });
         if !executable.is_absolute()
             || !matches!(
                 crate::platform::program_name(&executable).as_deref(),
@@ -107,9 +112,14 @@ impl Queue {
                 "This Codex task needs its native queue; no Terminal input was sent".into(),
             );
         }
-        let held = crate::platform::no_follow(OpenOptions::new().read(true))
-            .open(&executable)
-            .map_err(|_| "Codex executable could not be opened; no message was queued")?;
+        let image_link = PathBuf::from(format!("/proc/{pid}/exe"));
+        let held = if mapped_image {
+            // The updater can unlink the running image. Only the original
+            // process's mapped file may act for this busy or queued send.
+            fs::File::open(&image_link)
+        } else {
+            crate::platform::no_follow(OpenOptions::new().read(true)).open(&executable)
+        }.map_err(|_| "Codex executable could not be opened; no message was queued")?;
         let file = crate::platform::FileIdentity::with_metadata(&held)
             .map_err(|_| "Codex executable metadata is unavailable; no message was queued")?
             .0;
@@ -117,7 +127,7 @@ impl Queue {
         // resumed TUI may run a newer binary. Linux runs the held mapped file.
         // Apple Silicon verifies the kernel's loaded code before any helper runs.
         #[cfg(target_os = "linux")]
-        let pinned_image = busy_outbox;
+        let pinned_image = mapped_image;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let mac_image = if busy_outbox {
             Some(codex_image::Image::read(pid).ok_or("The running Codex image could not be verified")?)
@@ -128,8 +138,12 @@ impl Queue {
         let pinned_image = mac_image.is_some();
         #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let pinned_image = false;
-        if pinned_image && !original_image(pid, file) {
-            return Err("The queue executable differs from the running Codex image".into());
+        if mapped_image
+            && (fs::read_link(&image_link).ok().as_deref() != Some(Path::new(&image.executable))
+                || !original_image(pid, file)
+                || crate::platform::process_identity(pid).as_ref() != Some(&process))
+        {
+            return Err("The running Codex queue image changed before inspection".into());
         }
         let run = || {
             #[cfg(target_os = "linux")]
@@ -286,8 +300,9 @@ impl Queue {
         if self.mac_queue.as_ref().is_some_and(|(image, _)| !image.current()) {
             return Err("The running Codex image changed during queue preparation".into());
         }
+        let mapped_image = cfg!(target_os = "linux") && self.busy_outbox;
         if crate::platform::process_identity(self.pid).as_ref() != Some(&self.process)
-            || crate::platform::file_identity(&self.executable) != Some(self.file)
+            || (!mapped_image && crate::platform::file_identity(&self.executable) != Some(self.file))
             || crate::platform::FileIdentity::with_metadata(&self.held)
                 .ok()
                 .map(|v| v.0)

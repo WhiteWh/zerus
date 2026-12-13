@@ -80,7 +80,10 @@ export function activityText(items: TranscriptItem[], expanded: Record<string, b
       expanded[item.id] ? item.transcript : undefined, item.error,
     ]);
     if (item.kind === "context") return item.body ?? "";
-    if (item.kind === "thinking") return lines([tr("Thinking"), item.body ? markdownText(item.body) : undefined]);
+    if (item.kind === "user" && item.compactTerminalReceipt) return lines([
+      item.receipt, item.at, expanded[item.id] ? item.body : undefined,
+    ]);
+    if (item.kind === "thinking") return lines([tr("Thinking"), item.at, expanded[item.id] && item.body ? markdownText(item.body) : undefined]);
     if (item.kind === "report") return lines([
       item.title, item.sender ? tr("from %1", item.sender) : undefined, item.at,
       expanded[item.id] && item.body ? markdownText(item.body) : undefined,
@@ -99,7 +102,7 @@ export function activityText(items: TranscriptItem[], expanded: Record<string, b
       : item.kind === "user" || item.kind === "receipt" ? item.body : item.body ? markdownText(item.body) : undefined;
     return lines([
       item.label ?? (item.kind === "user" ? tr("You") : item.kind === "agent" ? tr("Agent") : item.sender ?? "Zerus"),
-      item.local?.stamp ?? item.at, item.receipt, body, item.local?.error, item.code,
+      item.local?.stamp, item.at, item.receipt, body, item.local?.error, item.code,
       item.attachments?.map((attachment, index) => item.local && !item.local.available[index]
         ? `Attachment: ${attachment.name}` : lines([attachment.caption, attachment.meta])).join("\n"),
     ]);

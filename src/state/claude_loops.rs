@@ -104,6 +104,16 @@ fn millis(value: &Value) -> Option<u64> {
         .filter(|time| (1..=253_402_300_799_999).contains(time))
 }
 
+// Claude's scheduler jitter can put fractional milliseconds in nextFireAt
+// on both CronCreate and CronList. Match the native Date's millisecond
+// precision for display. Keep ownership, expiry and wakeup inputs strict.
+fn next_fire_ms(value: &Value) -> Option<u64> {
+    value
+        .as_f64()
+        .filter(|time| (1.0..=253_402_300_799_999.0).contains(time))
+        .map(|time| time as u64)
+}
+
 fn expression(value: &Value) -> Option<&str> {
     value
         .as_str()
@@ -154,7 +164,7 @@ impl Evidence {
                 *self = Self::default();
                 return;
             }
-            let listed_time = from_list.then(|| millis(&row["nextFireAt"])).flatten();
+            let listed_time = from_list.then(|| next_fire_ms(&row["nextFireAt"])).flatten();
             if row["recurring"] == true {
                 let cron = expression(&row[if from_list { "cron" } else { "schedule" }]);
                 let durable = from_list && row["durable"] != false;
@@ -279,7 +289,7 @@ impl Evidence {
                 }
                 if response["recurring"] == true && self.fixed_times.len() < JOBS {
                     if let (Some(next_ms), Some(cron)) =
-                        (millis(&response["nextFireAt"]), expression(&input["cron"]))
+                        (next_fire_ms(&response["nextFireAt"]), expression(&input["cron"]))
                     {
                         self.fixed_times.insert(
                             id.to_owned(),
@@ -530,6 +540,24 @@ mod tests {
             json!({"prompt":"ordinary test"}),
             json!({"scheduledFor":NOW+600_000}),
         ));
+    }
+
+    #[test]
+    fn native_scheduler_jitter_keeps_fixed_times_through_create_list_and_stop() {
+        let mut state = Evidence::default();
+        let at = NOW + 60_000;
+        let row = json!({"id":"10000001","cron":CRON,"recurring":true,
+            "durable":true,"nextFireAt":at as f64 + 0.125});
+        state.observe(&tool("CronCreate", json!({"cron":CRON}), row.clone()));
+        assert_eq!(state.fixed_time("10000001", CRON, true), Some(at));
+        state = Evidence::default();
+        state.observe(&tool("CronList", json!({}), json!({"jobs":[row]})));
+        state.observe(&stop(json!([])));
+        assert_eq!(state.fixed_time("10000001", CRON, true), Some(at));
+        assert_eq!(millis(&json!(at as f64 + 0.125)), None);
+        for bad in [json!(-1), json!(0.9), json!(253_402_300_800_000_u64), json!("1000"), Value::Null] {
+            assert_eq!(next_fire_ms(&bad), None);
+        }
     }
 
     #[test]

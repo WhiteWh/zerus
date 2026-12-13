@@ -13,6 +13,7 @@ use std::{
 use zerus_desktop_migration::canonical_uuid;
 
 pub mod activation;
+pub mod advisor_input;
 pub mod approval_audit;
 pub mod cache_maintenance;
 /// The compact-to-send leaf's closed wire (zerus-5wmh.66.4.8, slice 3).

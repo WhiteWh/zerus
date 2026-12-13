@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.selects.select
 
 /** Shared readers keep their flight; an explicit fresh reader waits and retires it without cancelling it. */
 internal object InspectionFlights {
@@ -31,7 +32,10 @@ internal object InspectionFlights {
                 continue
             }
             if (flights.size < limit) return null
-            settle(flights.values.first().second)
+            // The oldest conversation can be offline. Any settled slot admits
+            // another read. Joining does not consume its value or its failure.
+            select<Unit> { flights.values.forEach { (_, read) -> read.onJoin { } } }
+            checkCurrent()
             flights.entries.removeAll { it.value.second.isCompleted }
             // Waiting for capacity may have admitted a same-target shared flight.
         }

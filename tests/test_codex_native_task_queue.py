@@ -241,13 +241,36 @@ class FakeNativeTaskQueue(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith('linux')
                          or (sys.platform == 'darwin' and platform.machine() == 'arm64'),
                          'requires a native loaded-image gate')
-    def test_replaced_busy_executable_cannot_admit_the_native_queue(self):
+    def test_busy_queue_uses_only_the_original_image_after_executable_replacement(self):
         request = self.busy_queue()
         exe = self.bin / "codex"
         replacement = self.bin / "replacement"
         replacement.write_text('#!/bin/sh\nprintf "%s\\n" replacement >> "$FIXTURE_QUEUE_LOG"\nexit 1\n')
         replacement.chmod(0o755)
         replacement.replace(exe)
+        if sys.platform.startswith("linux"):
+            until = time.monotonic() + 8
+            while True:
+                answer = self.busy_send(request)
+                self.assertEqual(answer.returncode, 0, answer.stderr)
+                receipt = json.loads(answer.stdout)
+                if receipt["status"] == "submitted":
+                    break
+                self.assertEqual(receipt["status"], "waiting_for_idle")
+                self.assertLess(time.monotonic(), until, receipt)
+                time.sleep(.1)
+            self.assertEqual(receipt["transport"], "codex_queue")
+            self.assertEqual(receipt["request_id"], request["request_id"])
+            self.assertEqual(receipt["conversation_id"], self.conversation_id)
+            self.assertEqual(receipt["native_queued_message_id"], self.queue_id)
+            calls = self.queue_log.read_text().splitlines()
+            self.assertEqual([line.split()[0] for line in calls], ["--version", "queue", "queue"])
+            duplicate = self.busy_send(request)
+            self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
+            self.assertEqual(json.loads(duplicate.stdout), receipt)
+            self.assertEqual(self.queue_log.read_text().splitlines(), calls)
+            self.assertEqual(self.received(), b"")
+            return
         for _ in range(3):
             answer = self.busy_send(request)
             self.assertEqual(answer.returncode, 0, answer.stderr)

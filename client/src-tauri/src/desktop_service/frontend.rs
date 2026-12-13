@@ -37,6 +37,10 @@ pub enum Operation {
     TaskMessageInputRelease,
     #[serde(skip)] // Native deferred send owner only; never generic policy dispatch or receipts.
     DeferredSend,
+    #[serde(skip)] // Native composer provenance only.
+    AdvisorComposerInput,
+    #[serde(skip)] // Native composer only, never generic policy requests.
+    PersonComposerInput,
     #[serde(skip)] // The original sealed verified send child only.
     VerifiedSend,
     #[serde(skip)] // Native deferred answer owner only; never generic policy dispatch or receipts.
@@ -83,6 +87,8 @@ impl Operation {
             Request::TaskMessage { .. } => Self::TaskMessage,
             Request::TaskMessageInputRelease { .. } => Self::TaskMessageInputRelease,
             Request::DeferredSend { .. } => Self::DeferredSend,
+            Request::AdvisorComposerInput { .. } => Self::AdvisorComposerInput,
+            Request::PersonComposerInput { .. } => Self::PersonComposerInput,
             Request::VerifiedSend { .. } => Self::VerifiedSend,
             Request::DeferredAnswer { .. } => Self::DeferredAnswer,
             Request::TeamPersonDecide { .. } => Self::TeamPersonDecide,
@@ -115,6 +121,8 @@ impl Operation {
             Self::TaskMessage => "task_message",
             Self::TaskMessageInputRelease => "task_message_input_release",
             Self::DeferredSend => "deferred_send",
+            Self::AdvisorComposerInput => "advisor_composer_input",
+            Self::PersonComposerInput => "person_composer_input",
             Self::VerifiedSend => "verified_send",
             Self::DeferredAnswer => "deferred_answer",
             Self::TeamPersonDecide => "team_person_decide",
@@ -762,6 +770,8 @@ fn submission_ready(snapshot: &Snapshot, request: &Request) -> bool {
             | Request::TaskMessage { .. }
             | Request::TaskMessageInputRelease { .. }
             | Request::DeferredSend { .. }
+            | Request::AdvisorComposerInput { .. }
+            | Request::PersonComposerInput { .. }
             | Request::VerifiedSend { .. }
             | Request::DeferredAnswer { .. }
             | Request::TeamPersonDecide { .. }
@@ -965,6 +975,8 @@ fn lookup(
             | Request::TaskMessage { .. }
             | Request::TaskMessageInputRelease { .. }
             | Request::DeferredSend { .. }
+            | Request::AdvisorComposerInput { .. }
+            | Request::PersonComposerInput { .. }
             | Request::VerifiedSend { .. }
             | Request::DeferredAnswer { .. }
             | Request::TeamPersonDecide { .. }
@@ -1019,6 +1031,8 @@ fn lookup_receipt(request: &Request, id: &str, value: Value) -> Result<Receipt, 
             | Request::TaskMessage { .. }
             | Request::TaskMessageInputRelease { .. }
             | Request::DeferredSend { .. }
+            | Request::AdvisorComposerInput { .. }
+            | Request::PersonComposerInput { .. }
             | Request::VerifiedSend { .. }
             | Request::DeferredAnswer { .. }
             | Request::TeamPersonDecide { .. }
@@ -1117,6 +1131,8 @@ fn checked(request: &Request, mut value: Value, lookup: bool) -> Option<(Value, 
             | Request::TaskMessage { .. }
             | Request::TaskMessageInputRelease { .. }
             | Request::DeferredSend { .. }
+            | Request::AdvisorComposerInput { .. }
+            | Request::PersonComposerInput { .. }
             | Request::VerifiedSend { .. }
             | Request::DeferredAnswer { .. }
             | Request::TeamPersonDecide { .. }
@@ -1206,6 +1222,8 @@ fn checked(request: &Request, mut value: Value, lookup: bool) -> Option<(Value, 
         | Request::TaskMessage { .. }
         | Request::TaskMessageInputRelease { .. }
         | Request::DeferredSend { .. }
+        | Request::AdvisorComposerInput { .. }
+        | Request::PersonComposerInput { .. }
             | Request::VerifiedSend { .. }
         | Request::DeferredAnswer { .. }
         | Request::TeamPersonDecide { .. }

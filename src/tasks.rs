@@ -72,7 +72,7 @@ fn paste_uncertain(message: &str) -> bool {
     message.starts_with(SENT_UNRECORDED) || message.starts_with("delivery uncertain")
 }
 
-const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --project P --stage S --limit 1..200 [--after CURSOR|--before CURSOR] [--if-revision R] [--session ID [--host ALIAS]] [--query TEXT] [--review-lane all|person|technical|triage|team] [--quick-review work|all|ready|check|rework|parked|unclassified|unresolved] | get REF [--history-limit 1..80 [--history-before CURSOR] [--attachments metadata]] | attachment REF --file N [--entry ID] | add --project P [--backlog] [--start] [--team TEAM [--role ROLE] [--pipeline PIPELINE]] [--target SESSION|any [--host ALIAS]] [--title TITLE [--request-id UUID]] [--position N] | add-technical --start --criterion TEXT [--project P] [--title TITLE [--request-id UUID]] | edit REF | review-owner REF person|technical|unspecified [--expect-revision R] | quick-review REF --json (guard JSON on stdin) | rename REF | move REF --top|--before REF|--after REF|--position N | stage REF backlog|todo|done | target REF SESSION|any|new-session|subagent|team TEAM [--role ROLE] [--pipeline PIPELINE] [--parent SESSION] [--host ALIAS] | send REF [--session SESSION [--host ALIAS]] | team-deliver REF --json [--recover-only] | team-done REF --json | team-clear REF --json | team-cancel REF --json | team-stage --json | team-planned --json | start-plan REF --json | start-deliver REF --json [--recover-only] | cancel REF [--reason TEXT] | cancel-attempt REF --attempt UUID [--reason TEXT] | cancel-execution REF --json (guard JSON on stdin) | handoff REF --session SESSION [--host ALIAS] | start REF | report REF [--progress|--ready] [--considered REV] | report-attempt REF --attempt UUID [--progress|--ready] [--considered REV] | comment REF [--content-json] | message REF --request-id UUID --mode queue|send|reopen|note [--expect-dispatch ID] [--content-json] | message-reviewed REF --request-id UUID --mode reopen --expect-dispatch ID --expect-history-revision REV --expect-report-id ID [--content-json] | worker REF --subagent ID --request-id REQUEST | settings --project P [--set] | advisor-binding --json | advisor REF --attempt UUID [--project P] --json | review-copy --project P --uuid UUID [--confirm FINGERPRINT] --json | cutover --project P [--hold on|off [--confirm]] | digests --json | exchange --json | mobile-send|mobile-cancel|mobile-done --json
+const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --project P --stage S --limit 1..200 [--after CURSOR|--before CURSOR] [--if-revision R] [--session ID [--host ALIAS]] [--query TEXT] [--review-lane all|person|technical|triage|team] [--quick-review work|all|ready|check|rework|parked|unclassified|unresolved] | get REF [--history-limit 1..80 [--history-before CURSOR] [--attachments metadata]] | attachment REF --file N [--entry ID] | add|add-reviewed --project P [--backlog] [--start] [--team TEAM [--role ROLE] [--pipeline PIPELINE]] [--target SESSION|any [--host ALIAS]] [--title TITLE [--request-id UUID]] [--position N] | add-technical --start --criterion TEXT [--project P] [--title TITLE [--request-id UUID]] | edit REF | review-owner REF person|technical|unspecified [--expect-revision R] | quick-review REF --json (guard JSON on stdin) | rename REF | move REF --top|--before REF|--after REF|--position N | stage REF backlog|todo|done | target REF SESSION|any|new-session|subagent|team TEAM [--role ROLE] [--pipeline PIPELINE] [--parent SESSION] [--host ALIAS] | send REF [--session SESSION [--host ALIAS]] | team-deliver REF --json [--recover-only] | team-done REF --json | team-clear REF --json | team-cancel REF --json | team-stage --json | team-planned --json | start-plan REF --json | start-deliver REF --json [--recover-only] | cancel REF [--reason TEXT] | cancel-attempt REF --attempt UUID [--reason TEXT] | cancel-execution REF --json (guard JSON on stdin) | handoff REF --session SESSION [--host ALIAS] | start REF | report REF [--progress|--ready|--blocked] [--considered REV] | report-attempt REF --attempt UUID [--progress|--ready|--blocked] [--considered REV] | comment REF [--content-json] | message REF --request-id UUID --mode queue|send|reopen|note [--expect-dispatch ID] [--content-json] | message-reviewed REF --request-id UUID --mode reopen --expect-dispatch ID --expect-history-revision REV --expect-report-id ID [--content-json] | worker REF --subagent ID --request-id REQUEST | settings --project P [--set] | advisor-binding --json | advisor REF --attempt UUID [--project P] --json | review-copy --project P --uuid UUID [--confirm FINGERPRINT] --json | cutover --project P [--hold on|off [--confirm]] | digests --json | exchange --json | mobile-send|mobile-cancel|mobile-done --json
   REF is T-xxxxxx with --project P, or PROJECT/T-xxxxxx; texts and --set settings are read from stdin;
   a change an agent makes prints one line, and --json prints the task";
 
@@ -81,7 +81,7 @@ const USAGE: &str = "usage: hgs task list --project P [--stage S] | list --proje
 const AGENT_INSTRUCTIONS: &str = concat!(
     "Zerus tasks are this project's shared task list. Run `hgs task` in your shell: it acts as your session, on your session's project; `hgs guide tasks` lists the commands. Texts go on stdin, for example hgs task report <ref> <<'EOF' ... EOF.\n\n",
     "Filing. When the person says \"поставь таск\", \"добавь задачу\", \"запиши задачу\", \"в очередь\", \"на потом\", \"file a task\", \"add to the queue\" or \"for later\", file it with `hgs task add`. Never put these into TodoWrite or your own plan. For work you are already doing, use `hgs task add --start` or `hgs task start <ref>`; this records In progress without sending a duplicate message. Plain add only queues later work. New tasks go to the end of To do unless the person names a place (--backlog, --position N).\n\n",
-    "Working. A message starting \"[Zerus task <ref>]\" is a task for you; do it like any request from the person. When the prompt says the task was sent before, read its history with `hgs task get <ref>` before you start. Acknowledge a dispatched task with the `hgs task start` command its prompt pins before working; this does not send it again. For a subagent plan, register the native worker first. If you need the person, ask in this conversation as usual. When the work is done, or you find that it cannot be done, report with the command supplied for that execution: pinned `hgs task report-attempt <ref> --attempt UUID` for managed work, or `hgs task report <ref>` for explicitly legacy work. Say what you changed, how you checked it, and what is left undone or why it cannot be done. Add --progress to that same command for an update while work continues; it keeps the task In progress. Keep the original attempt UUID from the task prompt or start acknowledgement; never substitute the latest attempt ID. An explicit legacy start prints the ordinary report command. A history-only report succeeded as a history write and did not move the task; do not retry that duplicate.\n\n",
+    "Working. A message starting \"[Zerus task <ref>]\" is a task for you; do it like any request from the person. When the prompt says the task was sent before, read its history with `hgs task get <ref>` before you start. Acknowledge a dispatched task with the `hgs task start` command its prompt pins before working; this does not send it again. For a subagent plan, register the native worker first. If you need the person, ask in this conversation as usual. When the work is done, or you find that it cannot be done, report with the command supplied for that execution: pinned `hgs task report-attempt <ref> --attempt UUID` for managed work, or `hgs task report <ref>` for explicitly legacy work. Say what you changed, how you checked it, and what is left undone or why it cannot be done. A successful final report closes ordinary tasks unless review was requested. Add --blocked when you cannot complete the work. Add --progress to that same command for an update while work continues; it keeps the task In progress. Keep the original attempt UUID from the task prompt or start acknowledgement; never substitute the latest attempt ID. An explicit legacy start prints the ordinary report command. A history-only report succeeded as a history write and did not move the task; do not retry that duplicate.\n\n",
     "Cancelled. \"[Zerus task <ref> cancelled]\" means stop that task now and follow the message.\n\n",
     "Managing. `hgs task list` and `hgs task get` show tasks and their history; move, stage, target, edit, send and cancel change them as the person can. Accept a task (`hgs task stage <ref> done`) only when the person asks you to.\n\n",
     "Comments. `hgs task comment <ref>` adds a note for people and agents; it is never pasted into a session."
@@ -836,6 +836,10 @@ fn execute(config: &Config, args: &[String]) -> Result<Value> {
             Ok(json!({"project": {"id": r.project.0, "name": r.project.1}, "task": value}))
         }
         "add" => add(config, args, None),
+        "add-reviewed" => {
+            let review = ReviewAssignment::new(ReviewOwner::Person, "Review the result before closing.".into()).map_err(fail)?;
+            add(config, args, Some(&review))
+        }
         "add-technical" => add_technical(config, args),
         "attachment" => history::attachment(config, args),
         "message" | "message-reviewed" => messages::execute(config, args, action == "message-reviewed"),
@@ -1372,7 +1376,10 @@ fn add(config: &Config, args: &[String], review: Option<&ReviewAssignment>) -> R
     let text = content.text;
     let machines = machines(config)?;
     let author = teams::actor(config, &machines, args, false, team.is_some())?;
-    if review.is_some() && !matches!(&author, Actor::Agent(_)) {
+    if review.is_some() && team.is_some() {
+        return Err(fail("use the team's review policy for a team task"));
+    }
+    if review.is_some_and(|r| r.owner == ReviewOwner::Technical) && !matches!(&author, Actor::Agent(_)) {
         return Err(fail("start is for an agent working in its own session"));
     }
     let title = option(args, "--title")?;
@@ -1609,7 +1616,9 @@ fn change_guarded(
         if task.revision() != revision {
             return Err(fail("The task changed. Refresh before choosing a reviewer."));
         }
-        if !task.view().map_err(fail)?.review_editable() {
+        let view = task.view().map_err(fail)?;
+        if !view.review_editable() && !(matches!(&who, Actor::Person)
+            && matches!(view.stage, Stage::Todo | Stage::Backlog | Stage::Active)) {
             return Err(fail("Only a settled ordinary task report can be classified."));
         }
     }
@@ -1734,7 +1743,16 @@ fn change_guarded(
         let mut admitted = store.admit_until(deadline)
             .ok_or_else(|| fail("The task is currently busy. Refresh its report and try again."))?;
         let mut reported = admitted.load_complete(task.uuid()).map_err(fail)?;
-        reported.classify_review(revision, review.as_ref(), &who, now()).map_err(fail)?;
+        if reported.revision() != revision {
+            return Err(fail("The task changed. Refresh before choosing a reviewer."));
+        }
+        if reported.stage().map_err(fail)? == Stage::Review {
+            reported.classify_review(revision, review.as_ref(), &who, now()).map_err(fail)?;
+        } else if matches!(&who, Actor::Person) {
+            reported.set_review_assignment(review.as_ref(), &who, now()).map_err(fail)?;
+        } else {
+            return Err(fail("Only a settled ordinary task report can be classified."));
+        }
         admitted.save(&mut reported).map_err(fail)?;
         drop(admitted);
         let out = json!({"task": view(&reported, project_name, false, &machines)?});
@@ -1915,6 +1933,10 @@ fn change_guarded(
             .map_err(fail)?,
         "report" | "report-attempt" => {
             let progress = flag(args, "--progress");
+            let blocked = flag(args, "--blocked");
+            if blocked && (progress || flag(args, "--ready")) {
+                return Err(fail("choose --blocked, --progress or --ready"));
+            }
             if progress && flag(args, "--ready") {
                 return Err(fail("choose --progress or --ready"));
             }
@@ -1943,7 +1965,10 @@ fn change_guarded(
                 None => task.report(&text, kind, considered, &who, now()),
             }
             .map_err(fail)?;
-            extra = json!({"moved_to_review": decision.moves, "report": if progress { "progress" } else { "ready" }});
+            let done = decision.moves && !blocked && !progress
+                && task.finish_agent_report(&who, now()).map_err(fail)?;
+            extra = json!({"moved_to_done": done, "moved_to_review": decision.moves && !done,
+                "report": if progress { "progress" } else if blocked { "blocked" } else { "ready" }});
             if let Some(stale) = decision.stale {
                 extra["stale"] = json!(stale);
             }

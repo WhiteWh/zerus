@@ -12,7 +12,9 @@ import { describe, expect, it } from "vitest";
 const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as { readFileSync(path: URL, encoding: "utf8"): string };
 const css = fs.readFileSync(new URL("../styles/sessions.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 const list = fs.readFileSync(new URL("./SessionList.tsx", import.meta.url), "utf8");
-const morph = list.slice(list.indexOf("const MORPH ="), list.indexOf("type ClearRead"));
+const shared = fs.readFileSync(new URL("./row-motion.ts", import.meta.url), "utf8");
+const rows = fs.readFileSync(new URL("./list-motion.ts", import.meta.url), "utf8");
+const morph = shared + list.slice(list.indexOf("const FLIP ="), list.indexOf("type ClearRead"));
 
 describe("compact-row morph", () => {
   it("has no CSS row transition and no linear() easing", () => {
@@ -31,11 +33,14 @@ describe("compact-row morph", () => {
     expect(morph.match(/\.animate\(/g)).toHaveLength(1);
     expect(morph).toMatch(/el\.animate\(\[\.\.\.head, \{ \.\.\.to, offset: \(start \+ span\) \/ HOLD \}, \{ \.\.\.to, offset: 1 \}\], \{ duration: HOLD, fill: "both" \}\)/);
     // Every morph motion uses it and ends within the 220 ms morph.
-    for (const call of ["glides.push(hold(el, { translate: `0 ${dy}px` }, { translate: \"0 0\" }))",
+    expect(rows).toContain("const DURATION = MORPH.duration");
+    expect(rows).toContain("animations.push(hold(row, { translate: `0 ${dy}px` }");
+    expect(morph).not.toContain("glides");
+    for (const call of [
       "held.push(hold(next, { height: `${from}px` }, { height: `${to}px` }))",
       "held.push(hold(g, { opacity: 1 }, { opacity: 0 }, 0, 120, \"ease-out\"))",
       "held.push(hold(n, { opacity: 0 }, { opacity: 1 }, 60, 160, \"ease-out\"))"]) expect(morph).toContain(call);
     expect(morph).toMatch(/held\.push\(hold\(el, \{ transform: `translate\(/);
-    expect(morph).toMatch(/function endMorph\(\) \{\s*for \(const a of \[\.\.\.held, \.\.\.glides\]\) a\.cancel\(\);\s*for \(const g of fading\) g\.remove\(\);/);
+    expect(morph).toMatch(/function endMorph\(\) \{\s*for \(const a of held\) a\.cancel\(\);\s*for \(const g of fading\) g\.remove\(\);/);
   });
 });

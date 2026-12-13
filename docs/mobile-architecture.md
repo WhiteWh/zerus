@@ -839,6 +839,11 @@ The synthetic integration fixture supports optional `account_profiles` and
 These produce account catalog/inspection responses without contacting any
 provider or changing a native session.
 
+`account ls` may carry a top-level `subscriptions` array: usage-plan keys saved
+on that computer, with their plan usage. The connector reads only `profiles`;
+neither that array, nor a saved key, nor the `usage_binding` fingerprint of any
+usage reaches a phone.
+
 ### Terminal
 
 Terminal is a separate fullscreen view of the existing native tmux pane. It

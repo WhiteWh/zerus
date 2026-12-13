@@ -92,7 +92,8 @@ class NativeClaudeResume(unittest.TestCase):
                   'ANTHROPIC_BASE_URL=http://127.0.0.1:1',
                   native.CLAUDE, '--resume', str(history), '--model', 'claude-sonnet-4-6')
         self.pane = self.tmux('display-message', '-p', '-t', '=' + self.name + ':', '#{pane_id}').strip()
-        self.wait_for(lambda: 'Esc to resume' in self.screen())
+        # Claude Code 2.1.341 prints the footer in lowercase.
+        self.wait_for(lambda: 'esc to resume' in self.screen().lower())
         pid = int(self.tmux('display-message', '-p', '-t', self.pane, '#{pane_pid}'))
         start = subprocess.check_output(['ps', '-p', str(pid), '-o', 'lstart='],
                                         env=dict(self.env, LC_ALL='C', TZ='UTC'), text=True).strip()

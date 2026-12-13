@@ -42,9 +42,9 @@ export function SessionsSection() {
         <ToggleRow label={trNoop("Animate working sessions")} checked={flag("workspace/animateActivity")} onChange={toggle("workspace/animateActivity")}
           hint={motionReduced() ? tr("Reduce motion is on, so working sessions hold still.") : undefined} />
         <ToggleRow label={trNoop("Show account labels on session cards")} checked={flag("sessions/showAccountMarks")} onChange={toggle("sessions/showAccountMarks")}
-          hint={trNoop("A colored circle with the account's first letter or emoji. One account can be hidden in its Color and mark settings on the Accounts screen.")} />
+          hint={trNoop("Choose which accounts to show in Color and mark on the Accounts screen.")} />
         <Row label={trNoop("Account marks")} for="set-account-marks" disabled={!flag("sessions/showAccountMarks")}
-          hint={trNoop("Session cards mark each account with a colored circle. Choose the color and emoji on the Accounts screen.")}>
+          hint={trNoop("Show initials in colored circles, or use standalone emoji for accounts that have one.")}>
           <Select id="set-account-marks" value={text("sessions/accountMarks")} disabled={!flag("sessions/showAccountMarks")} onChange={(value) => void setSetting("sessions/accountMarks", value)}
             options={[{ value: "letter", label: trNoop("First letter") }, { value: "emoji", label: trNoop("Emoji when set") }]} />
         </Row>

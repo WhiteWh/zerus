@@ -88,6 +88,12 @@ pub(super) struct DeliveryCheck {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct QueuePreview {
+    excerpt: Option<String>,
+    image_size: Option<zerus_client_core::attachments::image::Size>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EntryView {
     pub request_id: String,
     pub run_id: String,
@@ -95,9 +101,13 @@ pub struct EntryView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<f64>,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_text: Option<String>,
     pub preview: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previews: Vec<QueuePreview>,
     pub state: State,
     pub target_changed: bool,
     pub can_check_terminal: bool,
@@ -108,7 +118,7 @@ pub struct EntryView {
 /// A bounded, read-only confirmation binding. It never authorizes an offer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SkipWaiting {
+pub struct QueueBinding {
     pub handle: u64,
     pub key: String,
     pub target: Target,
@@ -116,6 +126,20 @@ pub struct SkipWaiting {
     pub route_revision: u64,
     pub queue_revision: u64,
     pub queue: Vec<(String, State)>,
+}
+
+impl QueueBinding {
+    fn snapshot(hub: &Hub, c: &Composer, target: Target) -> Self {
+        Self {
+            handle: c.handle,
+            key: c.key.clone(),
+            target,
+            selection_epoch: hub.selection_epoch,
+            route_revision: hub.outbox_route_revision,
+            queue_revision: c.outbox_revision,
+            queue: c.outbox.iter().map(|row| (row.request_id.clone(), row.state)).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,8 +158,12 @@ pub struct ClearedWaiting {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WaitingRemovalIntent {
+    Change {
+        binding: QueueBinding,
+        action: QueueAction,
+    },
     SkipUnknown {
-        binding: SkipWaiting,
+        binding: QueueBinding,
         #[serde(default)]
         restore: bool,
     },
@@ -143,6 +171,63 @@ pub enum WaitingRemovalIntent {
         binding: ClearedWaiting,
         restore: bool,
     },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueueAction {
+    Edit { text: String },
+    Earlier,
+    Later,
+    Remove,
+}
+
+const QUEUE_CHANGED: &str = zerus_client_core::source!(
+    "The queue changed. Review the current messages before trying again."
+);
+
+/// Apply to a private copy only. An explicit pre-input busy refusal can put an
+/// already offered ID back into Waiting, so a text change always rotates it.
+fn change_waiting(entries: &mut Vec<Entry>, index: usize, action: QueueAction) -> Result<(), String> {
+    let entry = &entries[index];
+    if !matches!(action, QueueAction::Remove) && entry.state != State::Waiting {
+        return Err(QUEUE_CHANGED.into());
+    }
+    match action {
+        QueueAction::Edit { text } => {
+            if text == entry.text || (text.trim().is_empty() && entry.attachments.is_empty()) {
+                return Err(QUEUE_CHANGED.into());
+            }
+            if text.len() > MAX_TEXT_BYTES {
+                return Err("Message exceeds 64 KiB.".into());
+            }
+            if entry.target.name.starts_with("claude/") && zerus_client_core::send::is_terminal_command(&text) {
+                return Err("Not sent. Run slash or shell commands in Terminal.".into());
+            }
+            let mut edited = entries.remove(index);
+            if !outbox::capacity(entries, &text, &edited.attachments) {
+                return Err(zerus_client_core::source!("The local message queue is full.").into());
+            }
+            edited.text = text;
+            edited.request_id = uuid::Uuid::new_v4().to_string();
+            entries.insert(index, edited);
+        }
+        QueueAction::Earlier | QueueAction::Later => {
+            let other = if matches!(action, QueueAction::Earlier) {
+                index.checked_sub(1)
+            } else {
+                Some(index + 1)
+            };
+            let Some(other) = other.filter(|i| entries.get(*i).is_some_and(|row| row.state == State::Waiting)) else {
+                return Err(QUEUE_CHANGED.into());
+            };
+            entries.swap(index, other);
+        }
+        QueueAction::Remove => {
+            entries.remove(index);
+        }
+    }
+    Ok(())
 }
 
 /// Presentation evidence from a transport acknowledgement with no native
@@ -198,8 +283,13 @@ pub(super) fn view(
             queued_at: entry.queued_at,
             delivery_in_composer: entry.delivery_in_composer,
             text: entry.text.trim().into(),
+            original_text: (entry.text.trim() != entry.text).then(|| entry.text.clone()),
             preview: preview(entry),
             attachments: entry.attachments.iter().map(Attachment::info).collect(),
+            previews: entry.attachments.iter().map(|file| QueuePreview {
+                excerpt: super::excerpt(file),
+                image_size: zerus_client_core::attachments::image::dimensions(&file.bytes),
+            }).collect(),
             state: entry.state,
             target_changed: entry.draft_key != key
                 || context.is_some_and(|ctx| {
@@ -765,6 +855,7 @@ impl Composers {
         c.queue_check_at = now + CHECK_INTERVAL;
         let key = key.clone();
         let entry = c.outbox[0].clone();
+        let revision = c.outbox_revision;
         hub.outbox_probe = true;
         let route_revision = hub.outbox_route_revision;
         drop(hub);
@@ -779,7 +870,9 @@ impl Composers {
             }));
             let mut hub = me.lock();
             hub.outbox_probe = false;
-            if hub.outbox_route_revision != route_revision {
+            if hub.outbox_route_revision != route_revision
+                || hub.composers.get(&key).is_none_or(|c| c.outbox_revision != revision)
+            {
                 return;
             }
             if let Ok(Some(result)) = result {
@@ -1335,10 +1428,7 @@ pub async fn composer_remove_waiting(
     intent: Option<WaitingRemovalIntent>,
 ) -> Result<super::ComposerView, String> {
     let (tx, rx) = oneshot::channel();
-    match intent {
-        None => state.remove_waiting(handle, &request_id, tx),
-        Some(intent) => state.remove_waiting_intent(handle, &request_id, Some(intent), tx),
-    }
+    state.remove_waiting_intent(handle, &request_id, intent, tx);
     rx.await.map_err(|_| BUSY.to_owned())?
 }
 
@@ -1365,7 +1455,7 @@ impl Composers {
         })
     }
 
-    pub(super) fn skip_waiting_binding(&self, hub: &Hub) -> Option<SkipWaiting> {
+    pub(super) fn skip_waiting_binding(&self, hub: &Hub) -> Option<QueueBinding> {
         let key = hub.open_key.as_ref()?;
         let c = hub.composers.get(key)?;
         let ctx = self.context(hub)?;
@@ -1382,21 +1472,23 @@ impl Composers {
         {
             return None;
         }
-        Some(SkipWaiting {
-            handle: c.handle, key: key.clone(), target: head.target.clone(),
-            selection_epoch: hub.selection_epoch, route_revision: hub.outbox_route_revision,
-            queue_revision: c.outbox_revision,
-            queue: c.outbox.iter().map(|row| (row.request_id.clone(), row.state)).collect(),
-        })
+        Some(QueueBinding::snapshot(hub, c, head.target.clone()))
     }
 
-    fn remove_waiting(
-        &self,
-        handle: u64,
-        request_id: &str,
-        done: oneshot::Sender<Result<super::ComposerView, String>>,
-    ) {
-        self.remove_waiting_intent(handle, request_id, None, done);
+    /// Produced and checked under the dispatch lock. The snapshot binds the
+    /// whole order, including any non-waiting barrier ahead of the selection.
+    pub(super) fn queue_binding(&self, hub: &Hub, ctx: &Context) -> Option<QueueBinding> {
+        let c = hub.composers.get(&ctx.key)?;
+        if hub.closed || !c.loaded || c.outbox.is_empty() || c.busy() || c.queue_writing
+            || reserved(c) || c.outbox_damaged || c.storage_error.is_some()
+            || !ctx.outbox_candidate() || !ctx.online || ctx.awaiting_outbox_details
+            || ctx.facts.inspect_error || ctx.facts.clearing || ctx.facts.terminating
+            || !ctx.details.as_deref().is_some_and(|details| ctx.exact_outbox_details(details))
+            || c.outbox.iter().any(|entry| entry.draft_key != ctx.key || !in_context(entry, ctx))
+        {
+            return None;
+        }
+        Some(QueueBinding::snapshot(hub, c, target(ctx)))
     }
 
     fn remove_waiting_intent(
@@ -1408,7 +1500,21 @@ impl Composers {
     ) {
         let mut hub = self.lock();
         let mut clear_head = None;
+        let mut change = None;
         let restore = match intent {
+            Some(WaitingRemovalIntent::Change { binding, action }) => {
+                let current = self.context(&hub).and_then(|ctx| self.queue_binding(&hub, &ctx));
+                if binding.handle != handle || current.as_ref() != Some(&binding)
+                    || self.cleared_waiting(&hub).is_some_and(|head| head.request_id == request_id)
+                    || (binding.queue.len() > 1 && binding.queue.first().is_some_and(|(id, state)|
+                        id == request_id && *state == State::Unknown))
+                {
+                    let _ = done.send(Err(QUEUE_CHANGED.into()));
+                    return;
+                }
+                change = Some(action);
+                false
+            }
             Some(WaitingRemovalIntent::SkipUnknown { binding, restore }) => {
                 // Check while holding the same lock that enters the durable removal.
                 // A stale Skip is refused, never retried as a generic removal.
@@ -1457,11 +1563,9 @@ impl Composers {
                 restore
             }
             None => {
-                if self.cleared_waiting(&hub).is_some_and(|binding| binding.request_id == request_id) {
-                    let _ = done.send(Err(BUSY.into()));
-                    return;
-                }
-                false
+                // No unbound fallback for a stale confirmation.
+                let _ = done.send(Err(QUEUE_CHANGED.into()));
+                return;
             }
         };
         let key = hub.open_key.clone();
@@ -1477,7 +1581,14 @@ impl Composers {
             return;
         };
         let original = restore.then(|| entries[index].clone());
-        entries.remove(index);
+        if let Some(action) = change {
+            if let Err(error) = change_waiting(&mut entries, index, action) {
+                let _ = done.send(Err(error));
+                return;
+            }
+        } else {
+            entries.remove(index);
+        }
         let mut restored = None;
         if let Some(original) = original {
             let mut stored = c.stored();

@@ -112,6 +112,29 @@ describe("activity store", () => {
     store.follow(undefined);
   });
 
+  it("renames the follow address without replacing the subscription, history or composer barrier", async () => {
+    const { store, calls, unfollows } = setup();
+    const first = { ...target, runId: "a", conversationId: "same" };
+    const renamed = { ...first, name: "claude/sample-project/new" };
+    store.follow(first, Promise.resolve());
+    store.follow(renamed);
+    await Promise.resolve();
+    expect(calls.map(c => c.name)).toEqual([renamed.name]);
+    store.applyActivity([out("state", { rev: 1, value: { run_id: "a", conversation_id: "same" } }),
+      out("events", { events: [ev(2)] })]);
+    const events = store.events(), state = store.currentSummary();
+    store.follow({ ...first, name: "claude/sample-project/latest" });
+    expect(store.currentSummary()).toBe(state);
+    expect(store.events()).toBe(events);
+    expect(store.attachmentScope()?.name).toBe("claude/sample-project/latest");
+    expect(unfollows).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(store.refresh(store.target(), "a", "same")).toBe(true);
+    await Promise.resolve();
+    expect(calls.at(-1)?.name).toBe("claude/sample-project/latest");
+    store.follow(undefined);
+  });
+
   it("refreshes only the bound Activity and ignores a refresh overtaken by selection", async () => {
     const { store, calls } = setup();
     const first = { ...target, runId: "a", conversationId: "conversation" };

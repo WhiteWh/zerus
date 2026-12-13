@@ -29,6 +29,7 @@ pub(crate) const FIELD: &str = "person_turn";
 /// The last request that started (or could no longer start) a person turn:
 /// one message starts at most one.
 const SPENT: &str = "person_turn_spent";
+const ADVISOR_CODEX_TURN: &str = "advisor_codex_turn";
 
 /// What the record held before the hook's own activity update.
 pub(super) struct Before {
@@ -112,7 +113,10 @@ pub(crate) fn marked_pending(
     (mark.session == string(record, "name")
         && mark.run_id == string(record, "run_id")
         && mark.conversation_id == conversation
-        && mark.input_sha256 == string(&receipt, "digest"))
+        && mark.input_sha256 == string(&receipt, "digest")
+        && receipt["sender"].is_null()
+        && receipt["origin"].is_null()
+        && receipt["submitted_at"].as_f64().is_some_and(|at| at * 1000.0 >= mark.at as f64))
     .then(|| (request.to_owned(), receipt, mark))
 }
 
@@ -219,10 +223,9 @@ pub(super) fn decide(
 /// writer saw Claude's own typed user row of the message and recorded that
 /// row's `promptId` in the receipt (`native_input`); the hook's `prompt_id`
 /// must be exactly that. No fresh text-and-time match is made at use. A
-/// queue entry, which no recorded consumer joins to a turn, witnesses
-/// nothing; neither does a Codex or Kimi send, whose sender records no native
-/// input identity: those sends still work, but grant nothing. Until then a
-/// bound turn grants nothing; a send left uncertain never does.
+/// Codex send must have observed a new native turn at Enter, with exactly
+/// the ID the prompt hook bound. Appending to an existing turn, entering a
+/// queue, or accepting input without a native identity grants nothing.
 pub(crate) fn delivered(record: &Value, receipt: &Value, native: &Value) -> bool {
     if receipt["status"] != "submitted" || native.is_null() {
         return false;
@@ -233,6 +236,11 @@ pub(crate) fn delivered(record: &Value, receipt: &Value, native: &Value) -> bool
                 && receipt["native_input"]["prompt_id"].as_str().is_some()
                 && receipt["native_input"]["prompt_id"] == *native
         }
+        "codex" => {
+            receipt["transport"] == "terminal"
+                && receipt["codex_terminal_turn_id"] == *native
+                && native.as_str().is_some_and(|turn| !turn.is_empty())
+        }
         _ => false,
     }
 }
@@ -240,13 +248,14 @@ pub(crate) fn delivered(record: &Value, receipt: &Value, native: &Value) -> bool
 /// The indexed record's current turn key. Keep the existing string format
 /// for wait deduplication, including a Kimi wire turn's decimal ID.
 pub(super) fn advisor_identity(record: &Value) -> Option<String> {
-    let turn = &record[FIELD];
     if !cfg!(any(target_os = "linux", target_os = "macos")) || record["main_done"] != false
         || string(record, "run_id").is_empty() || string(record, "conversation_id").is_empty()
-        || turn["run_id"] != record["run_id"] || turn["conversation_id"] != record["conversation_id"]
     {
         return None;
     }
+    let active_codex = &record[ADVISOR_CODEX_TURN];
+    let turn = if record["agent"] == "codex" && active_codex.is_object() { active_codex } else { &record[FIELD] };
+    if turn["run_id"] != record["run_id"] || turn["conversation_id"] != record["conversation_id"] { return None; }
     let native = &turn["native_turn"];
     match string(record, "agent") {
         "claude" => native.as_str().filter(|id| receipt_index::claude_prompt_uuid(id)).map(str::to_owned),
@@ -258,18 +267,22 @@ pub(super) fn advisor_identity(record: &Value) -> Option<String> {
 
 pub(super) fn advisor_scope(config: &crate::config::Config, record: &Value) -> Option<Value> {
     let identity = advisor_identity(record)?;
+    if record["agent"] == "codex" && input::acceptance::advisor_codex_composer(config, record, &identity) {
+        return Some(json!(identity));
+    }
     let turn = &record[FIELD];
     let (request, receipt, mark) = marked_pending(config, record)?;
     let now_ms = (now() * 1000.0) as i64;
     let native = &turn["native_turn"];
     if turn["request_id"] != request || turn["admitted_at"] != mark.at
+        || (record["agent"] == "codex" && native.as_str() != Some(&identity))
         || !(0..=crate::desktop::person_mark::TURN_MS).contains(&(now_ms - mark.at))
         || receipt["status"] != "submitted" || !receipt["sender"].is_null() {
         return None;
     }
     let confirmed = match string(record, "agent") {
         "claude" => delivered(record, &receipt, native),
-        "codex" => input::acceptance::advisor_codex_turn(record, &receipt, native),
+        "codex" => receipt["transport"] == "terminal" && input::acceptance::advisor_codex_turn(record, &receipt, native),
         "kimi" => input::acceptance::advisor_kimi_turn(record, &receipt, native),
         _ => false,
     };
@@ -294,6 +307,11 @@ pub(super) fn observe(record: &mut Value, event: &Value, before: &Before) {
     }
     if !prompt_event(kind) || !main_event(record, event) {
         return;
+    }
+    if record["agent"] == "codex" && kind == "UserPromptSubmit" {
+        record[ADVISOR_CODEX_TURN] = native_identity("codex", event).map_or(Value::Null, |turn| json!({
+            "run_id": record["run_id"], "conversation_id": record["conversation_id"], "native_turn": turn,
+        }));
     }
     let Ok(config) = crate::config::Config::load() else {
         end(record);
@@ -543,13 +561,32 @@ mod tests {
             &receipt("submitted", json!("transcript"), witnessed.clone()),
             &Value::Null
         ));
-        // Codex and Kimi senders witness no native input: no grant.
+        // A Claude witness cannot establish delivery for another provider.
         for agent in ["codex", "kimi", "opencode"] {
             assert!(!delivered(
                 &json!({"agent": agent}),
                 &receipt("submitted", json!("transcript"), witnessed.clone()),
                 &bound
             ));
+        }
+    }
+
+    #[test]
+    fn codex_delivery_requires_the_new_terminal_turn_seen_by_send_and_hook() {
+        let record = json!({"agent":"codex"});
+        let native = json!("turn-7");
+        let receipt = json!({"status":"submitted","transport":"terminal","codex_terminal_turn_id":native});
+        assert!(delivered(&record, &receipt, &native));
+        assert!(!delivered(&record, &receipt, &json!("turn-8")));
+        for (key, value) in [
+            ("transport", json!("codex_queue")),
+            ("status", json!("in_progress")),
+            ("status", json!("uncertain")),
+            ("codex_terminal_turn_id", Value::Null),
+        ] {
+            let mut other = receipt.clone();
+            other[key] = value;
+            assert!(!delivered(&record, &other, &native));
         }
     }
 

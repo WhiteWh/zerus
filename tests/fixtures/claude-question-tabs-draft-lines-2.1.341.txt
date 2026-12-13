@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Sonnet 4.6 · API Usage Billing
+ ▝▝   ▝▝   ~/work
+
+
+❯ Ask questions with the tool now.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Release   Checks   Notes   Extras   Submit
+
+  Which release should we prepare?
+    1. Stable
+       Use stable build
+    2. Preview
+       Use preview build
+  ❯ 3. First line
+       Second line
+
+  ↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel

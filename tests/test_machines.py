@@ -13,6 +13,8 @@ import tempfile
 import time
 import unittest
 
+import helper_custody
+
 REPO = Path(__file__).resolve().parents[1]
 HGS = Path(os.environ.get("HGS_TEST_BIN", REPO / "target/debug/hgs")).resolve()
 FAKE_SSH = r'''#!/usr/bin/env python3
@@ -55,6 +57,7 @@ class Machines(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='hgs-machines-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.state = self.root / 'state'
         self.home = self.root / 'home'
         self.config = self.home / '.config/hgs'
         self.config.mkdir(parents=True)
@@ -63,11 +66,12 @@ class Machines(unittest.TestCase):
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), HGS_CONFIG_DIR=str(self.config),
-                        HGS_STATE_DIR=str(self.root / 'state'), MACHINE_FIXTURE=str(self.root),
+                        HGS_STATE_DIR=str(self.state), MACHINE_FIXTURE=str(self.root),
                         HGS_TAB='0', PATH=str(self.bin) + ':' + os.environ['PATH'])
         for key in ('HGS_PEERS', 'HGS_SELF', 'TMUX', 'TMUX_PANE', 'HGS_RUN_ID',
                     'HGS_SESSION', 'HGS_EXECUTABLE', 'CARGO_TARGET_DIR', 'HGS_INSTALL_PREFIX'):
             self.env.pop(key, None)
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
         self.script('ssh', FAKE_SSH)
         self.script('tmux', '#!/bin/sh\nif [ "$1" = -V ]; then echo "tmux 3.5"; fi\n')
 
@@ -77,7 +81,7 @@ class Machines(unittest.TestCase):
         path.chmod(0o755)
 
     def invoke(self, *args, success=True, env=None):
-        result = subprocess.run([str(HGS), *args], env=env or self.env, text=True,
+        result = self.run_fixture([str(HGS), *args], env=env or self.env, text=True,
                                 capture_output=True, timeout=15)
         if success:
             self.assertEqual(result.returncode, 0, result.stderr)

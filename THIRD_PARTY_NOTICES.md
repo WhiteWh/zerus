@@ -8,7 +8,9 @@ Dependency licenses and copyright notices remain in effect.
 `src/state/data/codex-0.160.1-greetings.txt` retains the finite native empty-state
 greeting vocabulary from OpenAI Codex `rust-v0.160.1` for exact reset recognition.
 `src/state/data/codex-empty-state-60x21.txt` retains its released settled idle-logo
-glyphs, verified against 0.160.1, 0.162.0 and 0.162.1. Source provenance is recorded
+glyphs, verified against 0.160.1, 0.162.0, 0.162.1 and 0.172.0.
+`src/state/data/codex-empty-state-settled-0174.txt` retains the settled idle-logo
+glyphs of released Codex 0.174.0, whose artwork replaced that pose. Source provenance is recorded
 in each file; the original Apache-2.0 license is
 retained in `docs/licenses/codex-LICENSE.txt`, which is also shipped with packages.
 No native Codex executable is bundled.

@@ -555,13 +555,34 @@ fn bounded_ingress_retains_consumer_permit_and_shutdown_cancels_backpressure() {
 }
 
 #[test]
+fn capacity_refusal_keeps_the_source_stale_until_explicit_retry() {
+    let fake = Fake::new(
+        json!({"":{"runs":[[{"lines":[hello(),snapshot(0,true,vec![row(1)])]},{"serve":true}]]}}),
+    );
+    let mut runtime = fake.start("epoch");
+    let event = next(&mut runtime);
+    runtime.reject(&event, true);
+    let first = event.packet.scope().unwrap().1;
+    drop(event);
+    assert!(matches!(
+        next(&mut runtime).packet,
+        feed::Packet::Offline { .. }
+    ));
+    assert_eq!(runtime.status()["error"], "catalog_capacity");
+    assert!(!runtime.transport_ready());
+    assert_eq!(runtime.reconnect("", None), "requested");
+    assert!(next(&mut runtime).packet.scope().unwrap().1 > first);
+    stop(&mut runtime);
+}
+
+#[test]
 fn rejected_apply_suppresses_queued_frames_until_a_new_generation() {
     let fake = Fake::new(
         json!({"":{"runs":[[{"lines":[hello(),snapshot(0,true,vec![row(1)])]},{"serve":true}]]}}),
     );
     let mut runtime = fake.start("epoch");
     let event = next(&mut runtime);
-    runtime.reject(&event);
+    runtime.reject(&event, false);
     assert!(matches!(
         next(&mut runtime).packet,
         feed::Packet::Offline { .. }
@@ -842,7 +863,7 @@ fn failed_alias_removal_is_visible_and_keeps_counts_incomplete() {
         _permit: None,
     };
     assert!(broker.apply(&mut store, &producer, &event.packet).is_err());
-    runtime.reject(&event);
+    runtime.reject(&event, false);
     assert_eq!(runtime.status()["error"], "fleet_removal_refused");
     assert_eq!(
         counts::projection(&store.db, epoch, |c| broker.available(c), broker.expected()).unwrap()

@@ -99,6 +99,10 @@ plugins only turn that file into resources; tests and lint never contact
 Firebase, and the mapping upload follows R8, which these tasks do not run.
 
 The macOS CLI unit/debug job finishes before two independent consumers start.
+Its 90-minute budget includes the same-source native Effort test image. In
+[run 49082203978](https://github.com/ufna/zerus/actions/runs/49082203978/job/150981009158),
+unit tests and debug builds consumed 52 minutes and the one-hour timeout
+interrupted the image build before the debug handoff.
 One continues the original smoke, Python integration and release build; the other
 runs the unchanged latest-agent contracts from that exact debug CLI. A three-file
 handoff contains only `hgs`, `fake_agent` and a manifest bound to the selected
@@ -434,10 +438,16 @@ The fixture is not a package-script sandbox. A new release can expose an adapter
 incompatibility and fail CI; selecting it does not itself change product support.
 Native agent CLIs are not included in the product package.
 
-The CI CLI jobs set `ZERUS_PYTHON_JOBS` to twice the runner vCPUs (8 on Ubuntu,
-6 on macOS): the Python test classes mostly wait on terminals and subprocesses.
-Task #28 removed the Qt desktop with its QtTest suites, their shards and
-`scripts/ci/qt-shard-seed.py`.
+The CI CLI jobs run one Python integration process per runner vCPU
+(4 on Ubuntu, 3 on macOS). Each can also start private terminals, CLI
+processes and background indexers. The Linux job has 105 minutes including
+native contracts. The macOS integration and release job has 75 minutes.
+Both full Arch package checks have 105 minutes. A cold [package build](https://github.com/ufna/zerus/actions/runs/49085869808/job/150991118601)
+reached the old 75-minute limit after passing the Tauri tests.
+
+The retired Qt desktop jobs and their shard/sampler tools are no longer part of
+CI. Historical Qt artifacts stay immutable; use the maintained `client-native-*`
+jobs and the platform package jobs for new desktop source qualification.
 
 `tests/test_claude_input_native.py` checks exact message acceptance by the real
 Claude TUI with a private home/socket and a localhost fake API; it never reads a
@@ -1024,16 +1034,17 @@ explicit Start OpenCode action with its allowlisted catalog. Each test stops its
 private service with `opencode service stop`; the suite then fails if any process
 carrying its private root outlived it.
 
-The macOS Claude matrix schedules its unchanged named unittest suites across two
-private Python workers under the same original 900-second wall end, including
-discovery, both starts, collection and a ten-second cleanup reserve. Each worker
+The macOS Claude matrix runs across two private Python workers with a shared
+1,200-second deadline. Linux Codex uses three workers with a shared 420-second
+deadline per terminal size and animation mode. Each deadline includes discovery,
+worker startup, collection and a ten-second cleanup reserve. Each worker
 gets short private HOME/XDG/TMP/state/config paths before importing fixtures and
 cannot write shared source bytecode. The workers read same-byte, mode-0500 copies
 of the already reviewed CLI and Claude image; neither caller binary is chmodded.
-Both workers must discover the same full ordered suite inventory before either
+All workers must discover the same full ordered suite inventory before any
 runs. Whole original suite subtrees keep every occurrence, including imported
 duplicate Clear coverage. Qualification requires the exact assigned START/END
-orders, zero failures/errors/skips, agreeing result artifacts, and both direct
+orders, zero failures/errors/skips, agreeing result artifacts, and all direct
 worker exits. Per-worker raw logs and `default.workers.json` retain this proof;
 only the validated aggregate uses `ZERUS_NATIVE_RESULT`.
 
@@ -1365,6 +1376,17 @@ until a supported typed card appears within the same original 120-second gate.
 It grants no answer, prompt or readiness proof. Unknown answerable cards still
 refuse, and a forever read-only panel times out. This does not prove that a native
 provider will expose a typed card; fresh native qualification is required.
+
+The agent-hint harness (`tests/test_agent_hint_native.py`) answers the first-run
+security notice only by its exact universal shape: source `native_prompt`, one
+item and one `continue` option. Any other answerable card it does not know still
+raises, and it waits on an identity-bound read-only universal card (`native_prompt`
+with an empty transport and the `Answer this in Terminal.` reason) as it waits on
+the read-only `startup_terminal_choice`. A new suite that launches official Claude
+with credentials keeps seeding `hasCompletedOnboarding`: such a profile never shows
+the notice. The notice itself is covered by `tests/test_claude_notice_native.py`:
+it launches the agent with no real credential and one pre-approved fixture key,
+and CI runs it with the other Claude suites on the latest release.
 
 Both qualification builds pass the per-command Cargo override
 `--config profile.dev.package.sha2.opt-level=3`. The candidate hgs and observer

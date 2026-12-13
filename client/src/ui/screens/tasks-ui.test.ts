@@ -30,8 +30,9 @@ describe("Qt task board projection", () => {
     expect(taskSessions([s, session({ name: "codex/sample-project/duplicate" })])(task().target)).toBeUndefined();
     expect(sessionIdentity(session({ launch_id: null }))).toBe("run_id:r1");
   });
-  it("Only this session includes Any session queued tasks and dispatched own tasks", () => {
+  it("Only this session includes unassigned queued tasks and dispatched own tasks", () => {
     const own = task(), any = task({ uuid: "any", target: { kind: "any" } }), other = task({ uuid: "other", target: { host: "mac", session: "other" } });
+    expect(assignmentLabel(any)).toBe("Unassigned");
     expect(boardRows([own, any, other], "todo", session(), 0).map((t) => t.uuid)).toEqual(["task-1", "any"]);
     const sent = task({ stage: "review", session: { host: "mac", session: "old", session_id: "launch_id:launch-1" }, target: { kind: "any" } });
     expect(belongsTo(sent, session())).toBe(true);

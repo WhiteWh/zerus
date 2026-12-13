@@ -1,32 +1,115 @@
-/* The creation cards (CreationCard.tsx) and their progress view
-   (CreationPanel.tsx). A card is drawn with the session card's styles
-   (sessions.css), as Qt paints a creation row with the session delegate.
-   The panel follows Qt's creation panel (SessionsWindow.cpp 1509-1524,
-   renderCreation 3735-3739): an 18 px semibold title that wraps, a
-   read-only 13 px text with a 1 px border, radius 6 and padding 10, and the
-   buttons in two columns. In the main chunk, apart from the New session
-   dialog's lazy styles. Skin tokens only. */
+/* The list row shares the session card geometry. The progress panel uses
+   its own available width, independent of the window and list size. */
 @layer components {
   /* The row's accessible text (SessionsWindowRows.cpp:390), for the list item's name. */
   .cr-a11y { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   /* Keep the narrow provider badge's 26x18 slot and center the loader in it. */
   .creation-progress { width: 26px; height: 18px; display: inline-grid; place-items: center; }
 
-  .cr-detail { padding: 12px; gap: 8px; }
-  .cr-head { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .cr-title { font-size: calc(var(--fs-base) * 1.38); font-weight: 600; overflow-wrap: anywhere; }
-  .cr-status { font-size: var(--fs-sm); color: var(--z-color-muted); }
-  textarea.field.cr-text { flex: 1 1 auto; min-height: 0; height: auto; resize: none; padding: 10px; border-radius: 6px;
-    font-size: calc(13px * var(--content-scale, 1)); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .cr-recovery { display: flex; flex-direction: column; gap: 8px; }
-  .cr-recovery p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .cr-recovery-ready { color: var(--z-color-text); }
-  .cr-recovery-error { color: var(--z-color-warn); }
+  .cr-detail { container: creation / inline-size; }
+  .cr-scroll {
+    flex: 1; overflow: auto; min-height: 0; display: flex; flex-direction: column;
+    padding: 20px;
+  }
+  .cr-sheet {
+    /* Auto margins center both axes and collapse when the open log needs scrolling. */
+    flex: none; width: min(100%, 630px); margin: auto; min-width: 0; --inset: 24px;
+    background: var(--z-color-card); border: 1px solid var(--z-color-border);
+    border-radius: 14px; overflow-wrap: anywhere; user-select: text;
+    box-shadow: 0 8px 26px color-mix(in srgb, var(--z-color-page) 45%, transparent);
+  }
+  .cr-head {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center;
+    gap: 12px; padding: var(--inset) var(--inset) 18px;
+  }
+  .cr-glyph {
+    width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;
+    color: var(--z-color-accent); background: var(--z-color-accent-bg);
+  }
+  .cr-title { font-size: calc(var(--fs-base) * 1.3); font-weight: 600; line-height: 1.25; }
+  .cr-meta { display: flex; flex-wrap: wrap; gap: 3px 14px; margin-top: 5px; }
+  .cr-meta span, .cr-timer {
+    display: inline-flex; gap: 5px; align-items: center; min-width: 0; color: var(--z-color-muted); font-size: var(--fs-sm);
+  }
+  .cr-timer { font-size: var(--fs-base); color: var(--z-color-text-2); white-space: nowrap; gap: 6px; }
+  .cr-meta svg, .cr-location svg, .cr-timer svg { flex: none; color: var(--z-color-muted); }
+
+  .cr-location {
+    display: grid; gap: 6px; margin-inline: var(--inset); padding: 11px 13px;
+    border-radius: 8px; background: var(--z-color-code-bg); color: var(--z-color-text-2);
+  }
+  .cr-location > div { display: flex; align-items: baseline; gap: 9px; min-width: 0; }
+  .cr-location svg { align-self: flex-start; margin-top: 1px; }
+  .cr-location code { min-width: 0; font-size: var(--fs-sm); line-height: 1.4; white-space: pre-wrap; }
+
+  .cr-progress { --tone: var(--z-color-muted); margin: 15px var(--inset) 8px; }
+  .cr-progress:is([data-tone="active"],[data-tone="ready"]) { --tone: var(--z-color-accent); }
+  .cr-progress[data-tone="error"] { --tone: var(--z-color-danger); }
+  .cr-progress[data-tone="review"] { --tone: var(--z-color-warn); }
+  .cr-steps li {
+    display: grid; grid-template-columns: 18px minmax(0,1fr) auto; gap: 10px; align-items: center;
+    min-height: 32px; padding: 5px 0; color: var(--z-color-text-2); position: relative;
+  }
+  .cr-steps time { color: var(--z-color-muted); font-size: var(--fs-sm); }
+  .cr-node { display: grid; place-items: center; }
+  .cr-steps li:not(:last-child)::after {
+    content: ""; position: absolute; inset-inline-start: 8.5px; top: calc(50% + 6px);
+    height: calc(50% - 6px); width: 1px; background: var(--z-color-border);
+  }
+  .cr-steps li + li::before {
+    content: ""; position: absolute; inset-inline-start: 8.5px; top: 0;
+    height: calc(50% - 6px); width: 1px; background: var(--z-color-border);
+  }
+  .cr-steps li:not(:last-child) .cr-node::before {
+    content: ""; height: 6px; width: 6px; border-radius: 50%; background: var(--z-color-muted);
+  }
+  .cr-steps li.cr-current { color: var(--tone); min-height: 38px; }
+  .cr-steps li.cr-current::before { height: calc(50% - 11px); }
+  .cr-current [role="status"] { font-weight: 600; }
+  .cr-spin { width: 15px; height: 15px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; }
+  @media (prefers-reduced-motion: no-preference) {
+    .cr-spin { animation: spin 1s linear infinite; }
+  }
+  .cr-note, .cr-recovery {
+    padding: 10px 12px; border-radius: 8px; font-size: var(--fs-base); line-height: 1.45;
+    color: var(--z-color-text); background: color-mix(in srgb, var(--tone, var(--z-color-warn)) 9%, transparent);
+    white-space: pre-wrap;
+  }
+  .cr-recovery { margin: 10px var(--inset); display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+  .cr-recovery > * { min-width: 0; max-width: 100%; }
+  .cr-recovery-error { color: var(--z-color-danger); }
   .cr-command { display: flex; align-items: flex-start; gap: 8px; }
-  .cr-command code { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
-  /* Qt's grid: Continue setup and Check result, Stop, Edit choices… and Hide status, Return to filters. */
-  .cr-actions { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
-  .cr-actions .c1 { grid-column: 1; }
-  .cr-actions .c2 { grid-column: 2; }
-  .cr-actions .wide { grid-column: 1 / -1; }
+  .cr-command code { flex: 1; min-width: 0; }
+  .cr-log { margin: 0 var(--inset) 14px; }
+  .cr-log summary {
+    display: inline-flex; align-items: center; min-height: 28px; gap: 6px; cursor: pointer;
+    font-size: var(--fs-sm); color: var(--z-color-muted); user-select: none; list-style: none;
+  }
+  .cr-log summary::-webkit-details-marker { display: none; }
+  .cr-log summary:hover { color: var(--z-color-text); }
+  .cr-log[open] summary svg { transform: rotate(90deg); }
+  textarea.field.cr-text {
+    display: block; width: 100%; height: clamp(130px, 30vh, 320px); resize: vertical; padding: 10px;
+    font-size: var(--fs-sm); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .cr-actions {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px var(--inset);
+    border-top: 1px solid var(--z-color-divider); user-select: none;
+  }
+  :is(.cr-actions,.cr-recovery) .btn { max-width: 100%; white-space: normal; height: auto; min-height: var(--control-h); padding-block: 4px; }
+  .cr-actions .cr-back { background: var(--z-color-tile); }
+  @container creation (width < 550px) {
+    .cr-scroll { padding: 12px; }
+    .cr-sheet { --inset: 15px; }
+    .cr-actions > .grow { display: none; }
+    .cr-actions .btn { flex: 1 1 auto; }
+  }
+  @container creation (width < 390px) {
+    .cr-scroll { padding: 0; }
+    .cr-sheet { border: none; box-shadow: none; }
+    .cr-head { grid-template-columns: auto minmax(0, 1fr); gap: 7px 10px; }
+    .cr-timer { grid-column: 2; font-size: var(--fs-sm); }
+    .cr-steps li { gap: 6px; }
+    .cr-actions .btn { flex-basis: 100%; }
+  }
 }

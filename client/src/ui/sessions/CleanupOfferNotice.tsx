@@ -12,8 +12,8 @@ export function CleanupOfferNotice(props: { error: string; review?: () => void }
       ? tr("The program list changed or could not be checked. Review the working folder again.")
       : unavailableServiceRemoval(props.error)
       ? tr("Automatic folder removal after Terminate is unavailable for this agent in background mode. Review the folder manually.")
-      : tr("The folder removal option could not be checked. The working folder will be kept.")}</p>
-    <Show when={!unsupported() && !unavailableServiceRemoval(props.error) && props.error !== PROGRAM_LIST_CHANGED}><p class="dlg-error">{props.error}</p></Show>
+      : tr("Zerus could not verify which programs to stop. You can still archive the session. Normal worktree cleanup will check the folder without stopping programs.")}</p>
+    <Show when={!unsupported() && !unavailableServiceRemoval(props.error) && props.error !== PROGRAM_LIST_CHANGED}><details><summary>{tr("Details")}</summary><p class="dlg-error">{props.error}</p></details></Show>
     <Show when={props.review}><button type="button" class="btn" onClick={props.review}>{tr("Review working folder…")}</button></Show>
   </div>;
 }

@@ -35,7 +35,7 @@ export async function projectVividSmoke(allowed: boolean, restored: boolean) {
       await open(); choose("soft");
       const input = document.querySelector<HTMLInputElement>("#pc-hex")!; input.value = "#invalid"; input.dispatchEvent(new Event("input", { bubbles: true }));
       require(button(".project-color", "Apply")!.disabled, "invalid color enabled Apply");
-      document.querySelector<HTMLButtonElement>(".pc-sw")!.click();
+      document.querySelector<HTMLButtonElement>(".cd-swatch")!.click();
       button(".project-color", "Apply")!.click();
       await until(() => !document.querySelector("dialog.project-color[open]") && settings["projects/vivid/p-sample-project"] === false, "shared color/local soft apply did not settle");
       require(!document.querySelector(".proj-preview.vivid"), "explicit false was lost");

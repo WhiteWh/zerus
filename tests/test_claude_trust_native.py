@@ -79,7 +79,8 @@ class NativeClaudeTrust(unittest.TestCase):
                   sys.executable, str(launcher))
         self.pane = self.tmux("display-message", "-p", "-t", "=" + self.name + ":", "#{pane_id}").strip()
         self.tmux("set-option", "-t", "=" + self.name + ":", "remain-on-exit", "on")
-        self.wait_for(lambda: "Enter to confirm" in self.screen())
+        # Claude Code 2.1.341 prints the key hint in lowercase.
+        self.wait_for(lambda: "enter to confirm" in self.screen().lower())
         pid = int(self.tmux("display-message", "-p", "-t", self.pane, "#{pane_pid}"))
         start = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="],
                                         env=dict(self.env, LC_ALL="C", TZ="UTC"), text=True).strip()

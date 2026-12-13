@@ -6,6 +6,8 @@ export interface DropdownOption {
   label: JSX.Element | (() => JSX.Element);
   /** Plain text for decorated labels, accessibility and type-ahead. */
   textValue?: string;
+  /** Optional non-interactive heading above this option in the open list. */
+  heading?: string;
   disabled?: boolean;
 }
 type Props = Omit<JSX.ButtonHTMLAttributes<HTMLButtonElement>, "value" | "onChange" | "children" | "ref"> & {
@@ -146,15 +148,18 @@ export function Dropdown(props: Props) {
       aria-activedescendant={!popover && active() !== undefined ? `${id()}-option-${own.options.findIndex((o) => key(o) === active())}` : undefined}
       aria-label={attrs["aria-label"]} aria-labelledby={attrs["aria-labelledby"] || (attrs["aria-label"] ? undefined : id())}
       style={{ visibility: "hidden" }} data-shortcut-context="none" on:keydown={onKey}>
-      <For each={own.options}>{(option, index) => <button type="button" class="menu-item" role="option" tabindex="-1"
-        id={`${id()}-option-${index()}`} data-index={index()} data-value={key(option)}
-        aria-selected={key(option) === value()} aria-disabled={option.disabled || undefined} aria-label={option.textValue}
-        classList={{ active: key(option) === active() }}
-        onPointerMove={() => { if (!option.disabled) setActive(key(option)); }}
-        onMouseDown={(e) => e.preventDefault()} onClick={() => { if (!option.disabled) choose(key(option)); }}>
-        <Icon name="check" size={14} style={{ opacity: key(option) === value() ? 1 : 0 }} />
-        <span class="dropdown-label">{label(option)}</span>
-      </button>}</For>
+      <For each={own.options}>{(option, index) => <>
+        <Show when={option.heading}><div class="menu-label" aria-hidden="true">{option.heading}</div></Show>
+        <button type="button" class="menu-item" role="option" tabindex="-1"
+          id={`${id()}-option-${index()}`} data-index={index()} data-value={key(option)}
+          aria-selected={key(option) === value()} aria-disabled={option.disabled || undefined} aria-label={option.textValue}
+          classList={{ active: key(option) === active() }}
+          onPointerMove={() => { if (!option.disabled) setActive(key(option)); }}
+          onMouseDown={(e) => e.preventDefault()} onClick={() => { if (!option.disabled) choose(key(option)); }}>
+          <Icon name="check" size={14} style={{ opacity: key(option) === value() ? 1 : 0 }} />
+          <span class="dropdown-label">{label(option)}</span>
+        </button>
+      </>}</For>
     </div>;
     return popover ? content() : <dialog ref={layer} class="dropdown-layer" aria-label={attrs["aria-label"]}
       aria-labelledby={attrs["aria-labelledby"] || (attrs["aria-label"] ? undefined : id())}

@@ -60,6 +60,9 @@ export interface Team { total: number; working: number; collapsed: boolean; aski
 export const MAX_DEPTH = 8;
 
 export interface ListInput {
+  /** Live headings track counters independently of structural row order. */
+  forceHeader?: boolean;
+  headerCounts?: (rows: readonly Session[], count: (rows: readonly Session[]) => ReturnType<typeof countHeader>) => () => ReturnType<typeof countHeader>;
   grouping: GroupingOut;
   /** Each project's rows in list order (groupMembers). */
   members: Map<string, Session[]>;
@@ -202,6 +205,18 @@ export function withContainers(listed: readonly Session[], all: readonly Session
   return { ordered, containers, ghostOf };
 }
 
+function countHeader(rows: readonly Session[], input: ListInput) {
+  let attention = 0, unread = 0, working = 0;
+  for (const s of rows) {
+    const up = input.online(s);
+    if (countedHeaderAttention(s, up)) attention++;
+    // An offline computer's unread replies count too (visibleUnreadReply, HgsClient.h:104-105).
+    if (!quietAttention(s) && visibleUnreadReply(s, input.connected?.(s) ?? up)) unread++;
+    if (isWorking(s, up)) working++;
+  }
+  return { attention, unread, working };
+}
+
 export function groupRows(input: ListInput): Row[] {
   const out: Row[] = [];
   // A Teams team's members are not separate list rows: they sit under their
@@ -255,8 +270,8 @@ export function groupRows(input: ListInput): Row[] {
       ? { fromParent: { name: s.parent.name, key } } : {};
   };
   const card = (s: Session, extra: Partial<Extract<Row, { type: "card" }>> = {}, collapsed = !!input.teamCollapsed?.(s.key)) => {
-      const current = currentChildren(s, input.online(s));
       const roster = input.children === false ? [] : (input.roster?.(s) ?? s.subagents ?? []);
+      const current = !roster.length || currentChildren(s, input.online(s));
       const kids = roster.filter((child) =>
         input.includeCompleted
         || (input.selected?.key === s.key && input.selected.subagent === child.id
@@ -421,7 +436,7 @@ export function groupRows(input: ListInput): Row[] {
     }
   };
   const headers = input.grouping.loaded ? input.grouping.headers : [];
-  if (headers.length <= 1) {
+  if (headers.length <= 1 && !input.forceHeader) {
     // One project, or none presented yet: no header, and nothing collapses (293, 324, 326).
     for (const [id, list] of input.members) if (wanted(id)) cards(list.filter(input.visible), id, list);
     return out;
@@ -437,16 +452,15 @@ export function groupRows(input: ListInput): Row[] {
     if (!list.length && (input.filtering || input.hideEmpty !== false || !h.accessible)) continue;
     // The counters cover members the filters hide; muted members never count as attention or unread (398-404).
     // A computer that is not online counts only Review later as attention and nothing as working.
-    let attention = 0, unread = 0, working = 0;
-    for (const s of all) {
-      const up = input.online(s);
-      if (countedHeaderAttention(s, up)) attention++;
-      // An offline computer's unread replies count too (visibleUnreadReply, HgsClient.h:104-105).
-      if (!quietAttention(s) && visibleUnreadReply(s, input.connected?.(s) ?? up)) unread++;
-      if (isWorking(s, up)) working++;
-    }
+    const count = (rows: readonly Session[]) => countHeader(rows, input);
+    const counters = input.headerCounts?.(all, count);
+    const snapshot = counters ? undefined : count(all);
+    const values = () => counters ? counters() : snapshot!;
     out.push({ type: "header", id: `h:${h.id}`, project: h.id, name: h.name, color: h.color, palette: h.palette,
-               collapsed: h.collapsed, total: list.length, attention, unread, working });
+               collapsed: h.collapsed, total: list.length,
+               get attention() { return values().attention; },
+               get unread() { return values().unread; },
+               get working() { return values().working; } });
     // A collapsed project still lists its favorites (and the paths to them).
     cards(list, h.id, all, h.collapsed);
   }

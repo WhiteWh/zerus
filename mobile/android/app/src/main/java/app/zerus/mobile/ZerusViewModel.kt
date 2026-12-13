@@ -209,7 +209,13 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if(window)check(result.opt("previous_cursor") is String && result.opt("position") is Number && result.getDouble("position")==result.getInt("position").toDouble()){"Invalid archive window"}
         return ArchivePage(ProjectParser.parse(connection,listOf(machine),rows).sessions,result.getString("next_cursor"),result.getInt("total"),result.optString("previous_cursor",""),if(window)result.getInt("position")else null)
     }
-    fun chooseSessionFilter(value: SessionFilter) { sessionFilter = value; resetSessionScroll() }
+    var favoritesOnly by mutableStateOf(false); private set
+    fun toggleFavorites() { favoritesOnly = !favoritesOnly; resetSessionScroll() }
+    fun chooseSessionFilter(value: SessionFilter) {
+        if (value == SessionFilter.Archive) favoritesOnly = false
+        sessionFilter = value
+        resetSessionScroll()
+    }
     fun changeSessionQuery(value: String) { sessionQuery = value; resetSessionScroll() }
     fun toggleMachine(key: MachineKey) { selectedMachines = if (key in selectedMachines) selectedMachines - key else selectedMachines + key; resetSessionScroll() }
     fun allMachines() { selectedMachines = emptySet(); resetSessionScroll() }
@@ -394,7 +400,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     }
     private val historyWindows=LinkedHashMap<String,HistoryWindow>(20,0.75f,true)
     private var currentHistoryHeads by mutableStateOf<Set<String>>(emptySet())
-    private val historyFlights=mutableMapOf<String,Pair<Target,Deferred<HistoryPage>>>()
+    private data class PageRequest(val target: Target, val direction: String, val cursor: String, val limit: Int)
+    private val historyFlights=mutableMapOf<PageRequest,Pair<Target,Deferred<HistoryPage>>>()
     private val projectionJobs=mutableMapOf<String,Pair<Target,Job>>()
     private val projectionHeads=LinkedHashMap<String,Pair<String,Long>>()
     private var olderJob:Job?=null
@@ -422,9 +429,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         return historyNetworkReason(target)
     }
     private suspend fun historyOnce(target:Target,direction:String,cursor:String,limit:Int=100):HistoryPage {
-        val key=target.key+JSONArray(listOf(direction,cursor,limit))
-        historyFlights[key]?.let { return it.second.await() }
-        while(historyFlights.size>=4) { runCatching { historyFlights.values.first().second.await() };kotlinx.coroutines.currentCoroutineContext().ensureActive();historyFlights.entries.removeAll { it.value.second.isCompleted } }
+        val key = PageRequest(target, direction, cursor, limit)
+        InspectionFlights.existing(historyFlights, key)?.let { return it.await() }
         val connection=connections.find { it.id==target.connectionId } ?: error("Workspace disconnected.")
         val flight=viewModelScope.async {
             val reason=historyNetworkReason(target)
@@ -437,7 +443,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             page
         }
         historyFlights[key]=target to flight
-        flight.invokeOnCompletion { viewModelScope.launch { if(historyFlights[key]?.second===flight) historyFlights.remove(key) } }
+        flight.invokeOnCompletion { viewModelScope.launch { InspectionFlights.retire(historyFlights,key,flight) } }
         return flight.await()
     }
     private fun observeHistoryHead(page:HistoryPage,verified:Boolean=true) {
@@ -446,24 +452,39 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if(page.complete && verified) currentHistoryHeads+=ConversationReadPolicies.key(page.target) else currentHistoryHeads-=ConversationReadPolicies.key(page.target)
         refreshReadAttention()
     }
-    private fun publishWindow(target:Target,page:HistoryWindow,complete:Boolean=false,indexing:Boolean=false,boundary:String?=null,aliases:Map<String,String> = emptyMap()) {
-        // A page reaching the head shows the latest inspection's inbox rows, never an older copy.
-        val inspected=(frames[target.key] ?: activeFrame?.takeIf { it.target==target })?.inspectedEvents
+    private fun publishWindow(target:Target,page:HistoryWindow,complete:Boolean=false,indexing:Boolean=false,
+        boundary:String?=null,aliases:Map<String,String> = emptyMap(),saved:Boolean=false,interim:Boolean=false) {
+        if (selected?.target != target || page.target != target) return
+        // Only the installed frame owns inspection authority. Another shared read
+        // might have populated frames[] without completing its own publication.
+        val head = activeFrame?.takeIf { it.target == target }
+        val inspected = head?.inspectedEvents
         val window=if(page.atHead && inspected!=null) page.copy(inbox=HistoryInspection.inbox(inspected)) else page
         historyWindows[target.key]=window
         while(historyWindows.size>20) historyWindows.remove(historyWindows.keys.first())
         scheduleProjection(target)
-        if(selected?.target != target) return
-        if(!readPositionReady) pendingHistoryPosition=target.key
-        pendingHistoryPublication=target.key
-        val head=frames[target.key] ?: activeFrame?.takeIf { it.target==target }
+        savedHistoryPage = saved
         if (head == null) {
-            // The opening history and inspection run independently. Retain this
-            // verified page's metadata until the matching inspection arrives.
-            historyComplete=complete;historyIndexing=indexing
+            // An around page can beat both the cached tail and the inspection,
+            // or be the only available copy offline. Show rows and cursors alone.
+            // Leave activity, questions and the verified frame entirely untouched.
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                conversationEvents = window.displayed
+                hasOlder = window.hasBefore
+                hasNewer = window.hasAfter
+                historyEpoch = window.epoch
+                historyComplete = complete
+                historyIndexing = indexing
+                if (!interim) olderLoading = false
+                readPositionReady = true
+                captureUnreadBoundary(target, conversationEvents)
+            }
             return
         }
-        installFrame(head.copy(events=window.displayed,presentation=null,truncated=head.truncated || window.hasBefore || window.hasAfter,window=window,indexComplete=complete,indexing=indexing,unreadBoundary=boundary,supersededIds=aliases),activityVerified)
+        if(!readPositionReady) pendingHistoryPosition=target.key
+        // Showing the saved anchor must not settle an outstanding network page.
+        if (!interim) pendingHistoryPublication=target.key
+        installFrame(head.copy(events=window.displayed,presentation=null,truncated=head.truncated || window.hasBefore || window.hasAfter,window=window,indexComplete=complete,indexing=indexing,unreadBoundary=boundary,supersededIds=aliases),activeFrameVerified)
     }
     /** Projection responses are display evidence only: never call observeHistoryHead,
      * readWriter.supersede, installFrame or the ordinary delivery-settling presentation path. */
@@ -523,12 +544,13 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         }
         projectionJobs[target.key]=target to job;job.start()
     }
-    private fun loadHistory(target:Target,direction:String,cursor:String="",latest:Boolean=false):Job? {
+    private fun loadHistory(target:Target,direction:String,cursor:String="",latest:Boolean=false,quiet:Boolean=false):Job? {
         if(selected?.target != target || olderLoading) return null
         if(target.run.isBlank() || target.conversation.isBlank() || connections.none { it.id==target.connectionId }) { olderError=historyReason(target);return null }
         val navigation=navigationId
         val intent=historyViewIntent
         lastHistoryWasLatest=false
+        quietPaging=quiet
         lastHistoryRequest=Triple(target,direction,cursor)
         olderLoading=true;olderError=""
         if(direction in setOf("","around","unread") && !unreadBoundaryCaptured) readPositionReady=false
@@ -541,7 +563,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 val page=result.page;val verifiedPage=result.verified
                 if(!verifiedPage) currentHistoryHeads-=ConversationReadPolicies.key(target)
                 val knownIds=readState.record(target)?.let { it.seen.toSet()+it.viewport?.eventId.orEmpty()+firstUnreadEventId }.orEmpty()
-                val aliases=withContext(Dispatchers.Default) { RollingConversationHistory.merge(target,target,activeFrame?.takeIf { it.target==target }?.events.orEmpty(),page.events).supersededIds+HistoryAliases.exact(page.events,knownIds) }
+                val previous = activeFrame?.takeIf { it.target == target }?.events.orEmpty()
+                val aliases=withContext(Dispatchers.Default) { RollingConversationHistory.merge(target,target,previous,page.events).supersededIds+HistoryAliases.exact(page.events,knownIds) }
                 if(aliases.isNotEmpty()) readWriter?.let { readState=it.edit { state -> state.supersede(target,aliases) } }
                 observeHistoryHead(page,verifiedPage)
                 if(selected?.target != target || navigationId != navigation || historyViewIntent!=intent) return@launch
@@ -572,7 +595,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val old=historyWindows[target.key]
                 val window=withContext(Dispatchers.Default) { if(mode in setOf("before","after") && old?.epoch==page.epoch) old.merge(page,mode) else HistoryWindow.from(page) }
-                publishWindow(target,window,page.complete && verifiedPage,page.indexing,aliases[firstUnreadEventId],aliases);lastHistoryObservation=activeFrame?.observedAt ?: 0L;published=true
+                publishWindow(target,window,page.complete && verifiedPage,page.indexing,aliases[firstUnreadEventId],aliases,saved=!verifiedPage);lastHistoryObservation=activeFrame?.observedAt ?: 0L;published=true
             } catch(e:CancellationException) { throw e }
             catch(e:Exception) { if(selected?.target==target && navigationId==navigation && historyViewIntent==intent) { olderError=ReadFailure.message(e,"conversation");currentHistoryHeads-=ConversationReadPolicies.key(target) } }
             finally { if(!published && selected?.target==target && navigationId==navigation && historyViewIntent==intent) { olderLoading=false;if(pendingHistoryPosition!=target.key) readPositionReady=true } }
@@ -597,7 +620,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val navigation=navigationId
         val intent=++historyViewIntent
         val previous=olderJob
+        savedWindowJob?.cancel()
+        checkingSavedWindow = false
         latestNavigationIntent=intent
+        quietPaging=false
         lastHistoryWasLatest=true
         // Retire the old view's observers, retaining every shared native read's
         // original identity. They may finish but cannot publish an older window.
@@ -626,6 +652,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 // Explicit latest navigation leaves the older canonical window. Its
                 // cursors remain in the page cache, never on these provisional rows.
                 historyWindows.remove(target.key)
+                savedHistoryPage = false
                 currentHistoryHeads-=ConversationReadPolicies.key(target)
                 historyEpoch="";historyComplete=false;historyIndexing=false;hasNewer=false
                 recent.events.lastOrNull()?.let { last ->
@@ -654,16 +681,21 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val originalWindow=historyWindows[target.key]
         val intent=historyViewIntent
         readPositionReady=false
-        viewModelScope.launch {
+        checkingSavedWindow = true
+        savedWindowJob = viewModelScope.launch {
             var published=false
             try {
                 val page=HistoryReadPaths.saved(target) { pageCache.read(target,"around",saved.cursor) } ?: return@launch
                 if(selected?.target==target && navigationId==navigation && historyViewIntent==intent && readState.record(target)?.viewport==saved &&
                     historyWindows[target.key]===originalWindow && conversationEvents.none { it.id==saved.eventId }) {
-                    publishWindow(target,HistoryWindow.from(page));restoreHistoryAttempt=target.key+saved.cursor;published=true
+                    publishWindow(target,HistoryWindow.from(page),saved=true,interim=true)
+                    restoreHistoryAttempt=target.key+saved.cursor;published=true
                 }
-            } finally { if(!published && selected?.target==target && navigationId==navigation && historyViewIntent==intent &&
-                readState.record(target)?.viewport==saved && !olderLoading && pendingHistoryPublication!=target.key) readPositionReady=true }
+            } finally {
+                if (navigationId == navigation) checkingSavedWindow = false
+                if(!published && selected?.target==target && navigationId==navigation && historyViewIntent==intent &&
+                    readState.record(target)?.viewport==saved && !olderLoading && pendingHistoryPublication!=target.key) readPositionReady=true
+            }
         }
     }
     private fun watchHistoryHeads(priority:Target?=null) {
@@ -918,6 +950,32 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     var historyCached by mutableStateOf(false); private set
     /** When the shown conversation's messages were observed (wall clock), null for a saved copy without a time (zerus-a4mub.10). */
     var conversationObservedAt by mutableStateOf<Long?>(null); private set
+    private var checkingCache by mutableStateOf(false)
+    private var cacheJob: Job? = null
+    private var checkingSavedWindow by mutableStateOf(false)
+    private var savedWindowJob: Job? = null
+    private var openingInspection by mutableStateOf(false)
+    private var quietPaging by mutableStateOf(false)
+    private var savedHistoryPage by mutableStateOf(false)
+    // Keep a conversation failure through unrelated notices and automatic retries.
+    private var detailFailure by mutableStateOf("")
+    val conversationSync by derivedStateOf {
+        val target = selected?.target
+        val loaded = activity != null || conversationEvents.isNotEmpty() || conversationQuestions.isNotEmpty() || historyEpoch.isNotBlank()
+        if (target == null || demo) ConversationSyncState()
+        else ConversationSyncState(
+            loaded = loaded,
+            cached = savedHistoryPage || historyCached && activity != null,
+            refreshing = detailBusy,
+            refreshVisible = detailBusy && (openingInspection || detailProgress),
+            checkingCache = checkingCache || checkingSavedWindow,
+            paging = olderLoading,
+            offline = detailReadOffline || !activityVerified && computerReportedOffline(target),
+            failure = if (!loaded && detailReadOffline) "No connection. Refresh to try again." else detailFailure,
+            observedAt = conversationObservedAt,
+            quietPaging = olderLoading && quietPaging,
+        )
+    }
     /** The open conversation's own last read failed for a lost connection, not a refusal. */
     private var detailReadOffline by mutableStateOf(false)
     /** This conversation's own last read failure, while it is the shown error. Presentation only. */
@@ -938,7 +996,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         sharedReadStatuses = (sharedReadStatuses - target.key + (target.key to status)).entries.toList().takeLast(64).associate { it.toPair() }
     }
     var conversationHistoryTruncated by mutableStateOf(false); private set
-    private data class Frame(val target: Target, val raw: JSONObject, val events: List<Event>, val questions: List<Question>, val observedAt: Long, val bytes: Int, val truncated: Boolean = false, var presentation: Presentation? = null,val window:HistoryWindow?=null,val indexComplete:Boolean=false,val indexing:Boolean=false,val unreadBoundary:String?=null,val inspectedEvents:List<Event> = emptyList(),val settingsInspectionStartNanos:Long=0,val supersededIds:Map<String,String> = emptyMap())
+    private data class Frame(val target: Target, val raw: JSONObject, val events: List<Event>, val questions: List<Question>, val observedAt: Long, val bytes: Int, val truncated: Boolean = false, var presentation: Presentation? = null,val window:HistoryWindow?=null,val indexComplete:Boolean=false,val indexing:Boolean=false,val unreadBoundary:String?=null,val inspectedEvents:List<Event> = emptyList(),val settingsInspectionStartNanos:Long=0,val supersededIds:Map<String,String> = emptyMap(),val savedObservedAt:Long?=null)
     internal val conversationSupersededIds:Map<String,String> get() = activeFrame?.supersededIds.orEmpty()
     private data class Presentation(val messages: List<OutgoingMessage>, val events: List<Event>, val questions: List<Question>)
     private data class FrameInstall(val source: Frame, val frame: Frame, val guarded: HistoryWindow?, val changed: Boolean)
@@ -948,7 +1006,9 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private val pageCache=ConversationPageCache(application)
     private val historyCache = ConversationCache(application)
     private val frames = LinkedHashMap<String, Frame>(24, 0.75f, true)
-    private val inspections = mutableMapOf<String, Pair<Target, Deferred<Frame>>>()
+    // Native inspect addresses the current label. An old label's in-flight
+    // request cannot certify a renamed selection even when its cache key matches.
+    private val inspections = mutableMapOf<Target, Pair<Target, Deferred<Frame>>>()
     private var presentationJob: Job? = null
     private var presentationRevision = 0L
     private var activeFrame: Frame? = null
@@ -1113,6 +1173,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     var activity by mutableStateOf<JSONObject?>(null); private set
     var busy by mutableStateOf(false); private set
     var detailBusy by mutableStateOf(false); private set
+    internal val readingPositions = ReadingPositions()
     var catalogBusy by mutableStateOf(false); private set
     var catalogProgress by mutableStateOf(false); private set
     var catalogRefresh by mutableStateOf(CatalogRefreshState()); private set
@@ -1175,10 +1236,23 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 activeFrame?.takeIf { selected?.target == it.target }?.presentation?.let { captureUnreadBoundary(selected!!.target,it.events) }
                 updateMessageState(persistence!!.state.value)
                 syncOutgoing()
-                val indexed=messageState.conversationIndex.filter { row -> connections.any { it.id == row.target.connectionId } }
-                catalogSessions=indexed.map(IndexedConversation::session)
-                refreshReadAttention()
-                machines=indexed.distinctBy { MachineKey(it.target.connectionId,it.target.computerId) }.map { MachineNames.apply(Machine(it.target.connectionId,it.target.computerId,it.computerName,false,lastKnown=true),messageState.machineAliases) }
+                val connected = connections.mapTo(hashSetOf()) { it.id }
+                val saved = messageState
+                val initial = withContext(Dispatchers.Default) {
+                    val indexed = saved.conversationIndex.filter { it.target.connectionId in connected }
+                    val stars = SessionFavorites.merge(indexed.map(IndexedConversation::session), emptyList(), saved.sessionActions)
+                    val folders = IndexedProject.restore(saved.projectIndex.filter { it.key.connectionId in connected }, indexed)
+                    val hosts = indexed.distinctBy { MachineKey(it.target.connectionId,it.target.computerId) }.map {
+                        MachineNames.apply(Machine(it.target.connectionId,it.target.computerId,it.computerName,false,lastKnown=true),saved.machineAliases)
+                    }
+                    Triple(stars, folders, hosts)
+                }
+                if (!demo && connected == connections.mapTo(hashSetOf()) { it.id } && catalogSessions.isEmpty()) {
+                    catalogSessions = initial.first
+                    projects = initial.second
+                    machines = initial.third
+                    refreshReadAttention()
+                }
                 storageReady = true
                 if (connections.isNotEmpty()) refresh()
                 launch { while(true) { delay(10_000);runCatching { watchScheduledSettings() } } }
@@ -1293,12 +1367,18 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         if(install.changed) currentHistoryHeads-=ConversationReadPolicies.key(frame.target)
         if(guarded!=null) historyWindows[frame.target.key]=guarded
         activeFrame = frame; activeFrameVerified = verified
+        if (verified) {
+            cacheJob?.cancel()
+            checkingCache = false
+            detailFailure = ""
+            detailReadOffline = false
+        }
         if (frame.presentation == null) { activityVerified = false /* BEGIN QUESTION_AVAILABILITY_PROBE writer-install-wait-presentation */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.INSTALL_WAIT_PRESENTATION) /* END QUESTION_AVAILABILITY_PROBE writer-install-wait-presentation */; historyCached = activity != null }
         frame.presentation?.let { prepared ->
             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
                 conversationEvents = prepared.events; conversationOutgoing = prepared.messages; conversationQuestions = prepared.questions
                 activity = frame.raw; activityVerified = verified /* BEGIN QUESTION_AVAILABILITY_PROBE writer-install-presentation */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.INSTALL_PRESENTATION) /* END QUESTION_AVAILABILITY_PROBE writer-install-presentation */; historyCached = !verified; conversationHistoryTruncated = frame.truncated
-                conversationObservedAt = frame.observedAt.takeIf { it > 0 }
+                conversationObservedAt = frame.observedAt.takeIf { it > 0 } ?: frame.savedObservedAt
                 if (verified) { questionCheckedAt = android.os.SystemClock.elapsedRealtime(); questionProjectionComplete = frame.raw.optBoolean("pending_questions_complete", true) }
                 publishPagingMetadata(frame)
                 captureUnreadBoundary(frame.target,prepared.events)
@@ -1343,7 +1423,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 if (conversationEvents != merged.events) conversationEvents = merged.events
                 if (conversationOutgoing != messages) conversationOutgoing = messages
                 activity = frame.raw; activityVerified = activeFrameVerified /* BEGIN QUESTION_AVAILABILITY_PROBE writer-prepare-presentation */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.PREPARE_PRESENTATION) /* END QUESTION_AVAILABILITY_PROBE writer-prepare-presentation */; historyCached = !activeFrameVerified; conversationHistoryTruncated = frame.truncated
-                conversationObservedAt = frame.observedAt.takeIf { it > 0 }
+                conversationObservedAt = frame.observedAt.takeIf { it > 0 } ?: frame.savedObservedAt
                 if (activeFrameVerified) { questionCheckedAt = android.os.SystemClock.elapsedRealtime(); questionProjectionComplete = frame.raw.optBoolean("pending_questions_complete", true) }
                 publishPagingMetadata(frame)
                 if(pendingHistoryPosition==frame.target.key) { pendingHistoryPosition="";readPositionReady=true }
@@ -1362,7 +1442,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                     // supplies its opening history. New canonical evidence still
                     // invalidates completeness and requires the ordinary repair.
                     if(!historyComplete || frame.observedAt>=lastHistoryReadCompletedAt)
-                        HistoryRequests.refreshAtHead(window)?.let { (direction,cursor) -> loadHistory(frame.target,direction,cursor) }
+                        HistoryRequests.refreshAtHead(window)?.let { (direction,cursor) -> loadHistory(frame.target,direction,cursor,quiet=true) }
                 }
             }
             if (activityVerified && messages.any { it.requestId in merged.recordedRequestIds && (it.status != "recorded" || merged.exactRepresentations[it.requestId]?.let { proof -> proof != it.coverage } == true) }) {
@@ -1378,7 +1458,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     }
     private suspend fun inspectOnce(connection: Connection, target: Target, fresh: Boolean = false,
         current: () -> Boolean = { true }): Deferred<Frame> {
-        InspectionFlights.existing(inspections,target.key,fresh,current)?.let { return it }
+        InspectionFlights.existing(inspections,target,fresh,current)?.let { return it }
         val observedAt = System.currentTimeMillis()
         val task = viewModelScope.async {
             val settingsInspectionStartNanos=android.os.SystemClock.elapsedRealtimeNanos()
@@ -1423,8 +1503,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             } }
             finalFrame
         }
-        inspections[target.key] = target to task
-        task.invokeOnCompletion { viewModelScope.launch { InspectionFlights.retire(inspections,target.key,task) } }
+        inspections[target] = target to task
+        task.invokeOnCompletion { viewModelScope.launch { InspectionFlights.retire(inspections,target,task) } }
         return task
     }
     private fun authorizedSettingsReason(target:Target,args:JSONObject,authorized:SessionAction,frame:Frame?,retry:ScheduledSettingsRetry.Grant?=null):String {
@@ -2366,6 +2446,19 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             written.sessionActions.find { it.applyAttemptId == action.requestId }?.let { next=next.action(it) }
             next
         })
+        if (action.operation == SessionFavorites.operation) {
+            if (result.status == "completed") {
+                notificationPreferenceRevision++
+                while (true) {
+                    val before = catalogSessions
+                    val updated = withContext(Dispatchers.Default) { SessionFavorites.merge(before, emptyList(), listOf(result)) }
+                    if (before !== catalogSessions) continue
+                    catalogSessions = updated
+                    break
+                }
+            } else error = result.error
+            refresh()
+        }
         // The computer's listing and inspection show the confirmed switch.
         if(action.operation == SessionQuestionRouting.operation || action.operation == SessionQuestionRouting.personOperation) refresh(explicit=true)
         if(action.operation == SessionNotificationPreferences.operation) {
@@ -2407,6 +2500,71 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         val reason=recoveryActionReason(target,jobId,choice);if(reason.isNotBlank()) { error=reason;return }
         sessionAction(target,"recovery_action",JSONObject().put("job_id",jobId).put("action",choice))
     }
+    private fun canStar(row: Session): Boolean {
+        val t = row.target
+        return storageReady && !updateInstallPreparing && SessionFavorites.editable(row) &&
+            !row.raw.optBoolean("last_known") && machines.any {
+                it.connectionId == t.connectionId && it.id == t.computerId && it.online && !it.lastKnown
+            } && SessionFavorites.operation in relayOperations[t.connectionId].orEmpty() &&
+            SessionFavorites.operation in machineOperations[MachineKey(t.connectionId, t.computerId)].orEmpty()
+    }
+
+    // Starring from the list must not open the conversation or acknowledge a reply.
+    // The catalog grants no control over a session. Only this preference can use this path.
+    internal fun toggleStar(row: Session) {
+        val t = row.target
+        val before = SessionFavorites.read(row) ?: return
+        if (demo) {
+            catalogSessions = catalogSessions.map { if (it.target == t)
+                SessionFavorites.withStar(it, SessionFavorites.Star(!before.on, before.revision + 1)) else it }
+            return
+        }
+        if (t.key in preparingTargets) return
+        messageState.sessionActions.find { it.target.sameDurableIdentity(t) && it.blocksSending }?.let {
+            if (it.operation == SessionFavorites.operation) checkSessionAction(it)
+            else error = "Resolve the pending session action first."
+            return
+        }
+        if (!canStar(row)) {
+            error = "Shared favorites need an online computer, relay and connector with favorite support."
+            return
+        }
+        val connection = connections.find { it.id == t.connectionId } ?: return
+        val payload = SessionFavorites.payload(row)
+        val action = SessionAction(UUID.randomUUID().toString(), t, SessionFavorites.operation, payload.toString())
+        preparingTargets += t.key
+        actionFlights += action.requestId
+        viewModelScope.launch {
+            var attempted = false
+            try {
+                durable({ state -> state.action(action) })
+                val catalog = catalogSessions
+                val latest = withContext(Dispatchers.Default) { catalog.find { it.target == t } }
+                check(catalog === catalogSessions && connections.contains(connection) && latest != null &&
+                    SessionFavorites.read(latest) == before && canStar(latest)) { "The session changed. Refresh before changing its favorite status." }
+                attempted = true
+                val initial = try { api.submit(connection, t, action.operation, payload, action.requestId, SendAttempt()) }
+                    catch (e: RelayException) {
+                        if (e.status in listOf(400, 401, 403, 404, 409, 413, 429)) attempted = false
+                        throw e
+                    }
+                settleSessionAction(action, api.await(connection, initial))
+            } catch (e: Exception) {
+                val reason = if (attempted) "Favorite change unconfirmed. Tap the star to check its receipt."
+                    else e.message ?: "Could not change favorite."
+                runCatching { durable({ state ->
+                    val saved = state.sessionActions.find { it.requestId == action.requestId && it.blocksSending }
+                    if (saved == null) state else state.action(saved.copy(status = if (attempted) "uncertain" else "failed", error = reason))
+                }) }
+                if (e is CancellationException) throw e
+                error = reason
+            } finally {
+                actionFlights -= action.requestId
+                preparingTargets -= t.key
+            }
+        }
+    }
+
     fun checkSessionAction(action: SessionAction) {
         if(action.operation==SessionProjectProtocol.assign) { sessionProjects.check(action);return }
         if(action.requestId in actionFlights) return
@@ -2583,10 +2741,16 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             ProjectFolder("demo-build-main", "zerus", "/workspace/build/zerus", "demo-build", previewMachines.getValue("demo-build"))
         ), previewMachines)
         projects = listOf(project,ProjectSummary(ProjectKey("demo","demo","empty-preview"),"Empty preview project","#8DA9E8",emptyList(),emptyMap()))
-        catalogSessions = Demo.sessions.map { it.copy(projectKey = project.key) }
+        catalogSessions = Demo.sessions.mapIndexed { index, row ->
+            val id = UUID.nameUUIDFromBytes(row.target.session.toByteArray()).toString()
+            val raw = JSONObject(row.raw.toString()).put("session_id", id).put("run_id", row.target.run)
+                .put("conversation_id", row.target.conversation)
+            SessionFavorites.withStar(row.copy(target = row.target.copy(sessionId = id), projectKey = project.key, raw = raw),
+                SessionFavorites.Star(index == 1, 1))
+        }
         machines = previewMachines.map { (id,name) -> Machine("demo",id,name,true) }
     }
-    fun stopPreview() { demo = false; back(); selectedProject = null; catalogSessions = emptyList(); archive.configure(emptySet(),"",false); projects = emptyList(); machines = emptyList(); refresh() }
+    fun stopPreview() { favoritesOnly = false; demo = false; back(); selectedProject = null; catalogSessions = emptyList(); archive.configure(emptySet(),"",false); projects = emptyList(); machines = emptyList(); refresh() }
     fun pair(url: String, code: String, onDone: () -> Unit) = viewModelScope.launch {
         if (!storageReady || busy) return@launch
         busy = true
@@ -2629,7 +2793,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             inspections.values.filter { it.first.connectionId == connection.id }.forEach { it.second.cancel() }
             inspections.entries.removeAll { it.value.first.connectionId == connection.id }
             frames.entries.removeAll { it.value.target.connectionId == connection.id }
-            editState { state -> state.copy(conversationIndex=state.conversationIndex.filterNot { it.target.connectionId == connection.id }) }
+            editState { state -> state.copy(conversationIndex=state.conversationIndex.filterNot { it.target.connectionId == connection.id },
+                projectIndex=state.projectIndex.filterNot { it.key.connectionId == connection.id }) }
             val removedReadKeys=readState.records.filter { it.target.connectionId==connection.id }.map { ConversationReadPolicies.key(it.target) }.toSet()
             readWriter?.let { readState=it.edit { state -> state.copy(records=state.records.filterNot { it.target.connectionId == connection.id }) } };flushDrafts()
             projectionJobs.values.filter { it.first.connectionId==connection.id }.forEach { it.second.cancel() }
@@ -2738,7 +2903,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 if (!catalogGate.owns(operation.id) || connections != originalConnections) return@launch
             }
             newMachines += machines.filter { it.connectionId in unavailable }.map { it.copy(online=false,lastKnown=true) }
-            newProjects += projects.filter { it.key.connectionId in unavailable }
+            newProjects += projects.filter { it.key.connectionId in unavailable }.map { it.copy(stale = true) }
             // A receipt or newer catalog may arrive while background parsing is suspended.
             var preparedSessions:List<Session>
             while(true) {
@@ -2757,8 +2922,10 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 projects = newProjects; projectWarnings = warnings
             }
             refreshReadAttention();adoptSharedReads()
-            val index=withContext(Dispatchers.Default) { ConversationIndex.capture(preparedSessions,newMachines) }
-            if(connections == originalConnections) editState { state -> SessionIdentityRebind.state(state.copy(conversationIndex=index), preparedSessions) }
+            val (index, folders) = withContext(Dispatchers.Default) {
+                ConversationIndex.capture(preparedSessions,newMachines) to IndexedProject.capture(newProjects)
+            }
+            if(connections == originalConnections) editState { state -> SessionIdentityRebind.state(state.copy(conversationIndex=index, projectIndex=folders), preparedSessions) }
             if(connections == originalConnections && readTrackingReady) readWriter?.edit { state -> SessionIdentityRebind.readState(state, preparedSessions) }
             if(connections == originalConnections) historyCache.migrate(preparedSessions)
             watchHistoryHeads()
@@ -3154,24 +3321,47 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         selected = session; activityVerified = false /* BEGIN QUESTION_AVAILABILITY_PROBE writer-open-session */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.OPEN_SESSION) /* END QUESTION_AVAILABILITY_PROBE writer-open-session */; historyCached = false
         activeFrame = null; activity = null; conversationEvents = emptyList(); conversationQuestions = emptyList(); conversationOutgoing = emptyList(); conversationHistoryTruncated = false
         val following=readState.record(session.target)?.viewport?.following==true
-        if(following) historyWindows.remove(session.target.key)
-        val warm = frames[session.target.key]?.takeIf { if (it.observedAt == 0L) historyCache.getMemory(it.target) != null else System.currentTimeMillis() - it.observedAt in 0..7L * 24 * 60 * 60 * 1000 }
-            ?.let { if(following) it.copy(events=it.inspectedEvents.ifEmpty { it.events },window=null,indexComplete=false,indexing=false,presentation=null) else it }
+        val target = session.target
+        if (following) historyWindows.remove(target.key)
+        else historyWindows[target.key]?.let { window ->
+            if (!window.target.sameDurableIdentity(target)) historyWindows.remove(target.key)
+            else if (window.target != target) historyWindows[target.key] = window.copy(target = target)
+        }
+        val warm = frames[target.key]?.takeIf {
+            it.target.sameDurableIdentity(target) && if (it.observedAt == 0L) historyCache.getMemory(target) != null
+                else System.currentTimeMillis() - it.observedAt in 0..7L * 24 * 60 * 60 * 1000
+        }?.let { frame ->
+            when {
+                following && (frame.window != null || frame.events != frame.inspectedEvents || frame.target != target) ->
+                    frame.copy(target = target, events = frame.inspectedEvents.ifEmpty { frame.events }, window = null,
+                        indexComplete = false, indexing = false, presentation = null)
+                frame.target != target -> frame.copy(target = target, window = frame.window?.copy(target = target), presentation = null)
+                else -> frame
+            }
+        }
         if (warm == null) frames.remove(session.target.key)
         if (warm != null) installFrame(warm, false)
         else if (!demo) {
             val navigation = navigationId
-            viewModelScope.launch {
-                val raw = runCatching { historyCache.read(session.target) }.getOrNull() ?: return@launch
-                val frame = withContext(Dispatchers.Default) {
-                    val decoded = ConversationDisplayCache.decode(raw)
-                    val inspected=NativeParser.events(decoded.raw)
-                    Frame(session.target, decoded.raw, if(following) inspected.ifEmpty { decoded.events } else decoded.events, NativeParser.questions(decoded.raw), 0,
-                        raw.toString().toByteArray(Charsets.UTF_8).size, decoded.truncated,inspectedEvents=inspected)
-                }
-                if (navigationId == navigation && selected?.target == session.target && !activityVerified && activeFrame == null) {
-                    rememberFrame(frame); installFrame(frame, false)
-                }
+            checkingCache = true
+            cacheJob = viewModelScope.launch {
+                try {
+                    val saved = historyCache.saved(session.target) ?: return@launch
+                    val frame = withContext(Dispatchers.Default) {
+                        val decoded = ConversationDisplayCache.decode(saved.raw)
+                        val inspected = NativeParser.events(decoded.raw)
+                        Frame(session.target, decoded.raw, if (following) inspected.ifEmpty { decoded.events } else decoded.events,
+                            NativeParser.questions(decoded.raw), 0, saved.bytes, decoded.truncated,
+                            inspectedEvents = inspected, savedObservedAt = saved.observedAt)
+                    }
+                    if (navigationId == navigation && selected?.target == session.target && !activityVerified && activeFrame == null &&
+                        connections.any { it.id == session.target.connectionId }) {
+                        if (frames[session.target.key] == null) rememberFrame(frame)
+                        installFrame(frame, false)
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* A missing or unreadable display cache leaves the live read running. */ }
+                finally { if (navigationId == navigation) checkingCache = false }
             }
         }
         if(!demo && readTrackingReady) {
@@ -3180,8 +3370,8 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
             // A normal opening uses the bounded inspection tail immediately.
             restoreHistory(session.target)
         }
-        if (demo) { conversationEvents = Demo.events; conversationQuestions = emptyList() }
-        else refreshActivity()
+        if (demo) { conversationEvents = Demo.activity(session); conversationQuestions = emptyList() }
+        else refreshActivity(explicit = false, freshInspection = false, opening = true)
     }
     fun childSendReason(target:Target):String {
         if(target.agentId.isBlank()) return ""
@@ -3240,6 +3430,15 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private fun cancelDetail() {
         cancelTerminalAvailability()
         if(detailReadErrorOwner!=null) error=""
+        cacheJob?.cancel()
+        savedWindowJob?.cancel()
+        checkingCache = false
+        checkingSavedWindow = false
+        openingInspection = false
+        detailReadOffline = false
+        detailFailure = ""
+        conversationObservedAt = null
+        savedHistoryPage = false
         detailGate.cancel(); detailJob?.cancel(); detailTimer?.cancel()
         detailBusy = false; detailProgress = false;latestNavigationIntent=null
         presentationRevision++; presentationJob?.cancel()
@@ -3247,6 +3446,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         processOutputJob?.cancel();processOutputLoading=false;processOutputResult=null;processOutputError=""
         terminalJob?.cancel();terminalVisible=false;terminalLoading=false;terminalVerified=false;terminalState=null
     }
+    fun returnToList() { parentSelection = null; back() }
     fun back() {
         if(selected?.target?.agentId?.isNotBlank() == true && parentSelection != null) { val parent=parentSelection!!;parentSelection=null;open(parent,true);return }
         cancelCompactContinuation(); clearExpectation = null
@@ -3261,7 +3461,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     /** Cancelling a visible timer only stops its wait, never the retained read. */
     internal suspend fun awaitActivityRead() { detailJob?.join() }
 
-    private fun refreshActivity(explicit: Boolean, freshInspection: Boolean, ownerCurrent: () -> Boolean = { true }) {
+    private fun refreshActivity(explicit: Boolean, freshInspection: Boolean, opening: Boolean = false, ownerCurrent: () -> Boolean = { true }) {
         if (demo || terminalVisible || latestNavigationIntent!=null) return
         val original = selected ?: return
         // Background refresh must not start another inspection
@@ -3276,6 +3476,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         detailProgress = detailGate.visible()
         if (!start.newRequest) return
         val operation = start.operation
+        openingInspection = opening
         detailBusy = true
         detailJob?.cancel(); detailTimer?.cancel()
         detailTimer = viewModelScope.launch {
@@ -3322,8 +3523,14 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                     preparationOwner = activeFrame
                     val clearOwner = clearExpectation
                     val result = InspectionPublication.prepare(
-                        owns = { ownsDetail() && activeFrame === preparationOwner && clearExpectation == clearOwner },
+                        owns = {
+                            val current = activeFrame
+                            ownsDetail() && clearExpectation == clearOwner && (activeFrame === preparationOwner ||
+                                InspectionPublication.displayChange(original.target, current?.target, preparationOwner?.raw,
+                                    current?.raw, current?.observedAt == 0L && !activeFrameVerified))
+                        },
                         capture = {
+                            preparationOwner = activeFrame
                             FramePreparation(frameInstall(frame), messageState, outgoing.filter { it.belongsTo(frame.target) },
                                 historyWindows[frame.target.key], presentationRevision, historyComplete, historyIndexing,
                                 checkNotNull(selected), catalogSessions)
@@ -3336,7 +3543,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                             Presentation(captured.messages, merged.events, QuestionTracking.restore(state, incoming.target, incoming.questions))
                         } },
                         unchanged = { captured ->
-                            messageState === captured.state && presentationRevision == captured.revision &&
+                            activeFrame === preparationOwner && messageState === captured.state && presentationRevision == captured.revision &&
                                 historyWindows[frame.target.key] === captured.window && historyComplete == captured.complete && historyIndexing == captured.indexing &&
                                 outgoing.filter { it.belongsTo(frame.target) } == captured.messages &&
                                 selected === captured.selection && catalogSessions === captured.catalog
@@ -3365,7 +3572,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
                 detailGate.owns(operation.id) && navigationId == navigation && (!freshInspection || ownerCurrent()) &&
                     connections.any { it == connection } && (originalHere || publishedHere)
             if (invalidate) {
-                activeFrameVerified = false; activityVerified = false /* BEGIN QUESTION_AVAILABILITY_PROBE writer-inspect-failed */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.INSPECT_FAILED) /* END QUESTION_AVAILABILITY_PROBE writer-inspect-failed */; historyCached = activity != null; error = ReadFailure.message(e, "conversation");detailReadErrorOwner=original.target to navigation;detailReadOffline=e is java.io.IOException;if(!olderLoading) { readPositionReady=true;captureUnreadBoundary(original.target,conversationEvents) }
+                activeFrameVerified = false; activityVerified = false /* BEGIN QUESTION_AVAILABILITY_PROBE writer-inspect-failed */; questionVerificationProbe(QuestionUiProbe.VerificationWriter.INSPECT_FAILED) /* END QUESTION_AVAILABILITY_PROBE writer-inspect-failed */; historyCached = activity != null; error = ReadFailure.message(e, "conversation");detailReadErrorOwner=original.target to navigation;detailReadOffline=e is java.io.IOException;detailFailure=error;if(!olderLoading) { readPositionReady=true;captureUnreadBoundary(original.target,conversationEvents) }
             }
         }
         finally {
@@ -3624,7 +3831,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun performCheck(message: OutgoingMessage, automatic: Boolean) {
         val connection = connections.find { it.id == message.target.connectionId } ?: return
         val flight = "outgoing:${message.requestId}"
-        if (flight in receiptFlights || message.status == "sending") return
+        if (flight in receiptFlights || "dismiss:${message.requestId}" in receiptFlights || message.status == "sending") return
         receiptFlights += flight
         try {
             val supported=SendReceiptRecovery.supported(relayOperations[message.target.connectionId],machineOperations[MachineKey(message.target.connectionId,message.target.computerId)])
@@ -3655,6 +3862,30 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
         catch (_: Exception) { error = "Could not save the dismissal. Your message and current composition are preserved." }
         finally { receiptFlights -= flight; retainOutbox() }
     }
+    fun canRemoveOutgoing(message: OutgoingMessage): Boolean = storageReady && message.inDrafts &&
+        message.status != "sending" && message.requestId.isNotBlank() && message.requestId !in deliveryFlights &&
+        "outgoing:${message.requestId}" !in receiptFlights && "dismiss:${message.requestId}" !in receiptFlights
+
+    fun removeOutgoing(message: OutgoingMessage) = viewModelScope.launch {
+        if (!canRemoveOutgoing(message) || outgoing.singleOrNull { it.requestId == message.requestId } != message) {
+            error = "Delivery changed. Check the message again."
+            return@launch
+        }
+        val flight = "dismiss:${message.requestId}"
+        receiptFlights += flight
+        try {
+            val written = durable({ state -> MessageChanges.removeOutgoing(state, message, recoverInterruptedSending = true) })
+            if (written.outgoing.any { it.requestId == message.requestId && it.inDrafts }) {
+                error = "Delivery changed. Check the message again."
+            } else if (message.status == "failed" && written.outgoing.none { it.requestId == message.requestId }) {
+                val protected = protectedAttachmentIds()
+                message.attachments.forEach { attachmentStore.remove(it.id, protected) }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { error = "Could not finish removing the local message. Check Drafts again." }
+        finally { receiptFlights -= flight; retainOutbox() }
+    }
+
     fun prepareOutgoing(message: OutgoingMessage) {
         if (message.status != "failed" || "outgoing:${message.requestId}" in receiptFlights) return
         val restored = Draft(message.target, message.text, attachments = message.attachments)

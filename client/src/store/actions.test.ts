@@ -178,7 +178,7 @@ describe("perform", () => {
       const a = setup();
       mocked.runAction.mockResolvedValue(done());
       const cases: [Action, string | undefined][] = [
-        [{ kind: "rename", new_name: "claude/sample-project/b", archive_id: null }, "Session renamed. Refreshing…"],
+        [{ kind: "rename", new_name: "claude/sample-project/b", archive_id: null }, undefined],
         [{ kind: "pause" }, "Session updated. Refreshing…"],
         [{ kind: "resume" }, "Session updated. Refreshing…"],
         [{ kind: "archive" }, "Session updated. Refreshing…"],
@@ -268,7 +268,7 @@ describe("perform", () => {
       for (const n of a.notices()) a.dismiss(n.id);
       mocked.runAction.mockResolvedValue(done({ status: "removed", path: "/home/example/wt", common_dir: "/home/example/.git", reason: null }));
       await a.perform(session(), { kind: "archive" });
-      expect(a.notices().map((n) => n.text)).toContain("Worktree removed automatically. The branch and archived conversation are kept.");
+      expect(a.notices().map((n) => n.text)).toEqual(["Session updated. Refreshing…"]);
       dispose();
     });
   });
@@ -349,7 +349,7 @@ describe("perform", () => {
       expect(a.notices()).toEqual([expect.objectContaining({ tone: "warn", text: "Working folder kept for review.", sticky: false })]);
       mocked.runAction.mockResolvedValueOnce(done({ status: "removed", path: "/home/example/wt", common_dir: "/home/example/.git", reason: null }));
       await a.perform(session(), { kind: "archive" }, { quiet: true });
-      expect(a.notices().map((n) => n.text)).toEqual(["Working folder kept for review.", "Worktree removed automatically. The branch and archived conversation are kept."]);
+      expect(a.notices().map((n) => n.text)).toEqual(["Working folder kept for review."]);
       dispose();
     });
   });

@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 import select
 import shutil
+import sqlite3
 import subprocess
+import sys
 import time
 import unittest
 import uuid
@@ -183,17 +185,107 @@ class WorktreeLifecycle(test_pause.Harness):
         result=self.command('terminate',second);self.assertEqual(result['status'],'removed',result)
         self.assertEqual(len(self.archives()),2)
 
-    def test_unmerged_dirty_and_ignored_work_are_never_automatically_removed(self):
-        for kind in ('unmerged','dirty','ignored'):
+    def test_archive_preserves_an_unmerged_branch_and_restores_its_head(self):
+        (self.project/'extra').write_text('work')
+        self.git('-C',str(self.project),'add','extra');self.commit(self.project,'not integrated')
+        head=self.git('-C',str(self.project),'rev-parse','HEAD')
+        name=self.start('codex');self.hgs('pause',name)
+        result=self.command('archive',name)
+        self.assertEqual(result['status'],'removed',result)
+        self.assertFalse(self.project.exists())
+        self.assertEqual(self.git('-C',str(self.repo),'rev-parse','session-work'),head)
+        archive=self.archives()[0]
+        self.assertEqual(archive['worktree_cleanup']['head'],head)
+        self.hgs('resume',name,'--archive',archive['archive_id'],'-d')
+        self.wait(lambda:self.binding(name).get('conversation_id')==archive['conversation_id'])
+        self.assertEqual((self.project/'extra').read_text(),'work')
+
+    def test_dirty_and_ignored_work_are_never_automatically_removed(self):
+        for kind in ('dirty','ignored'):
             with self.subTest(kind=kind):
-                if kind=='unmerged':
-                    (self.project/'extra').write_text('work');self.git('-C',str(self.project),'add','extra');self.commit(self.project,'not integrated')
-                elif kind=='dirty':(self.project/'tracked').write_text('unsaved')
+                if kind=='dirty':(self.project/'tracked').write_text('unsaved')
                 else:
                     self.git('-C',str(self.project),'reset','--hard','main')
                     (self.repo/'.git/info/exclude').write_text('local-notes\n');(self.project/'local-notes').write_text('private data')
                 name=self.start('claude',kind);result=self.command('terminate',name)
                 self.assertEqual(result['status'],'kept',result);self.assertTrue(self.project.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux permission-denial fixture')
+    def test_archive_ignores_only_denied_paths_in_a_complete_process_scan(self):
+        name=self.start('codex')
+        self.hgs('pause',name)
+        script="import ctypes,time; assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0; print('ready',flush=True); time.sleep(120)"
+        program=subprocess.Popen([sys.executable,'-I','-B','-c',script],cwd=self.repo,env=self.env,stdout=subprocess.PIPE)
+        try:
+            self.assertTrue(select.select([program.stdout],[],[],5)[0])
+            self.assertEqual(program.stdout.readline(),b'ready\n')
+            with self.assertRaises(PermissionError):
+                os.readlink(f'/proc/{program.pid}/cwd')
+            result=self.command('archive',name)
+            self.assertEqual(result['status'],'removed',result)
+            self.assertFalse(self.project.exists())
+            self.assertIsNone(program.poll())
+        finally:
+            self.settle_program(program)
+            program.stdout.close()
+
+    def defer_for_live_program(self):
+        name=self.start('codex')
+        head=self.git('-C',str(self.project),'rev-parse','HEAD')
+        program=subprocess.Popen(['/bin/sleep','120'],cwd=self.project,env=self.env)
+        try:
+            self.hgs('pause',name)
+            result=self.command('archive',name)
+            self.assertEqual(result['status'],'kept',result)
+            self.assertIn('processes',[r['code'] for r in result['review']['reasons']])
+            self.assertIsNone(program.poll())
+        finally:
+            self.settle_program(program)
+        with sqlite3.connect(self.root/'state/worktree-maintenance/queue.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT status FROM checkouts').fetchone()[0],'deferred')
+            db.execute('UPDATE checkouts SET next_check=0')
+        return head
+
+    def test_archive_waits_for_program_and_rechecks_without_stopping_it(self):
+        head=self.defer_for_live_program()
+        result=json.loads(self.hgs('worktrees','sweep','--json'))
+        self.assertEqual(result['status'],'removed',result)
+        self.assertFalse(self.project.exists())
+        self.assertEqual(self.archives()[0]['worktree_cleanup']['head'],head)
+
+    def test_deferred_archive_never_follows_new_commits(self):
+        self.defer_for_live_program()
+        (self.project/'tracked').write_text('new work')
+        self.git('-C',str(self.project),'add','tracked')
+        self.commit(self.project,'later work')
+        result=json.loads(self.hgs('worktrees','sweep','--json'))
+        self.assertEqual(result['status'],'kept',result)
+        self.assertIn('branch changed',result['reason'])
+        self.assertEqual((self.project/'tracked').read_text(),'new work')
+
+    def test_deferred_archive_must_still_match_before_preparing_restore(self):
+        self.defer_for_live_program()
+        with sqlite3.connect(self.root/'state/worktree-maintenance/queue.sqlite3') as db:
+            _,head=json.loads(db.execute('SELECT detail FROM checkouts').fetchone()[0])
+            db.execute('UPDATE checkouts SET detail=?',(json.dumps([str(uuid.uuid4()),head]),))
+        result=json.loads(self.hgs('worktrees','sweep','--json'))
+        self.assertEqual(result['status'],'kept',result)
+        self.assertIn('original archive',result['reason'])
+        self.assertTrue(self.project.exists())
+        self.assertFalse(self.archives()[0].get('worktree_cleanup'))
+
+    def test_archive_never_discards_private_local_data_beside_a_generated_cache(self):
+        (self.project/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
+        self.git('-C',str(self.project),'add','Cargo.toml');self.commit(self.project,'manifest')
+        (self.repo/'.git/info/exclude').write_text('target/\n.env\n')
+        cache=self.project/'target';cache.mkdir()
+        (cache/'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+        (self.project/'.env').write_text('local-only')
+        name=self.start('codex');self.hgs('pause',name)
+        result=self.command('archive',name)
+        self.assertEqual(result['status'],'kept')
+        self.assertEqual((self.project/'.env').read_text(),'local-only')
+        self.assertFalse(result['review']['generated_files_only'])
 
     def test_missing_nonce_or_recreated_checkout_does_not_count_as_managed(self):
         metadata=Path(self.git('-C',str(self.project),'rev-parse','--absolute-git-dir'))
@@ -226,7 +318,7 @@ class WorktreeLifecycle(test_pause.Harness):
         self.hgs('resume',name,'--archive',archive['archive_id'],'-d',rc=1)
         self.assertFalse(self.project.exists());self.assertEqual(len(self.archives()),1);self.assertFalse(self.binding(name))
 
-    def test_confirmed_exit_cleanup_removes_generated_cache_and_restores_the_archive(self):
+    def test_archive_cleanup_removes_generated_cache_and_restores_the_archive(self):
         (self.project/'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
         self.git('-C',str(self.project),'add','Cargo.toml');self.commit(self.project,'fixture manifest')
         self.git('-C',str(self.repo),'merge','--ff-only','session-work')
@@ -238,12 +330,10 @@ class WorktreeLifecycle(test_pause.Harness):
         owner=self.binding(name)['worktree_owner']['id']
         listed=json.loads(self.hgs('ls','--json','--local','--no-archives'))['sessions']
         self.assertEqual(next(r for r in listed if r['name']==name)['worktree_owner_id'],owner)
-        result=self.command('terminate',name);self.assertEqual(result['status'],'kept',result)
         row=json.loads(self.hgs('worktrees','review','--path',str(self.repo),'--worktree',str(self.project),'--json'))['worktrees'][0]
-        self.assertTrue(row['zerus_owned']);self.assertTrue(row['archive_restore_ready']);self.assertTrue(row['generated_files_only'])
+        self.assertTrue(row['zerus_owned']);self.assertTrue(row['generated_files_only'])
         head=self.git('-C',str(self.project),'rev-parse','HEAD')
-        self.hgs('worktrees','remove','--path',str(self.project),'--common-dir',str(self.repo/'.git'),
-                 '--fingerprint',row['fingerprint'],'--ignored-fingerprint',row['ignored_fingerprint'],'--preserve-archive-restore','--json')
+        result=self.command('terminate',name);self.assertEqual(result['status'],'removed',result)
         self.assertFalse(self.project.exists());self.assertEqual(self.git('-C',str(self.repo),'rev-parse','session-work'),head)
         archive=self.archives()[0];self.assertEqual(archive['worktree_cleanup']['head'],head)
         self.hgs('resume',name,'--archive',archive['archive_id'],'-d')

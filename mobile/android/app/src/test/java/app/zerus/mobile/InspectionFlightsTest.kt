@@ -110,6 +110,46 @@ class InspectionFlightsTest {
         assertEquals(listOf("new exact inspection"),reads.effects)
     }
 
+    @Test fun anyFreeSlotAdmitsTheNewestViewWithoutCancellingOlderReads() = checkReads {
+        val reads = Reads(this)
+        val older = CompletableDeferred<Boolean>()
+        val quick = CompletableDeferred<Boolean>()
+        reads.flights["old"] = "old" to older
+        reads.flights["quick"] = "quick" to quick
+        val started = System.nanoTime()
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            InspectionFlights.existing(reads.flights, "target", limit = 2)
+        }
+        assertFalse(waiting.isCompleted)
+        kotlinx.coroutines.delay(60)
+        quick.completeExceptionally(IOException("No longer connected"))
+        assertNull(withTimeout(1_500) { waiting.await() })
+        println("Synthetic saturated reader admitted after ${(System.nanoTime()-started)/1_000_000}ms with the 60ms slot free and oldest read still blocked")
+        assertTrue(older.isActive)
+        assertSame(older, reads.flights["old"]?.second)
+        assertFalse(reads.flights.containsKey("quick"))
+        older.complete(true)
+    }
+
+    @Test fun competingPageWaitersJoinTheSameReadAfterCapacityReturns() = checkReads {
+        val reads = Reads(this)
+        val old = CompletableDeferred<Boolean>()
+        reads.flights["old"] = "old" to old
+        var starts = 0
+        fun page() = async(start = CoroutineStart.UNDISPATCHED) {
+            InspectionFlights.existing(reads.flights, "page", limit = 1) ?: reads.response.also {
+                starts++
+                reads.flights["page"] = "page" to it
+            }
+        }
+        val first = page()
+        val second = page()
+        old.cancel()
+        assertSame(first.await(), second.await())
+        assertEquals(1, starts)
+        reads.response.complete(true)
+    }
+
     @Test fun failedOrCancelledPriorRpcSettlesBeforeNewExplicitInspection() = checkReads {
         for (cancelled in listOf(false,true)) {
             val reads = Reads(this)

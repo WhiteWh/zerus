@@ -4,6 +4,7 @@ import { batch, createComponent, createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import type { ActivityEvent } from "../../types";
 import type { ActivitySource } from "../../store/activitySource";
+import { restoreSettings, setSetting } from "../../store/settings";
 
 // Exercise Activity's navigation and placement with deterministic row geometry.
 // The virtualizer's own measurement/anchor behavior has separate coverage.
@@ -19,7 +20,7 @@ vi.mock("@tanstack/solid-virtual", async original => ({
 }));
 
 import { OwnMessageNavigation } from "./OwnMessageNavigation";
-import { ActivityView, following, jumpToLatest } from "./Activity";
+import { ActivityView, following, jumpToLatest, unseen } from "./Activity";
 import { loadMarkdown } from "./markdown";
 
 let dispose: (() => void) | undefined;
@@ -109,6 +110,27 @@ it("restores each session's reading row after switching, including new events wh
   batch(() => { view.setTarget(second); view.setRows(events(100, 30)); }); await settle();
   expect(following()).toBe(true);
   expect(view.scroller.scrollTop).toBe(view.scroller.scrollHeight - 400);
+});
+
+it("keeps the reading position when showing or hiding Activity details", async ({ onTestFinished }) => {
+  onTestFinished(restoreSettings);
+  const view = mount();
+  const rows = [{ seq: 1, type: "AgentThinking", detail: "Reasoning" }, ...events(2)];
+  view.setRows(rows); await settle();
+  await read(view.scroller, 595);
+  const anchor = view.scroller.querySelector("#item-s8")!;
+  const top = anchor.getBoundingClientRect().top;
+  expect(following()).toBe(false);
+  view.setRows([...rows, { seq: 22, type: "PreToolUse", tool: "Bash" }]); await settle();
+  expect(unseen()).toBe(0);
+  await setSetting("workspace/activityDetailedOutput", true, { persist: false }); await settle();
+  expect(view.scroller.querySelector(".act-thinking")).not.toBeNull();
+  expect(anchor.getBoundingClientRect().top).toBe(top);
+  expect(unseen()).toBe(1);
+  await setSetting("workspace/activityDetailedOutput", false, { persist: false }); await settle();
+  expect(view.scroller.querySelector(".act-thinking")).toBeNull();
+  expect(anchor.getBoundingClientRect().top).toBe(top);
+  expect(unseen()).toBe(0);
 });
 
 it("restores after the Activity tab remounts and anchors by message rather than absolute pixels", async () => {

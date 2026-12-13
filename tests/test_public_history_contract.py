@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
+import helper_custody
 import sys
 import tempfile
 import time
@@ -37,6 +37,7 @@ class PublicHistoryContract(unittest.TestCase):
         self.env.update(HOME=str(self.root), HGS_STATE_DIR=str(self.state),
                         HGS_CONFIG_DIR=str(self.root / "config"), HGS_SELF="history-fixture",
                         HGS_PEERS="", TMUX_TMPDIR=str(socket))
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
         self.name = "codex/history-fixture/mobile"
         self.run = str(uuid.uuid4())
         self.conversation = str(uuid.uuid4())
@@ -96,7 +97,7 @@ class PublicHistoryContract(unittest.TestCase):
         return path, cut
 
     def inspect_activity(self):
-        result = subprocess.run([str(HGS), "inspect", self.name, "--skip-processes"], env=self.env,
+        result = self.run_fixture([str(HGS), "inspect", self.name, "--skip-processes"], env=self.env,
                                 text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
@@ -535,7 +536,7 @@ class PublicHistoryContract(unittest.TestCase):
 
     def history(self, payload=None, reject=False, name=None, **updates):
         payload = payload or self.request(**updates)
-        result = subprocess.run([str(HGS), "history", name or self.name, "--json"],
+        result = self.run_fixture([str(HGS), "history", name or self.name, "--json"],
                                 input=json.dumps(payload), text=True, capture_output=True,
                                 env=self.env, timeout=15)
         if reject:
@@ -573,7 +574,7 @@ class PublicHistoryContract(unittest.TestCase):
             path.chmod(0o600)
 
         def inspect():
-            result = subprocess.run([str(HGS), "inspect", self.name, "--skip-processes"],
+            result = self.run_fixture([str(HGS), "inspect", self.name, "--skip-processes"],
                                     text=True, capture_output=True, env=self.env, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             body = json.loads(result.stdout)
@@ -1073,7 +1074,7 @@ class PublicHistoryContract(unittest.TestCase):
         return path
 
     def receipt_worker(self):
-        result = subprocess.run([str(HGS), "__state", "receipt-index-worker"],
+        result = self.run_fixture([str(HGS), "__state", "receipt-index-worker"],
                                 env=self.env, text=True, capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
 

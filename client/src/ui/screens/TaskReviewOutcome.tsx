@@ -32,7 +32,7 @@ export function reviewOutcome(project: string, task: Task): { label: string; act
   if (task.quickStatus === "unresolved") return { label: tr("History reconciliation") };
   const disposition = task.quickReport?.disposition;
   if (!disposition) {
-    if (task.quickReport) return { label: tr("Review needed") };
+    if (task.quickReport) return;
     const legacy = reviewNext(task);
     return legacy ? { label: legacy } : undefined;
   }

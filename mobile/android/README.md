@@ -1,5 +1,42 @@
 # Zerus Android
 
+## Mobile workspace
+
+The app adapts to window width and text scale. A phone in portrait has a single
+pane. A wide window keeps the session list next to the open conversation or a
+project overview. Compact windows use a scrollable navigation rail. The project
+picker, search, machine filter and star filter can be combined. Filtering to
+favorites also narrows **Read all**. Opening the workspace or starring a row
+does not open a conversation or mark it read.
+
+Tap the online count for a breakdown of the relay connection, current report
+stage, last successful receipt and machine presence. The conversation status
+strip distinguishes the saved copy, a fresh inspection and history paging.
+A report receipt and an inspection are different observations. The timestamp
+of an inspection stays with the displayed frame across a retry. Background
+checks keep the settled view while progress is hidden.
+
+The encrypted navigation index retains up to 1,000 sessions, preferring
+favorites, and 1,000 project labels, including empty projects. Saved rows keep
+membership and display badges. They grant no launch folders or session control.
+Live reports restore capabilities. A favorite is shared through the owning
+computer when the computer, connector and relay support the operation. An
+unconfirmed change is checked by its original receipt. Older reports without
+the preference have no star control. **Review later** remains device-local.
+See [session favorites](../../docs/reference.md) and the
+[relay contract](../../services/mobile/relay/README.md).
+
+For manual layout verification, open **Try demo**, star a session, filter the
+list, rotate to landscape and open a conversation. Switch rows and rotate back
+to check the selection and editor. The demo has no network writes.
+Run the Android instrumentation runners on fresh isolated emulator app data.
+`MobileActivityLatencySmokeInstrumentation` exercises cold, warm and delayed
+reads. `SessionRefreshSmokeInstrumentation` covers the 5,000-row list.
+`MobileWorkspaceSmokeInstrumentation` holds stale reports through a star
+change and rotation, then applies a newer removal from the computer.
+`ConversationNavigationSmokeInstrumentation` holds a fresh inspection while
+checking the pending Latest button and draft. These use synthetic data.
+
 For main Claude, Codex and Kimi conversations, a computer and relay advertising
 both `send_outcome` operations enable exact native send outcomes. Before the
 first POST, the encrypted outbox retains a bounded binding to the original UUID,
@@ -104,7 +141,8 @@ in session cards and the creation dialog. “Name on this phone” saves an encr
 private label for the exact workspace and machine UUID. Reset restores the latest
 reported name, including after an offline restart; it changes no hostname, SSH
 configuration, project membership, session or delivery identity.
-Machine label colors use the desktop's seven-color palette and tonal styling.
+For machine labels, choose one of the desktop's 24 presets, enter a six-digit
+hex code or adjust the hue and drag in the saturation and brightness field.
 The encrypted phone-local override is scoped to the same workspace and machine
 UUID and works offline. Automatic reset restores a UUID-derived color that stays
 stable when the label is renamed.
@@ -288,6 +326,14 @@ abrupt process exit. Accepted outgoing and attachment transactions finish before
 transport or file cleanup, even if the screen is disposed; failed outgoing persistence sends
 nothing. Successful outgoing records remain durable but are omitted from Saved
 drafts.
+
+Drafts shows a two-line preview. Tap it to read the full text or inspect files.
+The open icon goes to the available conversation. The trash icon asks before
+discarding a draft or deleting a rejected outgoing message and its unshared
+local files. For an unknown delivery, **Remove from Drafts** hides the row and
+dismisses its warning. The original message, files and request ID remain
+available for a late receipt in Activity. Removal never cancels or repeats a
+send. A live send cannot be removed. Dismissing a warning alone keeps the row.
 
 Tap an attachment in a conversation, draft or outgoing message to open it.
 Files still held in this phone's encrypted store open without network access;
@@ -852,6 +898,10 @@ request. The Other field's keyboard action follows the same steps. Earlier
 selections and custom text remain editable while navigating; an incomplete earlier
 answer is offered for review before submission. Existing exact-request, approval
 and cold-context consent checks still apply to the final send.
+
+Run the delivery smoke test with `-e scenario drafts` on fresh isolated app
+data to check cancellation, removal, a late receipt and the Machines delivery
+menu in either orientation.
 
 `MobileDeliveryRecoverySmokeInstrumentation` checks an unconfirmed outgoing message
 without reposting it. Build with

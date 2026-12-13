@@ -54,9 +54,12 @@ pub enum Read {
     Accounts,
     /// `hgs [@host] account inspect ID --refresh`: one account's usage.
     AccountUsage { id: String },
+    /// `hgs [@host] account inspect --usage-key ID --refresh`: the usage of
+    /// one subscription, a saved usage-plan key.
+    SubscriptionUsage { id: String, key_id: String },
     /// `hgs [@host] account inspect --session NAME --refresh`: the usage of
     /// the account a session is bound to.
-    SessionAccountUsage { name: String },
+    SessionAccountUsage { name: String, plan_key: String },
     /// `hgs [@host] recovery get`.
     Recovery,
     /// `hgs --version`: the version as a JSON string.
@@ -125,6 +128,7 @@ impl Read {
             Self::Projects
                 | Self::Accounts
                 | Self::AccountUsage { .. }
+                | Self::SubscriptionUsage { .. }
                 | Self::SessionAccountUsage { .. }
                 | Self::Recovery
                 | Self::Analytics { .. }
@@ -296,18 +300,31 @@ pub fn invocation(computer: &ComputerId, read: &Read) -> Result<Invocation, Read
                 timeout(25, 25, computer),
             )
         }
-        Read::SessionAccountUsage { name } => {
+        Read::SubscriptionUsage { id, key_id } => {
+            if !valid_id(id) {
+                return Err(bad("not a subscription ID"));
+            }
+            let mut args = vec!["account", "inspect", "--usage-key", id, "--refresh"];
+            if !key_id.is_empty() {
+                if !crate::views::accounts::valid_key_id(key_id) {
+                    return Err(bad("not a usage key ID"));
+                }
+                args.extend(["--key", key_id]);
+            }
+            (arguments(computer, &args), None, timeout(25, 25, computer))
+        }
+        Read::SessionAccountUsage { name, plan_key } => {
             if !valid_id(name) {
                 return Err(bad("not a session name"));
             }
-            (
-                arguments(
-                    computer,
-                    &["account", "inspect", "--session", name, "--refresh"],
-                ),
-                None,
-                timeout(25, 25, computer),
-            )
+            let mut args = vec!["account", "inspect", "--session", name, "--refresh"];
+            if !plan_key.is_empty() {
+                if !crate::views::accounts::valid_key_id(plan_key) {
+                    return Err(bad("not a usage key ID"));
+                }
+                args.extend(["--plan-key", plan_key]);
+            }
+            (arguments(computer, &args), None, timeout(25, 25, computer))
         }
         Read::Recovery => (
             arguments(computer, &["recovery", "get"]),
@@ -507,6 +524,8 @@ fn required(read: &Read) -> &'static [(&'static str, bool)] {
         Read::Machines => &[("machines", true), ("revision", false)],
         Read::Accounts => &[("profiles", true), ("revision", false)],
         Read::Analytics { .. } => &[("schema", false)],
+        // The usage reads its `status`; a refusal is `{"error": …}` without one.
+        Read::SubscriptionUsage { .. } => &[("status", false)],
         _ => &[],
     }
 }
@@ -569,6 +588,14 @@ pub fn decode(read: &Read, exit: Exit) -> Result<Value, ReadError> {
     }
     if matches!(read, Read::Analytics { .. }) && object.get("schema") != Some(&json!(1)) {
         return Err(invalid("unknown analytics schema"));
+    }
+    if let Read::SubscriptionUsage { id, key_id } = read {
+        if (!key_id.is_empty() && object.get("key_id").and_then(Value::as_str) != Some(key_id))
+            || object.get("kind").and_then(Value::as_str) != Some("subscription")
+            || object.get("id").and_then(Value::as_str) != Some(id.as_str())
+        {
+            return Err(invalid("not a subscription's usage"));
+        }
     }
     if *read == Read::Accounts {
         // An older computer can still advertise a native Antigravity account.
@@ -1616,8 +1643,61 @@ mod tests {
                 25,
             ),
             (
+                Read::SubscriptionUsage {
+                    id: "zai".into(),
+                    key_id: String::new(),
+                },
+                peer(),
+                vec![
+                    "@studio",
+                    "account",
+                    "inspect",
+                    "--usage-key",
+                    "zai",
+                    "--refresh",
+                ],
+                25,
+            ),
+            (
+                Read::SubscriptionUsage {
+                    id: "zai".into(),
+                    key_id: "abc012def345".into(),
+                },
+                peer(),
+                vec![
+                    "@studio",
+                    "account",
+                    "inspect",
+                    "--usage-key",
+                    "zai",
+                    "--refresh",
+                    "--key",
+                    "abc012def345",
+                ],
+                25,
+            ),
+            (
+                Read::SessionAccountUsage {
+                    name: "opencode/sample-project/review".into(),
+                    plan_key: "legacy".into(),
+                },
+                peer(),
+                vec![
+                    "@studio",
+                    "account",
+                    "inspect",
+                    "--session",
+                    "opencode/sample-project/review",
+                    "--refresh",
+                    "--plan-key",
+                    "legacy",
+                ],
+                25,
+            ),
+            (
                 Read::SessionAccountUsage {
                     name: "claude/sample-project/review".into(),
+                    plan_key: String::new(),
                 },
                 peer(),
                 vec![
@@ -1700,6 +1780,20 @@ mod tests {
             &ComputerId::local(),
             Read::AccountUsage { id: String::new() }
         ));
+        assert!(refused(
+            &ComputerId::local(),
+            Read::SubscriptionUsage {
+                id: "--all".into(),
+                key_id: String::new()
+            }
+        ));
+        assert!(refused(
+            &ComputerId::local(),
+            Read::SubscriptionUsage {
+                id: String::new(),
+                key_id: String::new()
+            }
+        ));
         let range = |from: &str, through: &str| Read::Analytics {
             from: from.into(),
             through: through.into(),
@@ -1720,6 +1814,44 @@ mod tests {
             &ComputerId::local(),
             range("2026-10-28", "2026-10-28")
         ));
+    }
+
+    #[test]
+    fn keyed_subscription_usage_requires_the_requested_id_in_the_reply() {
+        let read = Read::SubscriptionUsage {
+            id: "zai".into(),
+            key_id: "legacy".into(),
+        };
+        let mut reply = json!({"id":"zai","kind":"subscription","status":"ok"});
+        assert!(decode(&read, code(&reply.to_string())).is_err());
+        reply["key_id"] = json!("123456abcdef");
+        assert!(decode(&read, code(&reply.to_string())).is_err());
+        reply["key_id"] = json!("legacy");
+        assert!(decode(&read, code(&reply.to_string())).is_ok());
+    }
+
+    #[test]
+    fn a_subscription_usage_reply_must_be_that_subscription_s() {
+        let read = Read::SubscriptionUsage {
+            id: "zai".into(),
+            key_id: String::new(),
+        };
+        assert!(decode(
+            &read,
+            code(r#"{"id":"zai","kind":"subscription","status":"ok"}"#)
+        )
+        .is_ok());
+        for reply in [
+            // Another kind and another id, then each fault on its own.
+            r#"{"id":"native-opencode","kind":"account","status":"configured"}"#,
+            r#"{"id":"zai","kind":"account","status":"configured"}"#,
+            r#"{"id":"other","kind":"subscription","status":"ok"}"#,
+            // No status, and a refusal.
+            r#"{"id":"zai","kind":"subscription"}"#,
+            r#"{"error":"No Z.ai GLM Coding Plan key is saved on this computer."}"#,
+        ] {
+            assert!(decode(&read, code(reply)).is_err(), "{reply}");
+        }
     }
 
     #[test]

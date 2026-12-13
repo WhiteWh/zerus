@@ -263,6 +263,10 @@ pub(super) struct Git {
     rev: u64,
     /// Checks queued or running, including cancelled ones.
     queued: usize,
+    // Coalesce uncertain journal coverage across pulses. Named changes
+    // and Git metadata keep their ordinary one-second schedule.
+    broad_due: Option<Instant>,
+    broad_last: Option<Instant>,
 }
 
 /// An absolute folder path without control characters, within the limit.
@@ -376,7 +380,7 @@ fn trigger(folder: &mut Folder, at: Option<f64>, now: Instant) {
 
 impl Git {
     pub(super) fn new() -> Self {
-        Self { folders: BTreeMap::new(), tokens: 0, rev: 0, queued: 0 }
+        Self { folders: BTreeMap::new(), tokens: 0, rev: 0, queued: 0, broad_due: None, broad_last: None }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -463,14 +467,20 @@ impl Git {
 
     /// Every folder is checked again soon (too many journal rows to tell).
     pub(super) fn touch_all(&mut self, now: Instant) {
-        for folder in self.folders.values_mut() {
-            trigger(folder, None, now);
-        }
+        let due = self.broad_last.map_or(now, |at| now.max(at + Duration::from_secs(5)));
+        self.broad_due = Some(due);
     }
 
     /// Stats each idle folder's Git metadata with `stamp`; returns the checks
     /// to start now: changed folders and those whose time came, oldest first.
     pub(super) fn pulse(&mut self, now: Instant, stamp: impl Fn(&[PathBuf]) -> u64) -> Vec<Job> {
+        if self.broad_due.is_some_and(|at| now >= at) {
+            self.broad_due = None;
+            self.broad_last = Some(now);
+            for folder in self.folders.values_mut() {
+                trigger(folder, None, now);
+            }
+        }
         let mut due = Vec::new();
         for (path, folder) in self.folders.iter_mut().filter(|(_, folder)| !folder.running) {
             let current = stamp(&folder.watched);
@@ -682,7 +692,13 @@ mod tests {
         assert_eq!(jobs.len(), 1, "a burst checks once");
         finish(&mut git, jobs.into_iter().next().unwrap(), status(&folder("sample"), "main", 1), now + 5 * SECOND);
         git.touch_all(now + 7 * SECOND);
-        assert_eq!(git.pulse(now + 7 * SECOND, |_| 7).len(), 1);
+        let job = git.pulse(now + 7 * SECOND, |_| 7).pop().unwrap();
+        finish(&mut git, job, status(&folder("sample"), "main", 1), now + 7 * SECOND);
+        for n in 8..12 {
+            git.touch_all(now + n * SECOND);
+            assert!(git.pulse(now + n * SECOND, |_| 7).is_empty());
+        }
+        assert_eq!(git.pulse(now + 12 * SECOND, |_| 7).len(), 1);
     }
 
     /// P1.7: a folder's checks start `max(1 s, 3 x the last check's

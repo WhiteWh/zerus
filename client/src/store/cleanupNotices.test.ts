@@ -110,6 +110,24 @@ describe("archive cleanup recovery notices", () => {
     expect(calls.restore).toHaveBeenCalledTimes(1); expect(calls.remove).not.toHaveBeenCalled();
   });
 
+  it("checks just the archived folder for a file decision, without removing anything", async () => {
+    const kept = { ...row(), local_files: { changed: 2, untracked: 1, ignored: 0 } };
+    calls.view.mockImplementation(async () => ({ ...emptyCleanup(), revision: ++revision, rows: [kept] }));
+    calls.check.mockImplementation(async () => ({ ...emptyCleanup(), revision: ++revision,
+      rows: [{ ...kept, status: "checking", busy: true }], busy: true }));
+    const done = { outcome: "done" as const, receipt: null,
+      cleanup: { status: "kept" as const, path: kept.path, common_dir: "/srv/example/main/.git", reason: "changes" },
+      cleanup_capture: { id: kept.id, restore: source(), notice: "Kept" } };
+    await reportCleanup(done, target, false);
+    await reportCleanup(done, { ...target, name: "another" });
+    expect(calls.check).not.toHaveBeenCalled();
+    await reportCleanup(done, target);
+    expect(cleanupDialog()?.decision?.row.id).toBe(kept.id);
+    expect(calls.check).toHaveBeenCalledExactlyOnceWith(kept.id);
+    expect(calls.remove).not.toHaveBeenCalled();
+    expect(bus.notices().some((n) => n.key === sessionNoticeKey(target.computer, target.name))).toBe(false);
+  });
+
   it("routes overflow Review to the maintained exact repository review and still offers Restore", async () => {
     const restore = { ...source(), status: "unconfirmed" as const, overflow: true };
     await reportCleanup({ outcome: "done", receipt: null,

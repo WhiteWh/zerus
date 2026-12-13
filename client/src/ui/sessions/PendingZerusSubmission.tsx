@@ -1,3 +1,4 @@
+import { MentionText } from "./ActivityLink";
 import { Show } from "solid-js";
 import { activity } from "../../store/session";
 import { selected } from "../../store/ui";
@@ -32,7 +33,7 @@ export function PendingZerusSubmission() {
   return <Show when={receipt()}>{(entry) => (
     <aside class="act-zerus-submission" aria-label={tr("Pending Zerus submission")}>
       <time datetime={new Date(entry().at * 1000).toISOString()}>{tr("Zerus submission recorded at %1", timeText(entry().at))}</time>
-      <span>{tr("Sender declared as %1", entry().sender)}</span>
+      <span><MentionText text={tr("Sender declared as %1", entry().sender)} links={[{ name: entry().sender }]} /></span>
     </aside>
   )}</Show>;
 }

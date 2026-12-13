@@ -1,0 +1,23 @@
+# Exact settled empty-state logo of released Codex 0.174.0, with each visible row trimmed.
+# Captured from the official npm package (registry SHA-512 verified) after /clear at 110x35 and 95x47; the rows are identical.
+# Renderer: https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/tui/src/empty_state_animation.rs
+# Source pose: SETTLED_BLOSSOM=0.5. New with 0.174.0: 0.172.0 still draws the pose of codex-empty-state-60x21.txt.
+# Glyph SHA-256 (the rows below joined by LF, with a final LF): 081de038e7b22e2f01c3bde7906d3f759a50f8fef595820d711a80ee93db0efc
+# Apache-2.0; original license: docs/licenses/codex-LICENSE.txt
+⢀⣀⣀⣀⣀
+⣠⣴⣾⣿⣿⣿⣿⣿⣿⣷⣦⣠⣤⣤⣤⣤⣄
+⢀⣾⣿⣿⡿⠛⠋⠉⠉⣹⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⣄
+⣾⣿⣿⠋ ⢀⣤⣶⣿⣿⣿⠿⠋⠁   ⠉⠻⢿⣿⣿⣧
+⢀⣴⣾⣿⣿⣿⡏ ⢸⣿⣿⣿⠟⠋ ⣠⣴⣾⣿⣿⣶⣤⣀⠈⢻⣿⣿⡇
+⣰⣿⣿⣿⢿⣿⣿⡇ ⢸⣿⣿⢀⣠⣶⣿⣿⣿⠿⠛⠿⣿⣿⣿⣷⣮⣿⣿⡷
+⢰⣿⣿⡟⠁⢸⣿⣿⡇ ⢸⣿⣿⣿⣿⡿⢿⣿⣿⣷⣦⣄⡀⠉⠻⠿⣿⣿⣿⣧⡀
+⣾⣿⣿⠃ ⢸⣿⣿⡇ ⢸⣿⣿⠋⠁  ⠈⠙⢻⣿⣿⣿⣶⣤⡀⠈⠻⣿⣿⣷⡄
+⢸⣿⣿⣇ ⠸⣿⣿⣷⣦⣼⣿⣿      ⢸⣿⣿⠻⢿⣿⣿⡇ ⠘⣿⣿⣿
+⠈⢿⣿⣿⣦⡀⠈⠙⠿⣿⣿⣿⣿⣄⡀  ⢀⣠⣼⣿⣿  ⣿⣿⡇  ⣿⣿⣿⠇
+⢻⣿⣿⣿⣷⣦⣀ ⠙⠻⢿⣿⣿⣶⣶⣿⣿⣿⣿⣿  ⣿⣿⡇ ⣠⣿⣿⣿
+⢸⣿⣿⡟⢿⣿⣿⣿⣶⣤⣶⣿⣿⣿⡿⠟⠉⢸⣿⣿  ⣿⣿⣷⣴⣿⣿⣿⠃
+⠘⣿⣿⣷⡀⠈⠙⠿⣿⣿⣿⠟⠋⠁⢀⣠⣶⣿⣿⣿  ⣿⣿⣿⣿⣿⠟⠁
+⠹⣿⣿⣿⣦⣀  ⠉ ⣠⣴⣾⣿⣿⣿⠿⠛⠁ ⣼⣿⣿⡟⠉
+⠈⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣛⠋  ⣀⣠⣾⣿⣿⡟
+⠉⠙⠛⠛⠛⠛⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠋
+⠉⠛⠛⠛⠛⠛⠋⠁

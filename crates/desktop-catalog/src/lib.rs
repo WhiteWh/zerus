@@ -13,7 +13,22 @@ pub mod legacy;
 
 pub const MAX_SOURCES: i64 = 64;
 pub const MAX_ROWS: i64 = 1_000_000;
-pub const MAX_BYTES: i64 = 128 << 20;
+// Shared disk charge, including staging and obsolete generations. Allow
+// two 50k computers (~150 MiB each) to replace their snapshots together
+// with room for bounded GC. Reads and ingress retain their own small caps.
+pub const MAX_BYTES: i64 = 1 << 30;
+
+#[derive(Debug)]
+pub struct CapacityExceeded;
+
+impl std::fmt::Display for CapacityExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("catalog storage budget exhausted; collect obsolete generations")
+    }
+}
+
+impl std::error::Error for CapacityExceeded {}
+
 pub const MAX_GENERATIONS: i64 = 256;
 pub const PAGE_ROWS: usize = 128;
 // One legal near-frame-sized row must still be readable without being dropped.
@@ -505,10 +520,7 @@ fn check_budget(db: &Connection) -> Result<()> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    ensure!(
-        rows <= MAX_ROWS && bytes <= MAX_BYTES,
-        "catalog storage budget exhausted; collect obsolete generations"
-    );
+    ensure!(rows <= MAX_ROWS && bytes <= MAX_BYTES, CapacityExceeded);
     Ok(())
 }
 

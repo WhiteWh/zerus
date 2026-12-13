@@ -6,35 +6,41 @@
 //     --url http://127.0.0.1:<port>/scripts/list-flicker-smoke.html
 // in its own private Xvfb by default, or with --real-display under
 // flock -w 1800 /tmp/zerus-arch-display.lock.
+import "../ui/styles/base.css";
 import { Suspense } from "solid-js";
 import { render } from "solid-js/web";
 import { SessionList } from "../ui/sessions/SessionList";
 import { Inspector } from "../ui/sessions/Inspector";
 import { creationRowId } from "../ui/sessions/creations-ui";
 import { applyBatch } from "../store/catalog";
+import { defaultProject } from "../store/organization";
+import { receive } from "../store/session";
 import { creationAdmitted, creations } from "../store/creations";
 import { setInspectorOpen, setInspectorTab } from "../store/inspector";
-import { selectedKey, setSelectedKey } from "../store/ui";
-import type { AdvisorBinding } from "../bridge";
+import { restoreSettings, setSetting } from "../store/settings";
+import { selectedKey, setCompactRows, setSelectedKey } from "../store/ui";
+import type { AdvisorBinding, AdvisorSettings } from "../bridge";
 import { emptyBatch, type Batch, type CreationCard, type ViewRow } from "../types";
 import { applySkin, skins } from "../skin/runtime";
-import "../ui/styles/base.css";
 import "../ui/styles/app.css";
 import "../ui/styles/sessions.css";
 import "../ui/styles/detail.css";
 import "../ui/styles/client.css";
 import "../ui/styles/motion.css";
 
-const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
+const native = window as unknown as { __TAURI_INTERNALS__?: { transformCallback: () => number; invoke: (command: string) => Promise<unknown> } };
 let showCreations!: (cards: CreationCard[]) => void;
 const creationsReply = new Promise<CreationCard[]>((resolve) => { showCreations = resolve; });
-let replyAdvisor: ((value: { binding: AdvisorBinding | null }) => void) | undefined;
+let replyAdvisor: ((value: AdvisorSettings) => void) | undefined;
+let replacements = 0;
 let replyWaits: (() => void) | undefined;
-native.__TAURI_INTERNALS__ = { invoke: (command) => {
+native.__TAURI_INTERNALS__ = { transformCallback: () => 1, invoke: (command) => {
+  if (command.startsWith("plugin:event|")) return Promise.resolve(1);
   if (command === "creations_view") return creationsReply;
   if (command === "advisor_binding") {
-    return new Promise<{ binding: AdvisorBinding | null }>((resolve) => { replyAdvisor = resolve; });
+    return new Promise<AdvisorSettings>((resolve) => { replyAdvisor = resolve; });
   }
+  if (command === "replace_advisor") { replacements++; return Promise.resolve(3); }
   if (command === "advisor_consulting") {
     return new Promise((resolve) => { replyWaits = () => resolve({ waits: [] }); });
   }
@@ -119,6 +125,39 @@ async function sample(name: string, drive: () => Promise<void>, detector = false
   else check(otherFrames === 0, `${name}: ${otherFrames} frames repainted ${changedKeys.size} other rows (${[...changedKeys].slice(0, 4).join(", ")})`);
 }
 
+async function anchoredBatches() {
+  const scroller = document.querySelector<HTMLElement>(".sp-scroll")!;
+  scroller.scrollTop = 500;
+  await frame(); await frame();
+  const edge = scroller.getBoundingClientRect().top;
+  const [key, anchor] = [...snapshot()].find(([, row]) => row.top >= edge + 8)!;
+  const steady = (label: string) => {
+    const current = snapshot().get(key);
+    check(current?.node === anchor.node && Math.abs(current.top - anchor.top) <= 1, `${label}: visible row moved or remounted`);
+  };
+  // No membership change: even an offscreen compact row changes the offset.
+  setCompactRows("\nrun:run-0", true);
+  steady("height change");
+  await sleep(300);
+  steady("settled height change");
+  setCompactRows("\nrun:run-0", false);
+  await frame();
+  steady("restored height");
+  // The range jumps further than the six rows of overscan in both directions.
+  const upserts = Array.from({ length: 12 }, (_, i) => ({ computer: "", key: `run:batch-${i}`,
+    row: view(100 + i, { run_id: `batch-${i}` }) }));
+  receive(batchOf({ upserts, groups: upserts.map(({ computer, key }) => ({ computer, key, group: defaultProject(), rank: 0 })) }));
+  steady("prepend");
+  check(scroller.scrollTop > 1200, "bulk prepend did not cross the overscan window");
+  await frame();
+  steady("first frame after prepend");
+  receive(batchOf({ removes: upserts.map(({ computer, key }) => ({ computer, key, reason: null })) }));
+  steady("trim");
+  await sleep(300);
+  steady("settled trim");
+  cases.push({ name: "height changes and large updates above the viewport", before: anchor.top, after: snapshot().get(key)?.top });
+}
+
 async function lifecycle() {
   const scroller = document.querySelector<HTMLElement>(".sp-scroll")!;
   scroller.scrollTop = 500;
@@ -175,6 +214,73 @@ async function lifecycle() {
     pendingTop: topAtLaunch, boundTop: scroller.scrollTop });
 }
 
+async function visibleChanges() {
+  const scroller = document.querySelector<HTMLElement>(".sp-scroll")!;
+  const live = (key: string) => scroller.querySelector<HTMLElement>(`.sp-rows > .vrow[data-key="${CSS.escape(`\n${key}`)}"]`);
+  const added = "run:visible-insert";
+  const anchorKey = "run:run-0";
+  scroller.scrollTop = 0;
+  scroller.focus();
+  await frame(); await frame();
+  const anchor = live(anchorKey);
+  check(!!anchor, "visible change fixture lost its anchor");
+  const before = anchor?.getBoundingClientRect().top ?? 0;
+  const insert = () => receive(batchOf({ upserts: [{ computer: "", key: added,
+    row: view(41, { run_id: "visible-insert", updated_at: now + 60 }) }],
+    groups: [{ computer: "", key: added, group: defaultProject(), rank: 0 }] }));
+  const archive = () => receive(batchOf({ removes: [{ computer: "", key: added, reason: null }] }));
+  const steady = () => scroller.isConnected && live(anchorKey) === anchor && document.activeElement === scroller
+    && getComputedStyle(anchor!).opacity === "1";
+
+  insert();
+  await frame(); await frame();
+  const entering = live(added);
+  check(!!entering && entering.getAnimations().length > 0, "visible insertion skipped its animation");
+  const intermediate = anchor?.getBoundingClientRect().top ?? 0;
+  check(steady(), "insertion repainted or replaced an unrelated row");
+  await sleep(260);
+  const inserted = anchor?.getBoundingClientRect().top ?? 0;
+  check(inserted > before + 2 && intermediate < inserted - 2, "the neighbour jumped straight to its next position");
+
+  archive();
+  await frame();
+  const departing = scroller.querySelector<HTMLElement>(".sp-exiting-row");
+  check(!live(added) && departing?.inert === true && departing.getAttribute("aria-hidden") === "true", "archive did not use a presentation-only exit row");
+  check(steady(), "archive repainted or replaced an unrelated row");
+  await sleep(260);
+  check(!scroller.querySelector(".sp-exiting-row") && steady(), "archive did not settle on the same scroller and row");
+  check(Math.abs((anchor?.getBoundingClientRect().top ?? 0) - before) <= 1, "archive left a gap by the old position");
+
+  // Two commits can arrive before the first paint. The second must start
+  // where the first is visible, without jumping to its destination.
+  insert();
+  const midway = anchor!.getBoundingClientRect().top;
+  archive();
+  check(Math.abs(midway - before) <= 1 && Math.abs(anchor!.getBoundingClientRect().top - before) <= 1, "same-turn reversal flashed the inserted position");
+  await sleep(280);
+  const badge = anchor!.querySelector<HTMLElement>(".sbadge")!;
+  const update = (row: ViewRow) => applyBatch(batchOf({ upserts: [{ computer: "", key: anchorKey, row }] }));
+  const working = view(0, { status: "working", caption: "Working", turn_started: now - 30, phase: "working", activity: "busy" });
+  update(working);
+  const transition = badge.getAnimations().find(animation => animation instanceof Animation && animation.effect instanceof KeyframeEffect
+    && animation.effect.getKeyframes().some(frame => frame.width));
+  check(!!transition && steady(), "status width did not animate in place");
+  update({ ...working, summary: "Another update" });
+  check(!!transition && badge.getAnimations().includes(transition), "a summary interrupted the status change");
+  await setSetting("workspace/reduceMotion", true, { persist: false });
+  update(view(0));
+  check(!badge.getAnimations().some(animation => animation.effect instanceof KeyframeEffect
+    && animation.effect.getKeyframes().some(frame => frame.width)), "reduced motion still animated status width");
+  insert();
+  await frame();
+  check(live(added)?.getAnimations().length === 0 && steady(), "reduced motion still animated insertion");
+  archive();
+  await frame();
+  check(!scroller.querySelector(".sp-exiting-row") && steady(), "reduced motion still animated archive");
+  restoreSettings();
+  cases.push({ name: "visible insertion, archive and reduced motion", before, intermediate, inserted });
+}
+
 async function details(host: HTMLElement) {
   const key = "run:run-2";
   const sessionId = "e263bd02-93e9-4eba-a0c2-85a408d72e50";
@@ -183,8 +289,12 @@ async function details(host: HTMLElement) {
     name: view(4).name, session_id: advisorSession, agent: "codex", account: "example",
     run: "run-4", conversation: "conversation-4", reference: "",
   } };
-  const row = { ...view(2), session_id: sessionId, advisor_binding_id: binding.id };
+  const row = { ...view(2), session_id: sessionId, advisor_binding_id: binding.id,
+    advisor_session_id: advisorSession, advisor_conversation: binding.advisor.conversation };
+  const other = { ...view(5), session_id: "01865099-ed2f-4dee-bf28-859b72b329b1", advisor_binding_id: "other",
+    advisor_session_id: advisorSession, advisor_conversation: binding.advisor.conversation };
   applyBatch(batchOf({ upserts: [{ computer: "", key, row },
+    { computer: "", key: "run:run-5", row: other },
     { computer: "", key: "run:run-4", row: view(4, { session_id: advisorSession }) }] }));
   setSelectedKey(`\n${key}`);
   setInspectorTab("details");
@@ -193,6 +303,13 @@ async function details(host: HTMLElement) {
   await frame(); await frame();
   const card = host.querySelector("#icard-details-session");
   check(!!card, "Details was hidden by its initial Advisor read");
+  const field = () => host.querySelector<HTMLButtonElement>(".advisor-value");
+  const height = () => host.querySelector("#icard-details-advisor")!.getBoundingClientRect().height;
+  const initialHeight = height(), initialButton = field();
+  const fieldWidth = () => field()?.getBoundingClientRect().width;
+  const initialWidth = fieldWidth();
+  check(initialButton?.textContent?.includes(binding.advisor.name), "cold Advisor selection flashed a placeholder");
+  check(initialButton?.disabled, "the preview enabled editing before verification");
   const originalReply = replyAdvisor;
   originalReply?.({ binding });
   await frame(); await frame();
@@ -202,16 +319,81 @@ async function details(host: HTMLElement) {
   const settled = host.querySelector("#icard-details-session");
   check(!!settled, "Details did not open after the read");
   check(host.querySelector(".advisor-value")?.textContent?.includes(binding.advisor.name), "Details did not show the resolved Advisor");
+  const assignedHeight = height();
+  check(initialHeight === assignedHeight, `Advisor grew after the binding read (${initialHeight} to ${assignedHeight})`);
+  check(fieldWidth() === initialWidth && !field()?.disabled, "Advisor changed width when actions became available");
+  setSelectedKey("\nrun:run-5");
+  await frame();
+  const late = replyAdvisor;
+  check(field() === initialButton && field()?.textContent?.includes(binding.advisor.name) && height() === assignedHeight,
+    "switching requesters briefly dropped the shared Advisor");
+  check(field()?.disabled, "previous session's settings were reused while switching");
+  setSelectedKey("\nrun:run-4");
+  await frame();
+  const unassigned = field();
+  check(unassigned?.textContent?.includes("none"), "unset Advisor flashed Not reported");
+  late?.({ binding });
+  await frame();
+  check(field() === unassigned && !field()?.textContent?.includes(binding.advisor.name), "late response crossed sessions");
+  await sleep(350);
+  const unsetHeight = height();
+  replyAdvisor?.({ binding: null, usage: { count: 2, revision: "two" } });
+  replyWaits?.();
+  await frame(); await frame();
+  check(height() === unsetHeight && field() === unassigned,
+    `usage read changed the Advisor field (${unsetHeight} to ${height()})`);
+  setSelectedKey(`\n${key}`);
+  await frame();
+  check(field()?.textContent?.includes(binding.advisor.name), "returning to a session lost its Advisor");
+  replyAdvisor?.({ binding });
+  replyWaits?.();
+  await sleep(350);
+
+  // An older host has no join keys. Reserve the assigned layout while its
+  // details load. A new conversation under the same ID is also not a match.
+  for (const identity of [{}, { advisor_session_id: advisorSession, advisor_conversation: "older" }]) {
+    applyBatch(batchOf({ upserts: [{ computer: "", key: "run:run-5",
+      row: view(5, { session_id: other.session_id, advisor_binding_id: other.advisor_binding_id, ...identity }) }] }));
+    setSelectedKey("\nrun:run-5");
+    await frame();
+    check(field()?.disabled && !field()?.textContent && height() === assignedHeight,
+      "an unverified target showed another session's name or collapsed the assigned layout");
+    replyAdvisor?.({ binding: { ...binding, id: other.advisor_binding_id } });
+    replyWaits?.();
+    await frame(); await frame();
+    check(field()?.textContent?.includes(binding.advisor.name) && height() === assignedHeight,
+      "delayed Advisor details did not fill the reserved space");
+    setSelectedKey(`\n${key}`);
+    await frame();
+    replyAdvisor?.({ binding });
+    replyWaits?.();
+    await frame();
+  }
 
   applyBatch(batchOf({ upserts: [{ computer: "", key, row: { ...row, advisor_binding_id: "binding-next" } }] }));
   await frame(); await frame();
   check(!!replyAdvisor && replyAdvisor !== originalReply, "an Advisor binding change did not request fresh settings");
   check(!!settled && host.querySelector("#icard-details-session") === settled, "Details disappeared during an Advisor refresh");
-  replyAdvisor?.({ binding: null });
+  replyAdvisor?.({ binding: null, usage: { count: 3, revision: "fixture" } });
   replyWaits?.();
   await frame(); await frame();
   check(!!settled && host.querySelector("#icard-details-session") === settled, "an Advisor refresh replaced a Details card");
   check(host.querySelector(".advisor-value")?.textContent?.includes("none"), "Details did not show the updated assignment");
+  host.querySelector<HTMLButtonElement>(".advisor-usage button")?.click();
+  await frame(); await frame();
+  const dialog = document.querySelector<HTMLDialogElement>(".advisor-picker");
+  const target = dialog?.querySelector<HTMLButtonElement>(".session-picker-row");
+  check(!!dialog?.open && target?.title === binding.advisor.name && !!target.querySelector(".agent-tile")
+    && !!target.querySelector(".sbadge"), "Advisor replacement did not show the compact session row");
+  target?.click();
+  const submit = dialog?.querySelector<HTMLButtonElement>('button[type="submit"]');
+  submit?.click();
+  check(!replacements && !!dialog?.querySelector(".advisor-picker-review")?.textContent?.includes(binding.advisor.name),
+    "Advisor replacement skipped the review");
+  submit?.click();
+  await frame(); await frame();
+  check(replacements === 1 && !dialog?.isConnected && selectedKey() === "\n" + key,
+    "Advisor replacement lost the selected session or submitted twice");
   cases.push({ name: "Details while Advisor settings are delayed" });
 }
 
@@ -259,11 +441,21 @@ async function run() {
     applyBatch(batchOf({ computers: [{ computer: "", status: "live", attempt: 0 }] }));
   }, true);
 
+  await visibleChanges();
+  await anchoredBatches();
   await lifecycle();
   const inspectorHost = document.createElement("div");
   inspectorHost.className = "work";
   document.getElementById("root")!.append(inspectorHost);
   await details(inspectorHost);
+  const scroller = document.querySelector<HTMLElement>(".sp-scroll");
+  applyBatch(batchOf({ replaces: [{ computer: "", rows: [] }] }));
+  await frame();
+  check(!!scroller && document.querySelector(".sp-scroll") === scroller, "the empty list replaced the scroller");
+  check(scroller?.scrollTop === 0 && scroller.scrollHeight === scroller.clientHeight, "archive exit copies extended the empty scroll range");
+  applyBatch(batchOf({ upserts: rows("done").slice(0, 1) }));
+  await frame(); await frame();
+  check(document.querySelector(".sp-scroll") === scroller && snapshot().has("\nrun:run-0"), "the first new row replaced the scroller or did not render");
 
   const report = { failures, cases, userAgent: navigator.userAgent };
   document.body.textContent = JSON.stringify(report);

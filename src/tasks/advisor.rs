@@ -86,6 +86,7 @@ enum Configure {
     Consulting { requester: String, run: String, conversation: String },
     Select { requester: String, reference: String },
     Clear { requester: String },
+    Replace { advisor: String, reference: String, revision: String },
 }
 
 /// One consultation's request, read from stdin. The summary is the intended
@@ -242,6 +243,7 @@ pub(crate) fn consultation_notice(consultation: &Consultation, caller: &Value, a
             "requester_name": requester_name,
             "requester_reference": consultation.requester_reference.clone(),
             "advisor_name": consultation.advisor_name.clone(),
+            "advisor_reference": consultation.advisor_reference.clone(),
             "advisor_agent": consultation.advisor_agent.clone(),
             "advisor_account": consultation.advisor_account.clone(),
             "checkpoint": consultation.checkpoint.clone(),
@@ -303,7 +305,7 @@ fn context_from_snapshot(record: &Value, snapshot: advisor_settings::Snapshot, o
     Some(AdvisorContext { text: context, marker: scope })
 }
 
-fn assignment_notice(requester: &Advisor, previous: Option<&Binding>, next: Option<&Binding>) -> Value {
+fn assignment_notice(run: &str, previous: Option<&Binding>, next: Option<&Binding>) -> Value {
     let (change, name, detail) = match (previous, next) {
         (None, Some(bound)) => ("assigned", &bound.advisor.name, format!("Advisor assigned to {}", bound.advisor.name)),
         (Some(_), Some(bound)) => ("changed", &bound.advisor.name, format!("Advisor changed to {}", bound.advisor.name)),
@@ -312,8 +314,9 @@ fn assignment_notice(requester: &Advisor, previous: Option<&Binding>, next: Opti
     };
     json!({"type":"Notification","source":"zerus_advisor","origin":"task_notification",
         "message_id":format!("advisor-setting-{}", uuid::Uuid::new_v4()), "at":now_secs(),
-        "agent_id":"", "run_id":requester.run,"detail":detail,
-        "advisor_assignment":{"change":change,"advisor_name":name}})
+        "agent_id":"", "run_id":run,"detail":detail,
+        "advisor_assignment":{"change":change,"advisor_name":name,
+            "advisor_reference":next.or(previous).map(|bound| &bound.advisor.reference)}})
 }
 
 pub(super) fn started_context(config: &Config, who: &Actor, out: &Value) -> Option<String> {
@@ -350,7 +353,8 @@ pub(crate) fn prepare(config: &Config, here: &str) -> Result<Value> {
     })();
     Ok(match candidate {
         Ok(advisor) => json!({"status":"ready", "advisor":advisor.name,
-            "producer_reference":advisor.reference,"advisor_binding_id":bound.id}),
+            "producer_reference":advisor.reference,"advisor_binding_id":bound.id,
+            "session_turn_ready":crate::state::advisor_turn(config, &caller).is_some()}),
         Err(reason) => json!({"status":"unavailable","reason":reason.to_string()}),
     })
 }
@@ -360,6 +364,51 @@ fn check_producer(agent: &str, name: &str, run: &str, conversation: &str) -> Res
         return Err(fail("The selected Advisor needs an OpenCode service with the Zerus Advisor tool and a verified session binding."));
     }
     Ok(())
+}
+
+fn selection(machine: &str, who: &Actor, advisor: Advisor) -> Binding {
+    Binding {
+        id: uuid::Uuid::new_v4().to_string(),
+        machine: machine.to_owned(),
+        at: now(),
+        authorized_by: who.clone(),
+        advisor,
+    }
+}
+
+/// Keep old binding IDs immutable for open waits and their delivery receipts.
+/// Each requester receives its own new ID, version and Activity notice.
+fn replace_assignments(
+    settings: &mut advisor_settings::Store,
+    machine: &str,
+    who: &Actor,
+    source: &str,
+    target: &Advisor,
+    revision: &str,
+    resolve: impl Fn(&str) -> crate::state::Result<Option<advisor_settings::Requester>>,
+) -> Result<usize> {
+    if source == target.session_id {
+        return Err(fail("Choose a different advisor."));
+    }
+    settings.replace(machine, source, revision, |id, raw| {
+        if id == target.session_id {
+            return Err("The replacement uses this advisor. Clear its assignment first.".into());
+        }
+        let Some(requester) = resolve(id)? else { return Ok(None) };
+        let previous = parse_binding(raw).map_err(|e| e.to_string())?;
+        let selected = selection(machine, who, target.clone());
+        let data = serde_json::to_string(&selected).map_err(|e| e.to_string())?;
+        if data.len() as u64 > LIMIT {
+            return Err("The advisor binding exceeds its byte limit.".into());
+        }
+        let event = assignment_notice(&requester.run, Some(&previous), Some(&selected));
+        Ok(Some(advisor_settings::Replacement {
+            binding: data,
+            event,
+            journal_name: requester.journal_name,
+            conversation: requester.conversation,
+        }))
+    }).map_err(fail)
 }
 
 /// `hgs task advisor-binding --json`: local per-session assignments.
@@ -378,6 +427,7 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
     let here = crate::swarm::local_node_id(config).map_err(fail)?;
     match req {
         Configure::Status { requester } => {
+            let include_usage = requester.is_some();
             let requester = requester.or_else(|| {
                 crate::state::session_graph::caller_record()?
                     .get("session_id")?.as_str().map(str::to_owned)
@@ -386,7 +436,14 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 return Ok(json!({"binding": null}));
             };
             let settings = advisor_settings::Store::open(&config.state, false).map_err(fail)?;
-            Ok(json!({"binding": binding(&settings, &requester)?}))
+            let mut answer = json!({"binding": binding(&settings, &requester)?});
+            if include_usage {
+                let usage = settings.usage(&here, &requester, |id| {
+                    advisor_settings::saved_requester(id).map(|row| row.is_some())
+                }).map_err(fail)?;
+                answer["usage"] = json!(usage);
+            }
+            Ok(answer)
         }
         Configure::Prepare => prepare(config, &here),
         Configure::Resolve { reference } => {
@@ -509,7 +566,7 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                 .collect::<Vec<_>>();
             Ok(json!({"binding": bound, "waits": waits}))
         }
-        Configure::Select { .. } | Configure::Clear { .. } => {
+        Configure::Select { .. } | Configure::Clear { .. } | Configure::Replace { .. } => {
             let (response, requester) = with_lock(config, || {
                 let who = actor(&here, &[], false)?;
                 let request = person_request_for(
@@ -517,6 +574,17 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                     "Only the person, or an agent at the person's own request, can change Advisor settings.",
                 )?;
                 match req {
+                    Configure::Replace { advisor, reference, revision } => {
+                        let source = resolve_advisor(config, &here, require_session_id(&advisor)?)?;
+                        let target = resolve_advisor(config, &here, &reference)?;
+                        let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
+                        let mut settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
+                        let count = replace_assignments(
+                            &mut settings, &here, &who, &source.session_id, &target, &revision,
+                            advisor_settings::saved_requester,
+                        )?;
+                        Ok((json!({"replaced": count}), None))
+                    }
                     Configure::Select { requester, reference } => {
                         let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
                         let advisor = resolve_advisor(config, &here, &reference)?;
@@ -530,36 +598,32 @@ pub(super) fn configure(config: &Config, args: &[String]) -> Result<Value> {
                                 && previous.advisor.session_id == advisor.session_id
                                 && previous.advisor.conversation == advisor.conversation
                                 && previous.advisor.account == advisor.account) {
-                            return Ok((json!({"binding": previous}), requester.session_id));
+                            return Ok((json!({"binding": previous}), Some(requester.session_id)));
                         }
-                        let selected = Binding {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            machine: here.clone(),
-                            at: now(),
-                            authorized_by: who,
-                            advisor,
-                        };
+                        let selected = selection(&here, &who, advisor);
                         let data = serde_json::to_string(&selected).map_err(fail)?;
-                        let event = assignment_notice(&requester, previous.as_ref(), Some(&selected));
+                        let event = assignment_notice(&requester.run, previous.as_ref(), Some(&selected));
                         settings.set_binding(&requester.session_id, Some(&data), &requester.journal_name,
                             &requester.conversation, &event).map_err(fail)?;
-                        Ok((json!({"binding": selected}), requester.session_id))
+                        Ok((json!({"binding": selected}), Some(requester.session_id)))
                     }
                     Configure::Clear { requester } => {
                         let requester = resolve_advisor(config, &here, require_session_id(&requester)?)?;
                         let _authority = recheck_held(request.as_ref(), &here, person_deadline())?;
                         let mut settings = advisor_settings::Store::open(&config.state, true).map_err(fail)?;
                         if let Some(previous) = binding(&settings, &requester.session_id)? {
-                            let event = assignment_notice(&requester, Some(&previous), None);
+                            let event = assignment_notice(&requester.run, Some(&previous), None);
                             settings.set_binding(&requester.session_id, None, &requester.journal_name,
                                 &requester.conversation, &event).map_err(fail)?;
                         }
-                        Ok((json!({"binding": null}), requester.session_id))
+                        Ok((json!({"binding": null}), Some(requester.session_id)))
                     }
                     _ => unreachable!(),
                 }
             })?;
-            let _ = advisor_settings::Store::project(&config.state, &requester);
+            if let Some(requester) = requester {
+                let _ = advisor_settings::Store::project(&config.state, &requester);
+            }
             Ok(response)
         }
     }
@@ -1406,6 +1470,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_updates_each_hook_and_refuses_self_assignment_or_changed_membership() {
+        let state = tempfile::tempdir().unwrap();
+        let mut settings = advisor_settings::Store::open(state.path(), true).unwrap();
+        let machine = uuid::Uuid::new_v4().to_string();
+        let session = |tag: &str| Advisor {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            name: format!("codex/example/{tag}"),
+            agent: "codex".into(),
+            journal_name: format!("codex/example/{tag}"),
+            account: "example".into(),
+            run: uuid::Uuid::new_v4().to_string(),
+            conversation: uuid::Uuid::new_v4().to_string(),
+            reference: String::new(),
+        };
+        let old = session("first");
+        let new = session("second");
+        let clients = [session("one"), session("two")];
+        let resolve = |id: &str| Ok(clients.iter().find(|r| r.session_id == id).map(|row| {
+            advisor_settings::Requester {
+                run: row.run.clone(), conversation: row.conversation.clone(), journal_name: row.journal_name.clone(),
+            }
+        }));
+        let original = clients.each_ref().map(|client| {
+            let selected = selection(&machine, &Actor::Person, old.clone());
+            let data = serde_json::to_string(&selected).unwrap();
+            settings.set_binding(&client.session_id, Some(&data), &client.journal_name,
+                &client.conversation, &json!({})).unwrap();
+            selected.id
+        });
+        let archived = session("archived");
+        let retired = serde_json::to_string(&selection(&machine, &Actor::Person, old.clone())).unwrap();
+        settings.set_binding(&archived.session_id, Some(&retired), &archived.name, "", &json!({})).unwrap();
+        let usage = settings.usage(&machine, &old.session_id, |id| resolve(id).map(|row| row.is_some())).unwrap().unwrap();
+        assert_eq!(usage.count, 2);
+        let apply = |store: &mut advisor_settings::Store, target: &Advisor| {
+            replace_assignments(store, &machine, &Actor::Person, &old.session_id, target, &usage.revision, resolve)
+        };
+        assert!(apply(&mut settings, &old).is_err());
+        assert!(apply(&mut settings, &clients[1]).is_err());
+        assert_eq!(apply(&mut settings, &new).unwrap(), 2);
+        assert_eq!(settings.binding(&archived.session_id).unwrap().unwrap(), retired);
+        assert!(apply(&mut settings, &new).is_err());
+        let mut ids = std::collections::HashSet::new();
+        for client in clients {
+            let bound = binding(&settings, &client.session_id).unwrap().unwrap();
+            assert_eq!(bound.advisor.session_id, new.session_id);
+            assert!(!original.contains(&bound.id));
+            let record = json!({"session_id":client.session_id, "run_id":client.run, "conversation_id":client.conversation});
+            let context = turn_context(state.path(), &record).unwrap();
+            assert!(context.text.contains(&bound.id) && context.text.contains(&new.name));
+            assert!(ids.insert(bound.id));
+        }
+    }
+
+    #[test]
     fn a_hook_advances_only_to_the_version_it_rendered() {
         let state = tempfile::tempdir().unwrap();
         let mut settings = advisor_settings::Store::open(state.path(), true).unwrap();
@@ -1564,6 +1683,7 @@ mod tests {
             Some(consultation.requester_reference.as_str())
         );
         assert_eq!(advisor["advisor_name"].as_str(), Some(consultation.advisor_name.as_str()));
+        assert_eq!(advisor["advisor_reference"].as_str(), Some(consultation.advisor_reference.as_str()));
         assert_eq!(advisor["advisor_agent"].as_str(), Some("codex"));
         assert_eq!(advisor["advisor_account"].as_str(), Some("advisor@example.invalid"));
         assert_eq!(notice["source"].as_str(), Some("zerus_advisor"));

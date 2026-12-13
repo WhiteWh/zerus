@@ -232,7 +232,23 @@ impl BeforeEnter {
                 return None;
             }
             if let Some(found) = take(&row)? {
-                return (stamp(&open(&self.path)?)? == current).then_some(Some(found));
+                let live = stamp(&open(&self.path)?)?;
+                if live == current {
+                    return Some(Some(found));
+                }
+                // A prompt often follows task_started while we decode it.
+                // Discard this result. Only a growing, unchanged prefix on
+                // the held file may be re-read from the original offset by
+                // observe(), within the original time and byte limits.
+                if !require_entire_append || (live.0, live.1) != (device, inode)
+                    || live.2 <= end || live.2.checked_sub(self.offset)? > limit
+                {
+                    return None;
+                }
+                self.file.seek(SeekFrom::Start(self.offset)).ok()?;
+                let mut prefix = vec![0; append.len()];
+                self.file.read_exact(&mut prefix).ok()?;
+                return (prefix == append).then_some(None);
             }
         }
         Some(None)
@@ -299,6 +315,31 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn growth_during_the_final_path_check_rechecks_the_same_first_turn() {
+        let mut rollout = tempfile::NamedTempFile::new().unwrap();
+        writeln!(rollout, "{}", json!({"type":"session_meta","payload":{"id":"conversation"}})).unwrap();
+        let record = json!({"agent":"codex","conversation_id":"conversation","transcript":rollout.path()});
+        let mut witness = BeforeEnter::capture(&record).unwrap();
+        writeln!(rollout, "{}", json!({"turn":"first"})).unwrap();
+        let first = |row: &Value| Some(Some(row["turn"].clone()));
+        let raced = witness.read_append(|row: &Value| {
+            writeln!(rollout.as_file(), "{}", json!({"turn":"second"})).unwrap();
+            first(row)
+        });
+        assert_eq!(raced, Some(None));
+        assert_eq!(witness.read_append(first), Some(Some(json!("first"))));
+
+        let offset = witness.offset;
+        let changed = witness.read_append(|row: &Value| {
+            rollout.as_file().set_len(offset).unwrap();
+            let mut other = OpenOptions::new().append(true).open(rollout.path()).unwrap();
+            writeln!(other, "{}", json!({"turn":"replacement with a longer body than both previous rows"})).unwrap();
+            first(row)
+        });
+        assert_eq!(changed, None);
+    }
 
     #[test]
     fn a_different_first_append_cannot_be_skipped_to_bind_equal_text() {

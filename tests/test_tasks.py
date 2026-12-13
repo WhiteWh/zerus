@@ -274,8 +274,8 @@ class TaskCommands(Fixture):
         self.assertIn("another session", self.hgs("start", other["ref"], session="codex/api", ok=False))
         own = self.add("Already done during this turn", session="codex/api")
         report = self.hgs("report", own["ref"], "--json", text="Checked and finished.", session="codex/api")
-        self.assertTrue(report["moved_to_review"])
-        self.assertEqual(report["task"]["stage"], "review")
+        self.assertTrue(report["moved_to_done"])
+        self.assertEqual(report["task"]["stage"], "done")
         foreign = self.hgs("report", other["ref"], "--json", text="A review note.", session="codex/api")
         self.assertFalse(foreign["moved_to_review"])
         self.assertEqual(foreign["task"]["stage"], "todo")
@@ -660,6 +660,35 @@ class AgentIdentity(Fixture):
         task = self.add("Document the setup", session="codex/api")
         self.assertEqual((task["target"]["session"], task["author"]["session"]), ("codex/api-renamed", "codex/api-renamed"))
 
+    def test_agent_finishes_only_ordinary_current_work(self):
+        session = "codex/api"
+        self.agent(session)
+        join(self.env, "project-1", session)
+
+        def action(*args, text="", ok=True):
+            return self.hgs(*args, "--json", session=session, text=text, ok=ok)
+
+        task = action("add", "--start", text="Close the loop")["task"]
+        self.assertEqual(action("report", task["ref"], "--progress", text="Running")["task"]["stage"], "active")
+        final = action("report", task["ref"], text="Complete")
+        self.assertTrue(final["moved_to_done"])
+        self.assertFalse(final["moved_to_review"])
+        self.assertEqual(final["task"]["stage"], "done")
+        self.assertEqual(final["task"]["summary"], "Complete")
+        queued = action("add", text="Queued")["task"]
+        self.assertTrue(action("report", queued["ref"], text="Ready")["moved_to_done"])
+        blocked = action("add", "--start", text="Missing access")["task"]
+        self.assertTrue(action("report", blocked["ref"], "--blocked", text="No access")["moved_to_review"])
+        reviewed = action("add-reviewed", "--title", "Review", "--content-json", text=json.dumps({
+            "text": "See [File #1]", "attachments": [dict(name="example.txt", mime="text/plain",
+            reference="[File #1]", data_base64="dGVzdA==")]}))["task"]
+        self.assertEqual(len(reviewed["attachments"]), 1)
+        self.assertEqual(reviewed["review_assignment"]["owner"], "person")
+        action("review-owner", reviewed["ref"], "unspecified", ok=False)
+        final = action("report", reviewed["ref"], text="Complete")
+        self.assertEqual(final["task"]["stage"], "review")
+        self.assertFalse(final["moved_to_done"])
+
     def test_an_agent_works_on_its_sessions_project(self):
         self.agent("codex/api")
         self.assertIn("codex/api belongs to no project", self.hgs("list", session="codex/api", ok=False))
@@ -1002,7 +1031,7 @@ class TaskDelivery(DeliveryFixture):
             for n in range(3)
         ]
         for task in (ready, parked, checking):
-            report = json.loads(self.as_agent("report", task["ref"], "--json", text="Original result"))
+            report = json.loads(self.as_agent("report", task["ref"], "--json", "--blocked", text="Original result"))
             self.assertTrue(report["moved_to_review"])
             seen = get(task)
             self.assertEqual(seen["quick_review_status"], "unclassified")
@@ -1111,7 +1140,7 @@ class TaskDelivery(DeliveryFixture):
         self.assertEqual(self.received().count(defect["defect"]), 1)
 
         self.as_agent("report-attempt", task["ref"], "--attempt", identity,
-                      text="Applied the fixes and checked again.")
+                      "--blocked", text="Applied the fixes and checked again.")
         current = get(task)
         self.assertEqual(current["quick_review_status"], "unclassified")
         self.assertNotEqual(current["review_report_id"], selected["review_report_id"])
@@ -1158,7 +1187,7 @@ class TaskDelivery(DeliveryFixture):
             for n in (0, 1)
         ]
         for task in (first, second):
-            report = json.loads(self.as_agent("report", task["ref"], "--json", text="Original result"))
+            report = json.loads(self.as_agent("report", task["ref"], "--json", "--blocked", text="Original result"))
             self.assertTrue(report["moved_to_review"])
         third = self.reviewed("Managed result")
         self.assertFalse(third["execution"]["current"].get("legacy", False))
@@ -1215,7 +1244,7 @@ class TaskDelivery(DeliveryFixture):
         messages = [e for e in sent["log"] if e["kind"] == "message"]
         self.assertEqual([e["delivery"]["state"] for e in messages], ["submitted", "note"])
         self.confirm()
-        self.as_agent("report-attempt", task["ref"], "--attempt", sent["execution"]["current"]["id"], text="Ready for review")
+        self.as_agent("report-attempt", task["ref"], "--attempt", sent["execution"]["current"]["id"], "--blocked", text="Ready for review")
         self.hgs("stage", task["ref"], "todo")
         self.hgs("send", task["ref"])
         self.assertEqual(self.received().count("Include this clarification"), 1)
@@ -1231,7 +1260,7 @@ class TaskDelivery(DeliveryFixture):
         self.assertEqual(again["message"]["request_id"], identity)
         self.assertEqual(self.received().count("Active feedback"), 1)
         self.assertIn("different content", self.message(task, "Altered feedback", identity=identity, ok=False))
-        self.as_agent("report-attempt", task["ref"], "--attempt", task["execution"]["current"]["id"], text="Result for review")
+        self.as_agent("report-attempt", task["ref"], "--attempt", task["execution"]["current"]["id"], "--blocked", text="Result for review")
         reviewed = self.hgs("get", task["ref"])["task"]
         self.assertEqual(self.message(reviewed, "Just a note", mode="note")["task"]["stage"], "review")
         changed = self.message(reviewed, "Please revise", mode="reopen")
@@ -1244,9 +1273,9 @@ class TaskDelivery(DeliveryFixture):
         sent = self.hgs("send", task["ref"])["task"]; self.confirm()
         origin = sent.get("execution", {}).get("current", {})
         if origin.get("id") and not origin.get("legacy"):
-            self.as_agent("report-attempt", task["ref"], "--attempt", origin["id"], text="Result for review")
+            self.as_agent("report-attempt", task["ref"], "--attempt", origin["id"], "--blocked", text="Result for review")
         else:
-            self.as_agent("report", task["ref"], text="Result for review")
+            self.as_agent("report", task["ref"], "--blocked", text="Result for review")
         return self.hgs("get", task["ref"])["task"]
 
     def notes(self, task, identity):
@@ -1257,7 +1286,7 @@ class TaskDelivery(DeliveryFixture):
         started = json.loads(self.as_agent("add", "--project", "orchard", "--start", "--json",
                                            text="Direct work with a missing example"))["task"]
         self.assertTrue(started["execution"]["current"]["legacy"])
-        self.as_agent("report", started["ref"], "--ready", text="First result")
+        self.as_agent("report", started["ref"], "--blocked", text="First result")
         return self.set_rework(started)
 
     def set_rework(self, task):
@@ -1303,7 +1332,7 @@ class TaskDelivery(DeliveryFixture):
                  "--expect-dispatch", task["dispatch_id"], text="Return a new result.")
         self.wait_received("Return a new result.")
         self.confirm()
-        self.as_agent("report-attempt", task["ref"], "--attempt", first_id, text="Second result")
+        self.as_agent("report-attempt", task["ref"], "--attempt", first_id, "--blocked", text="Second result")
         current = self.set_rework(task)
         self.assertNotEqual(current["review_report_id"], task["review_report_id"])
         before = self.task_replica_files(task)
@@ -1354,7 +1383,7 @@ class TaskDelivery(DeliveryFixture):
         self.confirm()
         self.assertEqual(self.hgs("start-deliver", other["ref"], text=json.dumps(self.start_plan(other, id=shared)))["state"], "submitted")
         self.confirm()
-        self.as_agent("report-attempt", other["ref"], "--attempt", shared, text="Result for review")
+        self.as_agent("report-attempt", other["ref"], "--attempt", shared, "--blocked", text="Result for review")
         other = self.hgs("get", other["ref"])["task"]
         self.assertIn("another intent", self.message(other, "Same words", mode="reopen", identity=shared, ok=False))
         identity = str(uuid.uuid4())
@@ -1542,8 +1571,8 @@ class TaskDelivery(DeliveryFixture):
         self.wait_received("Check the new owner")
         self.assertIn("only the task's current session", self.hgs("handoff", task["ref"], "--session", "codex/another", session="codex/source", ok=False))
         report = json.loads(self.as_agent("report-attempt", task["ref"], "--attempt", current["id"], "--json", text="Ownership checked."))
-        self.assertTrue(report["moved_to_review"])
-        self.assertEqual(report["task"]["stage"], "review")
+        self.assertTrue(report["moved_to_done"])
+        self.assertEqual(report["task"]["stage"], "done")
 
     def test_only_the_current_executor_moves_a_task_with_its_result(self):
         task = self.add("Check the new owner", "--start", session="codex/source")
@@ -1578,8 +1607,8 @@ class TaskDelivery(DeliveryFixture):
         self.assertEqual(self.hgs("get", task["ref"])["task"]["stage"], "active")
         # Its result moves it, with that summary.
         done = json.loads(self.as_agent("report-attempt", task["ref"], "--attempt", origin, "--ready", "--json", text="Ownership checked."))
-        self.assertEqual((done["moved_to_review"], done["report"]), (True, "ready"))
-        self.assertEqual((done["task"]["stage"], done["task"]["summary"]), ("review", "Ownership checked."))
+        self.assertEqual((done["moved_to_done"], done["report"]), (True, "ready"))
+        self.assertEqual((done["task"]["stage"], done["task"]["summary"]), ("done", "Ownership checked."))
         self.assertNotIn("stale", done["task"]["log"][-1])
 
     def test_task_images_reach_native_attachment_storage(self):
@@ -1608,8 +1637,8 @@ class TaskDelivery(DeliveryFixture):
         self.wait_received("`hgs task report-attempt " + task["ref"] + " --attempt " + origin + "`")
         self.assertIn("already In progress in " + self.name, self.hgs("send", task["ref"], ok=False))
         done = json.loads(self.as_agent("report-attempt", task["ref"], "--attempt", origin, "--json", text="Token bucket; 6 tests."))
-        self.assertTrue(done["moved_to_review"])
-        self.assertEqual((done["task"]["stage"], done["task"]["summary"]), ("review", "Token bucket; 6 tests."))
+        self.assertTrue(done["moved_to_done"])
+        self.assertEqual((done["task"]["stage"], done["task"]["summary"]), ("done", "Token bucket; 6 tests."))
         again = json.loads(self.as_agent("report", task["ref"], "--json", text="Also updated the README."))
         self.assertFalse(again["moved_to_review"])
 
@@ -2405,9 +2434,9 @@ class AgentAnswers(DeliveryFixture):
         self.wait_received("Add rate limiting")
         origin = self.hgs("get", task["ref"])["task"]["execution"]["current"]["id"]
         self.assertEqual(self.as_agent("report-attempt", task["ref"], "--attempt", origin, text="Token bucket; 6 tests.").strip(),
-                         task["ref"] + " is In review.")
+                         task["ref"] + " is Done.")
         self.assertEqual(self.says("report-attempt", task["ref"], "--attempt", origin, text="Also the README."),
-                         task["ref"] + " is In review; your report was added to its history.")
+                         task["ref"] + " is Done; your report was added to its history.")
         self.confirm()
         again = self.add("Measure the limits", "--target", self.name)
         sent = self.hgs("send", again["ref"])["task"]
@@ -2442,16 +2471,18 @@ class AgentAnswers(DeliveryFixture):
 @unittest.skipUnless(TMUX and HGS.is_file(), "needs the CLI and isolated tmux fixture")
 class AdvisorSettings(Fixture):
     def test_saved_sessions_can_be_selected_directly_and_bindings_are_independent(self):
-        sessions = [str(uuid.uuid4()) for _ in range(4)]
+        sessions = [str(uuid.uuid4()) for _ in range(5)]
+        paths = {}
         for index, sid in enumerate(sessions):
             name = f"codex/fixture/session-{index}"
             # Saved candidates for configuration. None is this test's caller.
             path = self.state / (hashlib.sha256(name.encode()).hexdigest() + ".json")
+            paths[sid] = path
             path.write_text(json.dumps(dict(version=1, name=name, agent="codex",
                 session_id=sid, conversation_id=str(uuid.uuid4()), run_id=str(uuid.uuid4()),
                 paused=True, created=time.time())))
 
-        one, two, advisor_a, advisor_b = sessions
+        one, two, advisor_a, advisor_b, forgotten = sessions
         def setting(op, ok=True, **fields):
             return self.hgs("advisor-binding", "--json", text=json.dumps(dict(op=op, **fields)), ok=ok)
 
@@ -2465,6 +2496,28 @@ class AdvisorSettings(Fixture):
         setting("clear", requester=one)
         self.assertIsNone(setting("status", requester=one)["binding"])
         self.assertEqual(setting("status", requester=two)["binding"], second)
+
+        retained = setting("select", requester=forgotten, reference=advisor_b)["binding"]
+        before = setting("status", requester=advisor_b)["usage"]
+        self.assertEqual(before["count"], 2)
+        paths[forgotten].unlink()
+        review = setting("status", requester=advisor_b)["usage"]
+        self.assertEqual(review["count"], 1)
+        setting("select", requester=one, reference=advisor_b)
+        self.assertIn("assignments changed", setting("replace", advisor=advisor_b,
+                      reference=advisor_a, revision=review["revision"], ok=False))
+        self.assertEqual(setting("status", requester=two)["binding"], second)
+        current = setting("status", requester=advisor_b)["usage"]
+        self.assertEqual(current["count"], 2)
+        result = setting("replace", advisor=advisor_b, reference=advisor_a, revision=current["revision"])
+        self.assertEqual(result["replaced"], 2)
+        self.assertEqual(setting("status", requester=advisor_b)["usage"]["count"], 0)
+        self.assertEqual(setting("status", requester=advisor_a)["usage"]["count"], 2)
+        self.assertEqual(setting("status", requester=forgotten)["binding"], retained)
+        for requester in (one, two):
+            assigned = setting("status", requester=requester)["binding"]
+            self.assertEqual(assigned["advisor"]["session_id"], advisor_a)
+            self.assertNotIn(assigned["id"], (first["id"], second["id"]))
 
 
 class AdvisorConsultation(DeliveryFixture):
@@ -2607,6 +2660,7 @@ class AdvisorConsultation(DeliveryFixture):
         ready = from_requester("task", "advisor-binding", "--json", body={"op": "prepare"})
         self.assertEqual((ready["status"], ready["advisor"], ready["advisor_binding_id"]),
                          ("ready", advisor, binding["id"]))
+        self.assertIs(ready["session_turn_ready"], False)
         self.assertEqual(cli("inspect", ready["producer_reference"], "--summary")["run_id"], advisor_run)
         requester = json.loads(self.record_path.read_text())
         # json.dumps encodes these scalars as surrogate pairs on CLI stdin.
@@ -2729,6 +2783,9 @@ class AdvisorConsultation(DeliveryFixture):
         self.assertIn("confirmed current turn", from_requester("wait", "begin", "--json", body=ordinary, ok=False))
         self.confirm()
         self.admit_composer_turn(cli, from_requester, binding["id"])
+        current = from_requester("task", "advisor-binding", "--json", body={"op": "prepare"})
+        self.assertEqual(current["status"], "ready")
+        self.assertIs(current["session_turn_ready"], True)
         turn_wait = from_requester("wait", "begin", "--json", body=ordinary)
         self.assertIn("Do not execute changes", turn_wait["advisor_request"]["text"])
         self.assertEqual(from_requester("wait", "begin", "--json", body=ordinary)["advisor_request"],
@@ -2821,6 +2878,32 @@ class ReportAttemptCommands(DeliveryFixture):
         self.wait_received(command)
         return sent["task"], origin, command
 
+    def test_agent_closes_only_its_current_managed_report(self):
+        def command(*args, text=""):
+            return json.loads(self.as_agent(*args, "--json", text=text))
+
+        for verb, flags, expected in (("add", [], "done"), ("add-reviewed", [], "review"),
+                                      ("add", ["--blocked"], "review")):
+            task = command(verb, "--project", "orchard", text="Check the result")["task"]
+            sent = command("send", task["ref"])
+            origin = sent["task"]["execution"]["current"]["id"]
+            self.wait_received("hgs task report-attempt " + task["ref"] + " --attempt " + origin)
+            self.confirm()
+            command("start", task["ref"])
+            def report(attempt, *options):
+                return command("report-attempt", task["ref"], "--attempt", attempt, *options, text="Result")
+            stale = report(str(uuid.uuid4()))
+            self.assertEqual(stale["outcome"], "not_applied")
+            self.assertFalse(stale["moved_to_done"])
+            self.assertEqual(report(origin, "--progress")["task"]["stage"], "active")
+            result = report(origin, *flags)
+            self.assertEqual(result["task"]["stage"], expected)
+            self.assertEqual(result["moved_to_done"], expected == "done")
+            self.assertEqual(result["moved_to_review"], expected == "review")
+            saved = command("get", task["ref"])["task"]
+            self.assertEqual(saved["stage"], expected)
+            self.assertEqual(saved["summary"], "Result")
+
     def test_identical_original_report_arguments_cannot_ready_a_new_generation(self):
         task, first, command = self.managed()
         ack = json.loads(self.as_agent("start", task["ref"], "--json"))
@@ -2828,10 +2911,10 @@ class ReportAttemptCommands(DeliveryFixture):
                          ("attempt", first, command))
         arguments = ("report-attempt", task["ref"], "--attempt", first, "--considered", "1", "--json")
         result = json.loads(self.as_agent(*arguments, text="Exactly the original report arguments"))
-        self.assertEqual((result["outcome"], result["moved_to_review"]), ("applied", True))
+        self.assertEqual((result["outcome"], result["moved_to_done"]), ("applied", True))
         after_ready = json.loads(self.as_agent("report-attempt", task["ref"], "--attempt", first,
                                                "--progress", "--json", text="A note after the result"))
-        self.assertEqual((after_ready["outcome"], after_ready["task"]["stage"]), ("not_applied", "review"))
+        self.assertEqual((after_ready["outcome"], after_ready["task"]["stage"]), ("not_applied", "done"))
         self.assertEqual(after_ready["task"]["execution"]["current"]["phase"], "ready")
         self.confirm()
         self.hgs("stage", task["ref"], "todo")
@@ -2893,11 +2976,11 @@ class ReportAttemptCommands(DeliveryFixture):
         self.assertIn("no attempt UUID", text)
         self.assertIn(started["report_command"], text)
         ready = json.loads(self.as_agent("report", started["task"]["ref"], "--json", text="Legacy result"))
-        self.assertTrue(ready["moved_to_review"])
+        self.assertTrue(ready["moved_to_done"])
         queued = json.loads(self.as_agent("add", "--project", "orchard", "--json", text="Never sent, already implemented"))["task"]
         self.assertEqual(queued["stage"], "todo")
         ready = json.loads(self.as_agent("report", queued["ref"], "--json", text="The exact pinned agent reports it"))
-        self.assertEqual((ready["moved_to_review"], ready["task"]["stage"]), (True, "review"))
+        self.assertEqual((ready["moved_to_done"], ready["task"]["stage"]), (True, "done"))
         self.assertEqual(ready["task"].get("execution", {}).get("attempts", 0), 0)
 
     def test_a_legacy_fallback_acknowledgement_names_its_reporting_boundary(self):
@@ -2941,7 +3024,7 @@ class ReportAttemptCommands(DeliveryFixture):
 
     def test_a_reopen_pins_its_new_attempt_before_native_hashing(self):
         task, origin, _ = self.managed()
-        self.as_agent("report-attempt", task["ref"], "--attempt", origin, text="Ready for review")
+        self.as_agent("report-attempt", task["ref"], "--attempt", origin, "--blocked", text="Ready for review")
         self.confirm()
         current = self.hgs("get", task["ref"])["task"]
         identity = str(uuid.uuid4())

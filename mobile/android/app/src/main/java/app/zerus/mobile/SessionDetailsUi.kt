@@ -368,14 +368,15 @@ import org.json.JSONObject
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun SessionActionRecoveryCard(model: ZerusViewModel, action: SessionAction) {
     var review by remember(action.requestId) { mutableStateOf(false) }
-    Card { Column(Modifier.fillMaxWidth().padding(16.dp),verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(sessionActionTitle(action),fontWeight = FontWeight.SemiBold)
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) { Column(Modifier.fillMaxWidth().padding(12.dp),verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(sessionActionTitle(action),style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         Text(if(action.needsProjectReview) "Session created / Project assignment needs review" else actionLabel(action.operation) + " / " + sessionActionStatus(action),style = MaterialTheme.typography.labelMedium)
         if(action.error.isNotBlank()) Text(action.error,style = MaterialTheme.typography.bodySmall)
         Text("The original request is saved. It is never repeated automatically.",style = MaterialTheme.typography.bodySmall)
-        Row {
+        FlowRow {
             if(action.needsProjectReview) {
                 TextButton(onClick={ model.openSessionActionResult(action) },enabled=model.connections.any { it.id==action.target.connectionId }) { Text("Open created session") }
                 TextButton(onClick={ review=true }) { Text("Mark reviewed") }

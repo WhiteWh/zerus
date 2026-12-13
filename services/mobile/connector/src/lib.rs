@@ -39,6 +39,7 @@ pub mod request;
 pub mod runtime;
 pub mod send_outcome;
 pub mod send_receipt;
+pub mod session_favorite;
 mod session_labels;
 pub mod session_notifications;
 pub mod session_projects;

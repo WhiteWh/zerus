@@ -18,6 +18,19 @@ pub(crate) fn state_root() -> PathBuf {
     root()
 }
 
+/// Create the paths the listing itself may need before its first indexed
+/// walk. Creating these halfway through a cold walk changes the binding
+/// directory stamp. Above the membership check limit that invalidates the
+/// entire generation even when no session changed. No lock is acquired here.
+pub(crate) fn prepare_listing_paths(path: &Path) {
+    let Ok(path) = crate::platform::canonical(path) else { return };
+    let Ok(directory) = repositories::directory::Directory::open(&path) else { return };
+    let _ = directory.open_private_lock(".lock");
+    for name in ["metadata-cache", "scan-cache", "telemetry"] {
+        let _ = directory.ensure_listing_metadata_child(name);
+    }
+}
+
 /// Whether `name` is a DeepSeek or OpenCode session. Their Activity comes from
 /// the agent's own host and each read replaces the previous window.
 pub(crate) fn native(name: &str) -> bool {
@@ -167,6 +180,10 @@ impl Timeline {
     /// from its end for messages between tools; None for other agents.
     pub(crate) fn transcript(&self) -> Option<TranscriptTail> {
         TranscriptTail::open(&self.record)
+    }
+
+    pub(crate) fn backfill(&self, generation: &str) -> Result<bool> {
+        provider_messages::backfill(&self.record, generation)
     }
 
     /// Events after `after` as `inspect` shapes them, oldest first: the first

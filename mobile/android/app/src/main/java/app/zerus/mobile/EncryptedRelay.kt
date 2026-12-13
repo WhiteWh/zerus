@@ -6,6 +6,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -15,7 +16,14 @@ import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-private object WorkspaceFlights { val locks=ConcurrentHashMap<String,Mutex>() }
+private object WorkspaceFlights {
+    val locks=ConcurrentHashMap<String,Mutex>()
+    // At most two extra first pages (each bounded to 2 MiB) across workspaces.
+    val readPages = Semaphore(2)
+}
+private data class MembershipPage(val base: WorkspaceMembership, val response: JSONObject)
+private suspend fun RelayApi.membershipPage(connection: Connection, base: WorkspaceMembership) =
+    call(connection.url, connection.token, "/v2/membership?after=${base.revision}&limit=100")
 private fun RelayApi.journal()=checkNotNull(workspace) { "Encrypted workspace storage is unavailable. Plaintext fallback is disabled." }
 private fun nowSeconds()=System.currentTimeMillis()/1000
 private data class WorkspaceCatalogCandidate(val computer:String,val row:JSONObject,val route:WorkspaceRoute,val expiresAt:Long)
@@ -39,12 +47,37 @@ internal suspend fun RelayApi.enrollPrepared(connection:Connection) {
 }
 
 /** Receipt-only recovery, including after process death. Never issues an enrollment POST. */
-internal suspend fun RelayApi.synchronizeWorkspace(connection:Connection):WorkspaceState = RelayReadTiming.measure(RelayReadTiming.Stage.MembershipSync) {
+internal suspend fun RelayApi.synchronizeWorkspace(connection:Connection):WorkspaceState =
+    synchronizeWorkspace(connection, null)
+
+/** A retained read has already verified the local enrollment and loaded its
+ * exact base. It can fetch the first page without holding the writer lock.
+ * The response is private to this read and still needs full verification. */
+private suspend fun RelayApi.synchronizeWorkspace(connection: Connection, readBase: WorkspaceMembership?): WorkspaceState =
+    RelayReadTiming.measure(RelayReadTiming.Stage.MembershipSync) {
+        if (readBase != null && WorkspaceFlights.readPages.tryAcquire()) {
+            try {
+                val page = MembershipPage(readBase, membershipPage(connection, readBase))
+                verifyMembership(connection, page)
+            } finally { WorkspaceFlights.readPages.release() }
+        } else verifyMembership(connection, null)
+    }
+
+private suspend fun RelayApi.verifyMembership(connection: Connection, first: MembershipPage?): WorkspaceState {
     val waiting=RelayReadTiming.begin()
-    WorkspaceFlights.locks.getOrPut(connection.id) { Mutex() }.withLock {
+    return WorkspaceFlights.locks.getOrPut(connection.id) { Mutex() }.withLock {
         RelayReadTiming.finish(RelayReadTiming.Stage.MembershipLock,waiting)
         withContext(Dispatchers.IO) {
             val journal=journal();var state=journal.load(connection)
+            if (first != null) {
+                val current = state.requireActive()
+                // A concurrent sync may have advanced the verified chain. A
+                // changed base requires a new GET at the newer head.
+                require(current == first.base || (current.workspaceId == first.base.workspaceId &&
+                    current.revision > first.base.revision && journal.head(connection, first.base.revision) == first.base.head)) {
+                    "Workspace membership changed or was rolled back."
+                }
+            }
             if(state.enrollment==null) {
                 val status=call(connection.url,connection.token,"/v2/enrollments/${state.identity.device.deviceId}")
                 require(status.string("workspace_id")==state.candidate.workspaceId)
@@ -61,7 +94,8 @@ internal suspend fun RelayApi.synchronizeWorkspace(connection:Connection):Worksp
             while(true) {
                 check(++pages<=83) { "Workspace history exceeded its bounded membership limit." }
                 val membership=requireNotNull(state.membership)
-                val page=call(connection.url,connection.token,"/v2/membership?after=${membership.revision}&limit=100")
+                val page = if (pages == 1 && first?.base == membership) first.response
+                    else membershipPage(connection, membership)
                 val raw=page.getJSONArray("changes");require(raw.length()<=100)
                 val changes=raw.objects().map(WorkspaceMembershipChange::parse);require(changes.size==raw.length())
                 var nextMembership=membership
@@ -269,13 +303,14 @@ internal suspend fun RelayApi.prepareReceiptWatch(connection:Connection,id:Strin
 internal suspend fun RelayApi.encryptedReceipt(connection:Connection,id:String):EncryptedReceipt=withContext(Dispatchers.IO) {
     WorkspaceProtocol.identifier(id)
     val journal=journal();val previous=journal.load(connection)
-    previous.requireActive();previous.requireEnrollmentHistory(journal,connection)
+    val membership=previous.requireActive();previous.requireEnrollmentHistory(journal,connection)
     val expected=journal.request(connection,id)
     coroutineScope {
         // Fetch only retained ciphertext in parallel with a NEW membership check.
         // No completion, decryption or settlement is admitted before that check.
         val outer=async { call(connection.url,connection.token,"/v2/requests/$id") }
-        val state=synchronizeWorkspace(connection);state.requireActive()
+        val state=synchronizeWorkspace(connection, membership.takeIf { expected.operationClass == "read" })
+        state.requireActive()
         decodeEncryptedReceipt(connection,state,outer.await(),id,expected)
     }
 }

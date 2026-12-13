@@ -1,6 +1,7 @@
 //! A supervised agent can stop before its conversation exists at a native
 //! notice or at a chooser no reviewed parser recognizes. Activity still shows
-//! the wait with a route to Terminal. This fallback never sends keys.
+//! the wait with a route to Terminal. This fallback never sends keys. A prompt
+//! Claude prints is the universal card (`native_prompt`), read by layout.
 //!
 //! Sandbox setup keeps this read-only fallback when its dedicated parser
 //! cannot verify the complete native frame. This generic path names the
@@ -88,7 +89,9 @@ fn hinted(panel: &[&str]) -> Option<Choice> {
 
 /// Pure recognition only, used to end startup observation at a manual choice.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn recognized(screen: &str) -> bool { parse(screen).is_some() }
+pub(super) fn recognized(screen: &str) -> bool {
+    parse(screen).is_some() || native_frame::parse("claude", screen).is_some()
+}
 
 fn parse(screen: &str) -> Option<Choice> {
     let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
@@ -180,51 +183,6 @@ fn codex_sandbox(choice: &Choice) -> bool {
             .is_some_and(|prompt| words(prompt) == CODEX_SANDBOX)
 }
 
-const CLAUDE_SECURITY_TITLE: &str = "Security notes:";
-const CLAUDE_SECURITY_FOOTER: &str = "Press Enter to continue";
-const CLAUDE_SECURITY_BODY: &str = "1. Claude can make mistakes.
-    You're responsible for Claude's actions and should always review them, especially when running code.
-
-2. Due to prompt injection risks, only use it with code you trust
-    Learn more: https://code.claude.com/docs/en/security";
-const CLAUDE_SECURITY_NOTICE: &str = "claude_startup_security_notice";
-
-// The whole current Claude onboarding frame, not a substring search. Short
-// panes omit the art; its paint and wrapping do not identify the interaction.
-fn claude_security_notice(screen: &str) -> Option<Choice> {
-    let mut rows = screen.lines().map(str::trim).filter(|row| !row.is_empty());
-    let version = rows.next()?.strip_prefix("Welcome to Claude Code v")?;
-    let mut parts = version.split('.');
-    if !(0..3).all(|_| {
-        parts.next().is_some_and(|part| {
-            !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit())
-        })
-    }) || parts.next().is_some()
-    {
-        return None;
-    }
-    loop {
-        let row = rows.next()?;
-        if row == CLAUDE_SECURITY_TITLE {
-            break;
-        }
-        if !row.chars().all(|ch| " .*█▓▒░▄▖▗".contains(ch)) {
-            return None;
-        }
-    }
-    if rows.next_back()? != CLAUDE_SECURITY_FOOTER
-        || !rows.flat_map(str::split_whitespace).eq(CLAUDE_SECURITY_BODY.split_whitespace())
-    {
-        return None;
-    }
-    Some(Choice {
-        title: CLAUDE_SECURITY_TITLE.into(),
-        body: format!("{CLAUDE_SECURITY_BODY}\n\n{CLAUDE_SECURITY_FOOTER}"),
-        options: Vec::new(),
-        tool_call_id: CLAUDE_SECURITY_NOTICE,
-    })
-}
-
 /// The session's native-input lock, keyed by its verified record (#1437
 /// review), so a session in the ID layout never shares one with the other
 /// holder of its label.
@@ -294,27 +252,34 @@ fn card(record: &Value, choice: &Choice) -> Option<Value> {
 
 /// Callers check the reviewed startup parsers first; this only reports a wait
 /// none of them can answer.
-pub(super) fn current(record: &Value) -> Option<Value> {
-    if !eligible(record) || driven(record) {
+pub(super) fn current(original: &Value) -> Option<Value> {
+    if !eligible(original) || driven(original) {
         return None;
     }
-    let record = kimi_tui_choice::identity(record).ok()?;
+    let claude = string(original, "agent") == "claude";
+    // A Claude panel is shown while the agent does not own its terminal; only
+    // the theme card and the answer need the terminal to be drivable.
+    let record = if claude {
+        kimi_tui_choice::identity_record(original).ok()?
+    } else {
+        kimi_tui_choice::identity(original).ok()?
+    };
     let screen = kimi_tui_choice::capture(&record).ok()?;
     if let Some(theme) = claude_theme::card(&record, &screen) {
-        return Some(theme);
+        return kimi_tui_choice::identity(&record).ok().map(|_| theme);
     }
-    if string(&record, "agent") == "claude" && input::first_message_candidate(&record) {
-        if let Some(notice) = claude_security_notice(&screen) {
-            return card(&record, &notice);
-        }
+    if claude {
+        return native_prompt::at(&record, &screen);
     }
     card(&record, &parse(&screen)?)
 }
 
 pub(super) fn detail(record: &Value, question: &Value) -> String {
+    if question["source"] == native_prompt::SOURCE {
+        return native_prompt::detail(question).to_owned();
+    }
     match question["tool_call_id"].as_str() {
         Some("codex_sandbox_setup") => "Codex is waiting for its sandbox setup choice in Terminal".to_owned(),
-        Some(CLAUDE_SECURITY_NOTICE) => "Review Claude Code’s security notes in Terminal".to_owned(),
         _ => format!("{} is waiting for a choice in Terminal", agent_name(record)),
     }
 }
@@ -436,6 +401,17 @@ mod tests {
             );
         }
         assert_eq!(card(&record("kimi"), &choice).unwrap()["tool_call_id"], "");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_claude_prompt_is_recognized_by_its_layout() {
+        let notice = include_str!("../../tests/fixtures/claude-security-notes-2.1.346-80x24.txt");
+        let custom = include_str!("../../tests/fixtures/claude-custom-key-2.1.346-80x24.txt");
+        let login = include_str!("../../tests/fixtures/claude-login-chooser-2.1.346-80x24.txt");
+        let rule = "─".repeat(40);
+        assert!(recognized(notice) && recognized(custom) && recognized(login) && recognized(CLAUDE_TRUST));
+        assert!(!recognized(&format!("{notice}\n{rule}\n❯\u{a0}\n{rule}\n  ? for shortcuts\n")));
+        assert!(!recognized(include_str!("../../tests/fixtures/claude-theme-first-run.txt")));
     }
     #[test]
     fn read_only_card_pins_run_and_visible_panel_before_a_conversation() {

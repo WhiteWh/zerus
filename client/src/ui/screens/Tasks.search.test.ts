@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
+import { chooseDropdown } from "../../perf/dropdown";
 import { STAGES } from "./tasks-ui";
 import type { Session } from "../sessions/types";
 import { toSession } from "../../store/catalog";
@@ -134,12 +135,12 @@ it("drops in-flight global results when an identity-less session filter is selec
   f.setSelected(toSession("", "launch:identified", { name: "codex/example/identified", launch_id: "identified" }));
   await tick();
   expect(f.read).toHaveBeenCalledWith(f.project.id, "review", 50, null, { host: "", sessionId: "launch_id:identified" }, "Needle");
-  expect(f.read).toHaveBeenLastCalledWith(f.project.id, "active", 50, null, { host: "", sessionId: "launch_id:identified" }, "Needle");
+  expect(f.read).toHaveBeenCalledWith(f.project.id, "active", 50, null, { host: "", sessionId: "launch_id:identified" }, "Needle");
 });
 
 it.each([
-  ["en", "In review", "Accept", ["Your decision", "Coordinator or reviewer next", "Coordinator to triage", "Coordinator to triage"]],
-  ["ru", "На проверке", "Принять", ["Вам на решение", "Дальше проверяет координатор или ревьюер", "Координатору нужно уточнить, что дальше", "Координатору нужно уточнить, что дальше"]],
+  ["en", "In review", "Accept", ["Your decision", "Coordinator or reviewer next", "Coordinator to triage", "Cancelled"]],
+  ["ru", "На проверке", "Принять", ["Вам на решение", "Дальше проверяет координатор или ревьюер", "Координатору нужно уточнить, что дальше", "Отменено"]],
 ] as const)("shows who is expected to review each task in the shared review page in %s", async (locale, stageLabel, acceptLabel, owners) => {
   const reviewRows = (await import("./fixtures/task-review-assignment.json")).default;
   f.locale = locale;
@@ -162,6 +163,7 @@ it.each([
   expect(host.querySelector('[data-filter="review"]')?.textContent).toContain(stageLabel);
   const cards = [...host.querySelectorAll(".tk-card")];
   expect(cards).toHaveLength(4);
+  expect(cards.every(card => card.querySelector(".tk-glyph.st-review svg circle"))).toBe(true);
   expect(cards.map((card) => card.querySelector(".tk-review-owner")?.textContent)).toEqual(owners);
   expect(cards.every((card) => !!card.querySelector(`button[aria-label="${acceptLabel}"]`))).toBe(true);
   expect(f.write).not.toHaveBeenCalled();
@@ -174,8 +176,8 @@ it.each([
 });
 
 it.each([
-  ["en", "Review needed", "Review needed", "History reconciliation", "Team review"],
-  ["ru", "Нужна проверка", "Нужна проверка", "Сверка истории", "Проверка командой"],
+  ["en", "Your decision", "Technical review", "History reconciliation", "Team review"],
+  ["ru", "Вам на решение", "Техническая проверка", "Сверка истории", "Проверка командой"],
 ] as const)("uses projected execution across the normal board and bounded search in %s", async (locale, person, technical, triage, team) => {
   const { stream, search } = (await import("./fixtures/task-review-projected.json")).default;
   expect(search.tasks[4].execution?.conflict).toBe(true);
@@ -195,7 +197,7 @@ it.each([
   await tick();
   host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
   const labels = () => [...host.querySelectorAll(".tk-card")].map((card) => card.querySelector(".tk-review-owner")?.textContent);
-  const expected = [person, technical, person, team, triage, triage];
+  const expected = [person, technical, locale === "en" ? "In review" : "На проверке", team, triage, triage];
   expect(labels()).toEqual(expected);
   expect(f.read).not.toHaveBeenCalled();
 
@@ -296,7 +298,7 @@ it("stream reconnect waits for retained window pages before showing their next-r
   expect(tail()).toBeNull();
   expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(1);
   resolveReview(search); await tick();
-  expect(tail()?.textContent).toBe("Review needed");
+  expect(tail()?.textContent).toBe("Technical review");
   expect(host.querySelectorAll(".tk-review-owner")).toHaveLength(6);
 });
 
@@ -328,7 +330,7 @@ it.each(["older first", "newer first"] as const)("bounds retained tail rereads a
   tasks.apply([{ ...windowed, payload: { ...windowed.payload, digest: "current" } }]);
   await tick();
   expect(waiting.map(({ after, limit }) => [after, limit])).toEqual([[null, 6], [null, 6]]);
-  expect(label(0)).toBe("Review needed");
+  expect(label(0)).toBe("Your decision");
   expect(label(1)).toBeUndefined();
   if (order === "older first") {
     waiting[0].reply(search); await tick();
@@ -340,13 +342,13 @@ it.each(["older first", "newer first"] as const)("bounds retained tail rereads a
   expect(label(1)).toBeUndefined();
   waiting[2].reply({ ...search, tasks: [search.tasks[4]] });
   await tick();
-  expect(label(1)).toBe("Review needed");
+  expect(label(1)).toBe("Technical review");
   expect(label(4)).toBe("History reconciliation");
   expect(host.querySelectorAll(".tk-card")).toHaveLength(3);
   if (order === "newer first") {
     waiting[0].reply(search); await tick();
     expect(host.querySelectorAll(".tk-card")).toHaveLength(3);
-    expect(label(1)).toBe("Review needed");
+    expect(label(1)).toBe("Technical review");
     expect(label(5)).toBeUndefined();
   }
 });
@@ -381,7 +383,7 @@ it.each(["project window", "scoped search"] as const)("Show more preserves the r
     await vi.advanceTimersByTimeAsync(200); await tick();
   }
   const labels = () => [...host.querySelectorAll(".tk-card")].map((card) => card.querySelector(".tk-review-owner")?.textContent);
-  const expectedHead = ["Review needed", "Review needed", "Review needed", "Team review"];
+  const expectedHead = ["Your decision", "Technical review", "In review", "Team review"];
   expect(labels().slice(0, 4)).toEqual(expectedHead);
   expect(host.querySelectorAll(".tk-card")).toHaveLength(first.length);
   host.querySelector<HTMLButtonElement>(".tk-more")!.click(); await tick();
@@ -412,7 +414,13 @@ it.each([
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => createComponent(TasksPanel, {}), host);
   await tick();
-  const queues = () => [...host.querySelectorAll<HTMLButtonElement>(".tk-review-queues button")];
+  expect(host.querySelector(".tk-review-queues")).toBeNull();
+  host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
+  const queues = () => {
+    const trigger = host.querySelector<HTMLButtonElement>(".tk-review-queues")!;
+    if (trigger.getAttribute("aria-expanded") !== "true") trigger.click();
+    return [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].slice(1);
+  };
   const page = (lane: string, counts: Record<string, number>, rows: unknown[] = [], cursor: string | null = null) => ({
     review_lane: lane, review_counts: { ...counts, team: 0 }, damaged_total: 0,
     revision: "rev-1", tasks: rows, page: { next: cursor, position: 0, total: lane === "all" ? 484 : counts[lane] },
@@ -421,7 +429,7 @@ it.each([
   started[0](page("all", { person: 123, technical: 50, triage: 311 }));
   await tick();
   expect(queues().map((button) => button.textContent)).toEqual([
-    personLabel + "123", technicalLabel + "50", triageLabel + "311",
+    personLabel + " (123)", technicalLabel + " (50)", triageLabel + " (311)",
   ]);
 
   queues()[0].click(); await tick();
@@ -443,7 +451,7 @@ it.each([
   await tick();
   expect(host.querySelectorAll(".tk-card")).toHaveLength(0);
   expect(queues().map((button) => button.textContent)).toEqual([personLabel, technicalLabel, triageLabel]);
-  expect(host.querySelector(".tk-review-queues + [role=status]")).not.toBeNull();
+  expect(host.querySelector(".tk-line[role=status]")).not.toBeNull();
   f.setOnly(false);
   host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
   await tick();
@@ -491,15 +499,21 @@ it.each([
   const aggregate = host.querySelector<HTMLButtonElement>('[data-filter="current"]')!;
   host.querySelector<HTMLButtonElement>('[data-filter="review"]')!.click();
   await tick();
-  const queue = (label: string, count: number) => [...host.querySelectorAll<HTMLButtonElement>(".tk-review-queues button")].find(el => el.textContent === label + count)!;
-  expect(queue(all, 4).getAttribute("aria-pressed")).toBe("true");
+  const queue = async (key: string, label: string, count: number) => {
+    const trigger = host.querySelector<HTMLButtonElement>(".tk-review-queues")!;
+    chooseDropdown(trigger, key);
+    await tick();
+    expect(trigger.textContent).toContain(label + " (" + count + ")");
+  };
+  expect(labels()).toContain(team);
+  await queue("all", all, 4); await tick();
   expect(labels().some(v => v?.startsWith(ready))).toBe(true);
   expect(labels()).toContain(parked); expect(labels()).toContain(unresolved);
   expect(labels()).not.toContain(team);
-  queue(work, 1).click(); await tick();
+  await queue("work", work, 1); await tick();
   expect(f.reviewRead).toHaveBeenLastCalledWith(f.project.id, "review", 50, null, undefined, "", undefined, undefined, "work");
   expect(host.querySelectorAll(".tk-card")).toHaveLength(1);
-  queue(unresolved, 1).click(); await tick();
+  await queue("unresolved", unresolved, 1); await tick();
   expect(labels()).toEqual([unresolved]);
 
   aggregate.click();
@@ -510,4 +524,55 @@ it.each([
   const teamRow = host.querySelector(`[data-task="${d.uuid}"]`)!;
   expect(teamRow.querySelector(".tk-primary")).toBeNull();
   expect(f.write).not.toHaveBeenCalled();
+});
+
+it("keeps the card nodes across a stage change and opens a pointer menu at the event", async () => {
+  const { menu, setMenu } = await import("../../store/ui");
+  const { stream } = (await import("./fixtures/task-review-projected.json")).default;
+  const rows = stream.payload.tasks;
+  const active = { ...rows[0], stage: "active", quick_review_status: undefined };
+  tasks.follow(f.project.id);
+  tasks.apply([{ ...stream, payload: { ...stream.payload, digest: "before", tasks: [active, ...rows.slice(1)] } }]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  const cards = () => [...host.querySelectorAll<HTMLElement>(".tk-card")];
+  const before = cards();
+  expect(before).toHaveLength(rows.length);
+  expect(before.map(row => row.dataset.stage)).toEqual([...rows.slice(1).map(() => "review"), "active"]);
+  const anchor = before[2];
+  anchor.focus();
+  tasks.apply([{ ...stream, payload: { ...stream.payload, digest: "after",
+    tasks: rows.map(t => ({ ...t, summary: "Report visible in detail only" })) } }]);
+  await tick();
+  expect(cards().every(el => before.includes(el))).toBe(true);
+  expect(document.activeElement).toBe(anchor);
+  expect(host.textContent).not.toContain("Report visible in detail only");
+  expect(host.textContent).not.toContain("Review needed");
+  anchor.dispatchEvent(new MouseEvent("contextmenu", { clientX: 147, clientY: 263, bubbles: true }));
+  expect(menu()).toMatchObject({ x: 147, y: 263 });
+  setMenu(undefined);
+});
+
+it("puts reviews before running work in Active for the session and search results", async () => {
+  vi.useFakeTimers();
+  const { stream } = (await import("./fixtures/task-review-projected.json")).default;
+  const [a, b, c] = stream.payload.tasks;
+  f.setSelected(toSession("", "launch:test", { name: "codex/example/test", launch_id: "test" }));
+  f.setOnly(true);
+  f.read.mockImplementation(async (_project, stage) => ({
+    tasks: stage === "review" ? [b, c] : [{ ...a, stage: "active", quick_review_status: undefined }],
+    page: { next: null }, counts: { review: 2, active: 1, todo: 0, backlog: 0, done: 0 },
+  }));
+  tasks.follow(f.project.id);
+  tasks.apply([{ ...stream, payload: { ...stream.payload, window: { window: { stages: { review: { total: 2 }, active: { total: 1 } } } } } }]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(TasksPanel, {}), host);
+  await tick();
+  const ids = () => [...host.querySelectorAll<HTMLElement>(".tk-card")].map(el => el.dataset.task);
+  expect(ids()).toEqual([b.uuid, c.uuid, a.uuid]);
+  const input = host.querySelector<HTMLInputElement>(".tk-search input")!;
+  input.value = "sample"; input.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.advanceTimersByTimeAsync(200); await tick();
+  expect(ids()).toEqual([b.uuid, c.uuid, a.uuid]);
 });

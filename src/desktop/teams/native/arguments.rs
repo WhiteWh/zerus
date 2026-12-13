@@ -84,12 +84,17 @@ pub(super) fn usage(data: &Value, agent: &str, id: &str) -> Result<AccountUsage>
         "kimi" => method == "Kimi Code",
         _ => false,
     };
+    // A reply that carries a plan marker describes a coding plan: its `status`
+    // is the plan's usage, so only the account's own `auth_status` signs it
+    // in, as in Accounts. Every other reply keeps the rule below.
+    let plan_bound = data["usage_binding"].is_object();
     let signed_in = data["auth_status"] != "signed_out"
         && data["status"] != "signed_out"
         && (data["auth_status"] == "signed_in"
-            || data["status"] == "ok"
-            || native_auth
-            || (matches!(agent, "dsh" | "opencode" | "qwen") && data["status"] == "configured"));
+            || (!plan_bound
+                && (data["status"] == "ok"
+                    || native_auth
+                    || (matches!(agent, "dsh" | "opencode" | "qwen") && data["status"] == "configured"))));
     let windows = data["windows"]
         .as_array()
         .ok_or_else(|| invalid("Account usage windows unavailable"))?;

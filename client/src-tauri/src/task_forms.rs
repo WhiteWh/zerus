@@ -1,9 +1,10 @@
-//! Two bounded private title forms, using the existing ordered draft writer.
+//! Bounded private task forms, using the existing ordered draft writer.
 //! A reserved new card is recovered only by an explicit submit of that same
 //! identity; reads and autosaves never invoke a task mutation.
 use crate::{
-    composer::Composers,
+    composer::{fetch::Fetcher, Composers},
     task_details::{TaskReads, TaskWrites},
+    task_editor::{prepare_files, EditorFile, Pins},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,6 +52,7 @@ struct Slot {
     rev: u64,
     stored: StoredDraft,
     durable: StoredDraft,
+    preview: Option<(Vec<EditorFile>, Pins)>,
     blocked: bool,
     unsaved: bool,
     error: String,
@@ -75,8 +77,49 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct TaskForms(Arc<Inner>);
 
+fn description(slot: &Slot) -> &str {
+    slot.stored
+        .form_state
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn manual(slot: &Slot) -> bool {
+    slot.stored.form_state.get("manual") == Some(&Value::Bool(true))
+}
+
+fn rich(slot: &Slot) -> bool {
+    manual(slot) || !description(slot).is_empty() || !slot.stored.draft.attachments.is_empty()
+}
+
+fn payload_hash(slot: &Slot) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update([u8::from(manual(slot))]);
+    hash.update(tasks_write::content(
+        description(slot),
+        &slot.stored.draft.attachments,
+    ));
+    format!("{:x}", hash.finalize())
+}
+
+fn save_details(slot: &mut Slot, description: String, manual: bool) {
+    slot.stored.form_state.insert("schema".into(), json!(2));
+    slot.stored
+        .form_state
+        .insert("description".into(), json!(description));
+    slot.stored
+        .form_state
+        .insert("manual".into(), json!(manual));
+}
+
 fn view(slot: &Slot, saved: bool) -> Value {
     let pending = slot.stored.form_state.contains_key("request");
+    let files = match &slot.preview {
+        Some((files, _)) => json!(files),
+        None => json!(slot.stored.draft.infos()),
+    };
     let read_only =
         pending || (slot.kind == Kind::NewCard && (slot.stored.sending || slot.stored.uncertain));
     // A reserved card shows the team it was reserved for: recovery keeps it.
@@ -87,7 +130,7 @@ fn view(slot: &Slot, saved: bool) -> Value {
     };
     json!({"project":slot.project,"task":slot.task,"mode":slot.kind,"handle":slot.handle,"rev":slot.rev,
         "text":if slot.kind==Kind::NewCard && pending {slot.stored.form_state["request"]["title"].as_str().unwrap_or("")} else {&slot.stored.draft.text},"position":slot.stored.position,"anchor":slot.stored.anchor,
-        "files":[],"error":slot.error,"blocked":slot.blocked,"unsaved":slot.unsaved,
+        "description":description(slot), "manual":manual(slot), "files":files,"error":slot.error,"blocked":slot.blocked,"unsaved":slot.unsaved,
         "recovery":pending,"read_only":read_only,"saved":saved,"team":team})
 }
 fn checkpoint(slot: &mut Slot, store: &DraftStore) -> Result<(), String> {
@@ -144,10 +187,20 @@ fn opened(
     }
     let loaded = crate::task_editor::load(store, &kind.key(&project, &task))?;
     let durable = loaded.draft;
+    let rich_form = kind == Kind::NewCard && durable.form_state.get("schema") == Some(&json!(2));
     let blocked = loaded.storage_error.is_some()
-        || !durable.draft.attachments.is_empty()
+        || (!rich_form && !durable.draft.attachments.is_empty())
+        || (rich_form
+            && (!durable
+                .form_state
+                .get("description")
+                .is_some_and(Value::is_string)
+                || !durable
+                    .form_state
+                    .get("manual")
+                    .is_some_and(Value::is_boolean)))
         || (kind == Kind::Title && durable.form_state.contains_key("request"))
-        || durable.form_state.get("schema").is_some_and(|v| v != 1);
+        || (!rich_form && durable.form_state.get("schema").is_some_and(|v| v != 1));
     let mut slot = Slot {
         kind,
         project,
@@ -156,6 +209,7 @@ fn opened(
         rev: 0,
         stored: durable.clone(),
         durable,
+        preview: None,
         blocked,
         unsaved: false,
         error: loaded.storage_error.unwrap_or_default(),
@@ -202,6 +256,7 @@ fn opened(
 pub async fn task_form_open(
     state: State<'_, TaskForms>,
     composers: State<'_, Composers>,
+    fetcher: State<'_, Arc<Fetcher>>,
     kind: Kind,
     project: String,
     task: String,
@@ -220,9 +275,13 @@ pub async fn task_form_open(
     let permit = state.0.editors[kind.index()].lane.begin()?;
     let state = state.inner().clone();
     let composers = composers.inner().clone();
+    let fetcher = Arc::clone(fetcher.inner());
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        let slot = opened(&state, &composers.0.store, kind, project, task, document)?;
+        let mut slot = opened(&state, &composers.0.store, kind, project, task, document)?;
+        if !slot.blocked && !slot.stored.draft.attachments.is_empty() {
+            slot.preview = prepare_files(&slot.stored.draft, &composers, &fetcher).ok();
+        }
         let answer = view(&slot, false);
         *crate::composer::lock(&state.0.editors[kind.index()].slot) = Some(slot);
         Ok(answer)
@@ -275,12 +334,48 @@ fn edited(slot: &mut Slot, input: Edit) -> Result<(), String> {
     slot.error.clear();
     Ok(())
 }
+#[derive(Deserialize)]
+pub struct FormEdit {
+    #[serde(flatten)]
+    edit: Edit,
+    description: Option<String>,
+    manual: Option<bool>,
+}
+
+fn edit_form(slot: &mut Slot, input: FormEdit) -> Result<(), String> {
+    if input
+        .description
+        .as_ref()
+        .is_some_and(|text| text.len() > crate::composer::MAX_TEXT_BYTES)
+    {
+        return Err("Message exceeds 64 KiB.".into());
+    }
+    let details = input.description.zip(input.manual);
+    let reserved = slot.stored.form_state.contains_key("request");
+    if slot.kind == Kind::NewCard
+        && (reserved || slot.stored.sending || slot.stored.uncertain)
+        && (!reserved
+            || details
+                .as_ref()
+                .is_some_and(|(body, review)| body != description(slot) || *review != manual(slot)))
+    {
+        return Err(CHANGED.into());
+    }
+    edited(slot, input.edit)?;
+    if slot.kind == Kind::NewCard && !reserved {
+        if let Some((body, review)) = details {
+            save_details(slot, body, review);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn task_form_edit(
     state: State<'_, TaskForms>,
     composers: State<'_, Composers>,
     kind: Kind,
-    input: Edit,
+    input: FormEdit,
 ) -> Result<Value, String> {
     if crate::actions::blocked() {
         return Err(crate::screens::REPLAY_NEEDS_HGS.into());
@@ -292,7 +387,7 @@ pub async fn task_form_edit(
         let _permit = permit;
         let mut guard = crate::composer::lock(&editor.slot);
         let slot = guard.as_mut().ok_or(CHANGED)?;
-        edited(slot, input)?;
+        edit_form(slot, input)?;
         if let Err(e) = checkpoint(slot, &composers.0.store) {
             slot.error = e;
             return Err(slot.error.clone());
@@ -302,6 +397,114 @@ pub async fn task_form_edit(
     .await
     .map_err(|e| e.to_string())?
 }
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormFiles {
+    Pick {
+        start: usize,
+        end: usize,
+    },
+    Remove {
+        index: usize,
+    },
+    Paste {
+        files: Value,
+        start: usize,
+        end: usize,
+    },
+}
+
+fn reserved_card(draft: &StoredDraft) -> bool {
+    draft.sending
+        || draft.uncertain
+        || draft.form_state.contains_key("request")
+        || draft.form_state.contains_key("team_native_original")
+}
+
+fn editable_card(slot: &Slot, handle: u64, rev: u64) -> bool {
+    slot.kind == Kind::NewCard
+        && slot.handle == handle
+        && slot.rev == rev
+        && !slot.blocked
+        && !reserved_card(&slot.stored)
+}
+
+fn card_files(slot: &mut Slot, change: crate::task_editor::FileChange) -> Result<(), String> {
+    let mut draft = slot.stored.draft.clone();
+    draft.text = description(slot).to_owned();
+    crate::task_editor::apply_files(&mut draft, change, (0, 0))?;
+    let body = std::mem::replace(&mut draft.text, slot.stored.draft.text.clone());
+    save_details(slot, body, manual(slot));
+    slot.stored.draft = draft;
+    slot.rev += 1;
+    slot.error.clear();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn task_form_files(
+    app: tauri::AppHandle,
+    state: State<'_, TaskForms>,
+    composers: State<'_, Composers>,
+    fetcher: State<'_, Arc<Fetcher>>,
+    handle: u64,
+    rev: u64,
+    change: FormFiles,
+) -> Result<Value, String> {
+    use crate::task_editor::FileChange;
+    use tauri_plugin_dialog::DialogExt;
+    if crate::actions::blocked() {
+        return Err(crate::screens::REPLAY_NEEDS_HGS.into());
+    }
+    let editor = state.0.editors[Kind::NewCard.index()].clone();
+    let permit = editor.lane.begin()?;
+    let composers = composers.inner().clone();
+    let parent = crate::main_window(&app);
+    let fetcher = Arc::clone(fetcher.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let current = |slot: &Slot| editable_card(slot, handle, rev);
+        if !crate::composer::lock(&editor.slot)
+            .as_ref()
+            .is_some_and(current)
+        {
+            return Err(CHANGED.into());
+        }
+        let change = match change {
+            FormFiles::Pick { start, end } => {
+                let mut dialog = app.dialog().file().set_title("Attach files");
+                if let Some(parent) = &parent {
+                    dialog = dialog.set_parent(parent);
+                }
+                let paths = dialog
+                    .blocking_pick_files()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|path| {
+                        path.into_path()
+                            .map_err(|_| "Cannot open the selected file.")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                FileChange::Attach { paths, start, end }
+            }
+            FormFiles::Remove { index } => FileChange::Remove { index },
+            FormFiles::Paste { files, start, end } => FileChange::Paste { files, start, end },
+        };
+        let mut guard = crate::composer::lock(&editor.slot);
+        let slot = guard.as_mut().filter(|s| current(s)).ok_or(CHANGED)?;
+        if !matches!(&change, FileChange::Attach { paths, .. } if paths.is_empty()) {
+            card_files(slot, change)?;
+            slot.preview = prepare_files(&slot.stored.draft, &composers, &fetcher).ok();
+            if let Err(e) = checkpoint(slot, &composers.0.store) {
+                slot.error = e;
+            }
+        }
+        Ok(view(slot, false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[derive(Deserialize)]
 struct Request {
     project: String,
@@ -387,7 +590,13 @@ fn request(slot: &Slot) -> Result<(Value, Request), String> {
         .ok_or("The reserved card is unavailable. Nothing was sent.")?;
     let parsed: Request = serde_json::from_value(raw.clone())
         .map_err(|_| "The reserved card is unavailable. Nothing was sent.")?;
-    if parsed.project != slot.project
+    let matches_payload = match raw.get("payload_hash") {
+        Some(hash) => hash.as_str() == Some(payload_hash(slot).as_str()),
+        None => !rich(slot) && slot.stored.form_state.get("schema") != Some(&json!(2)),
+    };
+    if !matches_payload
+        || (rich(slot) && parsed.team.is_some())
+        || parsed.project != slot.project
         || !zerus_client_core::creation::canonical_uuid(&parsed.request_id)
         || !matches!(parsed.stage.as_str(), "todo" | "backlog")
         || title(&parsed.title).is_err()
@@ -544,7 +753,11 @@ fn submitted_native(
             if recover || slot.stored.sending || slot.stored.uncertain {
                 return Err("The reserved card is unavailable. Nothing was sent.".into());
             }
-            slot.stored.form_state.insert("schema".into(), json!(1));
+            if team.is_some() && rich(slot) {
+                return Err("Create an ordinary task with these details or clear them before choosing a team.".into());
+            }
+            let hash = payload_hash(slot);
+            slot.stored.form_state.entry("schema").or_insert(json!(1));
             slot.stored.form_state.insert("request".into(),json!({"project":slot.project,"title":wanted,"request_id":uuid::Uuid::new_v4().to_string(),"stage":if backlog {"backlog"} else {"todo"},"session":if target.session.is_empty(){"any"}else{&target.session},"host":target.host,"session_id":target.session_id,"team":team}));
             if let Some(request) = slot
                 .stored
@@ -552,6 +765,7 @@ fn submitted_native(
                 .get_mut("request")
                 .and_then(Value::as_object_mut)
             {
+                request.insert("payload_hash".into(), json!(hash));
                 if let Some(role) = &route.role {
                     request.insert("role".into(), json!(role));
                 }
@@ -577,13 +791,18 @@ fn submitted_native(
                 session_id: intent.session_id.clone(),
                 mode: String::new(),
             };
-            run(&TaskCall::add_named(
+            let mut call = TaskCall::add_named(
                 &intent.project,
                 &intent.title,
                 &intent.request_id,
                 &target,
                 intent.stage == "backlog",
-            ))
+            );
+            call.input = tasks_write::content(description(slot), &slot.stored.draft.attachments);
+            if manual(slot) {
+                call.args[0] = "add-reviewed".to_owned();
+            }
+            run(&call)
         };
         result.and_then(|reply| {
             let task = tasks_write::created(&reply, &intent.request_id)?;
@@ -608,12 +827,16 @@ fn submitted_native(
             return Err(error);
         }
     };
+    slot.preview = None;
     slot.stored.draft = Default::default();
     slot.stored.position = 0;
     slot.stored.anchor = 0;
     slot.stored.sending = false;
     slot.stored.uncertain = false;
     slot.stored.form_state.remove("request");
+    for key in ["schema", "description", "manual"] {
+        slot.stored.form_state.remove(key);
+    }
     slot.stored.form_state.remove("team_native_original");
     slot.stored.form_state.remove("initialized");
     checkpoint(slot, store)?;
@@ -870,6 +1093,48 @@ pub async fn task_form_submit(
     .await
     .map_err(|e| e.to_string())?
 }
+fn cancel_form(
+    slot: &mut Slot,
+    store: &DraftStore,
+    handle: u64,
+    rev: u64,
+) -> Result<Value, String> {
+    if slot.handle != handle || slot.rev != rev || slot.blocked {
+        return Err(CHANGED.into());
+    }
+    // A failed checkpoint can leave the durable request ahead of the view.
+    // Only an unsubmitted new card is disposable, never its recovery evidence.
+    if slot.kind == Kind::NewCard && (reserved_card(&slot.stored) || reserved_card(&slot.durable)) {
+        return Err("The reserved card was kept.".into());
+    }
+    let previous = slot.stored.clone();
+    let unsaved = slot.unsaved;
+    slot.stored.draft = Default::default();
+    slot.stored.sending = false;
+    slot.stored.uncertain = false;
+    slot.stored.position = 0;
+    slot.stored.anchor = 0;
+    if slot.kind == Kind::NewCard {
+        for key in ["schema", "description", "manual"] {
+            slot.stored.form_state.remove(key);
+        }
+    } else {
+        slot.stored.form_state.remove("initialized");
+    }
+    if let Err(error) = checkpoint(slot, store) {
+        // A later open must not retry a discard that the user saw fail.
+        slot.stored = previous;
+        slot.unsaved = unsaved;
+        return Err(error);
+    }
+    slot.preview = None;
+    slot.team = None;
+    slot.route = Route::default();
+    slot.rev += 1;
+    slot.error.clear();
+    Ok(view(slot, true))
+}
+
 #[tauri::command]
 pub async fn task_form_cancel(
     state: State<'_, TaskForms>,
@@ -881,29 +1146,18 @@ pub async fn task_form_cancel(
     if crate::actions::blocked() {
         return Err(crate::screens::REPLAY_NEEDS_HGS.into());
     }
-    if kind != Kind::Title {
-        return Err("The reserved card was kept.".into());
-    }
     let editor = state.0.editors[kind.index()].clone();
     let permit = editor.lane.begin()?;
     let composers = composers.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         let mut guard = crate::composer::lock(&editor.slot);
-        let slot = guard
-            .as_mut()
-            .filter(|s| s.handle == handle && s.rev == rev && !s.blocked)
-            .ok_or(CHANGED)?;
-        slot.stored.draft = Default::default();
-        slot.stored.sending = false;
-        slot.stored.uncertain = false;
-        slot.stored.position = 0;
-        slot.stored.anchor = 0;
-        slot.stored.form_state.remove("initialized");
-        checkpoint(slot, &composers.0.store)?;
-        slot.rev += 1;
-        slot.error.clear();
-        Ok(view(slot, true))
+        cancel_form(
+            guard.as_mut().ok_or(CHANGED)?,
+            &composers.0.store,
+            handle,
+            rev,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1083,6 +1337,165 @@ mod tests {
         drop(store);
         drop(root);
     }
+    #[test]
+    fn cancel_new_card_clears_the_current_draft_across_reopen() {
+        let root = crate::composer::tests::dir("task-form-discard");
+        let store = crate::composer::tests::drafts(&root);
+        let forms = TaskForms::default();
+        let open = |project: &str| {
+            opened(
+                &forms,
+                &store,
+                Kind::NewCard,
+                project.into(),
+                String::new(),
+                |_, _| panic!(),
+            )
+            .unwrap()
+        };
+        let mut other = open("other");
+        edit(&mut other, "Keep this");
+        checkpoint(&mut other, &store).unwrap();
+        let mut card = open("example");
+        edit(&mut card, "Cancel this");
+        save_details(&mut card, "Proof".to_owned(), true);
+        card_files(
+            &mut card,
+            crate::task_editor::FileChange::Paste {
+                files: json!([{"name":"proof.txt","data_base64":"dGVzdA=="}]),
+                start: 5,
+                end: 5,
+            },
+        )
+        .unwrap();
+        checkpoint(&mut card, &store).unwrap();
+        let (handle, rev) = (card.handle, card.rev);
+        assert!(cancel_form(&mut card, &store, handle + 1, rev).is_err());
+        assert!(cancel_form(&mut card, &store, handle, rev - 1).is_err());
+        assert_eq!(open("example").stored, card.stored);
+        let answer = cancel_form(&mut card, &store, handle, rev).unwrap();
+        assert_eq!(answer["saved"], true);
+        assert_eq!(answer["rev"], rev + 1);
+        assert_eq!(answer["files"], json!([]));
+        assert_eq!(card.stored, StoredDraft::default());
+        assert_eq!(open("example").stored, StoredDraft::default());
+        assert_eq!(open("other").stored, other.stored);
+    }
+
+    #[test]
+    fn cancel_new_card_preserves_delivery_evidence_and_concurrent_edits() {
+        let root = crate::composer::tests::dir("task-form-discard-guards");
+        let store = crate::composer::tests::drafts(&root);
+        let forms = TaskForms::default();
+        let open = || {
+            opened(
+                &forms,
+                &store,
+                Kind::NewCard,
+                "example".into(),
+                String::new(),
+                |_, _| panic!(),
+            )
+            .unwrap()
+        };
+        let mut card = open();
+        edit(&mut card, "My draft");
+        checkpoint(&mut card, &store).unwrap();
+        let (handle, rev) = (card.handle, card.rev);
+        let original = card.stored.clone();
+        for flag in ["sending", "uncertain", "request", "team_native_original"] {
+            let mut held = original.clone();
+            match flag {
+                "sending" => held.sending = true,
+                "uncertain" => held.uncertain = true,
+                _ => {
+                    held.form_state
+                        .insert(flag.into(), json!({"request_id": ID}));
+                }
+            }
+            card.stored = held.clone();
+            assert!(cancel_form(&mut card, &store, handle, rev).is_err());
+            assert_eq!(card.stored, held);
+            card.stored = original.clone();
+            card.durable = held;
+            assert!(cancel_form(&mut card, &store, handle, rev).is_err());
+            card.durable = original.clone();
+        }
+        let mut newer = open();
+        edit(&mut newer, "Updated elsewhere");
+        checkpoint(&mut newer, &store).unwrap();
+        assert!(cancel_form(&mut card, &store, handle, rev).is_err());
+        assert!(card.blocked);
+        assert!(!card.unsaved);
+        assert_eq!(card.stored, original);
+        assert_eq!(open().stored, newer.stored);
+    }
+
+    #[test]
+    fn new_card_keeps_description_review_and_files_through_recovery() {
+        let root = crate::composer::tests::dir("task-form-rich");
+        let store = crate::composer::tests::drafts(&root);
+        let forms = TaskForms::default();
+        let open = || {
+            opened(
+                &forms,
+                &store,
+                Kind::NewCard,
+                "example".into(),
+                String::new(),
+                |_, _| panic!(),
+            )
+            .unwrap()
+        };
+        let mut slot = open();
+        edit(&mut slot, "Review this");
+        save_details(&mut slot, "Proof".to_owned(), true);
+        let file = || crate::task_editor::FileChange::Paste {
+            files: json!([{"name":"proof.txt","data_base64":"dGVzdA=="}]),
+            start: 5,
+            end: 5,
+        };
+        card_files(&mut slot, file()).unwrap();
+        assert_eq!(slot.stored.draft.text, "Review this");
+        assert!(description(&slot).contains("[File #1]"));
+        card_files(
+            &mut slot,
+            crate::task_editor::FileChange::Remove { index: 0 },
+        )
+        .unwrap();
+        assert!(!description(&slot).contains("[File #1]"));
+        card_files(&mut slot, file()).unwrap();
+        checkpoint(&mut slot, &store).unwrap();
+        let mut restored = open();
+        assert!(manual(&restored));
+        assert_eq!(description(&restored), description(&slot));
+        assert_eq!(view(&restored, false)["files"][0]["name"], "proof.txt");
+        assert!(submitted(
+            &mut restored,
+            &store,
+            false,
+            false,
+            TaskTarget::default(),
+            |_, _| panic!(),
+            |call| {
+                assert_eq!(call.args[0], "add-reviewed");
+                let input: Value = serde_json::from_str(&call.input).unwrap();
+                assert_eq!(input["attachments"][0]["data_base64"], "dGVzdA==");
+                assert_eq!(input["text"], description(&slot));
+                Err("unknown".into())
+            }
+        )
+        .is_err());
+        let mut pending = open();
+        assert!(request(&pending).is_ok());
+        assert!(!editable_card(&pending, pending.handle, pending.rev));
+        pending.stored.draft.attachments[0].bytes = Arc::from(&b"modified"[..]);
+        assert!(request(&pending).is_err());
+        let mut pending = open();
+        save_details(&mut pending, "Proof".to_owned(), false);
+        assert!(request(&pending).is_err());
+    }
+
     #[test]
     fn creation_reserves_before_call_and_explicitly_recovers_exact_original() {
         let root = crate::composer::tests::dir("task-form-create-unknown");

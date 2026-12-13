@@ -205,10 +205,10 @@ const worktreesCore = ["client/core/src/worktree_policy.rs", "client/core/src/wo
 const WORKTREES = [
   "Worktrees", "This computer", "Refresh",
   "Cleanup runs on the computer that owns each worktree, even when this window is closed. Rules are enabled by default and apply across its projects. Other computers keep their own settings.",
-  "Enable automatic worktree cleanup", "Clean integrated worktrees after the last session is archived or terminated",
+  "Enable automatic worktree cleanup", "Remove clean worktrees after the last session is archived or terminated",
   "Periodically clean unused integrated worktrees", "Forget verified managed worktrees whose folders no longer exist",
   "Minimum inactivity for periodic cleanup",
-  "Only verified Zerus-created worktrees qualify. Cleanup keeps branches and conversation history. Changed, untracked and ignored local files, sessions, running programs, locked folders and incomplete checks protect a worktree. Build folders and local configuration require review in Projects > Worktrees.",
+  "Zerus keeps branches and conversation history. After archive, a clean working folder can be removed even before merge. Verified build caches can go with it. Changes and other local files need your review. Only folders created by Zerus qualify.",
   "Refresh to read this computer's cleanup rules.", "Apply to this computer",
 ];
 const WORKTREES_CORE = [

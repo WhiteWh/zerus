@@ -1,11 +1,12 @@
-import { TaskReviewOutcome } from "./TaskReviewOutcome";
+import { Dropdown } from "../lib/Dropdown";
+import { reviewOutcome } from "./TaskReviewOutcome";
 import { QUICK_QUEUES, queueLabel, type QuickQueue } from "./quick-review";
 import { createReviewQueue, REVIEW_LANES, type ReviewLane } from "../../store/reviewQueue";
 import { supportsTaskStart, taskStartBlocker, startTask } from "../../store/taskStart";
 import { taskSettings } from "../../store/taskSettings";
 import { TaskStartButton } from "./TaskStartButton";
 import { createTaskReason } from "./TaskReason";
-import { canCancel, requestTaskCancellation, PAUSE_REASON } from "../../store/taskCancel";
+import { canCancel, requestTaskCancellation } from "../../store/taskCancel";
 import { For, Show, Suspense, createEffect, createMemo, createSignal, lazy, on, onCleanup, untrack } from "solid-js";
 import { Icon } from "../lib/icons";
 import { TextInput } from "../lib/TextField";
@@ -14,7 +15,7 @@ import { selectedTask, openTask, requestTaskRename } from "../../store/taskNavig
 import { tasks } from "../../store/tasks";
 import { flag, setSetting } from "../../store/settings";
 import { now, selected, setMenu } from "../../store/ui";
-import { RECENT_DONE, STAGES, STAGE_ICON, STAGE_LABEL, stageLabel, TASK_PAGE, assignmentLabel, ordinaryReviewReturn, reportReviewOnly, boardRows, boardTask, projectTask, belongsTo, keepsSessionFilter, executorRef, sessionIdentity, taskPageOffset, type Stage, type Task } from "./tasks-ui";
+import { RECENT_DONE, STAGE_ICON, stageIcon, STAGE_LABEL, stageLabel, TASK_PAGE, assignmentLabel, ordinaryReviewReturn, reportReviewOnly, boardRows, boardTask, projectTask, belongsTo, keepsSessionFilter, executorRef, sessionIdentity, taskPageOffset, type Stage, type Task } from "./tasks-ui";
 import { openTaskAssignment, assigningTask, canAssign, draggedTask, setDraggedTask, taskDragStart, readTaskDrag, TASK_MIME, assign, taskAssignmentAt } from "../../store/taskAssignment";
 import { POINTER_DRAG, pointerDrag } from "../lib/pointerDrag";
 import { ACTION_ICON, ACTION_LABEL, actionLabel, actOnTask, boardActions, canDrag, primaryAction, reorderGap, stageDropAction, writingTask } from "../../store/taskBoard";
@@ -26,7 +27,7 @@ import { copyReviewOutcomes } from "../../store/taskCopyReview";
 const TaskCreate = lazy(() => import("./TaskCreate"));
 const TaskCopyReview = lazy(() => import("./TaskCopyReview"));
 
-const FILTERS = ["current", ...STAGES] as const;
+const FILTERS = ["current", "review", "active", "backlog", "todo", "done"] as const;
 type Filter = typeof FILTERS[number];
 const LABEL: Record<string, string> = { current: trNoop("Active"), ...STAGE_LABEL }, ICON = { current: "activity", ...STAGE_ICON };
 const EMPTY = { current: tr("No tasks in progress or review"), review: tr("Nothing to review"), active: tr("No session is running a task"), todo: tr("No tasks in To do"), backlog: tr("Empty"), done: tr("Nothing yet") };
@@ -40,9 +41,9 @@ export function TasksPanel() {
   const [reviewLane, setReviewLane] = createSignal<ReviewLane>();
   const [quickLane, setQuickLane] = createSignal<QuickQueue>();
   const reviewQueue = createReviewQueue();
-  const reviewSelected = () => stage() === "review" ? reviewLane() : undefined;
+  const reviewSelected = createMemo(() => stage() === "review" ? reviewLane() : undefined);
   const quickSelected = createMemo(() => stage() === "review" && !reviewSelected()
-    ? quickLane() ?? (reviewQueue.counts() ? "all" : undefined) : undefined);
+    ? quickLane() : undefined);
   const readingReview = () => !!reviewSelected() || !!quickSelected();
   const selectStage = (stage: Filter) => { setReviewLane(undefined); setQuickLane(undefined); setStage(stage); };
   const [searchText, setSearchText] = createSignal(""), [query, setQuery] = createSignal("");
@@ -66,7 +67,8 @@ export function TasksPanel() {
     // Follow publication even when the change is beyond the visible stage window.
     tasks.tasks();
     const readable = current?.accessible && tasks.loaded() && tasks.project() === current.id && !tasks.error();
-    untrack(() => reviewQueue.show(readable && !reviewScopeBlocked() ? {
+    const scoped = !reviewScopeBlocked();
+    untrack(() => reviewQueue.show(readable && scoped ? {
       project: current.id, scope: s && id ? { host: s.computer, sessionId: id } : undefined, query: search, lane, quick,
     } : undefined));
   });
@@ -85,8 +87,8 @@ export function TasksPanel() {
   const view = tasks.session;
   const stageRows = (filter: Filter, old = false) => {
     const own = sessionTaskRows();
-    if (own) return filter === "current" ? [...own.review, ...own.active] : own[filter].filter((t) => filter !== "done" || (ageNow() - t.stageAt > RECENT_DONE) === old);
-    return filter === "current" ? rows().filter((t) => ["review", "active"].includes(t.stage) && (!only() || belongsTo(t, only()!))) : boardRows(rows(), filter, only(), ageNow(), old);
+    if (own) return filter === "current" ? stagesOf(filter).flatMap(s => own[s]) : own[filter].filter((t) => filter !== "done" || (ageNow() - t.stageAt > RECENT_DONE) === old);
+    return filter === "current" ? stagesOf(filter).flatMap((s) => boardRows(rows(), s, only(), ageNow(), false)) : boardRows(rows(), filter, only(), ageNow(), old);
   };
   const visible = createMemo(() => tasks.error() || searchBlocked() ? [] : readingReview() ? reviewQueue.page()?.rows.map((t) => projectTask(t, find())) ?? [] : [...stageRows(stage()), ...(stage() === "done" && older() ? stageRows("done", true) : [])]);
   const shown = () => readingReview() ? visible() : visible().slice(at(), at() + TASK_PAGE);
@@ -198,43 +200,62 @@ export function TasksPanel() {
     if (!e.dataTransfer?.types.includes(TASK_MIME) || writingTask() || !stageDropAction(drag(), filter)) return false;
     e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "move"; endDrag(); return true;
   };
-  const menu = (e: MouseEvent | KeyboardEvent, t: Task) => { e.preventDefault(); e.stopPropagation(); const anchor = e.currentTarget as HTMLElement, el = anchor.getBoundingClientRect(), projectId = project()!.id; setMenu({ x: el.left, y: el.bottom, items: [
+  const menu = (e: MouseEvent | KeyboardEvent, t: Task) => { e.preventDefault(); e.stopPropagation(); const anchor = e.currentTarget as HTMLElement, el = anchor.getBoundingClientRect(), projectId = project()!.id; const pointer = e instanceof MouseEvent && e.type === "contextmenu" && (e.clientX !== 0 || e.clientY !== 0);
+    setMenu({ x: pointer ? e.clientX : el.left, y: pointer ? e.clientY : el.bottom, items: [
     { label: tr("Task details"), icon: "file-text", action: () => openTask(projectId, t.uuid) },
     { label: tr("Rename…"), icon: "pencil", disabled: !t.writable || !!writingTask(), action: () => requestTaskRename(projectId, t.uuid) },
     ...boardActions(t.stage).filter((action) => (action !== "accept" || !reportReviewOnly(t)) && (action !== "back_to_todo" || ordinaryReviewReturn(t))).map((action) => ({ label: actionLabel(action), icon: ACTION_ICON[action], disabled: !t.writable || !!writingTask(), action: () => void actOnTask(projectId, t, { kind: action }) })),
     ...(["todo", "backlog"].includes(t.stage) && supportsTaskStart(t) ? [{ label: tr("Start task"), icon: "play", disabled: !!taskStartBlocker(projectId, t) || !!writingTask(), hint: taskStartBlocker(projectId, t), action: () => void startTask(projectId, t) }] : []),
     ...(t.stage === "active" ? [{ label: tr("Cancel task…"), icon: "x", danger: true, disabled: !canCancel(t) || !!writingTask(), action: () => requestTaskCancellation(projectId, t, anchor) }] : []),
-    { label: tr("Assign to session…"), icon: "user-round-cog", disabled: !canAssign(t, projectId) || !!assigningTask(), action: () => { if (project()?.id === projectId) openTaskAssignment(projectId, t, anchor); } },
+    ...(canAssign(t, projectId) ? [{ label: tr("Assign to session…"), icon: "user-round-cog", disabled: !!assigningTask(), action: () => { if (project()?.id === projectId) openTaskAssignment(projectId, t, anchor); } }] : []),
   ] }); };
-  return <div class="tk-panel"><Suspense><TaskCreate project={project()?.id} scope={project() ? `${visible().length} ${visible().length === 1 ? "task" : "tasks"}` : tr("Open a project session to see tasks")} accessible={!!project()?.accessible} backlog={stage() === "backlog"}>
+  const counted = (label: string, count?: number) => reviewQueue.page()?.damaged === 0 && count != null ? tr("%1 (%2)", label, count) : label;
+  let previousScope = "";
+  const byId = createMemo(() => {
+    const next = new Map(shown().map(t => [t.uuid, t]));
+    const scope = JSON.stringify([project()?.id, only()?.key, stage(), reviewSelected(), quickSelected(), query(), at()]);
+    if (cards && scroller && scroller.scrollTop > 0 && previousScope === scope && !untrack(draggedTask)) {
+      const top = scroller.scrollTop;
+      const anchor = Array.from(cards.querySelectorAll<HTMLElement>("[data-task]")).find(el =>
+        next.get(el.dataset.task!)?.stage === el.dataset.stage && el.offsetTop + el.offsetHeight > top);
+      if (anchor) {
+        const offset = anchor.offsetTop - top;
+        queueMicrotask(() => {
+          if (anchor.isConnected && scroller.scrollTop === top && previousScope === scope)
+            scroller.scrollTop = anchor.offsetTop - offset;
+        });
+      }
+    }
+    previousScope = scope;
+    return next;
+  });
+  return <div class="tk-panel"><Suspense><TaskCreate project={project()?.id} sessions={sessions()} scope={project() ? project()!.name : tr("Open a project session to see tasks")} accessible={!!project()?.accessible} backlog={stage() === "backlog"}>
     <button class="tk-sq" classList={{ on: flag("tasks/onlySession") }} aria-label={tr("Only this session")} title={tr("Only this session")} aria-pressed={flag("tasks/onlySession")} disabled={!project()} onClick={() => void setSetting("tasks/onlySession", !flag("tasks/onlySession"))}><Icon name="funnel" size={15} /></button>
     <button class="tk-sq" aria-label={tr("Task settings")} title={project() ? tr("Task settings for %1", project()!.name) : tr("Task settings")} disabled={!project()?.accessible || taskSettings.busy()} onClick={(e) => { const p = project(); if (p) void taskSettings.open(p.id, p.name, e.currentTarget); }}><Icon name="settings" size={15} /></button>
   </TaskCreate></Suspense>
     <Show when={project()} fallback={<div class="tk-empty tk-noproject"><Icon name="list-todo" size={22} /><span>{selected() && selected()!.state !== "archived" ? tr("Tasks belong to a project. Move this session into one to keep tasks for it.") : tr("Open a project session to see tasks")}</span></div>}>
       <div class="tk-search"><Icon name="search" size={14} /><TextInput type="search" aria-label={tr("Search tasks")} placeholder={tr("Search by reference, title or text")} maxLength={256} value={searchText()} onInput={(e) => setSearchText(e.currentTarget.value)} /><Show when={searchText()}><button class="icon-btn" aria-label={tr("Clear task search")} title={tr("Clear task search")} onClick={() => setSearchText("")}><Icon name="x" size={13} /></button></Show></div>
-      <div class="tk-tiles" role="tablist" aria-label={tr("Task stages")}><For each={FILTERS}>{(s) => <button class={`tk-tile st-${s}`} data-filter={s} title={s === "current" ? tr("In progress and in review") : undefined} classList={{ on: stage() === s, drop: dropTile() === s }} onDragOver={(e) => { if (tileOver(e, s)) setDropTile(s); }} onDragLeave={() => setDropTile(undefined)} onDrop={(e) => { setDropTile(undefined); if (!tileOver(e, s)) return; const task = readTaskDrag(e, project()!.id), action = stageDropAction(task, s); setDraggedTask(undefined); if (task && action) void actOnTask(project()!.id, task, action); }} role="tab" aria-label={`${tr(LABEL[s])} ${tileCount(s)}`} aria-selected={stage() === s} tabindex={stage() === s ? 0 : -1} onClick={() => selectStage(s)} onKeyDown={(e) => { const i = FILTERS.indexOf(s), next = e.key === "ArrowRight" ? (i + 1) % 6 : e.key === "ArrowLeft" ? (i + 5) % 6 : e.key === "Home" ? 0 : e.key === "End" ? 5 : -1; if (next >= 0) { e.preventDefault(); selectStage(FILTERS[next]); e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("button")[next]?.focus(); } }}><span class="tk-tile-ico"><Icon name={ICON[s]} size={14} /></span><span class="tk-tile-label">{tr(LABEL[s])}</span><b class="tk-tile-count">{tileCount(s)}</b></button>}</For></div>
-      <Show when={reviewQueue.counts()}>{(counts) =>
-        <div class="tk-review-queues" role="group" aria-label={tr("Quick review")}>
-          <For each={QUICK_QUEUES}>{(lane) =>
-            <button type="button" class="btn small ghost" aria-pressed={quickSelected() === lane}
-              disabled={reviewScopeBlocked()} onClick={() => {
-                setReviewLane(undefined); setQuickLane(lane); setStage("review");
-              }}>{queueLabel(lane)}<Show when={reviewQueue.page()?.damaged === 0}><b>{counts()[lane]}</b></Show></button>
-          }</For>
-        </div>}
+      <div class="tk-tiles" role="tablist" aria-label={tr("Task stages")}><For each={FILTERS}>{(s) => <button class={`tk-tile st-${s}`} data-filter={s} title={s === "current" ? tr("In progress and in review") : tr(LABEL[s])} classList={{ on: stage() === s, drop: dropTile() === s }} onDragOver={(e) => { if (tileOver(e, s)) setDropTile(s); }} onDragLeave={() => setDropTile(undefined)} onDrop={(e) => { setDropTile(undefined); if (!tileOver(e, s)) return; const task = readTaskDrag(e, project()!.id), action = stageDropAction(task, s); setDraggedTask(undefined); if (task && action) void actOnTask(project()!.id, task, action); }} role="tab" aria-label={`${tr(LABEL[s])} ${tileCount(s)}`} aria-selected={stage() === s} tabindex={stage() === s ? 0 : -1} onClick={() => selectStage(s)} onKeyDown={(e) => { const i = FILTERS.indexOf(s), next = e.key === "ArrowRight" ? (i + 1) % 6 : e.key === "ArrowLeft" ? (i + 5) % 6 : e.key === "Home" ? 0 : e.key === "End" ? 5 : -1; if (next >= 0) { e.preventDefault(); selectStage(FILTERS[next]); e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("button")[next]?.focus(); } }}><span class="tk-tile-ico"><Icon name={ICON[s]} size={14} /></span><span class="tk-tile-label">{tr(LABEL[s])}</span><b class="tk-tile-count">{tileCount(s)}</b></button>}</For></div>
+      <Show when={stage() === "review"}>
+        <Dropdown class="tk-review-queues" aria-label={tr("Review queues")} disabled={reviewScopeBlocked()}
+          value={reviewSelected() ?? quickSelected() ?? "everything"}
+          options={[
+            { value: "everything", label: tr("All reviews") },
+            ...(reviewQueue.counts() ? QUICK_QUEUES.map((lane, i) => ({
+              value: lane, label: counted(queueLabel(lane), reviewQueue.counts()?.[lane]),
+              heading: i === 0 ? tr("Quick review") : undefined,
+            })) : []),
+            ...REVIEW_LANES.filter(lane => lane !== "team" || reviewQueue.legacy()?.team || reviewSelected() === lane).map((lane, i) => ({
+              value: lane, label: counted(tr(REVIEW_LABELS[lane]), reviewQueue.legacy()?.[lane]),
+              heading: i === 0 ? tr("Reviewer") : undefined,
+            })),
+          ]}
+          onChange={value => {
+            setAt(0);
+            setQuickLane(QUICK_QUEUES.find(lane => lane === value));
+            setReviewLane(REVIEW_LANES.find(lane => lane === value));
+          }} />
       </Show>
-      <div class="tk-review-queues" role="group" aria-label={tr("Review queues")}>
-        <For each={REVIEW_LANES}>{(lane) =>
-          <Show when={lane !== "team" || !!reviewQueue.legacy()?.team || reviewSelected() === "team"}>
-            <button type="button" class="btn small ghost" aria-pressed={reviewSelected() === lane} disabled={reviewScopeBlocked()} onClick={() => {
-              setAt(0);
-              setQuickLane(undefined);
-              setReviewLane(lane);
-              setStage("review");
-            }}>{tr(REVIEW_LABELS[lane])}<Show when={reviewQueue.page()?.damaged === 0}><b>{reviewQueue.legacy()?.[lane]}</b></Show></button>
-          </Show>
-        }</For>
-      </div>
       <Show when={readingReview() && reviewQueue.failed()}>
         <div class="notice warn tk-line" role="status">{tr("This review queue could not be read. Open In review to see all tasks.")}</div>
       </Show>
@@ -243,22 +264,36 @@ export function TasksPanel() {
       <Show when={tasks.keptDamaged().length || Object.keys(copyReviewOutcomes()).some((key) => key.startsWith(`${project()!.id}\n`))}><Suspense><TaskCopyReview project={project()!.id} name={project()!.name} /></Suspense></Show>
       <Show when={tasks.truncated()}><div class="notice warn tk-line">{tr("Showing the first 10,000 tasks.")}</div></Show>
       <Show when={pageError()}><div class="notice warn tk-line" role="status">{tr("More tasks could not be read: %1", pageError() ?? "")}</div></Show>
-      <Show when={drag() && canAssign(drag()!, project()!.id)}><div class="tk-drophint" role="status"><Icon name="corner-down-right" size={13} />{tr("Drop onto a session in the list to assign it; onto the project header for Any session.")}</div></Show>
-      <div class="tk-scroll" ref={scroller} onDragOver={over} onDrop={dropped} onDragLeave={(e) => { if (!scroller.contains(e.relatedTarget as Node)) endDrag(); }}><div class="tk-cards" ref={cards} role="list" aria-label={tr("%1 tasks", tr(LABEL[stage()]))}><For each={shown()}>{(t) => <article class={`tk-card st-${t.stage}`} data-task={t.uuid} data-stage={t.stage} classList={{ sel: selectedTask()?.uuid === t.uuid, mine: !!selected() && belongsTo(t, selected()!), quiet: ["backlog", "done"].includes(t.stage), dragging: draggedTask()?.uuid === t.uuid }} tabindex="0" role="listitem" aria-label={`${t.id}: ${t.title}`} draggable={!POINTER_DRAG && canDrag(t) && !writingTask()} onDragStart={(e) => taskDragStart(e, t)} onPointerDown={(e) => pointerTask(e, t)} onDragEnd={() => { setDraggedTask(undefined); setDropTile(undefined); endDrag(); }} onClick={() => openTask(project()!.id, t.uuid)} onContextMenu={(e) => menu(e, t)} onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openTask(project()!.id, t.uuid); } else if (e.key === "ContextMenu" || e.shiftKey && e.key === "F10") menu(e, t); }}>
-        <span class={`tk-glyph st-${t.stage}`} aria-hidden="true"><Show when={t.stage === "todo" && t.queue > 0}>{t.queue}</Show><Show when={["review", "done"].includes(t.stage)}><Icon name="check" size={11} /></Show></span>
+      <Show when={drag() && canAssign(drag()!, project()!.id)}><div class="tk-drophint" role="status"><Icon name="corner-down-right" size={13} />{tr("Drop on a session to assign the task or on the project header to unassign it.")}</div></Show>
+      <div class="tk-scroll" ref={scroller} onDragOver={over} onDrop={dropped} onDragLeave={(e) => { if (!scroller.contains(e.relatedTarget as Node)) endDrag(); }}><div class="tk-cards" ref={cards} role="list" aria-label={tr("%1 tasks", tr(LABEL[stage()]))}><For each={Array.from(byId().keys())}>{(id) => {
+        const t = createMemo<Task>(previous => byId().get(id) ?? previous, byId().get(id)!);
+        const status = () => {
+          const task = t();
+          if (task.cancelledAt) return tr("Cancelled");
+          if (task.stage === "review" && currentReview(task)) {
+            const outcome = reviewOutcome(project()!.id, task);
+            if (outcome)
+              return outcome.actor ? tr("%1 — %2", outcome.label, outcome.actor) : outcome.label;
+            if (task.reviewAssignment) return tr(REVIEW_LABELS[task.reviewAssignment.owner]);
+            return stageLabel(task.stage);
+          }
+          return stage() === "current" || task.stage === "review" ? stageLabel(task.stage) : "";
+        };
+        return <article class={`tk-card st-${t().stage}`} data-task={t().uuid} data-stage={t().stage} classList={{ sel: selectedTask()?.uuid === t().uuid, mine: !!selected() && belongsTo(t(), selected()!), quiet: ["backlog", "done"].includes(t().stage), dragging: draggedTask()?.uuid === t().uuid }} tabindex="0" role="listitem" aria-label={`${t().id}: ${t().title}`} draggable={!POINTER_DRAG && canDrag(t()) && !writingTask()} onDragStart={(e) => taskDragStart(e, t())} onPointerDown={(e) => pointerTask(e, t())} onDragEnd={() => { setDraggedTask(undefined); setDropTile(undefined); endDrag(); }} onClick={() => openTask(project()!.id, t().uuid)} onContextMenu={(e) => menu(e, t())} onKeyDown={(e) => { if (e.target !== e.currentTarget) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openTask(project()!.id, t().uuid); } else if (e.key === "ContextMenu" || e.shiftKey && e.key === "F10") menu(e, t()); }}>
+        <span class={`tk-glyph st-${t().stage}`} aria-hidden="true"><Show when={t().stage === "todo" && t().queue > 0}>{t().queue}</Show><Show when={["review", "done"].includes(t().stage)}><Icon name={stageIcon(t().stage)} size={t().stage === "review" ? 20 : 11} /></Show></span>
         <div class="tk-card-main">
-          <div class="tk-card-title">{t.title || tr("Untitled task")}</div>
+          <div class="tk-card-title">{t().title || tr("Untitled task")}</div>
           <div class="tk-meta">
-            <Show when={stage() === "current"}><span class="tk-meta-stage">{stageLabel(t.stage)}</span></Show>
-            <span class="mono tk-id">{t.id}</span>
-            <span class="tk-target ell" title={assignmentLabel(t)}>{t.worker ? `Subagent: ${t.worker}` : assignmentLabel(t)}</span>
-            <Show when={t.stage === "active" && find()(executorRef(t))}>{(s) => <span class={`hbadge t-${statusOf(s())}`}>{s().caption}</span>}</Show>
+            <Show when={status()}>{(label) => <span class="tk-meta-stage ell" classList={{ "tk-review-owner": t().stage === "review" && currentReview(t()) }} title={label()}>{label()}</span>}</Show>
+            <Show when={t().attachments}><span class="tk-files"><Icon name="paperclip" size={11} />{t().attachments}</span></Show>
+            <span class="mono tk-id">{t().id}</span>
+            <span class="tk-target ell" title={assignmentLabel(t())}>{t().worker ? `Subagent: ${t().worker}` : assignmentLabel(t())}</span>
+            <Show when={t().stage === "active" && find()(executorRef(t()))}>{(s) => <span class={`hbadge t-${statusOf(s())}`}>{s().caption}</span>}</Show>
           </div>
-          <Show when={t.stage === "review" && currentReview(t)}><TaskReviewOutcome project={project()!.id} task={t} /></Show>
-          <Show when={t.stage === "review" && (t.summary || t.cancelReason)}><p class="tk-summary">{t.cancelReason || t.summary}</p></Show>
-        </div>
-        <div class="tk-card-acts"><Show when={supportsTaskStart(t) && ["todo", "backlog"].includes(t.stage)}><TaskStartButton card project={project()!.id} task={t} showReason={showReason} /></Show><Show when={t.stage === "active"}><button class="icon-btn tk-act tk-primary blocked" aria-label={tr("Pause task")} aria-description={tr(PAUSE_REASON)} title={tr(PAUSE_REASON)} onClick={(e) => { e.stopPropagation(); openTask(project()!.id, t.uuid); showReason(e.currentTarget, tr(PAUSE_REASON)); }}><Icon name="pause" size={15} /></button></Show><Show when={!reportReviewOnly(t) && ordinaryReviewReturn(t) && primaryAction(t.stage)}>{(action) => <button class="icon-btn tk-act tk-primary" aria-label={actionLabel(action())} title={actionLabel(action())} disabled={!t.writable || !!writingTask()} onClick={(e) => { e.stopPropagation(); void actOnTask(project()!.id, t, { kind: action() }); }}><Icon name={ACTION_ICON[action()]} size={15} /></button>}</Show><button class="icon-btn tk-act" aria-label={tr("Task actions")} title={tr("Task actions")} aria-haspopup="menu" onClick={(e) => menu(e, t)}><Icon name="ellipsis" size={15} /></button></div>
-      </article>}</For><div class="tk-dropline" classList={{ on: lineAt() !== undefined }} style={{ translate: `0 ${lineAt() ?? 0}px` }} aria-hidden="true" /></div><Show when={!visible().length && !tasks.error() && !(readingReview() && reviewQueue.failed())}><div class="tk-empty"><Icon name={ICON[stage()]} size={20} /><span>{!project()!.accessible ? tr("This project is unavailable on this computer.") : searchBlocked() ? tr("This session has no stable identity. Turn off Only this session to search the project.") : readingReview() && reviewScopeBlocked() ? tr("This session has no stable identity. Turn off Only this session to see review queues.") : listed() ? query() ? tr("No tasks match your search") : EMPTY[stage()] : tr("Loading tasks…")}</span></div></Show>
+                  </div>
+        <div class="tk-card-acts"><Show when={supportsTaskStart(t()) && ["todo", "backlog"].includes(t().stage)}><TaskStartButton card project={project()!.id} task={t()} showReason={showReason} /></Show><Show when={!reportReviewOnly(t()) && ordinaryReviewReturn(t()) && primaryAction(t().stage)}>{(action) => <button class="icon-btn tk-act tk-primary" aria-label={actionLabel(action())} title={actionLabel(action())} disabled={!t().writable || !!writingTask()} onClick={(e) => { e.stopPropagation(); void actOnTask(project()!.id, t(), { kind: action() }); }}><Icon name={ACTION_ICON[action()]} size={15} /></button>}</Show><button class="icon-btn tk-act" aria-label={tr("Task actions")} title={tr("Task actions")} aria-haspopup="menu" onClick={(e) => menu(e, t())}><Icon name="ellipsis" size={15} /></button></div>
+      </article>;
+      }}</For><div class="tk-dropline" classList={{ on: lineAt() !== undefined }} style={{ translate: `0 ${lineAt() ?? 0}px` }} aria-hidden="true" /></div><Show when={!visible().length && !tasks.error() && !(readingReview() && reviewQueue.failed())}><div class="tk-empty"><Icon name={ICON[stage()]} size={20} /><span>{!project()!.accessible ? tr("This project is unavailable on this computer.") : searchBlocked() ? tr("This session has no stable identity. Turn off Only this session to search the project.") : readingReview() && reviewScopeBlocked() ? tr("This session has no stable identity. Turn off Only this session to see review queues.") : listed() ? query() ? tr("No tasks match your search") : EMPTY[stage()] : tr("Loading tasks…")}</span></div></Show>
         <Show when={!searchBlocked() && stage() === "done" && stageRows("done", true).length}><button class="tk-older" onClick={() => setOlder(!older())}>{older() ? tr("Hide older") : tr("Show older (%1)", stageRows("done", true).length)}</button></Show>
         <Show when={at() + TASK_PAGE >= visible().length && !tasks.error()}><For each={moreStages()}>{(s) => <Show when={!reading(s)} fallback={<div class="act-older hint tk-more-reading">{tr("Reading more tasks…")}</div>}>
           <button type="button" class="btn small ghost tk-more" onClick={() => void loadMore(s)}>{only() ? tr("%1 more in this stage", remaining(s)) : stage() === "current" ? tr("Show more: %1", stageLabel(s)) : tr("Show more")}</button>

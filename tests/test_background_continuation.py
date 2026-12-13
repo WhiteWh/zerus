@@ -178,7 +178,9 @@ class BackgroundContinuation(unittest.TestCase):
         # the other window's token, as a real Claude background service does.
         job = self.root / "held" / "claude"
         job.parent.mkdir()
-        job.write_text(hook_caller_fixtures.scripted_source() + "import signal\nsignal.pause()\n")
+        # A hook subprocess can wake pause() with SIGCHLD on macOS.
+        # Only the owner's termination below ends this held producer.
+        job.write_text(hook_caller_fixtures.scripted_source() + "import signal\nwhile True: signal.pause()\n")
         with subprocess.Popen([sys.executable, str(job)],
                               env=dict(self.env, HGS_RUN_ID=self.other["run_id"])) as process:
             try:

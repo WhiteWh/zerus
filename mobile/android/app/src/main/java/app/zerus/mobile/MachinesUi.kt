@@ -22,23 +22,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 
-private val Mint = Color(0xFF67E8CB)
-private val Surface = Color(0xFF1A2225)
-private val Muted = Color(0xFF9AACB2)
+private val Mint = Color(0xFF8BDFC0)
+private val Surface = Color(0xFF1C2229)
+private val Muted = Color(0xFFABB9CA)
 
 @Composable internal fun MachinesScreen(model: ZerusViewModel, live: Boolean, onPair: () -> Unit, onDisconnect: (Connection) -> Unit,
     onNotifications: (Boolean) -> Unit, onLive: (Boolean) -> Unit) {
     var naming by remember { mutableStateOf<Machine?>(null) }
     var coloring by remember { mutableStateOf<Machine?>(null) }
     val trees = remember(model.machines) { MachineCatalog.groupsByConnection(model.machines) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text("Machines", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        MobileSectionTitle("Machines", page = true)
         if (model.demo) {
             MachineTree(model, trees["demo"].orEmpty(), onRename = { naming = it }, onColor = { coloring = it })
             OutlinedButton(onClick = { model.stopPreview() }) { Text("Exit preview") }
         }
-        model.connections.forEach { connection -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(connection.displayName, fontWeight = FontWeight.SemiBold)
+        model.connections.forEach { connection -> Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(connection.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             Text(connection.endpoint, color = Muted, style = MaterialTheme.typography.bodySmall)
             Text(if(connection.protocolVersion==2) "Encrypted workspace. Refresh to check enrollment and connected computers." else "Legacy connection. This relay can read relayed content.",color=Muted,style=MaterialTheme.typography.bodySmall)
             if(connection.id in model.pendingEncryptedPairings) TextButton(onClick={model.resumeEncryptedPair(connection)},enabled=!model.busy) { Text("Resume pairing") }
@@ -49,12 +49,18 @@ private val Muted = Color(0xFF9AACB2)
             TextButton(onClick = { onDisconnect(connection) }) { Text(if(connection.protocolVersion==2) "Forget encrypted connection" else "Disconnect workspace") }
         } }
         OutlinedButton(onClick = onPair, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Pair another workspace") }
-        HorizontalDivider()
-        Text("Notifications", style = MaterialTheme.typography.titleLarge)
-        Row(verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text("Session alerts"); Text("Choose which session updates can alert you.", style = MaterialTheme.typography.bodySmall, color = Muted) }; Switch(model.notifications, onNotifications) }
-        NotificationTypeSettings(model.notifications)
-        MobileDeliverySettings(model)
-        Row(verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text("Keep a live connection"); Text("For phones without Firebase push. Uses an ongoing notification; Android may delay alerts during battery saving.", style = MaterialTheme.typography.bodySmall, color = Muted) }; Switch(live, onLive, enabled = model.connections.isNotEmpty()) }
+        MobileSectionTitle("Notifications")
+        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                NotificationToggle("Session alerts", model.notifications, onChange = onNotifications)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                NotificationTypeSettings(model.notifications)
+                MobileDeliverySettings(model)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                NotificationToggle("Keep a live connection", live, model.connections.isNotEmpty(),
+                    "For phones without push. Uses an ongoing notification. Battery saving may delay alerts.", onLive)
+            }
+        }
     }
     coloring?.let { machine ->
         val key = MachineKey(machine.connectionId,machine.id)

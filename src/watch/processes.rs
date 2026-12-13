@@ -271,8 +271,9 @@ impl Processes {
             Some(Err(error)) => return Outcome::Failed(error),
             Some(Ok(value)) => value,
         };
-        // A read of another run belongs to the catalog's rename or removal.
-        if value["run_id"].as_str().zip(session.run_id.as_deref()).is_some_and(|(seen, wanted)| seen != wanted) {
+        // An absent or reused label between rename and catalog delivery
+        // cannot replace the pinned run's inventory.
+        if session.run_id.as_deref().is_some_and(|wanted| value["run_id"].as_str() != Some(wanted)) {
             return Outcome::Quiet;
         }
         let value = json!({"processes": value["processes"], "process_work": value["process_work"]});
@@ -392,8 +393,11 @@ mod tests {
         let fourth = processes.pulse(start + SECOND * 30).pop().unwrap();
         processes.done(result(&fourth, inventory("other", 5, 4.0)));
         assert!(!processes.pending());
+        let missing = processes.pulse(start + SECOND * 40).pop().unwrap();
+        processes.done(result(&missing, json!({"run_id":null,"processes":null})));
+        assert!(!processes.pending());
         // A refused send stays unsent.
-        let fifth = processes.pulse(start + SECOND * 40).pop().unwrap();
+        let fifth = processes.pulse(start + SECOND * 50).pop().unwrap();
         processes.done(result(&fifth, inventory("r", 3, 5.0)));
         processes.flush(|_, _, _| false);
         assert!(processes.pending());

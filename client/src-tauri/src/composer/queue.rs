@@ -51,6 +51,9 @@ impl Composers {
     pub(crate) fn queue_part(&self, hub: &Hub) -> Option<QueueView> {
         let ctx = self.context(hub)?;
         let details = ctx.details.as_deref()?;
+        if ctx.awaiting_outbox_details || ctx.facts.inspect_error || !ctx.online {
+            return None;
+        }
         rules::queue_view(
             details,
             ctx.row.tracked,
@@ -79,7 +82,8 @@ impl Composers {
                 .map(|d| text(&d["input_queue"], "id").to_owned())
                 .unwrap_or_default()
         });
-        let ready = matches!((&ctx, details), (Some(ctx), Some(details)) if rules::can_send_now(details, ctx.online, &id));
+        let ready = matches!((&ctx, details), (Some(ctx), Some(details)) if !ctx.awaiting_outbox_details
+            && !ctx.facts.inspect_error && rules::can_send_now(details, ctx.online, &id));
         if !ready {
             self.event(
                 hub,

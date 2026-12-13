@@ -301,8 +301,8 @@ export function Composer() {
       <ResizeHandle hidden={!input()} />
       <Show when={!child()}><SettingsCheckBar bar={v()?.settings_check} session={selected()} /></Show>
       <div class="cmp-toolbar">
-        <AttachmentsChip compact={compact()} />
-        <VoiceToolbar voice={voice} compact={compact()} />
+        <AttachmentsChip canPick={input()} />
+        <VoiceToolbar voice={voice} />
         <Show when={!child() && mark().active}>
           <button type="button" class="tchip accent" classList={{ icon: compact() }} title={mark().detail} aria-label={tr("Mark as read")}
             onClick={(e) => {

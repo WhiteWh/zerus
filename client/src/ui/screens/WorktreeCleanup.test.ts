@@ -49,6 +49,54 @@ function mount() {
 const button = (host: HTMLElement, text: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === text)!;
 const review = (host: HTMLElement) => host.querySelector<HTMLButtonElement>("button.cleanup-review")!;
 
+it("asks about one archived folder and requires fresh, separate discard choices", async () => {
+  const local_files = { changed: 1, untracked: 2, ignored: 3 };
+  const kept = row({ can_force: false, can_check: true, local_files });
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, rows: [kept] });
+  const host = mount(); openCleanup(kept.id, true);
+  expect(host.textContent).toContain("Keep this working folder?");
+  expect(button(host, "Remove folder").disabled).toBe(true);
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, busy: true, rows: [{ ...kept, status: "checking", busy: true, local_files: undefined }] });
+  expect(button(host, "Remove folder").disabled).toBe(true);
+  const required = { ...emptyCleanup().required, discard_changes: true, local_files: true };
+  const ready = { ...kept, ready: true, status: "ready" as const };
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, required, rows: [ready] });
+  const checks = host.querySelectorAll<HTMLInputElement>("dialog input[type=checkbox]");
+  expect(checks.length).toBe(2);
+  checks[0].click(); expect(button(host, "Remove folder").disabled).toBe(true);
+  checks[1].click(); expect(button(host, "Remove folder").disabled).toBe(false);
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, required, rows: [ready] });
+  expect(button(host, "Remove folder").disabled).toBe(true);
+  button(host, "Keep folder").click(); await flush();
+  expect(native.dismiss).toHaveBeenCalledTimes(1);
+  expect(native.remove).not.toHaveBeenCalled();
+  expect(cleanupDialog()).toBeUndefined();
+});
+
+it("submits only the current file consent and closes on confirmed removal", async () => {
+  const ready = row({ can_force: false, status: "ready", ready: true, local_files: { changed: 0, untracked: 0, ignored: 1 } });
+  const required = { ...emptyCleanup().required, local_files: true };
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, required, rows: [ready] });
+  const expected = revision;
+  native.remove.mockImplementationOnce(async () => ({ ...emptyCleanup(), revision: ++revision,
+    rows: [{ ...ready, ready: false, status: "removed" }], removed: 1 }));
+  const host = mount(); openCleanup(ready.id, true);
+  host.querySelector<HTMLInputElement>("dialog input[type=checkbox]")!.click();
+  button(host, "Remove folder").click(); await flush();
+  expect(native.remove).toHaveBeenCalledExactlyOnceWith(expected, required);
+  expect(cleanupDialog()).toBeUndefined();
+});
+
+it("never labels a batch removal as a single-folder decision", () => {
+  const ready = row({ can_force: false, status: "ready", ready: true, local_files: { changed: 1, untracked: 0, ignored: 0 } });
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, rows: [ready] });
+  const host = mount(); openCleanup(ready.id, true);
+  expect(button(host, "Remove folder")).toBeTruthy();
+  applyCleanup({ ...emptyCleanup(), revision: ++revision, rows: [ready, { ...ready, id: "another", path: "/srv/other" }] });
+  expect(button(host, "Remove folder")).toBeUndefined();
+  expect(native.remove).not.toHaveBeenCalled();
+});
+
 it("keeps the permanent review button and opens a truthful empty state", () => {
   const host = mount(); expect(review(host)).toBeTruthy(); review(host).click();
   expect(host.textContent).toContain("No working folders need review.");

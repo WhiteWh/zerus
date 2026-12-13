@@ -1,4 +1,4 @@
-//! One serial baseline/delta walker. Only its initial membership set retains keys.
+//! Two independent walkers, with at most one cursor owner per computer.
 use super::*;
 
 pub(super) async fn catalog_loop(
@@ -6,47 +6,79 @@ pub(super) async fn catalog_loop(
     stop: Arc<AtomicBool>,
     configuration: String,
 ) -> Result<(), &'static str> {
-    let mut failures = BTreeMap::<String, (u64, u8)>::new();
+    // Keep ownership of both futures through relay drain. Dropping a
+    // sibling on error would lose its cursor and child custody.
+    let worker = || async {
+        let result = catalog_worker(&shared, &stop, &configuration).await;
+        if result.is_err() {
+            stop.store(true, Ordering::Release);
+        }
+        shared.changed.notify_one();
+        result
+    };
+    let (a, b) = tokio::join!(worker(), worker());
+    a.and(b)
+}
+
+impl Dirty {
+    pub(super) fn take_next(
+        &mut self,
+        last: Option<&str>,
+    ) -> Option<(String, SourceVersion, Option<Revision>)> {
+        let Dirty {
+            sources,
+            failures,
+            pending,
+            running,
+            progress,
+            ..
+        } = self;
+        failures.retain(|computer, _| sources.contains_key(computer));
+        pending.retain(|computer| sources.contains_key(computer));
+        let eligible = |id: &&String| !running.contains(*id);
+        let computer = last
+            .and_then(|id| {
+                pending
+                    .range::<str, _>((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
+                    .find(eligible)
+            })
+            .or_else(|| pending.iter().find(eligible))?
+            .clone();
+        pending.remove(&computer);
+        running.insert(computer.clone());
+        let source = sources[&computer].clone();
+        let since = progress.get(&computer).copied();
+        Some((computer, source, since))
+    }
+}
+
+struct WalkSlot<'a>(&'a Shared, &'a str);
+impl Drop for WalkSlot<'_> {
+    fn drop(&mut self) {
+        let mut dirty = admission(&self.0.dirty);
+        dirty.running.remove(self.1);
+        if !dirty.pending.is_empty() {
+            self.0.changed.notify_one();
+        }
+    }
+}
+
+async fn catalog_worker(
+    shared: &Arc<Shared>,
+    stop: &Arc<AtomicBool>,
+    configuration: &str,
+) -> Result<(), &'static str> {
     let mut last = None::<String>;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let work = {
-            let mut dirty = admission(&shared.dirty);
-            failures.retain(|computer, _| dirty.sources.contains_key(computer));
-            // One walker, with round-robin admission so a failed baseline's
-            // single retry cannot repeatedly jump ahead of another computer.
-            let next = last
-                .as_ref()
-                .and_then(|last| {
-                    dirty
-                        .pending
-                        .range::<String, _>((
-                            std::ops::Bound::Excluded(last),
-                            std::ops::Bound::Unbounded,
-                        ))
-                        .next()
-                        .cloned()
-                })
-                .or_else(|| dirty.pending.first().cloned());
-            next.and_then(|computer| {
-                dirty.pending.remove(&computer);
-                dirty.running = Some(computer.clone());
-                dirty.sources.get(&computer).cloned().map(|source| {
-                    let since = dirty.progress.get(&computer).copied();
-                    (computer, source, since)
-                })
-            })
-        };
+        let work = admission(&shared.dirty).take_next(last.as_deref());
         if let Some((computer, source, since)) = work {
+            let _slot = WalkSlot(shared, &computer);
             last = Some(computer.clone());
-            if failures
-                .get(&computer)
-                .is_some_and(|(serial, _)| *serial != source.serial)
-            {
-                failures.remove(&computer);
-            }
+            // A single hint can make several computers ready.
+            shared.changed.notify_one();
             let epoch = shared
                 .snapshot
                 .lock()
@@ -54,13 +86,12 @@ pub(super) async fn catalog_loop(
                 .clone()
                 .ok_or("service_unavailable")?;
             if shared.park_until_source_identity(&computer, &source) {
-                admission(&shared.dirty).running = None;
                 row(
-                    &shared,
+                    shared,
                     &computer,
                     &source,
                     &epoch,
-                    &stop,
+                    stop,
                     Change::Computer {
                         computer: ComputerId::from(computer.as_str()),
                         status: ComputerStatus::Reconnecting { attempt: 0 },
@@ -70,19 +101,18 @@ pub(super) async fn catalog_loop(
                 continue;
             }
             let result = walk(
-                &shared,
+                shared,
                 &computer,
                 source.clone(),
                 &epoch,
                 since,
                 stop.clone(),
-                &configuration,
+                configuration,
             )
             .await;
-            admission(&shared.dirty).running = None;
             match result {
                 Ok(()) => {
-                    failures.remove(&computer);
+                    admission(&shared.dirty).failures.remove(&computer);
                 }
                 Err(_)
                     if admission(&shared.dirty)
@@ -95,8 +125,7 @@ pub(super) async fn catalog_loop(
                     // Try one fresh baseline. Persistent failure fences only
                     // this computer; its rows remain last known until Retry
                     // or an actual source scope change, never a global EOF.
-                    let count = failures.get(&computer).map_or(1, |(_, count)| count + 1);
-                    let current = {
+                    let (current, count) = {
                         let mut dirty = admission(&shared.dirty);
                         // Retry/removal/hint can race the completed RPC.
                         if !dirty
@@ -106,20 +135,27 @@ pub(super) async fn catalog_loop(
                         {
                             continue;
                         }
+                        let count = dirty
+                            .failures
+                            .get(&computer)
+                            .filter(|(serial, _)| *serial == source.serial)
+                            .map_or(1, |(_, count)| count + 1);
                         let current = dirty.restart(&computer)?.ok_or("catalog_invalidated")?;
                         if count > 1 {
                             dirty.pending.remove(&computer);
                             dirty.halted.insert(computer.clone());
                         }
-                        current
+                        dirty
+                            .failures
+                            .insert(computer.clone(), (current.serial, count));
+                        (current, count)
                     };
-                    failures.insert(computer.clone(), (current.serial, count));
                     row(
-                        &shared,
+                        shared,
                         &computer,
                         &current,
                         &epoch,
-                        &stop,
+                        stop,
                         Change::Computer {
                             computer: ComputerId::from(computer.as_str()),
                             status: ComputerStatus::Reconnecting {

@@ -35,6 +35,42 @@ class StablePolicy(unittest.TestCase):
         self.workflow = dict(id=17, path='.github/workflows/ci.yml')
         self.jobs = json.loads((ROOT / 'tests/fixtures/android-stable-main-ci.json').read_text())['jobs']
 
+    def test_pending_qualification_preserves_the_original_main_commit_and_checks_all_suites(self):
+        for status in ("pending", "queued", "in_progress", "waiting"):
+            with self.subTest(status=status), patch.object(C, 'source_check') as source, \
+                    patch.object(C, 'json_api', side_effect=[dict(self.run, status=status, conclusion=None),
+                                                           self.run, self.run, self.workflow,
+                                                           dict(total_count=len(self.jobs), jobs=self.jobs)]), \
+                    patch.object(C.time, 'sleep') as sleep:
+                C.wait_for_qualification(self.env)
+                source.assert_called_once_with(self.request)
+                sleep.assert_called_once_with(60)
+
+    def test_wait_rejects_wrong_runs_failures_and_missing_gates_before_protected_admission(self):
+        for change in (dict(id=125), dict(head_sha="d" * 40), dict(head_branch="other"),
+                       dict(head_repository=dict(full_name="other/repo")), dict(path="other.yml"),
+                       dict(status="unknown"), dict(conclusion="cancelled"), dict(conclusion="failure")):
+            with self.subTest(change=change), patch.object(C, 'source_check'), \
+                    patch.object(C, 'json_api', return_value=dict(self.run, **change)), \
+                    patch.object(C.time, 'sleep') as sleep, patch.object(C, 'main_ci') as ci:
+                with self.assertRaises(ValueError):
+                    C.wait_for_qualification(self.env)
+                sleep.assert_not_called()
+                ci.assert_not_called()
+        with patch.object(C, 'source_check'), patch.object(C, 'json_api', side_effect=[
+                self.run, self.run, self.workflow, dict(total_count=len(self.jobs)-1, jobs=self.jobs[:-1])]):
+            with self.assertRaises(ValueError):
+                C.wait_for_qualification(self.env)
+
+    def test_wait_expires_without_extending_the_candidate_deadline(self):
+        with patch.object(C, 'source_check'), patch.object(C.time, 'monotonic', side_effect=[0, 0, 10799, 10800]), \
+                patch.object(C, 'json_api', return_value=dict(self.run, status='pending', conclusion=None)), \
+                patch.object(C.time, 'sleep') as sleep, patch.object(C, 'main_ci') as ci:
+            with self.assertRaises(ValueError):
+                C.wait_for_qualification(self.env)
+            sleep.assert_called_once_with(1)
+            ci.assert_not_called()
+
     def test_real_shaped_gate_fixture_agrees_with_both_checked_in_workflows(self):
         ci = (ROOT / '.github/workflows/ci.yml').read_text()
         checks = (ROOT / '.github/workflows/checks.yml').read_text()
@@ -515,7 +551,12 @@ class WorkflowBoundary(unittest.TestCase):
         for condition in ["github.repository == 'ufna/zerus'", "github.ref == 'refs/heads/main'",
                           "github.event_name == 'workflow_dispatch'"]:
             self.assertIn(condition, text)
-        self.assertIn('environment: release', text)
+        wait, protected = text.split("\n  android:\n", 1)
+        self.assertIn('android-stable-candidate.py wait', wait)
+        self.assertNotRegex(wait, r'(?m)^ +environment:|secrets\.')
+        self.assertIn('needs: qualification', protected)
+        self.assertIn("needs.qualification.result == 'success'", protected)
+        self.assertIn('environment: release', protected)
         self.assertIn('cache-mode: none', text)
         self.assertNotRegex(text, r'actions/cache|contents: write|actions: write|secrets: inherit|self-hosted')
         self.assertIn('runs-on: ubuntu-24.04', text)

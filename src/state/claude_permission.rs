@@ -26,23 +26,30 @@ fn divider(row: &&str) -> bool {
 }
 
 fn parse(screen: &str) -> Option<Panel> {
-    let rows: Vec<_> = screen.trim().lines().map(str::trim).collect();
+    let mut rows: Vec<_> = screen.trim().lines().map(str::trim).collect();
+    // Claude Code 2.1.341 ends the panel with a key hint, across a blank row;
+    // older releases show the two choices last.
+    let hint = |row: &str| {
+        key_hint::parse(row).is_some_and(|hint| hint.confirms("enter") && hint.action("esc").is_some())
+    };
+    if rows.len() >= 2 && rows[rows.len() - 2].is_empty() && rows.last().is_some_and(|row| hint(row)) {
+        rows.truncate(rows.len() - 2);
+    }
     // The panel replaces Claude's composer. Panel text quoted in the
     // conversation stays above the composer, so it is never the last thing.
     let divider = rows.iter().rposition(divider)?;
     let end = rows.len().checked_sub(3)?;
-    if end <= divider + 3
-        || rows[divider + 1] != TITLE
-        || !rows[divider + 2].is_empty()
-        || !rows[end].is_empty()
-    {
+    // The title is the first row under the divider, across the blank row
+    // Claude Code 2.1.341 prints there.
+    let title = (divider + 1..end).find(|&i| !rows[i].is_empty())?;
+    if end <= title + 3 || rows[title] != TITLE || !rows[title + 1].is_empty() || !rows[end].is_empty() {
         return None;
     }
     // A long reply scrolls the startup banner away.
     let folder = (divider >= 3 && rows[0].contains("Claude Code v"))
         .then(|| Some(rows[2].get(shown_path::start(rows[2])?..)?.to_owned()))
         .flatten();
-    let body = rows[divider + 3..end].join("\n").trim().to_owned();
+    let body = rows[title + 2..end].join("\n").trim().to_owned();
     if body.is_empty() {
         return None;
     }
@@ -182,13 +189,17 @@ pub(super) fn available(record: &Value, question: &Value) -> Result<()> {
 // Claude's composer replaces the answered panel. The conversation above can
 // quote the panel, so only the rows below the last divider tell.
 fn answered(screen: &str) -> bool {
+    // The panel's own key hint, in any letter case, means it is still up.
+    let panel_hint = |row: &str| {
+        key_hint::parse(row).is_some_and(|hint| hint.action("enter").is_some() || hint.action("esc").is_some())
+    };
     let rows: Vec<_> = screen.trim().lines().map(str::trim).collect();
     rows.iter().rposition(divider).is_some_and(|top| {
         let below = &rows[top + 1..];
         !below.is_empty()
-            && !below
-                .iter()
-                .any(|row| *row == TITLE || row.contains(ACCEPT) || row.contains(KEEP))
+            && !below.iter().any(|row| {
+                *row == TITLE || row.contains(ACCEPT) || row.contains(KEEP) || panel_hint(row)
+            })
     })
 }
 
@@ -218,6 +229,29 @@ mod tests {
     fn record() -> Value {
         json!({"agent":"claude","run_id":"run","run_identity_version":1,
         "supervisor":{},"launch_dir":"/work/example","conversation_id":"bound","phase":"idle","last_event_at":100})
+    }
+    // Claude Code 2.1.341 at 120 columns: a blank row under the rule and a key hint under the choices.
+    const SCREEN_341: &str = include_str!("../../tests/fixtures/claude-auto-mode-2.1.341.txt");
+    #[test]
+    fn claude_2_1_341_offer_with_a_hint_under_its_choices_is_the_reviewed_offer() {
+        let panel = parse(SCREEN_341).unwrap();
+        assert_eq!((panel.selected, panel.labels[1].as_str()), (0, "No, keep manual mode"));
+        let question = card(&record(), &panel).unwrap();
+        assert_eq!(question["can_answer"], true);
+        assert_eq!(question["questions"][0]["options"][1]["label"], "No, keep manual mode");
+        for hint in ["ENTER TO CONFIRM · ESC TO DECLINE", "esc to decline · enter to confirm"] {
+            let screen = SCREEN_341.replace("enter to confirm · esc to decline", hint);
+            assert_eq!(card(&record(), &parse(&screen).unwrap()).unwrap()["question_hash"], question["question_hash"], "{hint}");
+        }
+        for hint in ["enter to decline · esc to confirm", "enter to confirm", "esc to decline", "enter to confirm · tab to amend"] {
+            assert!(parse(&SCREEN_341.replace("enter to confirm · esc to decline", hint)).is_none(), "{hint}");
+        }
+        // Without the blank row the hint is a third choice.
+        assert!(parse(&SCREEN_341.replace("No, keep manual mode\n\n  enter to confirm", "No, keep manual mode\n  enter to confirm")).is_none());
+        // A redraw that leaves the hint on screen is not an answer.
+        assert!(!answered(SCREEN_341));
+        assert!(!answered(&format!("{}\n  enter to confirm · esc to decline", "─".repeat(80))));
+        assert!(answered(&format!("{}\n❯ for shortcuts", "─".repeat(80))));
     }
     #[test]
     fn recognizes_complete_native_question_after_session_start() {

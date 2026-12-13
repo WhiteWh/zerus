@@ -101,7 +101,7 @@ pub struct View {
     saved: bool,
     unsaved: bool,
 }
-struct Pins {
+pub(super) struct Pins {
     cache: Arc<crate::composer::files::Cache>,
     paths: Vec<PathBuf>,
 }
@@ -206,8 +206,19 @@ fn document(project: &str, task: &str) -> Result<Value, String> {
     task_details::checked(&reply, project, task)
 }
 fn refresh_files(slot: &mut Slot, composers: &Composers, fetcher: &Fetcher) -> Result<(), String> {
+    let (files, pins) = prepare_files(&slot.stored.draft, composers, fetcher)?;
+    slot.files = files;
+    slot.pins = Some(pins);
+    Ok(())
+}
+
+pub(super) fn prepare_files(
+    draft: &Draft,
+    composers: &Composers,
+    fetcher: &Fetcher,
+) -> Result<(Vec<EditorFile>, Pins), String> {
     let cache = composers.cache();
-    let prepared = attachments::prepare(cache.root(), &slot.stored.draft.attachments)?;
+    let prepared = attachments::prepare(cache.root(), &draft.attachments)?;
     let pins = Pins {
         cache: Arc::clone(&cache),
         paths: prepared.iter().map(|f| f.local_path.clone()).collect(),
@@ -228,9 +239,7 @@ fn refresh_files(slot: &mut Slot, composers: &Composers, fetcher: &Fetcher) -> R
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    slot.files = files;
-    slot.pins = Some(pins);
-    Ok(())
+    Ok((files, pins))
 }
 fn view(slot: &Slot) -> View {
     View {
@@ -418,6 +427,11 @@ pub async fn task_editor_edit(
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileChange {
+    Paste {
+        files: Value,
+        start: usize,
+        end: usize,
+    },
     Attach {
         paths: Vec<PathBuf>,
         start: usize,
@@ -427,15 +441,26 @@ pub enum FileChange {
         index: usize,
     },
 }
-fn files(slot: &mut Slot, change: FileChange) -> Result<(), String> {
-    if slot.blocked {
-        return Err(zerus_client_core::drafts::NOT_RESTORED.into());
-    }
-    let mut draft = slot.stored.draft.clone();
-    let (mut position, mut anchor) = (slot.stored.position, slot.stored.anchor);
-    match change {
+pub(super) fn apply_files(
+    draft: &mut Draft,
+    change: FileChange,
+    cursor: (i64, i64),
+) -> Result<(i64, i64), String> {
+    let append = |draft: &mut Draft,
+                  file: attachments::FileRead,
+                  selection: &mut Selection|
+     -> Result<(), String> {
+        let added = draft.add(&file.name, &file.mime, file.bytes, *selection)?;
+        *selection = Selection {
+            start: added.cursor,
+            end: added.cursor,
+        };
+        Ok(())
+    };
+    let cursor = match change {
         FileChange::Remove { index } => {
             draft.remove(index).ok_or("The attachment changed.")?;
+            cursor
         }
         FileChange::Attach { paths, start, end } => {
             if paths.len() > attachments::MAX_ATTACHMENTS {
@@ -443,20 +468,56 @@ fn files(slot: &mut Slot, change: FileChange) -> Result<(), String> {
             }
             let mut selection = Selection { start, end };
             for path in paths {
-                let file = attachments::read_file(&path)?;
-                let added = draft.add(&file.name, &file.mime, file.bytes, selection)?;
-                selection = Selection {
-                    start: added.cursor,
-                    end: added.cursor,
-                };
+                append(draft, attachments::read_file(&path)?, &mut selection)?;
             }
-            position = selection.start as i64;
-            anchor = selection.end as i64;
+            (selection.start as i64, selection.end as i64)
         }
-    }
+        FileChange::Paste { files, start, end } => {
+            let decoded = tasks_write::decode_files(&files);
+            if decoded.is_empty() {
+                return Err("Use up to 8 files, 10 MiB each and 20 MiB in total.".into());
+            }
+            let mut selection = Selection { start, end };
+            for file in decoded {
+                let mime = attachments::sniff(&file.bytes);
+                let bytes = file.bytes.to_vec();
+                let mut input = if mime == "image/png" {
+                    attachments::pasted_image(bytes)?
+                } else {
+                    attachments::FileRead {
+                        name: String::new(),
+                        mime,
+                        bytes,
+                    }
+                };
+                if file.name.is_empty()
+                    || file.name.contains(['/', '\\'])
+                    || file.name.chars().any(char::is_control)
+                {
+                    return Err("Invalid attachment name.".into());
+                }
+                input.name = file.name;
+                append(draft, input, &mut selection)?;
+            }
+            (selection.start as i64, selection.end as i64)
+        }
+    };
     if draft.text.len() > crate::composer::MAX_TEXT_BYTES {
         return Err(TOO_LONG.into());
     }
+    Ok(cursor)
+}
+
+fn files(slot: &mut Slot, change: FileChange) -> Result<(), String> {
+    if slot.blocked {
+        return Err(zerus_client_core::drafts::NOT_RESTORED.into());
+    }
+    let mut draft = slot.stored.draft.clone();
+    let (position, anchor) = apply_files(
+        &mut draft,
+        change,
+        (slot.stored.position, slot.stored.anchor),
+    )?;
     if slot.mode == Mode::Description {
         slot.stored.uncertain = false;
         slot.stored.sending = false;
@@ -492,6 +553,7 @@ pub async fn task_editor_files(
     fetcher: State<'_, Arc<Fetcher>>,
     handle: u64,
     change: FileChange,
+    rev: Option<u64>,
 ) -> Result<View, String> {
     let permit = state.begin()?;
     let editor = state.inner().clone();
@@ -502,7 +564,7 @@ pub async fn task_editor_files(
         let mut guard = crate::composer::lock(&editor.0.slot);
         let slot = guard
             .as_mut()
-            .filter(|s| s.handle == handle)
+            .filter(|s| s.handle == handle && rev.is_none_or(|n| n == s.rev))
             .ok_or(CHANGED)?;
         change_files(slot, &composers, &fetcher, change)?;
         Ok(view(slot))

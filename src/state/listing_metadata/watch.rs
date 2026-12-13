@@ -176,6 +176,10 @@ pub(crate) enum SavedChange {
 
 pub(crate) struct SavedReplacement {
     pub(crate) cut: WatchCut,
+    pub(crate) rows: Vec<SavedRow>,
+}
+
+pub(crate) struct SavedRow {
     pub(crate) source: String,
     pub(crate) row: Value,
     stamp: String,
@@ -184,8 +188,10 @@ pub(crate) struct SavedReplacement {
 impl SavedReplacement {
     pub(crate) fn verify(&self, root: &Path) -> anyhow::Result<()> {
         let store = self.cut.reopen(root)?;
-        if store.source_stamp(&Key(self.source.clone()))?.as_deref() != Some(&self.stamp) {
-            return Err(pending());
+        for row in &self.rows {
+            if store.source_stamp(&Key(row.source.clone()))?.as_deref() != Some(&row.stamp) {
+                return Err(pending());
+            }
         }
         check_disable_marker(root)?;
         store.verify()
@@ -232,7 +238,7 @@ pub(super) fn require_bound_store<T>(result: anyhow::Result<T>) -> anyhow::Resul
 }
 
 impl WatchCut {
-    /// Resolve exactly one committed replacement from the cut Watch applied.
+    /// Resolve one committed batch from the cut Watch applied.
     /// The active proof authenticates the log and the retained predecessor
     /// binds the earlier seed independently of the polling cursor.
     pub(crate) fn saved_change(&self, root: &Path) -> anyhow::Result<SavedChange> {
@@ -252,31 +258,35 @@ impl WatchCut {
             return Ok(SavedChange::Regular);
         }
         if cut.cut.epoch != self.cut.epoch || cut.cut.generation != self.cut.generation
-            || self.revision().checked_add(1) != Some(cut.revision())
+            || !matches!(cut.revision().checked_sub(self.revision()), Some(1..=point::PROOF_ROWS))
             || cut.writes != self.writes || !point::published(&store, &cut.cut)?
         {
             return Ok(SavedChange::Rebuild);
         }
         let old = point::predecessor(&store, &cut.cut.epoch, cut.cut.generation, self.revision(), cut.revision())?;
-        let key = Key(old.source);
-        key.validate()?;
-        let (seed, stamp): (String, String) = store.db.query_row(
-            "SELECT seed,stamp FROM source_changes WHERE revision=?1 AND source=?2
-             AND tombstone=0 AND length(CAST(seed AS BLOB))<=262144
-             AND length(CAST(stamp AS BLOB))<=1024",
-            params![cut.revision(), key.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if !repair::saved_prompt_change(&key, &old.seed, &seed)? {
-            return Ok(SavedChange::Rebuild);
+        let mut rows = Vec::with_capacity(old.len());
+        for (index, old) in old.into_iter().enumerate() {
+            let key = Key(old.source);
+            key.validate()?;
+            let (seed, stamp): (String, String) = store.db.query_row(
+                "SELECT seed,stamp FROM source_changes WHERE revision=?1 AND source=?2
+                 AND tombstone=0 AND length(CAST(seed AS BLOB))<=262144
+                 AND length(CAST(stamp AS BLOB))<=1024",
+                params![self.revision() + index as i64 + 1, key.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if !repair::saved_prompt_change(&key, &old.seed, &seed)? {
+                return Ok(SavedChange::Rebuild);
+            }
+            if store.source_stamp(&key)?.as_deref() != Some(&stamp) {
+                return Err(pending());
+            }
+            let record = Seed::decode(&key, &seed)?;
+            let row = listing::project_saved_point(&record["record"])?;
+            rows.push(SavedRow { source: key.0, row, stamp });
         }
-        if store.source_stamp(&key)?.as_deref() != Some(&stamp) {
-            return Err(pending());
-        }
-        let record = Seed::decode(&key, &seed)?;
-        let row = listing::project_saved_point(&record["record"])?;
         store.verify()?;
-        Ok(SavedChange::Replace(SavedReplacement { cut, source: key.0, row, stamp }))
+        Ok(SavedChange::Replace(SavedReplacement { cut, rows }))
     }
 
     #[cfg(all(test, target_os = "linux"))]

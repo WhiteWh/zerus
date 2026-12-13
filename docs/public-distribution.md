@@ -17,8 +17,13 @@ The manual `android-release.yml` workflow creates a candidate only, using the
 existing release-environment Android signer and private Firebase configuration.
 It neither publishes a release nor updates a catalog. Select upstream `main` and
 provide the exact selected SHA, committed stable version and `VERSION_CODE`, a
-completed successful full Nightly/Release candidate (or historical full main CI)
-run for that SHA, and the reviewed existing signing-certificate SHA-256. Ordinary
+full Nightly/Release candidate (or historical full main CI) run for that SHA,
+and the reviewed existing signing-certificate SHA-256. Dispatch both workflows
+while main still points to the selected commit. A read-only job outside the
+release environment waits up to three hours for the selected run and verifies
+its full suite inventory. Failure, timeout or a different commit prevents the
+signing job from starting. That job independently repeats the complete check
+on a fresh runner within the original candidate deadline. Ordinary
 PR/manual CI cannot authorize signing. Every named platform suite and its
 aggregate gate must succeed in the selected attempt; a reduced Dev main gate or
 an absent earlier-attempt gate cannot qualify Stable.

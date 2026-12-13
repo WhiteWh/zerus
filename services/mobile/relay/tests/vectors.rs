@@ -274,8 +274,8 @@ fn request_hashes_match_python_through_the_batch_codec() {
         missing.is_empty(),
         "listed rows without a vector: {missing:?}"
     );
-    // 56 requests of request_hash.jsonl and 63 of request_envelopes.jsonl.
-    assert_eq!(hashed, 119); // Includes the shared session notification envelope.
+    // 56 requests of request_hash.jsonl and 64 of request_envelopes.jsonl.
+    assert_eq!(hashed, 120);
 }
 
 /// `services/mobile/tests/rust-only-operations.json`: each operation only

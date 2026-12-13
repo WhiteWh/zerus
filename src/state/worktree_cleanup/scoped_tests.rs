@@ -78,7 +78,7 @@ pub(in crate::state) fn run(case: &str, checkout: &Path, common: &Path) {
         detail: String::new(),
         volumes: None,
     };
-    super::super::worktree_maintenance::reserve_removal(&record).unwrap();
+    super::super::worktree_maintenance::reserve_removal(&record, false).unwrap();
     let context = Context {
         common: common.into(),
         bases: vec![],

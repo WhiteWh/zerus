@@ -16,7 +16,9 @@ jobs:
   source:
     runs-on: ubuntu-24.04
     cache-mode: none
-    timeout-minutes: 75
+    # Cold source builds can take 70 minutes through the CLI tests alone.
+    # The same recipe still needs the Tauri and connector suites and packaging.
+    timeout-minutes: 105
     container:
       image: archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
     steps:
@@ -28,7 +30,7 @@ jobs:
           fetch-depth: 0
       - name: Source recipe dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python namcap desktop-file-utils
+          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm webkit2gtk-4.1 gtk3 alsa-lib gstreamer gst-plugins-base-libs libappindicator dbus gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav tmux openssh python namcap desktop-file-utils xorg-server-xvfb
           useradd -m user
           chown -R user:user "$GITHUB_WORKSPACE"
       - name: Build and check the exact source recipe

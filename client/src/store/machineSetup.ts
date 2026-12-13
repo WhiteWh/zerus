@@ -60,7 +60,10 @@ export function createMachineSetup(editor: Editor, view: Accessor<MachinesView>,
     } catch (error) { setResult({ target, error: true, text: String(error), output: "" });return false; }
     finally { setBusy(false); }
   };
-  return { prompt, busy, choosing, source, setSource, result, canEnable, open, close, pick, confirm };
+  const clearResult = (target: string) => {
+    if (!busy() && result()?.target === target) setResult(undefined);
+  };
+  return { prompt, busy, choosing, source, setSource, result, clearResult, canEnable, open, close, pick, confirm };
 }
 export const machineSetupEditor = createRoot(() => createMachineSetup(machineEditor, machinesPage, () => machineCards[""], {
   setup: machineSetup, pick: machinePickSource,

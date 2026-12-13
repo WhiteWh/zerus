@@ -231,8 +231,12 @@ finally:
             # platform withholds. It remains no positive environment evidence.
             result = run(HGS, self.root / 'restricted', terminal,
                          dict(clean, HGS_RUN_ID='private-withheld-marker'), restricted=True)
-            self.assertEqual(result['code'], 0, result)
-            self.assertEqual(json.loads(result['out'])['source'], 'interactive_terminal')
+            if result['withheld']:
+                self.assertEqual(result['code'], 0, result)
+                self.assertEqual(json.loads(result['out'])['source'], 'interactive_terminal')
+            else:
+                self.assertNotEqual(result['code'], 0, result)
+                self.assertIn('agent-descended frontend request refused', result['error'])
         self.assertFalse(self.desktop.exists(), 'mode capture must remain read-only')
 
     def test_notification_controls_are_scoped_reads_and_generic_mutation_is_refused(self):

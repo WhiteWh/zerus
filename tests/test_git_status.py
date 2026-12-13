@@ -222,6 +222,23 @@ class GitStatus(unittest.TestCase):
         self.git('-C', str(self.repo), 'fetch', '-q')
         self.assertEqual(self.status()['remote_state'], 'verified')
 
+    def test_cache_hit_runs_one_fresh_inventory_and_network_miss_rechecks(self):
+        fake = Path(self.env['HOME']) / '.local/bin'
+        fake.mkdir(parents=True)
+        program = fake / 'git'
+        calls = self.root / 'calls'
+        program.write_text("#!/bin/sh\ncase \" $* \" in *' status '*) echo status >> "
+                           + shlex.quote(str(calls)) + ";; esac\nexec "
+                           + shlex.quote(shutil.which('git')) + ' "$@"\n')
+        program.chmod(0o755)
+        self.env['PATH'] = str(fake) + os.pathsep + self.env['PATH']
+        self.assertEqual(self.status()['remote_state'], 'verified')
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        (self.repo / 'new file').write_text('fresh')
+        current = self.status()
+        self.assertEqual((current['remote_state'], current['changed_files']), ('verified', 1))
+        self.assertEqual(len(calls.read_text().splitlines()), 3)
+
     def test_expired_remote_verification_cannot_hide_remote_changes(self):
         self.assertEqual(self.status()['remote_state'], 'verified')
         peer = self.root / 'peer'

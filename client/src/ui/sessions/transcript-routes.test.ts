@@ -27,7 +27,7 @@ describe("question route lines", () => {
     const line = items[1];
     expect(line).toMatchObject({ id: "route-00000000-0000-8000-8000-000000000003", kind: "receipt", sender: "Question from a child session" });
     expect(line.route).toEqual({ requestId: "00000000-0000-8000-8000-000000000003", role: "parent", child: "claude/project/child",
-      reference: "zerus://session?machine=m&name=claude%2Fproject%2Fchild", parent: "codex/project/lead", preview: "Which database?", text: TEXT });
+      reference: "zerus://session?machine=m&name=claude%2Fproject%2Fchild", parent: "codex/project/lead", parentId: "p", childId: "c", preview: "Which database?", text: TEXT });
     // The line takes the message's own time and place.
     expect(items.some((i) => i.body === TEXT)).toBe(false);
   });

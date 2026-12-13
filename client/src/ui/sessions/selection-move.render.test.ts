@@ -10,12 +10,8 @@ const bridge = vi.hoisted(() => ({ moveToProject: vi.fn(async () => ({ outcome: 
 vi.mock("../../bridge", async (original) => ({ ...await original<object>(), gitRows: vi.fn().mockResolvedValue(undefined),
   windowVisibility: { hidden: () => false, onChange: () => () => {} }, moveToProject: bridge.moveToProject,
 }));
-vi.mock("@tanstack/solid-virtual", () => ({
-  createVirtualizer: (options: { count: number; getItemKey(n: number): string }) => ({
-    measure() {}, measureElement() {}, _willUpdate() {}, scrollToIndex() {}, getTotalSize: () => options.count * 94,
-    getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ key: options.getItemKey(index), start: index * 94, index })),
-  }),
-}));
+import { useSessionViewport } from "./list-viewport.testing";
+useSessionViewport();
 import { SessionList } from "./SessionList";
 import { OrganizationDialogs } from "./OrganizationDialogs";
 import { applyBatch } from "../../store/catalog";

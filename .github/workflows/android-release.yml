@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       ci_run_id:
-        description: Successful full Nightly/Release candidate (or historical full main CI) for this exact SHA
+        description: Full Nightly/Release or historical full main CI run for this exact SHA, pending or successful
         required: true
         type: string
       signing_cert_sha256:
@@ -35,9 +35,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  android:
+  qualification:
     if: >-
       !cancelled() && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 185
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for the selected main run before requesting the release environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
+          REQUESTED_CI_RUN_ID: ${{ inputs.ci_run_id }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          REQUESTED_VERSION_CODE: ${{ inputs.version_code }}
+          REQUESTED_SIGNING_CERT_SHA256: ${{ inputs.signing_cert_sha256 }}
+        run: python3 -B scripts/android-stable-candidate.py wait
+  android:
+    needs: qualification
+    if: >-
+      !cancelled() && needs.qualification.result == 'success' && github.repository == 'ufna/zerus' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     environment: release

@@ -1,6 +1,6 @@
 //! Reset deadlines from native session-limit failures, never from account usage.
 use super::*;
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -13,6 +13,44 @@ pub(super) fn recognized(text: &str) -> bool {
     ]
     .iter()
     .any(|pattern| text.contains(pattern))
+}
+
+pub(super) fn zai_reset(error: &Value) -> Option<f64> {
+    if error["source"] != "provider_hook"
+        || error["type"] != "StopFailure"
+        || error["zai_hook_evidence"] == false
+    {
+        return None;
+    }
+    // Older hook records omit the native fields. When present, only evidence
+    // consistent with this quota error can authorize its inferred deadline.
+    for key in ["native_error_type", "native_error_code"] {
+        if error.get(key).is_some_and(|value| {
+            !matches!(
+                value.as_str(),
+                Some(
+                    "" | "429" | "1308" | "rate_limit" | "rate_limit_error"
+                        | "session_limit" | "session_limit_error"
+                )
+            )
+        }) {
+            return None;
+        }
+    }
+    static RESET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\AAPI Error: Request rejected \(429\) · \[1308\]",
+            r"\[Usage limit reached for 5 hour\. Your limit will reset at ",
+            r"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})\]",
+            r"(?:\[[A-Za-z0-9_-]{1,128}\])?\z",
+        ))
+        .unwrap()
+    });
+    let timestamp = RESET.captures(string(error, "detail").trim())?;
+    let local = NaiveDateTime::parse_from_str(&timestamp[1], "%Y-%m-%d %H:%M:%S").ok()?;
+    // Z.AI's unzoned 1308 timestamp matches its Coding Plan quota epoch in UTC+08:00.
+    let zone = FixedOffset::east_opt(8 * 3600)?;
+    Some(zone.from_local_datetime(&local).single()?.timestamp() as f64)
 }
 
 fn clock_reset<T: TimeZone>(zone: T, at: f64, hour: u32, minute: u32) -> Option<f64> {
@@ -35,11 +73,13 @@ pub(super) fn reset_at(error: &Value) -> Option<f64> {
     {
         return Some(time);
     }
-    reported_clock(error).or_else(|| {
-        error["retry_not_before"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0)
-    })
+    zai_reset(error)
+        .or_else(|| reported_clock(error))
+        .or_else(|| {
+            error["retry_not_before"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        })
 }
 
 fn reported_clock(error: &Value) -> Option<f64> {

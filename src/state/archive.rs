@@ -219,7 +219,7 @@ fn publish(record: &Value, reserved: Option<&str>) -> Result<String> {
         }
     }
     let db = archive_catalog::writer_catalog()?;
-    let existing = verified_existing(&db, record)?;
+    let existing = archive_catalog::find_for_publication(&db, record)?;
     let id = if let Some(existing) = existing {
         existing
     } else {
@@ -285,15 +285,38 @@ fn reconcile_candidate(record: &Value, snapshot: &Snapshot) -> bool {
         && string(record, "expected_id").is_empty()
 }
 
+pub(super) const EMPTY_CODEX_EXIT: &str = "exit_before_first_message";
+
+/// A quick exit can precede both Codex hooks and even rollout creation.
+/// Keep only the launch itself, with no invented conversation or transcript.
+/// A project wrapper returning zero does not establish that Codex even ran.
+pub(super) fn empty_codex(record: &Value) -> bool {
+    record["agent"] == "codex"
+        && record["base"][0] == "codex"
+        && record["transcript"].is_null()
+        && record.get("restore_archive_id").is_none()
+        && !terminating::pending(record)
+        && lifecycle::unconfirmed_fresh(record)
+        && !telemetry::work_remains(record)
+}
+
 fn clean_completion(record: &Value) -> bool {
-    record["termination_signal"].is_null()
-        && known_exit(record)
-        && ((string(record, "agent") == "claude"
-            && record.get("supervisor").is_none()
-            && string(record, "error").is_empty())
-            || (string(record, "completion_source") == "supervisor"
-                && string(record, "completion_reason") == "clean_exit"
-                && record["exit_code"] == 0))
+    if !record["termination_signal"].is_null() {
+        return false;
+    }
+    if record["agent"] == "claude"
+        && record.get("supervisor").is_none()
+        && string(record, "error").is_empty()
+    {
+        return known_exit(record);
+    }
+    record["completion_source"] == "supervisor"
+        && record["exit_code"] == 0
+        && match string(record, "completion_reason") {
+            "clean_exit" => known_exit(record),
+            EMPTY_CODEX_EXIT => empty_codex(record),
+            _ => false,
+        }
 }
 
 /// Read-mark admission reconciles just its requested binding. Global lifecycle
@@ -347,17 +370,7 @@ pub(super) fn reconcile_locked(snapshot: &Snapshot) -> Result<(Vec<Value>, Vec<V
             saved = true;
             continue;
         }
-        let explicit_claude = string(record, "agent") == "claude"
-            && record.get("supervisor").is_none()
-            && record["termination_signal"].is_null()
-            && string(record, "error").is_empty()
-            && known_exit(record);
-        let confirmed_supervisor = string(record, "completion_source") == "supervisor"
-            && string(record, "completion_reason") == "clean_exit"
-            && record["exit_code"] == 0
-            && record["termination_signal"].is_null()
-            && known_exit(record);
-        if explicit_claude || confirmed_supervisor {
+        if clean_completion(record) {
             save(record)?;
             saved = true;
         }
@@ -483,15 +496,7 @@ pub(super) fn reconcile_active_records_locked(
             result.push(record);
             continue;
         }
-        let clean = record["termination_signal"].is_null()
-            && known_exit(&record)
-            && ((string(&record, "agent") == "claude"
-                && record.get("supervisor").is_none()
-                && string(&record, "error").is_empty())
-                || (string(&record, "completion_source") == "supervisor"
-                    && string(&record, "completion_reason") == "clean_exit"
-                    && record["exit_code"] == 0));
-        if clean {
+        if clean_completion(&record) {
             save(&record)?;
         } else {
             result.push(record);

@@ -117,6 +117,7 @@ export interface Session {
   launchId?: string;
   /** The listing's durable session ID, when canonical: it keys the drafts. */
   sessionId?: string;
+  sharedFavorite?: { on: boolean; revision: number };
   nativeReadiness?: NativeReadiness;
   /** The session that launched or adopted this one; display and attention routing only. */
   parent?: ParentLinkOut;
@@ -208,6 +209,8 @@ export interface Session {
   /** The host's Keep cache warm state, when it reports one. */
   keepWarm?: import("../../types").KeepWarmState;
   advisorBindingId?: string;
+  advisorSessionId?: string;
+  advisorConversation?: string;
   /** Whether this child's blocking questions go to its parent (zerus-sa9qn.32). */
   questionRouting?: { sendToParent: boolean; revision: number; personOff: boolean };
 }
@@ -235,8 +238,9 @@ export interface ItemAttachment {
 export interface LocalItem {
   /** The row's id (its request id). */
   id: string;
-  /** "Sending…", "Not sent", "Delivery not confirmed" or "Submitted to terminal". */
+  /** "Sending…", "Not sent", "Delivery not confirmed" or "Sent". */
   stamp: string;
+  stampHint?: string;
   /** A failed row's error line. */
   error: string;
   uncertain: boolean;
@@ -252,6 +256,7 @@ export interface LocalItem {
 /** The open composer that owns the exact queued request's actions. */
 export type OutboxItem = import("../../types").WaitingMessage & {
   handle: number;
+  binding?: import("../../types").QueueBinding;
   blockedBy?: { requestId: string; preview: string };
 };
 
@@ -267,6 +272,7 @@ export interface InboxItem {
 export interface ToolEvent {
   /** The event's title, tool and subagent, e.g. "Tool finished / Bash". */
   label: string;
+  icon?: "eye" | "pencil" | "terminal" | "settings";
   at: string;
   /** The output's length: a changed output changes the row without serializing it. */
   size: number;
@@ -285,6 +291,8 @@ export interface RouteLine {
   child: string;
   reference: string;
   parent: string;
+  parentId?: string;
+  childId?: string;
   /** At most 300 characters of the child's first question, one line. */
   preview: string;
   /** The parent's exact received text, kept only when its own message folded into this line. */
@@ -292,6 +300,11 @@ export interface RouteLine {
 }
 
 export interface ActivityItem {
+  /** Semantic role before localization. Delivery only affects its own stamp. */
+  tone?: "peer" | "quiet" | "review" | "error";
+  mentionsInHeader?: boolean;
+  receiptQueued?: boolean;
+  mentions?: import("./activity-reference").SessionMention[];
   id: string;
   kind: "user" | "agent" | "tool" | "tools" | "question" | "approval" | "system" | "receipt" | "thinking" | "report" | "voice" | "cleared" | "context" | "folded" | "warm";
   at: string;
@@ -311,6 +324,11 @@ export interface ActivityItem {
   sender?: string;
   /** Receipt line under a user message ("Sent", "Queued at this time"). */
   receipt?: string;
+  receiptHint?: string;
+  /** A transport-only receipt with text also present in nearby native history. */
+  compactTerminalReceipt?: boolean;
+  /** Independent native input beside a matching task queue admission. */
+  compactCodexInput?: boolean;
   receiptUnconfirmed?: boolean;
   /** Operational group that contains an attention event (approval, failure). */
   warn?: boolean;
@@ -319,6 +337,8 @@ export interface ActivityItem {
   /** A local message row (this app's send) and its buttons. */
   local?: LocalItem;
   outbox?: OutboxItem;
+  /** Original enqueue time retained through the local and journal handoff. */
+  queuedAt?: number;
   /** An OpenCode inbox message (ActivityView.cpp:1036-1087): its native id, the run and conversation it was shown under, and whether the session offers Remove for it. */
   inbox?: InboxItem;
   /** Codex question replies the message holds, shown as Question and Your answer blocks (ActivityView.cpp:347-363). */

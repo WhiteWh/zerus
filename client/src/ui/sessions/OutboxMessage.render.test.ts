@@ -5,7 +5,7 @@ import { render } from "solid-js/web";
 import { composer } from "../../store/composer";
 import { composerCheckDelivery } from "../../bridge";
 import type { DeliveryObservation, SkipWaiting } from "../../types";
-import { OutboxActions, OutboxHeader, OutboxScope } from "./OutboxMessage";
+import { DeliveryHeader, OutboxActions, OutboxScope } from "./OutboxMessage";
 import type { OutboxItem } from "./types";
 
 vi.mock("../../bridge", () => ({ composerCheckDelivery: vi.fn() }));
@@ -34,7 +34,7 @@ function skipFixture() {
   dispose = render(() => createComponent(OutboxScope.Provider, {
     value: { rows, done: vi.fn() },
     get children() { return [head, follower].map((item) => [
-      createComponent(OutboxHeader, { item }), createComponent(OutboxActions, { item }),
+      createComponent(DeliveryHeader, { outbox: item }), createComponent(OutboxActions, { item }),
     ]); },
   }), host);
   return { head, follower, rows, binding, host,
@@ -222,15 +222,16 @@ it("skips only the confirmed current Unknown blocking original, preserving cance
 });
 
 
-it("keeps ordinary removal generic and never falls back after a refused Skip", async () => {
+it("binds ordinary removal to its reviewed queue and never falls back after a refused Skip", async () => {
   const head: OutboxItem = { handle: 7, request_id: "original", run_id: "run", conversation_id: "conversation", state: "unknown", preview: "same" };
   const follower: OutboxItem = { ...head, request_id: "follower", state: "waiting" };
   const rows = () => [head, follower];
   const binding: SkipWaiting = { handle: 7, key: "key", target: { computer: "studio", name: "claude/sample-project/review", run_id: "run", conversation_id: "conversation" },
     selection_epoch: 1, route_revision: 1, queue_revision: 1, queue: [[head.request_id, "unknown"], [follower.request_id, "waiting"]] };
   vi.mocked(composer.skipWaitingBinding).mockImplementation((_, id) => id === head.request_id ? binding : undefined);
+  follower.binding = binding;
   const refused = vi.fn();
-  vi.mocked(composer.removeWaiting).mockImplementation(async (_h, _id, intent) => { if (intent) refused(); });
+  vi.mocked(composer.removeWaiting).mockImplementation(async (_h, _id, intent) => { if (intent?.kind === "skip_unknown") refused(); });
   const host = document.createElement("div"); document.body.append(host);
   dispose = render(() => createComponent(OutboxScope.Provider, {
     value: { rows, done: vi.fn() },
@@ -238,7 +239,8 @@ it("keeps ordinary removal generic and never falls back after a refused Skip", a
   }), host);
   host.querySelector<HTMLButtonElement>('[aria-label="Remove from Zerus queue…"]')!.click();
   host.querySelector<HTMLButtonElement>('.act-outbox-confirm button:last-child')!.click();
-  expect(composer.removeWaiting).toHaveBeenCalledExactlyOnceWith(follower.handle, follower.request_id);
+  expect(composer.removeWaiting).toHaveBeenCalledExactlyOnceWith(follower.handle, follower.request_id,
+    { kind: "change", binding, action: { kind: "remove" } });
   vi.mocked(composer.removeWaiting).mockClear();
   host.querySelector<HTMLButtonElement>('[aria-label="Skip and continue…"]')!.click();
   host.querySelector<HTMLButtonElement>('.act-outbox-confirm button:last-child')!.click();

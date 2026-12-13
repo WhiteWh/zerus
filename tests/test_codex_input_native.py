@@ -56,7 +56,7 @@ class NativeCodexInput(unittest.TestCase):
             'test_terminal_activity_binds_each_receipt_to_its_own_native_prompt',
             'test_terminal_activity_does_not_bind_manual_prompt_after_missed_hook',
         ):
-            self.native_features = 'mentions_v2=false\nhooks=true\n'
+            self.native_features += 'hooks=true\n'
         native.NativeCodexClear.setUp(self)
         (self.root / 'literalreviewer.log').write_text('Synthetic file-completion target.\n')
 
@@ -327,9 +327,7 @@ class NativeCodexInput(unittest.TestCase):
             handler.emit('response.output_item.done', output_index=0, item=item)
             handler.emit('response.completed', response=response)
         self.server.RequestHandlerClass.do_POST = respond
-        self.tmux('send-keys', '-l', '-t', self.pane, hold)
-        self.wait_for(lambda: hold in self.screen())
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        native.type_in_terminal(self, hold)
         self.wait_for(marker.exists)
         self.record.update(activity='busy', phase='tool')
         self.write_record()
@@ -401,9 +399,7 @@ class NativeCodexInput(unittest.TestCase):
                     self.assertNotIn(request['text'], Path(self.record['transcript']).read_text())
                     self.tmux('send-keys', '-t', self.pane, 'C-a', 'C-k')
                     self.wait_for(lambda: request['text'] not in self.screen())
-                    self.tmux('send-keys', '-l', '-t', self.pane, request['text'])
-                    self.wait_for(lambda: request['text'] in self.screen())
-                    self.tmux('send-keys', '-t', self.pane, 'Enter')
+                    native.type_in_terminal(self, request['text'])
                 release_tool.touch()
                 receipt = pending.result(timeout=15)
                 if activity_match == 'miss':
@@ -543,9 +539,7 @@ class NativeCodexInput(unittest.TestCase):
             return original(handler)
         self.server.RequestHandlerClass.do_POST = held
         first = '/compact' if phase == 'compacting' else 'Hold this turn for the busy queue fixture.'
-        self.tmux('send-keys', '-t', self.pane, '-l', first)
-        self.wait_for(lambda: first in self.screen())
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        native.type_in_terminal(self, first)
         self.assertTrue(started.wait(15))
         if phase == "compacting":
             self.wait_for(lambda: "Compacting context" in self.screen())
@@ -775,8 +769,6 @@ class NativeCodexInput(unittest.TestCase):
 
 
     def test_terminal_activity_binds_each_receipt_to_its_own_native_prompt(self):
-        if type(self) is not NativeCodexInput:
-            self.skipTest('the hook receipt is independent of the composer variant')
         phrase = 'A distinct native turn with repeated text.'
 
         def native_inputs():
@@ -832,8 +824,6 @@ class NativeCodexInput(unittest.TestCase):
                          *[receipt['submitted_text'] for receipt in receipts], phrase])
 
     def test_terminal_activity_does_not_bind_manual_prompt_after_missed_hook(self):
-        if type(self) is not NativeCodexInput:
-            self.skipTest('the hook receipt is independent of the composer variant')
         text = 'Manual input repeats an earlier original.'
         gate = self.root / 'drop-prompt-hook'
         gate.touch()
@@ -872,8 +862,6 @@ class NativeCodexInput(unittest.TestCase):
         # UserPromptSubmit names the rollout turn around the exact input. Its
         # sender records no such identity, so a Codex send grants no person
         # authority; this pins the identity a future witness would join.
-        if type(self) is not NativeCodexInput:
-            self.skipTest('the identity does not depend on the composer variant')
         import test_claude_input_native as claude
         text = 'Review fixture: check a normal Codex input identity.'
         receipt = self.send(self.payload(text=text))
@@ -908,6 +896,9 @@ class StartupFixture(test_pause.Harness):
         super().setUp()
         (self.bin / 'codex').unlink()
         (self.bin / 'codex').symlink_to(Path(os.environ['HGS_CODEX_TEST_BIN']).resolve())
+        # Account discovery during Switch can otherwise run an unrelated
+        # system OpenCode and leave its Bun cache in the Codex worker.
+        self.script('opencode', '#!/bin/sh\nexit 127\n')
         for key in list(self.env):
             if key.startswith(('OPENAI_', 'CODEX_', 'ANTHROPIC_', 'CLAUDE_')):
                 self.env.pop(key, None)
@@ -1034,6 +1025,63 @@ class StartupFixture(test_pause.Harness):
         self.assertEqual(sum(row['texts'][-1:] == [text] for row in self.server.requests), 1)
 
 class NativeCodexStartup(StartupFixture):
+    def message(self, text):
+        record = self.binding(self.name)
+        payload = dict(request_id=str(uuid.uuid4()), expected_run_id=record['run_id'],
+                       expected_conversation_id=record['conversation_id'], text=text)
+        return subprocess.run([str(test_pause.HGS), 'send', self.name, '--json'],
+                              input=json.dumps(payload), env=self.env, text=True,
+                              capture_output=True, timeout=20)
+
+    def exit_with_ctrl_c(self):
+        self.t('send-keys', '-t', '=' + self.name + ':', 'C-c')
+        test_pause.Archive.wait_stopped(self, self.name)
+        rows = test_pause.Archive.rows(self, self.name)
+        self.assertEqual(len(rows), 1, self.binding(self.name).get('completion_reason'))
+        self.assertEqual(rows[0]['state'], 'archived')
+        self.assertEqual(rows[0]['run_id'], self.run_id)
+        self.assertFalse(self.binding(self.name))
+        return rows[0]
+
+    def test_ctrl_c_before_first_message_archives_the_native_conversation(self):
+        self.launch()
+        # The composer can appear before the native thread is ready.
+        self.until('Codex must finish loading the fixture model',
+                   lambda: 'gpt-6.1-sol' in self.screen().lower() and self.inspect().get('first_message_can_send'))
+        original = self.binding(self.name)
+        row = self.exit_with_ctrl_c()
+        self.assertEqual(row['session_id'], original['session_id'])
+        self.assertEqual(self.server.requests, [])
+        rollouts = list((self.native_home / 'sessions').rglob('rollout-*.jsonl'))
+        self.assertEqual(len(rollouts), 1)
+        with rollouts[0].open() as rollout:
+            conversation = json.loads(rollout.readline())['payload']['id']
+        self.assertEqual(row['conversation_id'], conversation)
+        self.assertIn('restore', row['allowed_actions'])
+        self.hgs('resume', self.name, '--archive', row['archive_id'], '-d')
+        self.until('Restore must reach the original conversation',
+                   lambda: self.binding(self.name).get('run_id') not in (None, self.run_id)
+                   and self.inspect().get('resume_message_can_send'))
+        self.assertEqual(self.binding(self.name)['conversation_id'], conversation)
+        text = 'Synthetic first message after Restore.'
+        result = self.message(text)
+        self.assertEqual(result.returncode, 0, result.stderr + '\n' + self.screen())
+        self.until('The first restored turn must finish', lambda: self.turn_completed(text))
+        self.assertEqual(self.binding(self.name)['conversation_id'], conversation)
+        self.assertFalse((self.root / 'state/archives' / (row['archive_id'] + '.json')).exists())
+
+    def test_ctrl_c_after_first_message_archives_the_same_conversation(self):
+        self.launch()
+        self.deliver_first()
+        # Stop arrives before the TUI settles. Ctrl+C during the turn can
+        # interrupt it instead of closing the idle composer.
+        self.until('Codex must finish the turn and return to the composer',
+                   lambda: 'Ask Codex' in self.screen().partition('Worked for')[2])
+        original = self.binding(self.name)
+        row = self.exit_with_ctrl_c()
+        self.assertEqual(row['conversation_id'], original['conversation_id'])
+        self.assertIn('restore', row['allowed_actions'])
+
     def test_fresh_native_launch_reaches_its_first_turn_through_the_real_hooks(self):
         self.launch()
         self.deliver_first()
@@ -1082,14 +1130,6 @@ class NativeCodexStartup(StartupFixture):
                                     capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr + '\n' + self.screen())
 
-        def message(text):
-            record = self.binding(self.name)
-            payload = dict(request_id=str(uuid.uuid4()), expected_run_id=record['run_id'],
-                           expected_conversation_id=record['conversation_id'], text=text)
-            return subprocess.run([str(test_pause.HGS), 'send', self.name, '--json'],
-                                  input=json.dumps(payload), env=self.env, text=True,
-                                  capture_output=True, timeout=20)
-
         self.launch(trust=True)
         initial = self.until('The initial native hook review must be explicit', card)
         answer(initial)
@@ -1108,7 +1148,7 @@ class NativeCodexStartup(StartupFixture):
         self.assertEqual((hooks.read_bytes(), hooks.stat().st_mtime_ns), (original, stamp))
         self.assertIsNone(card(), 'An unchanged registration must not request trust again')
         unchanged = 'Synthetic unchanged-hook resume.'
-        result = message(unchanged)
+        result = self.message(unchanged)
         self.assertEqual(result.returncode, 0, result.stderr + '\n' + self.screen())
         self.until('The resumed turn must finish', lambda: self.turn_completed(unchanged))
 
@@ -1135,7 +1175,7 @@ class NativeCodexStartup(StartupFixture):
                 self.assertEqual(review['conversation_id'], conversation)
                 self.assertEqual(review['run_id'], self.binding(self.name)['run_id'])
                 self.assertNotEqual(review['question_hash'], initial['question_hash'])
-                result = message('MUST NOT ENTER THE HOOK TRUST DIALOG')
+                result = self.message('MUST NOT ENTER THE HOOK TRUST DIALOG')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('hook trust review', result.stderr)
                 self.assertIn('› 1. Review hooks', self.screen())
@@ -1143,7 +1183,7 @@ class NativeCodexStartup(StartupFixture):
                                      for request in self.server.requests for text in request['texts']))
                 answer(review)  # This fixture's explicit decision; never automatic trust.
                 text = 'Synthetic after ' + mode + ' hook review.'
-                result = message(text)
+                result = self.message(text)
                 self.assertEqual(result.returncode, 0, result.stderr + '\n' + self.screen())
                 self.until('The original resumed conversation must complete its turn',
                            lambda: self.turn_completed(text))

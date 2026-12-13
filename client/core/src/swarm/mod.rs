@@ -43,7 +43,7 @@ pub const INBOX: &str = "ungrouped";
 pub const INBOX_NAME: &str = "General";
 pub const INBOX_COLOR: &str = "#8d9baa";
 /// The most projects the list shows (phase 3a's bound).
-pub const MAX_PROJECTS: usize = 500;
+pub const MAX_PROJECTS: usize = 5_000;
 /// The most folders of one project that Projects and New session read.
 pub const FOLDERS: usize = 200;
 /// Shown while project sync has not read the catalog yet.

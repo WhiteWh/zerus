@@ -1,3 +1,4 @@
+import { countBlocks } from "../../store/countBlocks";
 import { groupRows, type Row } from "./group-rows";
 export { groupRows, withContainers, endedParent, type Row, type ListInput, type Container } from "./group-rows";
 import { createMemo, createSignal } from "solid-js";
@@ -20,31 +21,7 @@ import { rosterFor } from "./subagents";
 import { dependsOnParent } from "./parent-link";
 import type { Session } from "./types";
 
-// Flattened list model. Heights match tray/src/SessionCardDelegate.h
-// sizeHint: group header 40, card 104 (Qt's normal density) or 94 with
-// "Compact session rows" (SettingsPage.h:232), native child 40 (a compact row),
-// collapsed row 40. Fixed heights per row type let the virtualizer place rows
-// without measuring the DOM.
-
-export const NORMAL_CARD_HEIGHT = 104;
-export const COMPACT_CARD_HEIGHT = 94;
-export const ROW_HEIGHT = { header: 40, card: NORMAL_CARD_HEIGHT, child: 40, collapsedRow: 40, collapsedTeam: 62 } as const;
-
-/** Qt's "Compact session rows": 94 px cards, else 104 (SessionCardDelegate.h:85). */
-export const cardHeight = () => (compactSessionRows() ? COMPACT_CARD_HEIGHT : NORMAL_CARD_HEIGHT);
-
-/** In the strip every row keeps its height except compact rows, which show as tiles. */
-export function rowHeight(row: Row, strip = false): number {
-  if (row.type === "header") return ROW_HEIGHT.header;
-  if (row.type === "child") return ROW_HEIGHT.child;
-  if (row.type === "creation") return cardHeight();
-  // An ended parent's container is a dimmed compact row with its children's line (zerus-sa9qn.17).
-  if (row.type === "container") return row.team ? ROW_HEIGHT.collapsedTeam : ROW_HEIGHT.collapsedRow;
-  // A compact parent takes a second line with its child sessions' summary.
-  if (row.compactRow && !strip) return row.team ? ROW_HEIGHT.collapsedTeam : ROW_HEIGHT.collapsedRow;
-  // The lead's card carries Qt's 26 px team strip below its footer.
-  return cardHeight() + (row.teamSummary ? 26 : 0);
-}
+export { rowHeight, ROW_HEIGHT, NORMAL_CARD_HEIGHT, COMPACT_CARD_HEIGHT, cardHeight } from "./list-layout";
 
 export function sessionMatchesSearch(s: Session, q: string): boolean {
   if (!q) return true;
@@ -91,7 +68,6 @@ export const membersByGroup = createMemo(() => groupMembers(catalog.order, catal
  * count counts. The machine scope is part of `scoped`.
  */
 export const inStateTab = (s: Session, f: StateFilter) => listedByFilter(s, f) && scoped()(s, projectOf(s));
-const matchesLiveFilters = (s: Session, f: StateFilter, q: string) => inStateTab(s, f) && sessionMatchesSearch(s, q);
 
 /** Whether the filters list an owner once its collapsed project is revealed. */
 export function listedSessionIgnoringCollapse(id: string): boolean {
@@ -145,25 +121,45 @@ export const nestKeyOf = createMemo(() => {
 
 export const [hiddenFormerParentKey, setHiddenFormerParentKey] = createSignal<string>();
 
+// Selecting an ordinary card changes focus only. The structural list
+// needs the selection when it can reveal a child or replace its roster.
+const rosterSelection = createMemo(() => {
+  const key = selectedKey();
+  if (!key || !catalog.rows[key]) return undefined;
+  return subagentOpen() || catalog.rows[key].subagents?.length || followedFor(key).value?.subagents
+    ? key : undefined;
+});
+
+// WhiteWh fork: a team can place its members across projects. Only whether
+// any listed session belongs to a team changes the list's structure.
+const anyTeam = createMemo(() => orderedRows().some((s) => !!teams.teamOf(s)));
+
 /** The live list's inputs: the filters, grouping and row state the list reads. */
-function listScope() {
+function listScope(byProject = false) {
   const f = stateFilter();
+  const rosterKey = rosterSelection();
   const q = search().trim();
   const hosts = machineFilter();
-  const visible = (s: Session) => matchesLiveFilters(s, f, q);
+  // Team placement can depend on the project selection. Ordinary groups
+  // are independent and can be filtered after their cards have been built.
+  const independent = byProject && !anyTeam() && grouping().loaded && grouping().headers.length > 1;
+  const projects = independent ? [] : projectFilter();
+  const matches = compileScopes({ machines: hosts, projects, accounts: accountFilter(), folder: folderFilter() });
+  const visible = (s: Session) => listedByFilter(s, f) && matches(s, projectOf(s)) && sessionMatchesSearch(s, q);
   return {
-    grouping: grouping(), members: membersByGroup(), visible, online, projects: projectFilter(),
+    independent, grouping: grouping(), members: membersByGroup(), visible, online, projects,
     connected: (s: Session) => computerConnected(s.computer),
     expanded: (k: string) => !!expandedChildren[k], compact: (k: string) => !!compactRows[k], filter: f, hosts, query: q,
     accounts: accountFilter(), folder: folderFilter(),
     // Qt hides empty projects always while filtering, and otherwise per the
     // owner's "Hide projects without active sessions" (SessionsWindowRows.cpp:559).
-    filtering: f !== "all" || hosts.length > 0 || q !== "" || projectFilter().length > 0
+    // Independent projects take the project filter after their rows are built.
+    filtering: f !== "all" || hosts.length > 0 || q !== "" || projects.length > 0
       || accountFilter().length > 0 || folderFilter() !== undefined,
     hideEmpty: hideEmptyProjects(),
     includeCompleted: flag("workspace/showCompletedSubagents"),
-    selected: { key: selectedKey(), subagent: subagentOpen(), conversation: selected()?.conversationId },
-    roster: (s: Session) => rosterFor(s, s.key === selectedKey() ? followedFor(s.key).value : undefined),
+    selected: rosterKey ? { key: rosterKey, subagent: subagentOpen(), conversation: selected()?.conversationId } : undefined,
+    roster: (s: Session) => s.key === rosterKey ? rosterFor(s, followedFor(s.key).value) : s.subagents ?? [],
     childDraft: (s: Session, child: { id: string }) => hasDraftKey(`${s.computer}\n${s.name}\n${s.conversationId ?? ""}\n${child.id}`),
     teamOf: (s: Session) => teams.teamOf(s),
     teamFolded: (id: string) => teamsCollapsed(id),
@@ -172,12 +168,56 @@ function listScope() {
   };
 }
 
-export const listRows = createMemo<Row[]>(() => {
-  if (stateFilter() === "archived") return archiveRows();
-  const scope = listScope();
-  const out = groupRows(scope);
-  return withCreations(out, scope);
+// Own one computation per project so changing selection can reuse the
+// ordered cards, including their parent chains and child rows.
+const sections = createMemo(() => {
+  if (stateFilter() === "archived") return undefined;
+  const scope = listScope(true);
+  const input = { ...scope, headerCounts: countBlocks };
+  if (!scope.independent) return { scope, single: createMemo(() => groupRows(input)) };
+  const groups = scope.grouping.headers.map(header => {
+    const rows = createMemo(() => groupRows({ ...input, grouping: { ...scope.grouping, headers: [header] }, forceHeader: true }));
+    const summary = createMemo(() => countBlocks(rows(), part => summarize(part, online)));
+    return { id: header.id, rows, summary };
+  });
+  // A filter switch leaves the projects intact. Reuse one complete ordering
+  // until a section changes, even if the change arrives while filtered.
+  const all = createMemo(() => combinedRows(groups.map(group => group.rows())));
+  return { scope, groups, all };
 });
+
+function combinedRows(parts: Row[][]) {
+  let joined: Row[] | undefined;
+  return { parts, rows() {
+    if (!joined) {
+      joined = [];
+      for (const part of parts) for (const row of part) joined.push(row);
+    }
+    return joined;
+  } };
+}
+
+const visibleList = createMemo(() => {
+  const model = sections();
+  if (!model) return { rows: archiveRows() };
+  if (model.single) return { rows: withCreations(model.single(), model.scope) };
+  const projects = projectFilter();
+  const wanted = new Set(projects);
+  const groups = wanted.size ? model.groups.filter(group => wanted.has(group.id)) : model.groups;
+  const combined = wanted.size ? combinedRows(groups.map(group => group.rows())) : model.all();
+  const out = combined.rows();
+  const rows = withCreations(out, { ...model.scope, projects });
+  // An adopted creation can temporarily add a card outside the filters.
+  return rows === out ? { rows, groups, parts: combined.parts } : { rows };
+});
+export const listRows = createMemo(() => visibleList().rows);
+
+/** Preserve project boundaries for layout. Archives, team placement and
+ * temporary creation rows can have their own order, so use their exact list. */
+export function listParts(rows: Row[]): Row[][] {
+  const view = visibleList();
+  return view.rows === rows && view.parts ? view.parts : [rows];
+}
 
 /**
  * The live list's rows with every project and parent team open: the logical
@@ -205,29 +245,80 @@ export function summarize(rows: readonly Row[], up: (s: Session) => boolean) {
   return { shown, working, attention };
 }
 
-export const shownSummary = createMemo(() => summarize(listRows(), online));
+const summaryParts = createMemo(() => {
+  const { rows, groups } = visibleList();
+  if (!groups) return countBlocks(rows, part => summarize(part, online));
+  return createMemo(() => {
+    const total = { shown: 0, working: 0, attention: 0 };
+    for (const group of groups) {
+      const part = group.summary()();
+      total.shown += part.shown;
+      total.working += part.working;
+      total.attention += part.attention;
+    }
+    return total;
+  });
+});
+export const shownSummary = createMemo(() => summaryParts()());
 
-/**
- * Each state tab's count: the rows it lists before the text search, as
- * inStateTab composes them (the scope, then listedByFilter), with the scope
- * read once per row.
- */
-export const filterCounts = createMemo(() => {
+// A project filter selects existing totals. Its own picker still counts every
+// project, while the two other pickers follow the project selection.
+const otherScopes = createMemo(() => ({
+  machines: machineFilter(), projects: [], accounts: accountFilter(), folder: folderFilter(),
+}));
+const matchesOtherScopes = createMemo(() => compileScopes(otherScopes()));
+function tabCounts(rows: readonly Session[]) {
   let all = 0, active = 0, attention = 0, working = 0, paused = 0;
-  const inScope = scoped();
-  for (const s of orderedRows()) {
-    if (!inScope(s, projectOf(s))) continue;
-    if (listedByFilter(s, "all")) all++;
+  const inScope = matchesOtherScopes();
+  for (const s of rows) {
+    if (!inScope(s, "")) continue;
+    all++;
     if (listedByFilter(s, "active")) active++;
     if (listedByFilter(s, "attention")) attention++;
-    if (listedByFilter(s, "all") && isWorking(s, online(s))) working++;
+    if (isWorking(s, online(s))) working++;
     if (listedByFilter(s, "paused")) paused++;
   }
   return { all, active, attention, working, paused };
+}
+
+const perProject = createMemo(() => Array.from(membersByGroup(), ([id, rows]) => ({
+  id,
+  tabs: countBlocks(rows, tabCounts),
+  choices: createMemo(() => scopeCounts(rows, () => id, otherScopes(), s => listedByFilter(s, stateFilter()))),
+})));
+const selectedProjects = createMemo(() => new Set(projectFilter()));
+
+export const filterCounts = createMemo(() => {
+  const wanted = selectedProjects();
+  const total = { all: 0, active: 0, attention: 0, working: 0, paused: 0 };
+  for (const group of perProject()) {
+    if (wanted.size && !wanted.has(group.id)) continue;
+    const part = group.tabs();
+    total.all += part.all;
+    total.active += part.active;
+    total.attention += part.attention;
+    total.working += part.working;
+    total.paused += part.paused;
+  }
+  return total;
 });
 
-export const pickerCounts = createMemo(() => scopeCounts(stateFilter() === "archived" ? archive.rows() : orderedRows(), projectOf, scopes(),
-  (s) => stateFilter() === "archived" ? archive.includes((s as { archivedAt?: number }).archivedAt ?? 0) : listedByFilter(s, stateFilter())));
+export const pickerCounts = createMemo(() => {
+  if (stateFilter() === "archived") {
+    return scopeCounts(archive.rows(), projectOf, scopes(), s => archive.includes((s as { archivedAt?: number }).archivedAt ?? 0));
+  }
+  const wanted = selectedProjects();
+  const machine = new Map<string, number>(), project = new Map<string, number>(), account = new Map<string, number>();
+  for (const group of perProject()) {
+    const part = group.choices();
+    const count = part.project.get(group.id);
+    if (count) project.set(group.id, count);
+    if (wanted.size && !wanted.has(group.id)) continue;
+    for (const [key, value] of part.machine) machine.set(key, (machine.get(key) ?? 0) + value);
+    for (const [key, value] of part.account) account.set(key, (account.get(key) ?? 0) + value);
+  }
+  return { machine, project, account };
+});
 
 /** Machines with their session counts, in first-seen order (the machine filter's choices). */
 export const machineChoices = createMemo(() => {

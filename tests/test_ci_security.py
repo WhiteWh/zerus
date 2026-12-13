@@ -809,6 +809,8 @@ class WorkflowSecurityTests(unittest.TestCase):
                 self.assertIn("checkdepends=('xorg-server-xvfb')", text)
                 self.assertNotIn("ccache", text)
         self.assertIn("xorg-server-xvfb", job(checks, "arch-package"))
+        source_recipe = (ROOT / ".github/workflows/release-source.yml").read_text()
+        self.assertRegex(source_recipe, r"(?m)^ +pacman -Syu [^\n]*\bxorg-server-xvfb\b")
         self.assertIn("\tcheckdepends = xorg-server-xvfb\n",
                       (ROOT / "packaging/aur/zerus-git/.SRCINFO").read_text())
         # Dev explicitly builds a usable package without the regression check().
@@ -817,9 +819,9 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertIn('ZERUS_RELEASE_CHANNEL=dev', dev_package)
         self.assertIn('scripts/build-arch-package.sh --build-only', dev_package)
         self.assertNotIn('--build-only', job(checks, 'arch-package'))
-        # Its cold release build and full check() need headroom over a slow
-        # standard runner's 45 minutes (zerus-wnm5z).
-        self.assertEqual(field(job(checks, 'arch-package'), 'timeout-minutes'), '75')
+        # Both Arch recipes must have time for the full check() after a cold build.
+        for recipe in (job(checks, 'arch-package'), job(source_recipe, 'source')):
+            self.assertEqual(field(recipe, 'timeout-minutes'), '105')
 
     def test_relay_job_runs_every_mobile_service_module(self):
         relay = job((ROOT / ".github/workflows/checks.yml").read_text(), "relay")
@@ -1453,12 +1455,21 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertFalse((ROOT / ".gitleaks.toml").exists())
         fingerprints = [line.strip() for line in (ROOT / ".gitleaksignore").read_text().splitlines()
                         if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(fingerprints, [
+        self.assertEqual(fingerprints[:3], [
             "54ece01be80c6dfb552eb9fc31a6455011fda1a2:mobile/ios/ZerusKit/Tests/ZerusKitTests/TasksPresentationTests.swift:generic-api-key:148",
             "54ece01be80c6dfb552eb9fc31a6455011fda1a2:mobile/android/app/src/test/java/app/zerus/mobile/TasksPresentationTest.kt:generic-api-key:134",
             "ba4192badbff37d33faf8462aa189e82625f332d:tray/tests/test_sessionswindow.cpp:generic-api-key:1715",
             "907468c65d867742cca2ce8342cf3d5107ac4823:client/src-tauri/src/native_ui.rs:generic-api-key:138",
         ])
+
+        # Pin the complete, ordered set of immutable synthetic quota fixtures
+        # reviewed in 7781463b4. Even a change to one line number must fail.
+        quota_fixtures = fingerprints[3:]
+        self.assertEqual(len(quota_fixtures), 58)
+        self.assertEqual(
+            hashlib.sha256("\n".join(quota_fixtures).encode()).hexdigest(),
+            "3412ad202d57031f88b167be1ac5db17bafcfdabafb9e8743418d7fb80aa1522",
+        )
 
     def test_cache_directories_stay_outside_uploaded_paths(self):
         checks = (ROOT / ".github/workflows/checks.yml").read_text()

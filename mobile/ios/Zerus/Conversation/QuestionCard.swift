@@ -260,6 +260,10 @@ struct QuestionCard: View {
             if question.approval {
                 Text(verbatim: prompt.text).fontWeight(.semibold).textSelection(.enabled)
                 if !prompt.body.isEmpty { Text(verbatim: prompt.body).font(.footnote.monospaced()).textSelection(.enabled) }
+            } else if QuestionPolicies.terminalPanel(question) {
+                // The agent's own words, as its terminal prints them.
+                Text(verbatim: prompt.text).fontWeight(.semibold).textSelection(.enabled)
+                if !prompt.body.isEmpty { Text(verbatim: prompt.body).font(.body).textSelection(.enabled) }
             } else {
                 MarkdownContent(source: prompt.text).fontWeight(.semibold)
                 if !prompt.body.isEmpty { MarkdownContent(source: prompt.body) }
@@ -278,7 +282,8 @@ struct QuestionCard: View {
                 } else {
                     // A native approval option is listed verbatim, as the agent wrote it.
                     QuestionOption(choice: question.approval ? QuestionPolicies.listedChoice(choice) : choice, multi: prompt.multi,
-                                   selected: options[prompt.id]?.contains(choice.id) == true, enabled: editing, markdown: !question.approval) {
+                                   selected: options[prompt.id]?.contains(choice.id) == true, enabled: editing,
+                                   markdown: !question.approval && !QuestionPolicies.terminalPanel(question)) {
                         var selected = options[prompt.id] ?? []
                         if prompt.multi {
                             if selected.contains(choice.id) { selected.remove(choice.id) } else { selected.insert(choice.id) }
@@ -453,7 +458,7 @@ struct QuestionOption: View {
     let multi: Bool
     let selected: Bool
     let enabled: Bool
-    /// False on an approval: the agent's description is shown verbatim.
+    /// False on an approval or a terminal panel: the agent's description is shown verbatim.
     var markdown = true
     let action: () -> Void
 

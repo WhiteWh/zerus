@@ -13,6 +13,21 @@ import { trNoop, tr } from "../../i18n";
 // state lives in store/creations.ts; the captions and details come from the
 // core. Pure: no store, no bridge.
 
+// Only fixed captions from creation::caption can be translated. Never pass
+// arbitrary operation details, project names or diagnostics to the catalog.
+const STAGES = new Set<string>([
+  trNoop("Saving request…"), trNoop("Queued"), trNoop("Checking folder…"),
+  trNoop("Checking repository access…"), trNoop("Cloning repository…"), trNoop("Creating worktree…"),
+  trNoop("Verifying checkout…"), trNoop("Starting agent…"), trNoop("Confirming session…"),
+  trNoop("Stopping setup…"), trNoop("Setup stopped"), trNoop("Store ready"),
+  trNoop("Continue setup"), trNoop("Creation result unknown"), trNoop("Could not save creation"),
+  trNoop("Creation failed"), trNoop("Session created"),
+]);
+export const stageCaption = (value: string) => STAGES.has(value) ? tr(value) : value;
+
+const ACTIVE = new Set(["saving", "queued", "checking", "checking_repository", "cloning", "worktree", "verifying", "launching", "confirming"]);
+export const activeCreation = (card: CreationCard) => ACTIVE.has(card.state);
+
 const ROW = "#launch\n";
 /** At most this many cards (the journal's 128 operations). */
 export const CARD_LIMIT = 128;
@@ -75,7 +90,7 @@ export const machineOf = (c: Pick<CreationCard, "machine" | "host">) => c.machin
 /** The computer a card shows: the alias, or this computer's host name (SessionsWindowRows.cpp:380). */
 export const computerOf = (c: Pick<CreationCard, "machine" | "host">) => c.host || c.machine || "this computer";
 /** The row's accessible text (390). */
-export const accessibleText = (c: CreationCard) => `${c.tag}, ${computerOf(c)}, ${c.caption}`;
+export const accessibleText = (c: CreationCard) => `${c.tag}, ${computerOf(c)}, ${stageCaption(c.caption)}`;
 
 /** The row's detail line: the error, else "Preparing the session in the background" only before the first stage writes the error field (384). */
 export function rowDetail(c: Pick<CreationCard, "error" | "caption" | "state">): string {
@@ -145,8 +160,8 @@ export function elapsed(c: Pick<CreationCard, "created">, now: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-/** The line under the panel's title (D6: Qt's title joins the tag, the caption and the time with dots; the tag stays the title). */
-export const panelStatus = (c: CreationCard, now: number) => `${c.caption} (${elapsed(c, now)})`;
+/** The accessible name combines the two visible parts of the progress display. */
+export const panelStatus = (c: CreationCard, now: number) => `${stageCaption(c.caption)} (${elapsed(c, now)})`;
 
 /**
  * The status menu (463-480): one entry per unbound creation, newest first;
@@ -157,7 +172,7 @@ export function statusMenu(cards: readonly CreationCard[], choose: (id: string) 
   const out: MenuEntry[] = [];
   cards.forEach((c, i) => {
     if (i && i % MENU_PAGE === 0) out.push({ heading: tr(OLDER) });
-    out.push({ label: `${c.tag}: ${c.caption}`, action: () => choose(c.id) });
+    out.push({ label: `${c.tag}: ${stageCaption(c.caption)}`, action: () => choose(c.id) });
   });
   return out.length ? out : [{ label: tr(NO_PENDING), disabled: true }];
 }

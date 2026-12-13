@@ -40,16 +40,25 @@ async function run() {
       check(radios.filter((row) => row.tabIndex === 0).length === 1 && radios[Math.max(0, at)].tabIndex === 0, "one swatch Tab entry, with custom-color fallback");
       if (at >= 0) check(hex().value.toLowerCase() === radios[at].getAttribute("aria-label"), "hex follows the selected swatch");
       if (focus) check(document.activeElement === radios[Math.max(0, at)], "focus follows the selected swatch");
-      check(document.querySelector<HTMLElement>(".cd-preview .mach-label")!.style.getPropertyValue("--entity").toLowerCase() === hex().value.toLowerCase(), "preview follows the staged color");
+      check(document.querySelector<HTMLElement>(".color-preview .mach-label")!.style.getPropertyValue("--entity").toLowerCase() === hex().value.toLowerCase(), "preview follows the staged color");
     };
     const key = (key: string, at: number) => {
       const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
       document.activeElement!.dispatchEvent(event); check(event.defaultPrevented, `${key}: browser scroll prevented`); state(at);
     };
     const enterHex = (value: string) => { hex().value = value; hex().dispatchEvent(new InputEvent("input", { bubbles: true })); };
-    state(6, false); rows()[6].focus();
-    key("ArrowRight", 7); key("ArrowDown", 8); key("ArrowLeft", 7); key("ArrowUp", 6);
-    key("Home", 0); key("ArrowUp", 11); key("ArrowRight", 0); key("End", 11);
+    const automatic = document.querySelector<HTMLButtonElement>("dialog [aria-pressed]")!;
+    const checkAutomatic = () => {
+      check(automatic.getAttribute("aria-pressed") === "true" && !hex().value, "automatic has no explicit color");
+      check(!rows().some(row => row.getAttribute("aria-checked") === "true") && rows()[0].tabIndex === 0, "automatic keeps palette reachable");
+      check(document.querySelector<HTMLElement>(".color-preview .mach-label")!.style.getPropertyValue("--entity").startsWith("var("), "automatic previews the actual palette color");
+    };
+    checkAutomatic();
+    rows()[6].click(); state(6, false);
+    automatic.click(); checkAutomatic();
+    rows()[6].click(); state(6, false); rows()[6].focus();
+    key("ArrowRight", 7); key("ArrowDown", 19); key("ArrowLeft", 18); key("ArrowUp", 6);
+    key("Home", 0); key("ArrowUp", 12); key("End", 23); key("ArrowRight", 0);
     enterHex("#123456"); state(-1, false); rows()[0].focus(); key("Home", 0);
     enterHex("#6677FF"); state(5, false); rows()[5].focus();
     for (const modifier of ["altKey", "ctrlKey", "metaKey"]) {

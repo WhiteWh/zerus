@@ -424,14 +424,17 @@ else:
             self.skipTest('private subordinate UID fixture needs unshare, setpriv and sleep')
         unshare, setpriv, sleep = commands
         flags = ['--user','--map-auto','--map-root-user']
-        probe = subprocess.run([unshare,*flags,'true'],capture_output=True,timeout=5)
+        # A user namespace alone does not establish that its subordinate
+        # UID/GID pair can actually be selected on this runner.
+        change = [unshare,*flags,setpriv,'--reuid','1','--regid','1','--clear-groups']
+        probe = subprocess.run([*change,sleep,'0'],capture_output=True,timeout=5)
         if probe.returncode:
             self.skipTest('private subordinate UID mapping unavailable')
         pid = self.drifted['pid']
         stem = Path(f'/proc/{pid}')
         start = self.stat(pid)[19]
         (self.root/'native-owner-command').write_text('\n'.join(
-            [unshare,*flags,setpriv,'--reuid','1','--regid','1','--clear-groups',sleep,'4']))
+            [*change,sleep,'4']))
         with os.fdopen(os.pidfd_open(pid), 'rb') as child:
             signal.pidfd_send_signal(child.fileno(), signal.SIGUSR2)
         self.wait(lambda: stem.exists() and stem.stat().st_uid != os.geteuid())

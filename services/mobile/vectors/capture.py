@@ -206,6 +206,7 @@ HELP_LINES = (
     ("worktree", "Mobile worktree ABI: worktrees-v1"),
     ("directory_create", "hgs " + launch.DIRECTORY_CREATE_HELP),
     ("read", "hgs read <session> --json"),
+    ("session_favorite", "session-favorite-v1"),
     ("session_notifications", "session-notifications-v1"),
     ("preference", "hgs swarm preference set mobile_delivery"),
     ("attachment_read", "hgs " + attachment_reads.HELP_MARKER),
@@ -264,6 +265,7 @@ LISTING = {
     "sessions": [
         {"name": SESSION, "cmd": "codex", "tracked": True, "runtime_state": "live",
          "process_state": "running", "state": "idle", "run_id": RUN, "conversation_id": CONVERSATION,
+         "favorite": True, "favorite_revision": 9,
          "process_work": {"active": True, "jobs": 1, "sampled_at": EPOCH - 1}},
         {"name": "codex/example/paused", "cmd": "codex", "tracked": True, "runtime_state": "live",
          "process_state": "running", "state": "paused", "run_id": "paused-run", "conversation_id": "paused-conversation"},
@@ -1144,6 +1146,7 @@ def valid_payloads() -> dict:
         "project_assign": identity(expected_machine_id=MACHINE,swarm_id=ident("project-swarm"),membership_token="a"*64,catalog_epoch="b"*64,project_id="logical"),
         "history": identity(limit=50), "recovery_action": identity(job_id=ident("job"), action="now"),
         "mark_read": {"run_id": RUN, "conversation_id": CONVERSATION, "reply_id": "7:100.5", "attention_signature": HASH_A},
+        "session_favorite": {"run_id": RUN, "conversation_id": CONVERSATION, "session_id": ident("session"), "favorite": True, "expected_revision": 0},
         "session_notifications": {"run_id": RUN, "conversation_id": CONVERSATION, "muted": True, "expected_revision": 0},
         "attachment_read": identity(message_id=ident("message"), index=0, offset=0, length=1024),
         "archive_list": {"from":0,"until":253402300800,"limit":50,"cursor":"","query":""},

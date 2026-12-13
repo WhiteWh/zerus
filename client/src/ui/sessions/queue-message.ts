@@ -1,8 +1,10 @@
+import { parseActivityReference, referenceKeys, encodedValue, identity, hostName } from "./activity-reference";
 import type { ActivityEvent, ComposerView, LocalMessage, QueueView } from "../../types";
 import type { AttachmentScope } from "../../store/activitySource";
 import type { FollowTarget } from "../../store/activity";
 import type { ActivityItem, Session } from "./types";
-import { attachments, receiptFiles } from "./transcript";
+import { CODEX_QUEUE_RECEIPT, mergeCodexQueueReceipts, type QueueReceiptEvent } from "./codex-queue-receipts";
+import { attachments, receiptFiles, timeText } from "./transcript";
 import { draftKey } from "../../store/draftKeys";
 import { tr } from "../../i18n";
 
@@ -65,39 +67,6 @@ export function sanitizedQueueText(text: string): string {
       (_whole, instruction: string) => instruction.startsWith("Inspect") ? "[Image]" : "[File]");
 }
 
-// The same encoded fields and identity bounds as the CLI's session reference.
-const referenceKeys = new Set(["machine", "host", "name", "conversation", "run", "archive", "agent", "session"]);
-const encodedValue = /^(?:[A-Za-z0-9_.~-]|%[0-9a-fA-F]{2})*$/;
-const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const uuid = (value: string) => canonicalUuid.test(value) && /[1-9a-f]/.test(value);
-const encoder = new TextEncoder();
-const identity = (value: string) => !/\p{Cc}/u.test(value) && encoder.encode(value).length <= 512;
-const hostName = (value: string) => /^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,79}$/.test(value);
-
-function referenceAgrees(uri: string, name: string, host: string): boolean {
-  const prefix = "zerus://session?";
-  if (!uri.startsWith(prefix)) return false;
-  const fields = new Map<string, string>();
-  try {
-    for (const pair of uri.slice(prefix.length).split("&")) {
-      const separator = pair.indexOf("=");
-      if (separator < 0) return false;
-      const key = pair.slice(0, separator), value = pair.slice(separator + 1);
-      if (!encodedValue.test(key) || !encodedValue.test(value)) return false;
-      const decodedKey = decodeURIComponent(key);
-      if (!referenceKeys.has(decodedKey) || fields.has(decodedKey)) return false;
-      fields.set(decodedKey, decodeURIComponent(value));
-    }
-  } catch {
-    return false;
-  }
-  const field = (key: string) => fields.get(key) ?? "";
-  return field("name") === name && field("host") === host && uuid(field("machine"))
-    && !!(field("conversation") || field("run"))
-    && (!field("session") || uuid(field("session")))
-    && ["name", "conversation", "run", "archive", "agent"].every((key) => identity(field(key)));
-}
-
 const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"' };
 const decodeEntities = (text: string) => text.replace(/&(amp|lt|gt|quot);/g, (_, key: string) => entities[key]);
 // Join screen wraps only within metadata. The message body keeps its lines.
@@ -135,8 +104,8 @@ function clippedReference(value: string): boolean {
 
 // A clipped terminal can show a declared sender without a complete reference.
 // A complete opening must follow the producer's grammar and agree with both
-// labels. These previews never authorize actions or expose reference links.
-function envelopePreview(text: string): Pick<ActivityItem, "body" | "sender"> | undefined {
+// labels. Only a complete envelope can carry a navigation hint. It grants no authority.
+function envelopePreview(text: string): Pick<ActivityItem, "body" | "sender" | "mentions"> | undefined {
   if (!text.startsWith('<zerus-message from="')) return undefined;
   const header = text.slice(0, 4096);
   const from = /^<zerus-message from="([^"]*)"(?:\s+host="([^"]*)")?/.exec(header);
@@ -154,9 +123,13 @@ function envelopePreview(text: string): Pick<ActivityItem, "body" | "sender"> | 
     : clippedTail === undefined ? null : /^reference="([^"]*)"$/.exec(clippedTail);
   const validName = identity(name) && name.includes("/") && !/\p{Cf}/u.test(name);
   let sender: string | undefined;
+  let mentions: ActivityItem["mentions"];
   if (validName && host !== undefined && hostName(host) && reference) {
     const attribute = unwrapAttribute(reference[1]);
-    if (xmlAttribute.test(attribute) && referenceAgrees(decodeEntities(attribute), name, host)) {
+    const uri = decodeEntities(attribute);
+    const parsed = xmlAttribute.test(attribute) ? parseActivityReference(uri) : undefined;
+    if (parsed?.name === name && parsed.host === host) {
+      if (opening) mentions = [{ name, queueIdentity: () => parsed }];
       sender = tr("%1 on %2", name, host);
     }
   } else if (validName && clippedTail !== undefined) {
@@ -171,7 +144,7 @@ function envelopePreview(text: string): Pick<ActivityItem, "body" | "sender"> | 
   const body = opening
     ? text.slice(from[0].length + opening[0].length).replace(/\s*<\/zerus-message>\s*$/, "").trim()
     : "";
-  return { sender, body: body ? sanitizedQueueText(decodeEntities(body)) : unavailable() };
+  return { sender, ...(mentions && { mentions }), body: body ? sanitizedQueueText(decodeEntities(body)) : unavailable() };
 }
 
 interface Receipt { id: string; submitted: string; body: string; files: ActivityItem["attachments"]; metadata: string }
@@ -234,4 +207,21 @@ export function queuePresentation(queue: QueueView, session: Session | undefined
   const scope: AttachmentScope | undefined = current ? { computer: session.computer, name: session.name,
     conversation_id: queue.conversation_id!, archive_id: null } : undefined;
   return { items: queuedMessages(queue, current ? view.local : [], host), scope };
+}
+
+/** Only this follow's current snapshot can prove membership. Receipt pages
+ * and the local accepted history keep their cards independently. */
+export function nativePending(session: Session, view: ComposerView, state: Record<string, unknown>,
+  inbox: ActivityItem[], currentInbox: ReadonlySet<string>): ActivityItem[] {
+  if (!session.runId || !session.conversationId || state.run_id !== session.runId
+    || state.conversation_id !== session.conversationId) return [];
+  if (session.cmd === "opencode") {
+    return inbox.filter(row => !!row.inbox && row.inbox.run === session.runId && row.inbox.conversation === session.conversationId
+      && currentInbox.has(row.inbox.messageId)).map(row => ({ ...row, local: undefined, outbox: undefined }));
+  }
+  if (session.cmd !== "codex" || !Array.isArray(state.codex_queued_messages)) return [];
+  const rows = mergeCodexQueueReceipts([], state, view.local, receiptFiles);
+  return rows.flatMap((row: QueueReceiptEvent) => row[CODEX_QUEUE_RECEIPT] && row.native_queue_state === "queued"
+    ? [{ id: `local-${row.request_id}`, kind: "receipt" as const, label: tr("Queued in Codex"), at: timeText(row.at),
+        body: row.detail, attachments: attachments(row) }] : []);
 }

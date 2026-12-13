@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import subprocess
+import sys
 import time
 
 import test_child_project as child
@@ -255,7 +256,10 @@ class PendingPlacement(child.Placement, child.Base):
         self.swarm('initialize', request={'projects': [dict(id='tree', name='Tree',
             color='#234567', sessions=[], folders=[dict(id='anchor', machine_id=self.node,
             path=str(self.folder), name='')])]})
-        self.hgs('listing-index', 'enable', '--json')
+        # Keep the no-inference check on both platforms. Only Linux
+        # can activate the index, macOS reads the canonical display.
+        if sys.platform.startswith('linux'):
+            self.hgs('listing-index', 'enable', '--json')
         def displayed():
             result = subprocess.run([str(child.HGS), 'ls', '--json', '--local'],
                                     env=self.env, capture_output=True, text=True, timeout=10)

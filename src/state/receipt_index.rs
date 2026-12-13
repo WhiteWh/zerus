@@ -16,11 +16,13 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 mod admission;
+mod advisor;
 mod migration;
 mod pin;
 mod point;
 mod question;
 pub(super) use admission::Wait as QuestionAdmission;
+pub(super) use advisor::codex_composer_receipt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use point::observe_claude_outbox;
 pub(super) use point::{
@@ -528,6 +530,7 @@ impl Catalog {
                     ON CONFLICT(source,name) DO UPDATE SET reason=excluded.reason;
                   UPDATE receipt_meta SET value=lower(hex(randomblob(16))) WHERE key='epoch';
                 END;"))?;
+            advisor::install(&db)?;
 
             // #2055 shipped without change tracking. A v1 database has neither
             // column: add them (and seed their sequences) before any index
@@ -724,10 +727,12 @@ impl Catalog {
                 rusqlite::TransactionBehavior::Immediate,
             ))?;
             self.remember_row(source, path, value)?;
+            advisor::remember(&self.db, source, value)?;
             sql(transaction.commit())?;
             Ok(())
         } else {
-            self.remember_row(source, path, value)
+            self.remember_row(source, path, value)?;
+            advisor::remember(&self.db, source, value)
         }
     }
     fn cached_row(&self, source: Source, request: &str) -> Result<Option<CachedRow>> {

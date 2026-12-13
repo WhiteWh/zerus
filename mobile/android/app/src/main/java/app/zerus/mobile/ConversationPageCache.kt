@@ -26,11 +26,7 @@ class ConversationPageCache(context:Context) {
         }.generateKey()
     }
     suspend fun read(target:Target,mode:String,cursor:String=""):JSONObject?=withContext(Dispatchers.IO) {
-        val internal=ConversationPageKeys.storageTarget(target,mode,cursor)
-        files.read(internal)?.let { value -> runCatching {
-            val wrapper=JSONObject(value);require(MessageCodec.target(wrapper.getJSONObject("original_target"))==target)
-            wrapper.getJSONObject("page")
-        }.getOrNull() }
+        ConversationPageKeys.read(files, target, mode, cursor)
     }
     suspend fun write(target:Target,mode:String,cursor:String,raw:JSONObject) {
         val internal=ConversationPageKeys.storageTarget(target,mode,cursor);val generation=files.generation(target.connectionId)
@@ -50,8 +46,39 @@ internal object ConversationPageKeys {
     fun storageTarget(target:Target,mode:String,cursor:String):Target {
         require(mode in setOf("","before","after","around","unread") && cursor.length<=8192)
         val digest=MessageDigest.getInstance("SHA-256").digest(JSONArray(listOf(mode,cursor)).toString().toByteArray()).joinToString("") { "%02x".format(it) }
-        return target.copy(session=target.session+"/zerus-private-page/"+digest)
+        // Target.key prefers sessionId over the label. Scope that identity too,
+        // or every cursor in a durable session aliases the very same encrypted file.
+        val suffix = "/zerus-private-page/$digest"
+        return target.copy(session = target.session + suffix,
+            sessionId = if (target.sessionId.isBlank()) "" else target.sessionId + suffix)
     }
+
+    fun read(files: EncryptedConversationFiles, target: Target, mode: String, cursor: String): JSONObject? {
+        val internal = storageTarget(target, mode, cursor)
+        // Older versions retained a single page for a durable session. Its private
+        // label inside the authenticated wrapper still identifies the exact selector.
+        val value = files.read(internal) ?: if (target.sessionId.isNotBlank())
+            files.read(internal.copy(sessionId = target.sessionId)) else null
+        return value?.let { runCatching {
+            val wrapper = JSONObject(it)
+            val original = MessageCodec.target(wrapper.getJSONObject("original_target"))
+            require(original.sameDurableIdentity(target))
+            require(wrapper.string("name") == storageTarget(original, mode, cursor).session)
+            val page = wrapper.getJSONObject("page")
+            if (original != target) {
+                // Relabel a private display copy only after proving the old binding.
+                if (page.optInt("zerus_page_window") == 1) {
+                    require(MessageCodec.target(page.getJSONObject("target")) == original)
+                    page.put("target", MessageCodec.targetJson(target))
+                } else {
+                    require(page.string("name") == original.session)
+                    page.put("name", target.session)
+                }
+            }
+            page
+        }.getOrNull() }
+    }
+
     fun wrap(target:Target,internal:Target,raw:JSONObject):JSONObject = MessageCodec.targetJson(internal)
         .put("name",internal.session).put("run_id",target.run).put("conversation_id",target.conversation)
         .put("original_target",MessageCodec.targetJson(target)).put("page",raw).also {

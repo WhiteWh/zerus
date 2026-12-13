@@ -32,6 +32,30 @@ class ConversationPagingTest {
         val newer=older.merge(page(901,1000),"after")
         assertEquals("history:1000",newer.events.last().id);assertTrue(newer.atHead)
     }
+    @Test fun byteBudgetIncludesEscapedUnicodeRowsAtEitherEndAndKeepsTheCorrectCursor() {
+        fun rows(start:Int,end:Int) = page(start,end).copy(events=(start..end).map {
+            event(it).copy(text = "λ\"\n".repeat(90))
+        })
+        val all = rows(1,180).events
+        for (direction in listOf("before","after")) {
+            val before = direction == "before"
+            val current = HistoryWindow.from(if (before) rows(91,180) else rows(1,90))
+            val added = if (before) rows(1,90) else rows(91,180)
+            val expected = if (before) all.take(91) else all.takeLast(91)
+            val budget = EventHistoryCodec.encode(expected).toString().toByteArray().size
+            val start = System.nanoTime()
+            val merged = current.merge(added, direction, maxBytes = budget)
+            println("Synthetic 180-row $direction trim to 91 rows took ${(System.nanoTime()-start)/1_000_000}ms")
+            assertEquals(expected, merged.events)
+            assertEquals(expected.first().historyCursor, merged.before)
+            assertEquals(expected.last().historyCursor, merged.after)
+            assertEquals(before, merged.hasAfter)
+            assertEquals(!before, merged.atHead)
+            val smaller = current.merge(added, direction, maxBytes = budget-1)
+            assertEquals(if (before) expected.dropLast(1) else expected.drop(1), smaller.events)
+        }
+    }
+
     @Test fun equalTimestampPagesKeepCanonicalOrderAcrossOwnAndIncomingRows() {
         fun row(i:Int)=event(i).copy(at=1.0,role=if(i%2==0) "You" else "AgentMessage")
         val old=HistoryWindow.from(page(3,4).copy(events=listOf(row(3),row(4))))
@@ -40,6 +64,14 @@ class ConversationPagingTest {
         val after=before.merge(page(5,6).copy(events=listOf(row(5),row(6))),"after")
         assertEquals((1..6).map { "history:$it" },after.events.map { it.id })
     }
+    @Test fun inspectionMatchesEachNativeRowOnceEvenWhenItsAliasIsRepeated() {
+        val row = event(1).copy(originalId = "native:1", originalIds = listOf("native:1"))
+        val window = HistoryWindow.from(page(1,1).copy(events = listOf(row)))
+        val newer = row.copy(id = "native:1", text = "updated")
+        assertEquals("updated", window.inspection(listOf(newer)).events.single().text)
+        assertEquals(row.text, window.inspection(listOf(newer, newer)).events.single().text)
+    }
+
     @Test fun smallPrependRetainsHeadCoverageAndNewIncomingInspectionStillAdvances() {
         val current=HistoryWindow.from(page(101,200))
         val prepended=current.merge(page(51,100,after=true),"before")

@@ -7,11 +7,13 @@ count defaults to min(CPU count, 16): ZERUS_PYTHON_JOBS, or else ZERUS_TEST_JOBS
 (which also sets the Qt jobs), overrides it; 1 runs them one after another.
 """
 import concurrent.futures
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -150,4 +152,13 @@ def main():
 
 
 if __name__ == "__main__":
+    # Homebrew's Python can lack PyYAML. Discovery and test workers both
+    # import workflow contracts. Keep their dependency local to this run.
+    if sys.platform == "darwin" and importlib.util.find_spec("yaml") is None:
+        with tempfile.TemporaryDirectory(prefix="cli-yaml-") as target:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--only-binary=:all:",
+                            "--no-deps", "--require-hashes", "--target", target, "-r",
+                            str(Path(__file__).with_name("macos-cli-requirements.txt"))], check=True)
+            os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [target, os.environ.get("PYTHONPATH")]))
+            sys.exit(main())
     sys.exit(main())

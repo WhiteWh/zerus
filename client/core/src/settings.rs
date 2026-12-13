@@ -138,6 +138,7 @@ pub const KEYS: &[Key] = &[
             max: 2400,
         },
     ),
+    key("workspace/activityDetailedOutput", Kind::Flag(false)),
     key("workspace/activityFullWidth", Kind::Flag(false)),
     key("workspace/alwaysOnTop", Kind::Flag(false)),
     // Sessions (SettingsPage.h:97-107, QuestionNotificationSettings.h).
@@ -160,6 +161,7 @@ pub const KEYS: &[Key] = &[
     client("sessions/collapsedTeams", Kind::Text("")),
     client("sessions/expandedTeams", Kind::Text("")),
     client("sessions/favorites", Kind::Text("")),
+    client("sessions/openCodePlanKeys", Kind::Text("")),
     key("workspace/animateActivity", Kind::Flag(true)),
     key("workspace/showCompletedSubagents", Kind::Flag(false)),
     key("workspace/reduceMotion", Kind::Flag(false)),
@@ -178,6 +180,8 @@ pub const KEYS: &[Key] = &[
         name: "tasks/onlySession",
         kind: Kind::Flag(false),
     },
+    client("tasks/assignToActivity", Kind::Flag(false)),
+    client("tasks/reviewBeforeClosing", Kind::Flag(false)),
     // New session's remembered choices (NewSessionDialog.cpp:845-851,
     // SessionCreationController.cpp:244-249). launchAccounts is compact JSON
     // stored by Qt as a QByteArray, read as text by the single Qt seed.

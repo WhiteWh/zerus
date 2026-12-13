@@ -41,7 +41,7 @@ fn parse(screen: &str) -> Option<Panel> {
     if panel.len() < 5
         || panel[0].trim() != TITLE
         || !panel[1].is_empty()
-        || panel.last()?.trim() != FOOTER
+        || !key_hint::same_hint(panel.last()?, FOOTER)
     {
         return None;
     }
@@ -145,7 +145,9 @@ fn parse(screen: &str) -> Option<Panel> {
 fn acknowledged(screen: &str) -> bool {
     // A partial redraw of this or another choice panel is not an answer.
     // No option's wording establishes acknowledgement or grants another input.
-    !screen.trim().is_empty() && !screen.contains(TITLE) && !screen.contains("Enter to confirm")
+    !screen.trim().is_empty()
+        && !screen.contains(TITLE)
+        && !key_hint::shows(screen, "Enter to confirm")
 }
 
 fn eligible(record: &Value) -> bool {
@@ -268,6 +270,34 @@ mod tests {
         json!({"agent":"claude","run_id":"run","run_identity_version":1,"supervisor":{},
             "launch_dir":"/work/example","conversation_id":"bound","phase":"error",
             "provider_error":{"error_kind":"quota","at":20,"detail":"You've hit your weekly limit · resets Oct 20, 1pm (UTC)"}})
+    }
+    // Claude Code 2.1.341 at 100 columns: the panel is inset, its rule is
+    // `▔` and its footer is lowercase.
+    const SCREEN_2_1_341: &str = include_str!("../../tests/fixtures/claude-usage-limit-2.1.341.txt");
+    #[test]
+    fn inset_panel_with_lowercase_footer_keeps_the_reviewed_menu() {
+        let panel = parse(SCREEN_2_1_341).unwrap();
+        assert_eq!((panel.selected, panel.labels.len()), (0, 3));
+        assert_eq!(panel.labels[0], "Ask your admin for more usage");
+        let question = card(&record(), &panel).unwrap();
+        assert_eq!(question["can_answer"], true);
+        let upper = SCREEN_2_1_341.replace("enter to confirm · esc to cancel", FOOTER);
+        assert_eq!(
+            card(&record(), &parse(&upper).unwrap()).unwrap()["question_hash"],
+            question["question_hash"]
+        );
+        assert!(parse(&SCREEN_2_1_341.replace(
+            "enter to confirm · esc to cancel",
+            "enter to exit · esc to cancel"
+        ))
+        .is_none());
+        for still_up in [
+            " enter to confirm · esc to cancel",
+            "  Enter to confirm",
+            "Enter to confirm",
+        ] {
+            assert!(!acknowledged(still_up), "{still_up}");
+        }
     }
     #[test]
     fn complete_choices_preserve_reset_and_cost_without_approval_or_default() {

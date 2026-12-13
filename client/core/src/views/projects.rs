@@ -11,11 +11,11 @@ use crate::swarm::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most projects the screen lists; each lists at most
 /// [`swarm::FOLDERS`] folders.
-const PROJECTS: usize = 500;
+const PROJECTS: usize = swarm::MAX_PROJECTS;
 
 /// A folder as the screen lists it: [`swarm::folders`] with the shown name
 /// and computer.
@@ -180,6 +180,10 @@ impl SwarmState {
             .iter()
             .take(PROJECTS)
             .collect();
+        let mut by_id = BTreeMap::new();
+        for project in &listed {
+            by_id.entry(text(project, "id")).or_insert(*project);
+        }
         // The shared order first (SwarmController::presentation), then the rest as listed.
         let mut seen = BTreeSet::new();
         let mut ordered: Vec<&Value> = Vec::new();
@@ -187,7 +191,7 @@ impl SwarmState {
             .iter()
             .filter_map(Value::as_str)
         {
-            if let Some(project) = listed.iter().find(|p| text(p, "id") == id) {
+            if let Some(project) = by_id.get(id) {
                 if seen.insert(id.to_owned()) {
                     ordered.push(project);
                 }
@@ -254,6 +258,22 @@ mod tests {
 
     fn peers() -> Vec<String> {
         vec!["studio".into(), "build-01".into()]
+    }
+
+    #[test]
+    fn large_catalog_keeps_the_complete_order_across_page_boundaries() {
+        let mut swarm = SwarmState::default();
+        let mut snapshot = fixture("swarm.json");
+        let ids: Vec<_> = (0..5_000).map(|i| format!("p{i}")).collect();
+        snapshot["organization"]["projects"] =
+            Value::Array(ids.iter().map(|id| json!({"id":id,"name":id})).collect());
+        snapshot["organization"]["project_order"] = json!(ids.iter().rev().collect::<Vec<_>>());
+        swarm.finish(Ok(snapshot));
+        let projects = swarm.view(&peers()).projects;
+        assert_eq!(projects.len(), 5_000);
+        assert_eq!(projects[0].id, "p4999");
+        assert_eq!(projects[500].id, "p4499");
+        assert_eq!(projects.last().unwrap().id, "p0");
     }
 
     #[test]

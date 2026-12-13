@@ -17,6 +17,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 const TITLE: &str = "Folder access";
+#[cfg(test)]
 const HINT: &str = "enter continue · esc quit";
 const EXPLANATION: &str = "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved.";
 const GIT_ROOT: &str = "Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:";
@@ -31,10 +32,23 @@ enum Cancel {
     Overview,
 }
 impl Cancel {
-    fn hint(self) -> &'static str {
-        match self {
-            Self::Quit => HINT,
-            Self::Overview => "enter continue · esc back",
+    // Ctrl+C is a separate shortcut in newer Codex releases. It neither
+    // changes the Back option into Quit nor authorizes sending Ctrl+C.
+    fn from_hint(row: &str) -> Option<Self> {
+        if row.contains('…') || row.split('·').any(|part| part.trim().is_empty()) {
+            return None;
+        }
+        let hint = key_hint::parse(row)?;
+        let enter = ("enter", "continue");
+        let back = ("esc", "back");
+        if hint.matches_exactly(&[enter, ("esc", "quit")]) {
+            Some(Self::Quit)
+        } else if hint.matches_exactly(&[enter, back])
+            || hint.matches_exactly(&[enter, back, ("ctrl+c", "quit")])
+        {
+            Some(Self::Overview)
+        } else {
+            None
         }
     }
     fn labels(self) -> [&'static str; 2] {
@@ -77,8 +91,7 @@ fn parse(screen: &str) -> Option<Panel> {
     }
     // Each reviewed cancel action has its own exact label/footer pair. In
     // 0.167 Back leaves the process running; it is not the older Quit action.
-    let hint = *rows.last()?;
-    let cancel = [Cancel::Quit, Cancel::Overview].into_iter().find(|cancel| hint == cancel.hint())?;
+    let cancel = Cancel::from_hint(rows.last()?)?;
     let options=filled.len()-3;
     // The folder ends at its first blank row, before any choice.
     let end=1+rows[1..].iter().position(|row| row.is_empty())?;
@@ -98,21 +111,37 @@ fn parse(screen: &str) -> Option<Panel> {
     if paragraphs.is_empty() || paragraphs.concat().iter().any(|r| r.contains('…')) {return None;}
     // The root has the folder's own form: a Unix path, or a Windows drive path.
     let windows=shown_path::drive(rows[1]);
-    let note=|p: &[&str]| match p {
-        [text @ .., path] if (if windows {shown_path::drive(path)} else {path.starts_with('/')}) && words(&text.join(" "))==GIT_ROOT => Some(path.to_string()),
-        _ => None,
+    let note = |p: &[&str]| {
+        let start = p.iter().position(|row| if windows { shown_path::drive(row) } else { row.starts_with('/') })?;
+        let (text, rows) = p.split_at(start);
+        if words(&text.join(" ")) != GIT_ROOT || rows.len() > FOLDER_ROWS {
+            return None;
+        }
+        let path = rows.concat();
+        // A wrapped root must be a complete path component prefix of the
+        // folder. Never turn an extra line of disclosure into a guessed path.
+        if rows.len() > 1 && !shown_path::strip_prefix(&folder, &path, windows)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(if windows { '\\' } else { '/' }))
+        {
+            return None;
+        }
+        Some((path, text.join(" ")))
     };
+    let mut disclosure = Vec::new();
     let (mut root, mut noted, mut explained, mut known)=(None, false, false, true);
     for p in &paragraphs {
         if !explained && words(&p.join(" "))==EXPLANATION {explained=true;}
-        else if let Some(path)=note(p).filter(|_| !noted) {
+        else if let Some((path, text))=note(p).filter(|_| !noted) {
             noted=true;
+            disclosure.push(format!("{text} {path}"));
             // Only Windows Codex names the folder itself (lower-cased) as root.
             if !(windows && shown_path::same(&path, &folder)) {root=Some(path);}
+            continue;
         }
         else {known=false;}
+        disclosure.push(p.join(" "));
     }
-    let disclosure=paragraphs.iter().map(|p| p.join(" ")).collect::<Vec<_>>().join("\n\n");
+    let disclosure=disclosure.join("\n\n");
     Some(Panel{folder,folder_rows:end-1,disclosure,root,known:known&&explained,selected:selected?,cancel})
 }
 
@@ -216,6 +245,17 @@ pub(super) fn available(record: &Value, question: &Value) -> Result<()> {
     Ok(())
 }
 
+// A redraw can leave just the shortcut row on screen. Check the same
+// bindings here even when the remaining footer is no longer complete.
+fn settled(screen: &str) -> bool {
+    !screen.trim().is_empty() && !screen.contains(TITLE)
+        && !key_hint::shows(screen, "enter continue · esc back")
+        && !key_hint::shows(screen, "enter continue · esc quit")
+        && !screen.lines().any(|row| key_hint::parse(row).is_some_and(|hint| {
+            hint.binds("enter", "continue") && (hint.binds("esc", "back") || hint.binds("esc", "quit"))
+        }))
+}
+
 pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Result<()> {
     let chosen = match answers[0]["selected_option_ids"][0].as_str() {
         Some("trust_0") => 0,
@@ -228,8 +268,7 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
         chosen,
         LABELS.len(),
         snapshot,
-        |screen| !screen.trim().is_empty() && !screen.contains(TITLE)
-            && ![Cancel::Quit, Cancel::Overview].iter().any(|cancel| screen.contains(cancel.hint())),
+        settled,
         // The navigator rechecks the hash, including these exact labels,
         // before every key. Back must observe the SAME live process afterward.
         chosen == 1 && question["questions"][0]["options"][1]["label"] == "Quit",
@@ -280,6 +319,42 @@ mod tests {
             format!("Quoted dialog:\n{OVERVIEW}"), format!("{OVERVIEW}\n› composer"),
             OVERVIEW.replace("  enter continue", "  3. Trust parent\n  enter continue")] {
             assert!(parse(&bad).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn folder_access_reads_shortcuts_without_changing_the_back_choice() {
+        for (screen, launch) in [(OVERVIEW, "/work/example"), (OVERVIEW_GIT, "/work/repository/subdir")] {
+            let mut record = record();
+            record["launch_dir"] = json!(launch);
+            let original = produced(&record, screen).unwrap();
+            for footer in ["enter continue · esc back · ^c quit", "Ctrl+C to quit · Escape to back · Return to continue"] {
+                let updated = screen.replace("enter continue · esc back", footer);
+                assert_eq!(produced(&record, &updated).unwrap(), original);
+                assert!(!settled(footer));
+                assert!(!settled(&updated));
+            }
+        }
+        assert!(settled("Agent command center"));
+        for footer in [
+            "enter continue · esc quit · ^c quit", "enter continue · esc back · ^d quit",
+            "enter continue · esc back · enter quit", "enter continue · esc back · esc back",
+            "enter continue · esc back · ^c", "enter continue · esc back ·",
+            "enter continue · esc back · ^c quit…", "enter/space continue · esc back",
+            "enter quit · esc back · ^c quit", "enter continue · ^c quit",
+        ] {
+            assert!(parse(&OVERVIEW.replace("enter continue · esc back", footer)).is_none(), "{footer}");
+        }
+    }
+    #[test]
+    fn wrapped_root_keeps_the_same_disclosure_only_for_a_complete_ancestor() {
+        let record = member("/work/repository/subdir");
+        let wrap = |end: &str| OVERVIEW_GIT.replace("/work/repository\n", &format!("/work/repo\n  {end}\n"));
+        let original = produced(&record, OVERVIEW_GIT).unwrap();
+        assert_eq!(produced(&record, &wrap("sitory")).unwrap(), original);
+        for end in ["sitor", "sitory-extra", "unknown note"] {
+            let other = produced(&record, &wrap(end)).unwrap();
+            assert_ne!(other["question_hash"], original["question_hash"]);
+            assert_eq!(other["questions"][0]["question"], "Allow Codex folder access?");
         }
     }
     #[test]

@@ -85,6 +85,39 @@ class InspectionPublicationTest {
         assertEquals(2, builds); assertSame(history, published); assertEquals(listOf("one", "two"), published!!.map { it.id })
     }
 
+    @Test fun cacheThenPageDuringPreparationCanRebaseButAnotherLiveInspectionWins() = runBlocking {
+        data class Frame(val raw: Any, val saved: Boolean)
+        val cache = Frame(Any(), true)
+        val page = cache.copy()
+        val replacement = Frame(Any(), false)
+        for (next in listOf(page, replacement)) {
+            var owner: Frame? = null
+            var current: Frame? = null
+            var builds = 0
+            var published = false
+            val result = InspectionPublication.prepare(
+                owns = { current === owner || InspectionPublication.displayChange(target, target, owner?.raw,
+                    current?.raw, current?.saved == true) },
+                capture = { owner = current; current },
+                build = {
+                    current = when (++builds) { 1 -> cache; 2 -> next; else -> current }
+                    it
+                },
+                unchanged = { current === it },
+                publish = { _, prepared -> assertSame(page, prepared); published = true })
+            if (next === page) {
+                assertEquals(InspectionPublication.Result.PUBLISHED, result)
+                assertEquals(3, builds)
+                assertTrue(published)
+            } else {
+                assertEquals(InspectionPublication.Result.SUPERSEDED, result)
+                assertFalse(published)
+            }
+        }
+        assertFalse(InspectionPublication.displayChange(target, target.copy(run = "other"), null, cache.raw, true))
+        assertFalse(InspectionPublication.displayChange(target, target, null, replacement.raw, false))
+    }
+
     @Test fun threeRacesRefuseWithoutPublishingAnUnpreparedFallback() = runBlocking {
         var revision = 0; var builds = 0; var publications = 0
         val result = InspectionPublication.prepare(owns = { true }, capture = { revision },

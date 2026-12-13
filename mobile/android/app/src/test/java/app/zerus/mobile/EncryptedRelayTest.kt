@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -57,6 +58,84 @@ class EncryptedRelayTest {
         mapOf("machine-fixture" to WorkspaceRoute("machine-fixture",gateway.device.deviceId,"route-fixture","machine-fixture")),
         if(pending) null else WorkspaceApproval.parse(f.getJSONObject("approval")))
     private fun history()=JSONObject().put("changes",JSONArray()).put("membership_revision",roster.revision).put("membership_head",roster.head).put("next_after",JSONObject.NULL)
+
+    private fun reserveRead(store: MemoryWorkspaceJournal, connection: Connection, id: String): JSONObject {
+        val header = WorkspaceHeader(roster.workspaceId, phone.device.deviceId, gateway.device.deviceId,
+            phone.device.keyGeneration, gateway.device.keyGeneration, gateway.device.deviceId, "route-fixture",
+            id, "request", "read", System.currentTimeMillis() / 1000 + 300, roster.revision, roster.head)
+        store.reserve(connection, id, "fixture", WorkspaceEnvelope.seal(phone, gateway.device, header, "{}".toByteArray()))
+        val result = JSONObject().put("request_id", id).put("state", "completed").put("result", JSONObject().put("ok", true))
+        val reply = WorkspaceEnvelope.seal(gateway, phone.device, header.copy(senderDeviceId = gateway.device.deviceId,
+            recipientDeviceId = phone.device.deviceId, kind = "result"), result.toString().toByteArray())
+        return JSONObject().put("request_id", id).put("state", "completed").put("envelope", reply.json())
+    }
+
+    @Test fun stalledReadDoesNotBlockAnotherReceiptAndCannotRollBackConcurrentMembership() = runBlocking {
+        for (mode in listOf("unchanged", "advance", "revoke")) MockWebServer().use { server ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val checks = AtomicInteger()
+            val opened = AtomicInteger()
+            val settled = AtomicInteger()
+            val store = MemoryWorkspaceJournal()
+            val journal = object : WorkspaceJournal by store {
+                override fun open(connection: Connection, envelope: WorkspaceEnvelope, expected: WorkspaceHeader): ByteArray {
+                    opened.incrementAndGet()
+                    return store.open(connection, envelope, expected)
+                }
+                override fun settle(connection: Connection, id: String) {
+                    settled.incrementAndGet()
+                    store.settle(connection, id)
+                }
+            }
+            server.start()
+            val connection = encryptedConnection(server, "held-read-$mode")
+            store.create(connection, state())
+            val replies = listOf("older", "visible").associateWith { reserveRead(store, connection, it) }
+            val unsigned = WorkspaceMembershipChange(roster.workspaceId, roster.revision + 1, roster.head,
+                gateway.device.deviceId, gateway.device.keyGeneration, if (mode == "advance") "add" else "revoke",
+                if (mode == "advance") WorkspaceIdentity.generate(java.util.UUID.randomUUID().toString()).device else null,
+                if (mode == "advance") null else phone.device.deviceId, "")
+            val change = unsigned.copy(signature = WorkspaceProtocol.encode(WorkspaceCrypto.sign(gateway.keys, unsigned.frame())))
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(r: RecordedRequest): MockResponse {
+                    check(r.method == "GET")
+                    val path = r.path!!
+                    if (path.startsWith("/v2/requests/"))
+                        return MockResponse().setBody(replies.getValue(path.substringAfterLast('/')).toString())
+                    val after = r.requestUrl!!.queryParameter("after")!!.toLong()
+                    val page = history()
+                    if (checks.incrementAndGet() == 1) {
+                        entered.countDown()
+                        check(release.await(5, TimeUnit.SECONDS))
+                    } else if (mode != "unchanged") {
+                        if (after == roster.revision) page.put("changes", JSONArray().put(change.json()))
+                        page.put("membership_revision", change.revision).put("membership_head", change.head())
+                    }
+                    return MockResponse().setBody(page.toString())
+                }
+            }
+            val api = RelayApi(workspace = journal)
+            val older = async { runCatching { api.receipt(connection, "older") } }
+            try {
+                assertTrue(withContext(Dispatchers.IO) { entered.await(3, TimeUnit.SECONDS) })
+                val start = System.nanoTime()
+                val visible = async { runCatching { api.receipt(connection, "visible") } }
+                val result = withTimeoutOrNull(1_500) { visible.await() }
+                println("New receipt during held membership ($mode) " + (System.nanoTime() - start) / 1_000_000 + " ms")
+                assertNotNull("A stalled read held the membership lock", result)
+                if (mode == "revoke") assertTrue(result!!.isFailure)
+                else assertEquals("completed", result!!.getOrThrow().string("state"))
+            } finally { release.countDown() }
+            val result = older.await()
+            if (mode == "revoke") assertTrue(result.isFailure)
+            else assertEquals("completed", result.getOrThrow().string("state"))
+            assertEquals(if (mode == "revoke") 0 else 2, opened.get())
+            assertEquals(opened.get(), settled.get())
+            assertEquals(if (mode == "unchanged") roster.head else change.head(), store.load(connection).membership!!.head)
+            assertEquals(if (mode == "advance") 3 else 2, checks.get())
+        }
+    }
 
     private fun catalogContent(computer:String,name:String="Cached computer",folder:String="/workspace/cached"):JSONObject {
         val session=JSONObject().put("name","codex/fixture/$computer")
@@ -503,6 +582,53 @@ class EncryptedRelayTest {
             } finally { release.countDown();api.closeResultStreams();client.connectionPool.evictAll();client.dispatcher.executorService.shutdown() }
         }
     }
+    @Test fun watchPreparationUsesTheFirstPollBudgetAndFailureDoesNotWakeEarly() = runBlocking {
+        for (slow in listOf(false, true)) MockWebServer().use { server ->
+            server.start()
+            val id = "stream-read"
+            val connection = encryptedConnection(server, "stream-preparation-$slow")
+            val store = MemoryWorkspaceJournal()
+            store.create(connection, state())
+            val reply = reserveRead(store, connection, id)
+            val lookups = AtomicInteger()
+            val guarded = object : WorkspaceJournal by store {
+                override fun recordedRequest(connection: Connection, id: String): WorkspaceHeader? {
+                    if (lookups.incrementAndGet() == 1 && slow) Thread.sleep(800)
+                    return store.recordedRequest(connection, id)
+                }
+                override fun request(connection: Connection, id: String) = checkNotNull(recordedRequest(connection, id))
+            }
+            val received = java.util.concurrent.atomic.AtomicLong()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(r: RecordedRequest): MockResponse {
+                    check(r.method == "GET")
+                    return when (r.requestUrl!!.encodedPath) {
+                        "/v2/capabilities" -> MockResponse().setBody("""{"encrypted_transport":{"result_stream":{"version":1,"path":"/v2/stream","max_requests":16}}}""")
+                        "/v2/stream" -> if (!slow) MockResponse().setResponseCode(404)
+                            else MockResponse().withWebSocketUpgrade(object : okhttp3.WebSocketListener() {})
+                        "/v2/membership" -> MockResponse().setBody(history().toString())
+                        "/v2/requests/$id" -> {
+                            received.set(System.nanoTime())
+                            MockResponse().setBody(reply.toString())
+                        }
+                        else -> error("unexpected request")
+                    }
+                }
+            }
+            val api = RelayApi(workspace = guarded)
+            try {
+                api.capabilities(connection)
+                val start = System.nanoTime()
+                val result = api.await(connection, JSONObject().put("request_id", id).put("state", "queued"), 1, 800)
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(received.get() - start)
+                println("Receipt GET after watch setup (slow=$slow) $elapsed ms")
+                assertEquals("completed", result.string("state"))
+                assertTrue("No ready hint should keep the original 800 ms poll deadline ($elapsed ms)", elapsed in 750..1350)
+                assertEquals(2, lookups.get())
+            } finally { api.closeResultStreams() }
+        }
+    }
+
     @Test fun advertisedStreamStillRequiresProtectedStateBeforeOpeningASocket()=runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""{"encrypted_transport":{"result_stream":{"version":1,"path":"/v2/stream","max_requests":16}}}"""))

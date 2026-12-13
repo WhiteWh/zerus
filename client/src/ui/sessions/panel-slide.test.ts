@@ -11,12 +11,13 @@ import { describe, expect, it } from "vitest";
 // Read from disk, as row-morph.test.ts does.
 const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as { readFileSync(path: URL, encoding: "utf8"): string };
 const list = fs.readFileSync(new URL("./SessionList.tsx", import.meta.url), "utf8");
+const shared = fs.readFileSync(new URL("./row-motion.ts", import.meta.url), "utf8");
 const block = list.slice(list.indexOf("let sliding:"), list.indexOf("export function SessionList"));
 
 describe("panel slide", () => {
   it("holds its end through the shared hold() keyframes, never ending by itself", () => {
     const open = Number(/const OPEN_MS = (\d+);/.exec(list)?.[1]);
-    const active = Number(/const HOLD = (\d+);/.exec(list)?.[1]);
+    const active = Number(/const HOLD = (\d+);/.exec(shared)?.[1]);
     const endAfter = Number(/\}, OPEN_MS \+ (\d+)\);/.exec(block)?.[1]);
     expect(open).toBe(220);
     // Still active, with margin for a late timer, when the timer cancels it.

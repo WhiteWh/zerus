@@ -117,8 +117,16 @@ class SessionRefreshSmokeInstrumentation : Instrumentation() {
                 return fixtureRows[index]
             }
         }
+        main { model.preview() }
+        await("preview catalog") { visible("Dashboard polish") && main { model.sessions.size == Demo.sessions.size } }
+        // The conversation pane must follow the selected sample, even when
+        // switching directly between rows without returning to the list.
+        for (sample in Demo.sessions) {
+            main { model.open(model.sessions.first { it.target.session == sample.target.session }) }
+            await("preview transcript for " + sample.title) { visible(Demo.activity(sample).first().text) }
+        }
         main {
-            model.preview()
+            model.back()
             set(model, "setMachines", listOf(host)); set(model, "setProjects", listOf(project)); set(model, "setSessions", rows)
         }
         await("large catalog") { visible("All sessions, 5000 sessions, selected") }

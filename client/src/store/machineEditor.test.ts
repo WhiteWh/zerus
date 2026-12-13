@@ -37,6 +37,29 @@ describe("Machines connection editor", () => {
       });
     } finally { t.dispose(); }
   });
+  it("refreshes in place, allowing continued editing but no writes against a pending revision", async () => {
+    const t = setup();
+    try {
+      t.editor.choose("fixture-peer");
+      t.editor.edit("hostname", "edited.invalid");
+      t.editor.refresh();
+      expect(t.reload).toHaveBeenCalledWith(true);
+      expect(t.editor.prompt()).toBeUndefined();
+      t.setView({ ...t.current(), busy: true, refreshing: true });
+      expect(t.editor.editingLocked()).toBe(false);
+      t.editor.edit("user", "new-user");
+      await t.editor.save();
+      t.editor.refresh();
+      expect(t.write).not.toHaveBeenCalled();
+      expect(t.reload).toHaveBeenCalledTimes(1);
+      t.setView(view("b".repeat(64)));
+      expect(t.editor.selected()).toBe("fixture-peer");
+      expect(t.editor.draft()).toMatchObject({
+        hostname: "edited.invalid", user: "new-user", dirty: true, revision: "a".repeat(64),
+      });
+    } finally { t.dispose(); }
+  });
+
   it("Cancel preserves a draft and Discard applies the originally requested selection or refresh", () => {
     const t = setup();
     try {
@@ -69,6 +92,24 @@ describe("Machines connection editor", () => {
       t.editor.edit("alias", "new-peer");
       for (const port of ["65536", "22.5", "-1", "NaN"]) { t.editor.edit("port", port);expect(await t.editor.save()).toBe(false); }
       expect(t.write).not.toHaveBeenCalled();
+    } finally { t.dispose(); }
+  });
+  it("resets only reviewed overrides with the same revision", async () => {
+    const t = setup();
+    try {
+      t.editor.choose("fixture-peer");
+      t.editor.reset();
+      expect(t.editor.prompt()?.kind).toBe("reset");
+      t.editor.cancel();
+      t.editor.reset();
+      t.setView(view("b".repeat(64)));
+      t.editor.confirm();
+      expect(t.write).not.toHaveBeenCalled();
+      t.editor.choose("fixture-peer", true);
+      t.editor.reset();
+      t.editor.confirm();
+      await tick();
+      expect(t.write).toHaveBeenCalledExactlyOnceWith({ alias: "fixture-peer", revision: "b".repeat(64), change: { kind: "reset" } });
     } finally { t.dispose(); }
   });
   it("binds removal to the confirmed original revision and keeps Cancel effect-free", async () => {

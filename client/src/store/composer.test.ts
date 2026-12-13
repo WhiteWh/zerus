@@ -1528,6 +1528,35 @@ it("forwards the exact native Skip intent once and preserves the queue after ref
   });
 });
 
+it.each([false, true])("saves the independent draft before editing the queue and rechecks custody (reserved=%s)", async reserved => {
+  const f = fakes();
+  const entry = { request_id: "original", state: "waiting" as const, preview: "first" };
+  const binding: import("../types").SkipWaiting = {
+    handle: 1, key: KEY, target: { computer: "studio", name: SESSION.name, run_id: "run-1", conversation_id: "conv-1" },
+    selection_epoch: 3, route_revision: 2, queue_revision: 1, queue: [["original", "waiting"]],
+  };
+  const writing = held<void>();
+  const change = vi.fn(async () => view({ queue_revision: 2, waiting_in_zerus: [{ ...entry, request_id: "new", preview: "updated" }] }));
+  await createRoot(async dispose => {
+    try {
+      const c = createComposer({ ...f.port, edit: () => writing.call(), removeWaiting: change }, f.timers);
+      c.apply(view({ queue_revision: 1, queue_binding: binding, waiting_in_zerus: [entry] }));
+      c.input("independent", 2, 7);
+      const editing = c.removeWaiting(1, entry.request_id, { kind: "change", binding, action: { kind: "edit", text: "updated" } });
+      await tick();
+      expect(writing.count()).toBe(1);
+      expect(change).not.toHaveBeenCalled();
+      if (reserved) c.apply(view({ queue_revision: 2, waiting_in_zerus: [{ ...entry, state: "reserved" }] }));
+      writing.answer();
+      await editing;
+      expect(change).toHaveBeenCalledTimes(reserved ? 0 : 1);
+      expect(c.waitingMessages()[0].request_id).toBe(reserved ? "original" : "new");
+      expect(c.text()).toBe("independent");
+      expect(c.selection()).toEqual({ start: 2, end: 7 });
+    } finally { dispose(); }
+  });
+});
+
 it("flushes and awaits the pending editor edit before taking a native Restore snapshot", async () => {
   const f = fakes();
   const original = { request_id: "original", run_id: "run-1", conversation_id: "conv-1", state: "unknown" as const, preview: "original" };

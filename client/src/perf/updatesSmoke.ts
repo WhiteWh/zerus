@@ -51,15 +51,16 @@ async function statusbarSmoke() {
   await until(() => machines()?.classList.contains("warn") && machines()?.title.includes("build-02: reconnecting (attempt 2)") || false, "the offline warning lost its machine name or reason");
   require(machines()?.textContent === "4/5", "offline machine details expanded the counter");
   log("statusbar connection warning shown");
-  const retry = [...document.querySelectorAll<HTMLButtonElement>(".statusbar button")].find((button) => button.textContent === "Retry now");
-  require(!!retry, "Retry now is missing in the connection-error state");
-  retry!.click();
+  const retry = () => document.querySelector<HTMLButtonElement>(".statusbar .machines-retry");
+  require(retry()?.getAttribute("aria-label") === "Retry now" && retry()?.title === "Retry now", "Machine retry lost its accessible label or tooltip");
+  require(retry()?.textContent === "" && !!retry()?.querySelector("svg"), "Machine retry must show only the refresh icon");
+  retry()!.click();
   log("statusbar retry clicked");
 
   batch("probing");
   log("statusbar probing applied");
   await until(() => machines()?.textContent === "4/5" && machines()?.title.includes("build-02: checking") || false, "the checking machine counter did not render");
-  require(![...document.querySelectorAll<HTMLButtonElement>(".statusbar button")].some((button) => button.textContent === "Retry now"), "Retry now shows without a connection error");
+  require(!retry(), "Machine retry shows without a connection error");
   log("statusbar calm checks passed");
 
   const gap = document.querySelector(".statusbar .grow")!;

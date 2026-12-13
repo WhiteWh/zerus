@@ -6,7 +6,7 @@ import { MachineLabel } from "../components/MachineLabel";
 import { Icon } from "../lib/icons";
 import type { Inspection, ProgramStopResult } from "../../store/terminationCleanup";
 import { terminationCleanupInspect } from "../../bridge";
-import { cleanup, cleanupDialog, closeCleanup, clearCleanupResults, dismissCleanup, groupCleanupRows, checkCleanup, removeCleanup, emptyConsents, type CleanupRow } from "../../store/terminationCleanup";
+import { cleanup, cleanupDialog, closeCleanup, openCleanup, clearCleanupResults, dismissCleanup, groupCleanupRows, checkCleanup, removeCleanup, emptyConsents, type CleanupRow } from "../../store/terminationCleanup";
 import { activityLabel } from "../../store/backgroundTasks";
 import { anyCleanupRestore, cleanupRestoring, restoreCleanupRow } from "../../store/cleanupNotices";
 import { tr } from "../../i18n";
@@ -56,7 +56,7 @@ export default function WorktreeCleanup() {
   // lands only while its exact row, revision and path are still selected.
   const liveKey = createMemo(() => {
     const row = current();
-    return row && !row.busy && (retainedStop()?.can_check ?? ["kept", "review"].includes(row.status))
+    return row && !cleanupDialog()?.decision && !row.busy && (retainedStop()?.can_check ?? ["kept", "review"].includes(row.status))
       ? JSON.stringify([row.id, cleanup().revision, row.path]) : undefined;
   });
   const [live, setLive] = createSignal<{ key: string; state: "loading" | "ready" | "failed"; review?: Inspection["review"]; stop?: ProgramStopResult }>();
@@ -121,6 +121,36 @@ export default function WorktreeCleanup() {
   };
   const targets = createMemo(() => folders().filter((folder) => folder.status !== "unknown" && folder.primary.ready));
   const consented = () => (!cleanup().required.local_files || consents().local_files) && (!cleanup().required.discard_changes || consents().discard_changes) && (!cleanup().required.unchecked_processes || consents().unchecked_processes);
+  // The backend's removal action covers every ready folder at this
+  // revision. Never present a single-folder decision for a broader write.
+  const decision = createMemo(() => {
+    const initial = cleanupDialog()?.decision;
+    if (!initial) return;
+    const { id, path, branch, folder_key } = initial.row;
+    if (cleanup().rows.some((r) => r.id !== id && (r.ready || r.folder_key === folder_key && r.status === "unknown"))) return;
+    const row = cleanup().rows.find((r) => r.id === id);
+    if (!row || row.path !== path || row.branch !== branch || row.folder_key !== folder_key || row.program_stop_check || row.can_force) return;
+    // Keep the summary mounted during the fresh review. Its old counts
+    // are for display only and never enable the Remove button.
+    if (row.busy && ["checking", "removing"].includes(row.status) ||
+        row.status === "kept" && cleanup().revision === initial.revision) return initial.row;
+    if (row.ready && row.status === "ready" && row.local_files) return row;
+  });
+  const deciding = () => decision()?.ready && decision()?.status === "ready" && targets().length === 1;
+  createEffect(() => {
+    const active = cleanupDialog()?.decision;
+    if (!active || decision()) return;
+    const result = cleanup().rows.find((row) => row.id === active.row.id);
+    if (result?.status === "removed") closeCleanup();
+    else openCleanup(active.row.id);
+  });
+  const FileConsents = () => (
+    <Show when={!retainedStop()}><div class="bc-consent">
+          <Show when={targets().length && cleanup().required.local_files}><label class="check"><input type="checkbox" checked={consents().local_files} disabled={cleanup().busy} onChange={(e) => setConsents({ ...consents(), local_files: e.currentTarget.checked })} />{tr("Delete the local files outside Git too")}</label></Show>
+          <Show when={targets().length && cleanup().required.discard_changes}><label class="check"><input type="checkbox" checked={consents().discard_changes} disabled={cleanup().busy} onChange={(e) => setConsents({ ...consents(), discard_changes: e.currentTarget.checked })} />{tr("Permanently discard uncommitted and untracked files")}</label></Show>
+          <Show when={targets().length && cleanup().required.unchecked_processes}><label class="check" title={tr("Accept this uncertainty for this folder for five minutes. Known programs and sessions using the folder still prevent removal.")}><input type="checkbox" checked={consents().unchecked_processes} disabled={cleanup().busy} onChange={(e) => setConsents({ ...consents(), unchecked_processes: e.currentTarget.checked })} />{tr("Remove even if some running programs cannot be checked")}</label></Show>
+        </div></Show>
+  );
   const retirementHint = (row: CleanupRow) => !row.program_stop_check && ["expired", "source_unavailable", "holder_unavailable", "offer_unavailable"].includes(row.program_retirement ?? "") ? programReviewMessage(row.program_retirement) : undefined;
   // The mockup's one-line Result: the outcome and a short cause; the full
   // recorded reasons stay in the tooltip and the blocker groups below.
@@ -141,6 +171,7 @@ export default function WorktreeCleanup() {
   onCleanup(() => { dialog.close(); queueMicrotask(() => { if (origin?.isConnected) origin.focus(); }); });
   return <>
     <dialog ref={dialog} class="dlg su-dlg worktree-cleanup" style={{ width: "min(780px, calc(100vw - 32px))", position: "fixed", inset: "0", margin: "auto" }} aria-labelledby="cleanup-title" onCancel={closeCleanup} onClose={closeCleanup}>
+      <Show when={decision()} fallback={<>
       <div class="dlg-head"><Icon name="trash" size={18} class="accent" /><h2 id="cleanup-title">{tr("Remove working folders")}</h2><span class="grow" /><button class="icon-btn" aria-label={tr("Close")} onClick={closeCleanup}><Icon name="x" size={16} /></button></div>
       <div class="dlg-body bc-body">
         <Show when={cleanup().rows.length || cleanup().kept || cleanup().unknown} fallback={<p class="muted" role="status">{tr("No working folders need review.")}</p>}>
@@ -179,11 +210,7 @@ export default function WorktreeCleanup() {
             notes={notes()} archived={archivedCount()} disabled={cleanup().busy || anyCleanupRestore()} />
         </Show>
         <Show when={details()}><For each={currentFolder()?.rows}>{(row) => <pre class="bc-details mono">{row.details}</pre>}</For></Show>
-        <Show when={!retainedStop()}><div class="bc-consent">
-          <Show when={targets().length && cleanup().required.local_files}><label class="check"><input type="checkbox" checked={consents().local_files} disabled={cleanup().busy} onChange={(e) => setConsents({ ...consents(), local_files: e.currentTarget.checked })} />{tr("Delete the local files outside Git too")}</label></Show>
-          <Show when={targets().length && cleanup().required.discard_changes}><label class="check"><input type="checkbox" checked={consents().discard_changes} disabled={cleanup().busy} onChange={(e) => setConsents({ ...consents(), discard_changes: e.currentTarget.checked })} />{tr("Permanently discard uncommitted and untracked files")}</label></Show>
-          <Show when={targets().length && cleanup().required.unchecked_processes}><label class="check" title={tr("Accept this uncertainty for this folder for five minutes. Known programs and sessions using the folder still prevent removal.")}><input type="checkbox" checked={consents().unchecked_processes} disabled={cleanup().busy} onChange={(e) => setConsents({ ...consents(), unchecked_processes: e.currentTarget.checked })} />{tr("Remove even if some running programs cannot be checked")}</label></Show>
-        </div></Show>
+        <FileConsents />
         <Show when={cleanup().cleaning ?? cleanup().busy}><progress aria-label={tr("Removing working folders")} /></Show>
         </Show>
       </div>
@@ -194,6 +221,29 @@ export default function WorktreeCleanup() {
         <Show when={!retainedStop() && targets().length}><button type="button" class="btn solid-danger" disabled={cleanup().busy || anyCleanupRestore() || !consented()} onClick={() => void removeCleanup(consents())}>{tr("Remove %1 folders", targets().length)}</button></Show>
         <button type="button" class="btn primary" autofocus onClick={closeCleanup}>{tr("Close")}</button>
       </div>
+      </>}>{(row) => <>
+        <div class="dlg-head"><Icon name="folder" size={18} /><h2 id="cleanup-title">{tr("Keep this working folder?")}</h2></div>
+        <div class="dlg-body bc-body">
+          <div class="dlg-detail"><MachineLabel alias={row().machine} /> <span class="mono">{row().path}</span></div>
+          <p>{tr("The session is archived. The branch %1 will be kept.", row().branch)}</p>
+          <p class="tabular">{tr("Changed: %1, untracked: %2, local files or folders outside Git: %3",
+            row().local_files!.changed, row().local_files!.untracked, row().local_files!.ignored)}</p>
+          <button type="button" class="btn small" disabled={!deciding()} onClick={() => setInspect(row())}>{tr("Inspect files and commits…")}</button>
+          <Show when={deciding()} fallback={<p role="status" class="hint"><Icon name="loader-circle" size={12} class="su-spin" /> {cleanup().rows.some((r) => r.id === row().id && r.status === "removing") ? tr("Removing working folder…") : tr("Checking working folder…")}</p>}>
+            <FileConsents />
+          </Show>
+        </div>
+        <div class="dlg-foot">
+          <button type="button" class="btn solid-danger" disabled={!deciding() || cleanup().busy || anyCleanupRestore() || !consented()}
+            onClick={() => void removeCleanup(consents())}>{tr("Remove folder")}</button>
+          <span class="grow" />
+          <button type="button" class="btn primary" autofocus disabled={!deciding() || cleanup().busy} onClick={() => {
+            const id = row().id;
+            closeCleanup();
+            void dismissCleanup(id);
+          }}>{tr("Keep folder")}</button>
+        </div>
+      </>}</Show>
     </dialog>
     <Show when={inspect()}>{(row) => <CleanupInspection row={row()} close={() => setInspect(undefined)} />}</Show>
     <Show when={manual()}>{(row) => <RemoveAnywayDialog id={row().id} close={() => setManual(undefined)} />}</Show>

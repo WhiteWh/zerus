@@ -87,6 +87,28 @@ class NativeClaudeInput(unittest.TestCase):
     send = fixtures.InputTransport.send
     payload = fixtures.InputTransport.payload
 
+    def turn_requests_since(self, before):
+        # Claude 2.1.346 can issue a session-title inference on every
+        # message. Account for it separately, using the full native envelope
+        # so a prompt that quotes the title instructions still counts.
+        turns = []
+        offered = self.native_requests[before:]
+        for body in offered:
+            match body:
+                case {'tools': [], 'system': [*_, {'type': 'text', 'text': str(system)}],
+                      'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': str(prompt)}]}]} if (
+                        system.startswith('You are naming a coding session so the user can pick it out of a long list of sessions.')
+                        and prompt.startswith('<tools-used-before-summary>')
+                        and '</tools-used-before-summary>\n<session>\n' in prompt
+                        and '\n</session>\n\nWrite the title in the predominant language of the session' in prompt):
+                    continue
+                case _:
+                    turns.append(body)
+        if len(offered) != len(turns):
+            print('ZERUS_NATIVE_TITLE_CALLS=' + json.dumps(dict(
+                case=self.id(), total=len(offered), titles=len(offered) - len(turns), other=len(turns))), flush=True)
+        return turns
+
     def accepted(self, text):
         return sum(row.get('type') == 'user' and row.get('message', {}).get('content') == text
                    for row in native.records(self.record['transcript']))
@@ -184,7 +206,6 @@ class NativeClaudeInput(unittest.TestCase):
         self.assertEqual(receipt['native_input'],
                          {'prompt_id': rows[0]['promptId'], 'uuid': rows[0]['uuid']})
 
-    @unittest.skipUnless(sys.platform == 'linux', 'Linux PID namespace and procfs proof')
     def test_native_identity_send_and_its_pinned_claude_hook(self):
         # This whole fixture (agent, tmux, hooks and hgs) also runs in a
         # private PID namespace. No caller process outside it is required.
@@ -402,31 +423,45 @@ os.execv(TERMINAL[0], TERMINAL + args)
         self.assertEqual(json.loads(receipt.read_bytes())['status'], 'in_progress')
 
     def assert_pending_requests(self, before, text, model):
-        self.wait_for(lambda: len(self.native_requests) >= before + 1)
-        self.assertEqual(len(self.native_requests), before + 1, self.native_requests[before:])
-        self.assertEqual(self.native_requests[-1]['model'], model)
+        self.wait_for(lambda: self.turn_requests_since(before))
+        turns = self.turn_requests_since(before)
+        self.assertEqual(len(turns), 1, turns)
+        self.assertEqual(turns[0]['model'], model)
 
 
-@unittest.skipUnless(native.CLAUDE and sys.platform == 'linux', 'isolated native Linux Claude')
-class NativeClaudePidNamespace(unittest.TestCase):
-    def test_whole_install_runs_in_one_pid_namespace(self):
-        import os
-        import shutil
-        if not (unshare := shutil.which('unshare')):
-            self.skipTest('unshare is unavailable')
-        isolation = [unshare, '--user', '--map-current-user', '--pid', '--fork', '--mount-proc']
-        probe = subprocess.run([*isolation, 'true'], capture_output=True, text=True, timeout=5)
-        if probe.returncode:
-            self.skipTest(f'private user/PID namespace unavailable: {probe.stderr.strip()}')
-        # Keep a shell as PID 1 with the fixture and all its processes below it.
-        command = [*isolation, '/bin/sh', '-c', '"$@"; result=$?; exit "$result"', 'fixture',
-                   sys.executable, '-m', 'unittest',
-                   'test_claude_input_native.NativeClaudeInput.test_native_identity_send_and_its_pinned_claude_hook',
-                   'test_kimi_expiry.KimiExpiry.test_namespace_send_cannot_start_pre_send_compaction']
-        outcome = subprocess.run(command, cwd=Path(__file__).parent,
-                                 env=dict(os.environ, HGS_TEST_WHOLE_PID_NAMESPACE='1'),
-                                 capture_output=True, text=True, timeout=70)
-        self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
+# Only Linux has /proc PID namespaces. The cross-platform pinned-hook
+# case above runs natively on macOS too, with no skipped test in its inventory.
+if sys.platform == 'linux':
+    @unittest.skipUnless(native.CLAUDE, 'isolated native Linux Claude')
+    class NativeClaudePidNamespace(unittest.TestCase):
+        def test_whole_install_runs_in_one_pid_namespace(self):
+            import os
+            import shutil
+            cases = [
+                'test_claude_input_native.NativeClaudeInput.test_native_identity_send_and_its_pinned_claude_hook',
+                'test_kimi_expiry.KimiExpiry.test_namespace_send_cannot_start_pre_send_compaction',
+            ]
+            if os.environ.get('GITHUB_ACTIONS') == 'true':
+                # Hosted Ubuntu blocks unprivileged user mappings. The existing
+                # PID-namespace harness drops privileges before running tests and
+                # verifies that no inspection capabilities survived.
+                command = [sys.executable, str(fixtures.REPO / 'scripts/ci/worktree-tests.py'), *cases]
+            else:
+                if not (unshare := shutil.which('unshare')):
+                    self.skipTest('unshare is unavailable')
+                isolation = [unshare, '--user', '--map-current-user', '--pid', '--fork', '--mount-proc']
+                probe = subprocess.run([*isolation, 'true'], capture_output=True, text=True, timeout=5)
+                if probe.returncode:
+                    self.skipTest(f'private user/PID namespace unavailable: {probe.stderr.strip()}')
+                # Keep a shell as PID 1 with all fixture processes below it.
+                command = [*isolation, '/bin/sh', '-c', '"$@"; result=$?; exit "$result"', 'fixture',
+                           sys.executable, '-m', 'unittest', *cases]
+            outcome = subprocess.run(command, cwd=Path(__file__).parent,
+                                     env=dict(os.environ, HGS_TEST_WHOLE_PID_NAMESPACE='1'),
+                                     capture_output=True, text=True, timeout=70)
+            self.assertEqual(outcome.returncode, 0, outcome.stdout + outcome.stderr)
+            self.assertIn('Ran 2 tests', outcome.stderr)
+            self.assertNotIn('skipped=', outcome.stderr)
 
 
 # zerus-33caz: the shape of the stuck send, with synthetic identities. Three
@@ -533,9 +568,9 @@ class NativeClaudeTallInput(NativeClaudeInput):
         before = len(self.native_requests)
         receipt = self.send(payload)
         self.assertEqual(receipt['status'], 'submitted')
-        self.wait_for(lambda: len(self.native_requests) > before)
+        self.wait_for(lambda: self.turn_requests_since(before))
         self.assertEqual(self.send(payload), receipt)
-        self.assertEqual(len(self.native_requests), before + 1)
+        self.assertEqual(len(self.turn_requests_since(before)), 1)
 
     def test_an_eight_row_pane_still_submits_a_collapsed_two_line_paste(self):
         self.tmux('resize-window', '-t', self.pane, '-y', '8')
@@ -544,9 +579,9 @@ class NativeClaudeTallInput(NativeClaudeInput):
         before = len(self.native_requests)
         receipt = self.send(payload)
         self.assertEqual((receipt['status'], receipt['native']), ('submitted', 'transcript'))
-        self.wait_for(lambda: len(self.native_requests) > before)
+        self.wait_for(lambda: self.turn_requests_since(before))
         self.assertEqual(self.send(payload), receipt)
-        self.assertEqual(len(self.native_requests), before + 1)
+        self.assertEqual(len(self.turn_requests_since(before)), 1)
 
     def short_image_paste(self):
         from test_busy_input_native import screenshot_png

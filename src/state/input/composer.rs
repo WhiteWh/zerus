@@ -62,7 +62,7 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
                 .map(|row| styled_row(row).iter().map(|(ch, _)| ch).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            codex_draft(record, &plain, cursor_y)
+            codex_draft(record, &plain, cursor_y).or_else(|| codex_bordered_text(record, screen, cursor_y))
         }
         "qwen" => qwen_draft(screen, cursor_y),
         "hermes" => hermes_draft(screen, cursor_y),
@@ -72,6 +72,31 @@ pub(crate) fn read(record: &Value, screen: &str, cursor_x: usize, cursor_y: usiz
         Some(text) if !text.trim().is_empty() => Composer::Text(text),
         _ => Composer::Unknown,
     }
+}
+
+// The unshaded Codex composer puts a rule, rather than a blank row,
+// between the draft and status. Only accept one complete editable row
+// between matching rules with the cursor in it and the native footer.
+fn codex_bordered_text(record: &Value, screen: &str, y: usize) -> Option<String> {
+    let rows: Vec<_> = screen.lines().collect();
+    let width = codex_rule_width(rows.get(y.checked_sub(1)?)?)?;
+    if width < 12 || codex_rule_width(rows.get(y + 1)?)? != width {
+        return None;
+    }
+    let plain = |row: &str| styled_row(row).iter().map(|(ch, _)| ch).collect::<String>();
+    let [footer, rest @ ..] = rows.get(y + 2..)? else { return None };
+    if !codex_status_row(&plain(footer), codex_footer_model(record))
+        || !matches!(rest, [] | [_])
+        || rest.first().is_some_and(|row| !codex_warning_footer(row) && !codex_shortcuts_footer(&plain(row)))
+    {
+        return None;
+    }
+    let cells = styled_cells(rows[y], &mut TerminalStyle::default());
+    let [('›' | '»', marker), (' ', _), text @ ..] = cells.as_slice() else { return None };
+    if marker.dim || marker.inverse || text.iter().any(|(_, cell)| cell.dim || cell.inverse || cell.background) {
+        return None;
+    }
+    Some(text.iter().map(|(ch, _)| ch).collect::<String>().trim_end().to_owned())
 }
 
 /// Claude Code's composer between its two rules (zerus-wkj9l.3): the cursor
@@ -159,6 +184,24 @@ mod tests {
         assert_eq!(read(&record("kimi"), kimi, 26, 1), Composer::Text("[paste #1 +36 lines]\nsecond line".into()));
         let kimi_empty = " ╭──────────────────────────────╮\n │ >                            │\n ╰──────────────────────────────╯\n Never Ask  fixture";
         assert_eq!(read(&record("kimi"), kimi_empty, 5, 1), Composer::Empty);
+    }
+
+    #[test]
+    fn codex_bordered_paste_needs_its_own_cursor_rules_and_status() {
+        let rule = "─".repeat(95);
+        let frame = format!("{rule}\n\x1b[1m›\x1b[0m [Pasted Content 2684 chars]\n{rule}\n  GPT-6.1-Sol default · /fixture\n    ⚠ 1 warning · f2 to view");
+        let record = record("codex");
+        assert_eq!(read(&record, &frame, 29, 1), Composer::Text("[Pasted Content 2684 chars]".into()));
+        assert_eq!(read(&record, &frame, 29, 2), Composer::Unknown);
+        for bad in [
+            frame.replacen('─', " ", 1),
+            frame.replace("GPT-6.1-Sol", "unknown"),
+            frame.replace("⚠ 1 warning · f2 to view", "unrecognized menu"),
+            frame.replace("[Pasted", "\x1b[2m[Pasted"),
+            frame.replace("›", "› hidden\n  continuation"),
+        ] {
+            assert_eq!(read(&record, &bad, 29, 1), Composer::Unknown, "{bad}");
+        }
     }
 
     #[test]

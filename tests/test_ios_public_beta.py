@@ -59,8 +59,15 @@ class FakeASC:
 
     def request(self, method, path, query=None, body=None):
         if method == 'GET':
-            assert path == '/v1/builds/build-1/buildBetaDetail'
-            return {'data': linked(row('buildBetaDetails', 'detail-1', externalBuildState=self.external), 'build', 'builds', 'build-1')}
+            if path == '/v1/builds/build-1/buildBetaDetail':
+                detail = row('buildBetaDetails', 'detail-1', externalBuildState=self.external)
+                detail['relationships'] = {'build': {'links': {
+                    'related': 'https://api.appstoreconnect.apple.com/v1/buildBetaDetails/detail-1/build',
+                }}}
+                return {'data': detail}
+            if path == '/v1/buildBetaDetails/detail-1/relationships/build':
+                return {'data': {'type': 'builds', 'id': 'build-1'}}
+            raise AssertionError(path)
         self.writes.append((method, path, body))
         if not self.lost:
             if path.startswith('/v1/betaBuildLocalizations'): self.notes = self.localization = True
@@ -82,6 +89,17 @@ class Promotion(unittest.TestCase):
 
     def monitor(self, **kwargs):
         return beta.Monitor(FakeASC(**kwargs), '0.4.1', '2123')
+
+    def test_beta_detail_with_links_only_uses_the_exact_reverse_linkage(self):
+        monitor = self.monitor(member=True, review='APPROVED')
+        with patch.object(monitor.client, 'request', wraps=monitor.client.request) as request:
+            monitor.snapshot().health()
+        self.assertEqual([call.args for call in request.call_args_list], [
+            ('GET', '/v1/builds/build-1/buildBetaDetail'),
+            ('GET', '/v1/buildBetaDetails/detail-1/relationships/build'),
+        ])
+        self.assertEqual(monitor.external, 'BETA_APPROVED')
+        self.assertEqual(monitor.client.writes, [])
 
     def intent(self, monitor, action, filename=None):
         path = self.root/(filename or action+'.json')
@@ -349,7 +367,7 @@ class RequestsAndWorkflow(unittest.TestCase):
             ('/v1/betaBuildLocalizations', 'build', 'localization.build', 'builds'),
             ('/v1/betaGroups/group-1/builds', None, 'group.member', 'builds'),
             ('/v1/builds/build-1/buildBetaDetail', None, 'detail.resource', 'buildBetaDetails'),
-            ('/v1/builds/build-1/buildBetaDetail', 'build', 'detail.build', 'builds'),
+            ('/v1/buildBetaDetails/detail-1/relationships/build', None, 'detail.build', 'builds'),
             ('/v1/betaAppReviewSubmissions', None, 'review.resource', 'betaAppReviewSubmissions'),
             ('/v1/betaAppReviewSubmissions', 'build', 'review.build', 'builds'),
         )
@@ -408,10 +426,10 @@ class RequestsAndWorkflow(unittest.TestCase):
         self.assertEqual(run('check', '/v1/betaGroups', 'app', wrong_type),
                          (1, prefix + 'Unexpected ASC resource type\n'))
         self.assertEqual(run('status', None, None, {}), (0, ''))
-        detail = '/v1/builds/build-1/buildBetaDetail'
-        self.assertEqual(run('status', detail, 'build', {'id': 'bad id'}),
+        linkage = '/v1/buildBetaDetails/detail-1/relationships/build'
+        self.assertEqual(run('status', linkage, None, {'id': 'bad id'}),
                          (1, prefix + 'Invalid ASC resource identity\n'))
-        self.assertEqual(run('status', detail, 'build', {'id': 'other-build'}),
+        self.assertEqual(run('status', linkage, None, {'id': 'other-build'}),
                          (1, prefix + 'Beta detail belongs to another build\n'))
         self.assertNotIn('[check=', summary.read_text())
 

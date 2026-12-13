@@ -178,8 +178,9 @@ class NativeClaudeUsageLimit(unittest.TestCase):
         # The error is drawn before the modal. Wait for the complete panel;
         # sending a slash command during that transition can hit the new modal.
         third = 'Ask your admin for more usage' if self.team_account else 'Switch to usage credits'
-        self.wait_for(lambda: all(text in self.screen() for text in [
-            'Enter to confirm · Esc to cancel', third, 'Wait here, then continue automatically']))
+        # Claude Code 2.1.341 prints the footer in lowercase.
+        self.wait_for(lambda: all(text in self.screen().lower() for text in [
+            'enter to confirm · esc to cancel', third.lower(), 'wait here, then continue automatically']))
         history = next(config.glob('projects/*/*.jsonl'))
         self.conversation_id = history.stem
         pid = int(self.tmux('display-message', '-p', '-t', self.pane, '#{pane_pid}'))
@@ -220,12 +221,18 @@ class NativeClaudeUsageLimit(unittest.TestCase):
         self.assertEqual(self.answer(payload), receipt)
         self.assertEqual(self.requests, before)
 
-    def test_wait_is_an_explicit_native_choice_without_provider_retry(self):
+    def test_wait_is_an_explicit_native_choice_that_adds_no_retry(self):
         before = list(self.requests)
         receipt = self.answer(self.payload('Wait here'))
         self.assertEqual(receipt['status'], 'answered')
         self.assertIn('Claude Code will continue automatically', self.screen())
-        self.assertEqual(self.requests, before)
+        # Claude Code 2.1.346 asks the provider once more on its own after this
+        # choice, exactly as after a person's keys; 2.1.341 and earlier send
+        # nothing. The failed turn is not submitted again: it stays the error.
+        self.assertEqual(self.requests[:len(before)], before)
+        self.assertLessEqual(len(self.requests), len(before) + 1)
+        state = self.inspect()
+        self.assertEqual((state['phase'], state['pending_questions']), ('error', []))
 
     def test_credits_hands_off_to_native_billing_without_confirming_purchase(self):
         before = [r for r in self.requests if r[0] == 'POST']

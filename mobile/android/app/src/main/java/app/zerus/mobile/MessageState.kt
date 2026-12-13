@@ -9,7 +9,9 @@ data class OutgoingMessage(val requestId: String, val target: Target, val text: 
     val attachments: List<Attachment>, val createdAt: Double, val status: String = "sending",
     val submittedAt: Double = 0.0, val submittedText: String = "", val error: String = "",
     val deliveryDismissed: Boolean = false, val sendIntent: SendIntent? = null, val sendReceiptProof: SendReceiptProof? = null, val sendCorrelation: SendCorrelation? = null, val coverage: OutgoingCoverage? = null,
-    val nativeSendIntent: NativeSendIntent? = null, val nativeSendProof: NativeSendProof? = null) {
+    val nativeSendIntent: NativeSendIntent? = null, val nativeSendProof: NativeSendProof? = null,
+    val removedFromDrafts: Boolean = false) {
+    val inDrafts get() = !removedFromDrafts && status in setOf("sending", "uncertain", "failed")
     fun recover() = if (status == "sending" || nativeSendIntent!=null && status in setOf("submitted","recorded") && !NativeSendOutcome.confirmed(this)) copy(status = "uncertain", error = "Delivery was interrupted. Check its receipt before sending again.", deliveryDismissed = false) else this
     fun belongsTo(current: Target): Boolean {
         val needsProof = target.sessionId.isBlank() && current.sessionId.isNotBlank()
@@ -37,7 +39,8 @@ fun Target.resolvesTo(current: Target): Boolean =
         copy(conversation = current.conversation).sameDurableIdentity(current)
 
 /** The entire draft -> immutable outbox -> empty composer transition is one encrypted commit. */
-data class MessageState(val drafts: List<Draft> = emptyList(), val outgoing: List<OutgoingMessage> = emptyList(), val pickerDraft: Draft? = null, val pickerId: String = "", val contextOperations: List<ContextOperation> = emptyList(), val sessionActions: List<SessionAction> = emptyList(), val conversationIndex: List<IndexedConversation> = emptyList(), val terminalBuffers:List<TerminalBuffer> = emptyList(), val machineAliases:List<MachineAlias> = emptyList(), val machineColors:List<MachineColorOverride> = emptyList(), val speechAppliedIds:List<String> = emptyList()) {
+data class MessageState(val drafts: List<Draft> = emptyList(), val outgoing: List<OutgoingMessage> = emptyList(), val pickerDraft: Draft? = null, val pickerId: String = "", val contextOperations: List<ContextOperation> = emptyList(), val sessionActions: List<SessionAction> = emptyList(), val conversationIndex: List<IndexedConversation> = emptyList(), val terminalBuffers:List<TerminalBuffer> = emptyList(), val machineAliases:List<MachineAlias> = emptyList(), val machineColors:List<MachineColorOverride> = emptyList(), val speechAppliedIds:List<String> = emptyList(),
+    val projectIndex: List<IndexedProject> = emptyList()) {
     internal fun hasPendingSessionAction(target: Target) =
         sessionActions.any { it.blocksSending && it.target.sameDurableIdentity(target) }
 
@@ -119,11 +122,13 @@ object MessageCodec {
         if(value.has("send_correlation")) SendCorrelation(value.getJSONObject("send_correlation").toString()) else null,
         if(value.has("coverage")) OutgoingCoverage.decode(value.getJSONObject("coverage")) else null,
         if(value.has("native_send_intent")) NativeSendIntent.decode(value.getJSONObject("native_send_intent")) else null,
-        if(value.has("native_send_proof")) NativeSendProof(value.getString("native_send_proof")) else null).recover()
+        if(value.has("native_send_proof")) NativeSendProof(value.getString("native_send_proof")) else null,
+        value.opt("removed_from_drafts") == true && value.opt("delivery_dismissed") == true && value.string("status") != "sending").recover()
     fun outgoingJson(message: OutgoingMessage) = targetJson(message.target).put("request", message.requestId).put("text", message.text)
         .put("attachments", JSONArray(message.attachments.map(Attachment::toJson))).put("created", message.createdAt).put("status", message.status)
         .put("submitted", message.submittedAt).put("submitted_text", message.submittedText).put("error", message.error)
         .put("delivery_dismissed", message.deliveryDismissed).also { value ->
+            if (message.removedFromDrafts) value.put("removed_from_drafts", true)
             message.sendIntent?.let { value.put("send_intent",it.json()) }
             message.sendReceiptProof?.let { value.put("send_receipt_proof",it.json()) }
             message.sendCorrelation?.let { value.put("send_correlation",it.json()) }
@@ -151,7 +156,8 @@ object MessageCodec {
     fun state(value: JSONObject) = MessageState(value.optJSONArray("drafts")?.objects().orEmpty().map(::draft),
         value.optJSONArray("outgoing")?.objects().orEmpty().map(::outgoing), value.optJSONObject("picker")?.let(::draft), value.string("picker_id"),
         value.optJSONArray("context_operations")?.objects().orEmpty().map(::contextOperation),
-        SessionNotificationPreferences.boundedProofs(value.optJSONArray("session_actions")?.objects().orEmpty().map { SessionAction(it.getString("request"), target(it), it.getString("operation"), it.getString("arguments"), it.getString("status"), it.optLong("created"), it.string("error"), it.optJSONObject("result_target")?.let(::target), it.string("pending_id"),it.string("apply_attempt_id"),it.string("result_path"),it.string("confirmed_notification_preference")).recover() }), value.optJSONArray("conversation_index")?.objects().orEmpty().take(1000).map(ConversationIndex::decode),value.optJSONArray("terminal_buffers")?.objects().orEmpty().map(TerminalBuffers::decode),value.optJSONArray("machine_aliases")?.objects().orEmpty().map(MachineNames::decode),MachineColors.decodeArray(value.optJSONArray("machine_colors")), value.optJSONArray("speech_applied_ids")?.let { ids -> (0 until ids.length()).map { ids.getString(it) }.takeLast(100) }.orEmpty())
+        SessionNotificationPreferences.boundedProofs(value.optJSONArray("session_actions")?.objects().orEmpty().map { SessionAction(it.getString("request"), target(it), it.getString("operation"), it.getString("arguments"), it.getString("status"), it.optLong("created"), it.string("error"), it.optJSONObject("result_target")?.let(::target), it.string("pending_id"),it.string("apply_attempt_id"),it.string("result_path"),it.string("confirmed_notification_preference"),it.optLong("favorite_revision",-1).takeIf { revision -> revision >= 0 }).recover() }), value.optJSONArray("conversation_index")?.objects().orEmpty().take(1000).map(ConversationIndex::decode),value.optJSONArray("terminal_buffers")?.objects().orEmpty().map(TerminalBuffers::decode),value.optJSONArray("machine_aliases")?.objects().orEmpty().map(MachineNames::decode),MachineColors.decodeArray(value.optJSONArray("machine_colors")), value.optJSONArray("speech_applied_ids")?.let { ids -> (0 until ids.length()).map { ids.getString(it) }.takeLast(100) }.orEmpty(),
+        value.optJSONArray("project_index")?.objects().orEmpty().take(IndexedProject.limit).map(IndexedProject::decode))
     fun stateJson(state: MessageState) = JSONObject().put("drafts", JSONArray(state.drafts.map(::draftJson)))
         .put("outgoing", JSONArray(state.outgoing.map(::outgoingJson))).put("picker", state.pickerDraft?.let(::draftJson) ?: JSONObject.NULL).put("picker_id", state.pickerId).put("context_operations", JSONArray(state.contextOperations.map(::contextOperationJson)))
         .put("session_actions", JSONArray(state.sessionActions.map { action ->
@@ -159,7 +165,9 @@ object MessageCodec {
                 .put("status", action.status).put("created", action.createdAt).put("error", action.error)
                 .put("result_target", action.resultTarget?.let(::targetJson) ?: JSONObject.NULL).put("pending_id", action.pendingId).put("apply_attempt_id",action.applyAttemptId).put("result_path",action.resultPath)
                 .put("confirmed_notification_preference",action.confirmedNotificationPreference)
+                .put("favorite_revision",action.confirmedFavoriteRevision)
         })).put("conversation_index", JSONArray(state.conversationIndex.map(ConversationIndex::encode))).put("terminal_buffers",JSONArray(state.terminalBuffers.map(TerminalBuffers::encode))).put("machine_aliases",JSONArray(state.machineAliases.map(MachineNames::encode))).put("machine_colors",JSONArray(state.machineColors.map(MachineColors::encode))).put("speech_applied_ids", JSONArray(state.speechAppliedIds))
+        .put("project_index", JSONArray(state.projectIndex.map(IndexedProject::encode)))
 }
 
 object ConversationMerge {

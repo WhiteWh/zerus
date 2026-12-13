@@ -90,7 +90,7 @@ fn clock_child() {
         observed("silent watch hello", &service, || {
             let settled = {
                 let dirty = service.shared.dirty.lock().unwrap();
-                dirty.running.is_none() && dirty.pending.is_empty()
+                dirty.running.is_empty() && dirty.pending.is_empty()
             };
             greeted.load(Ordering::Acquire)
                 && service.snapshot().connected

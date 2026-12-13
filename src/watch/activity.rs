@@ -5,6 +5,7 @@ use crate::state::watch_source::TranscriptTail;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use zerus_watch_protocol as protocol;
 
@@ -55,6 +56,7 @@ pub(super) struct Subscription {
     pub transcript: Option<TranscriptTail>,
     /// When to look for the transcript again after none was found.
     pub transcript_at: Instant,
+    pub backfill: Option<Backfill>,
     /// The `event` revision and digest of each message ID sent, oldest first.
     pub messages: VecDeque<(String, u64, Digest32)>,
     /// P1.5: the token of the summary refresh running on a thread; only its
@@ -88,6 +90,7 @@ impl Subscription {
             journal: None,
             transcript: None,
             transcript_at: Instant::now(),
+            backfill: None,
             messages: VecDeque::new(),
             inspecting: None,
             index: Some(Default::default()),
@@ -110,6 +113,66 @@ impl Subscription {
             self.messages.pop_front();
         }
         changed.then_some(rev)
+    }
+}
+
+/// At most one background reader per watch. Dropping this subscription or
+/// changing its source cancels the job after the current bounded page.
+pub(super) struct Backfill {
+    generation: String,
+    lifetime: Arc<()>,
+    done: Option<mpsc::Receiver<bool>>,
+}
+
+impl Backfill {
+    pub(super) fn schedule(sub: &mut Subscription, value: &Value) {
+        let window = &value["provider_window"];
+        let generation = window["generation"].as_str().filter(|_| window["pending"] == true);
+        if sub.backfill.as_ref().map(|b| b.generation.as_str()) != generation {
+            sub.backfill = generation.map(|generation| Self {
+                generation: generation.to_owned(), lifetime: Arc::new(()), done: None,
+            });
+        }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.done.is_some()
+    }
+
+    pub(super) fn poll(sub: &mut Subscription, available: &mut bool) {
+        let Some(job) = sub.backfill.as_mut() else { return };
+        if let Some(done) = &job.done {
+            match done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(progress) => sub.dirty |= progress,
+                Err(_) => (),
+            }
+            sub.backfill = None;
+            return;
+        }
+        if !*available { return }
+        let generation = job.generation.clone();
+        let active = Arc::downgrade(&job.lifetime);
+        let name = sub.name.clone();
+        let (send, done) = mpsc::channel();
+        let launched = std::thread::Builder::new().name("activity-offsets".into()).spawn(move || {
+            let mut progress = false;
+            if let Ok(Some(timeline)) = crate::state::watch_source::timeline(&name) {
+                for _ in 0..8 {
+                    if active.strong_count() == 0 { return }
+                    let Ok(more) = timeline.backfill(&generation) else { break };
+                    progress = true;
+                    if !more { break }
+                }
+            }
+            let _ = send.send(progress);
+        });
+        if launched.is_ok() {
+            job.done = Some(done);
+            *available = false;
+        } else {
+            sub.backfill = None;
+        }
     }
 }
 

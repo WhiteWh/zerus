@@ -244,7 +244,7 @@ impl Runtime {
                         changes.push(change);
                     }
                 }
-                Err(_) => {
+                Err(error) => {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     self.creation.reject(&event);
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -271,7 +271,7 @@ impl Runtime {
                     self.attention.reject_event(&event);
                     self.details.reject(&event, seq);
                     broker.invalidate(&self.producer, &event.packet);
-                    self.fleet.reject(&event);
+                    self.fleet.reject(&event, super::feed::capacity_error(&error));
                 }
             }
         }

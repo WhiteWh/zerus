@@ -151,6 +151,11 @@ import test_codex_update
 import test_external_agents_native
 
 class RateLimitResponse(test_external_agents_native.Response):
+    def do_GET(self):
+        # Ask the built-in provider to fall back to the local Responses SSE endpoint.
+        self.protocol_version = 'HTTP/1.1'
+        self.send_error(426 if self.headers.get('Upgrade', '').lower() == 'websocket' else 404)
+
     def send_header(self,key,value):
         super().send_header(key,value)
         if key=='Content-Type':
@@ -170,6 +175,18 @@ class NativeCodexRateLimit(unittest.TestCase):
     inspect=Questions.inspect
     answer=Questions.answer
     payload=CodexRateLimit.payload
+
+    native_provider = 'openai'
+
+    def prepare_native_hooks(self):
+        # Codex now offers its lower-cost model only for the built-in
+        # provider. Keep all Responses traffic on the private loopback server.
+        self.assertRegex(self.provider_url, r'^http://127\.0\.0\.1:\d+/v1$')
+        config = self.native_home / 'config.toml'
+        config.write_text(config.read_text().replace('model_provider="fixture"',
+            'model_provider="openai"\nopenai_base_url=' + json.dumps(self.provider_url)))
+        (self.native_home / 'auth.json').write_text(json.dumps({'OPENAI_API_KEY': 'fixture-key'}))
+        self.env.update(OPENAI_BASE_URL=self.provider_url, OPENAI_API_KEY='fixture-key')
 
     def setUp(self):
         server=http.server.ThreadingHTTPServer(('127.0.0.1',0),RateLimitResponse)

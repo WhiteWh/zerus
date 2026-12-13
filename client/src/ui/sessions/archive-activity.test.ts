@@ -145,6 +145,17 @@ describe("the Activity view with a read-only source", () => {
     expect(readsOlder(live)).toBe(true);
   });
 
+  it("leaves instructions to the visible question card until it goes away", () => {
+    const live = readOnlySource({ readOnly: undefined });
+    const view = vi.spyOn(composer, "view");
+    try {
+      view.mockReturnValue({ question: { card: "codex-trust:fixture" } } as ComposerView);
+      expect(paneStates(live, rows[1]).attention).toBe(false);
+      view.mockReturnValue({ question: null } as ComposerView);
+      expect(paneStates(live, rows[1]).attention).toBe(true);
+    } finally { view.mockRestore(); }
+  });
+
   it("keeps a transient delay silent and reports a service disconnect as offline", () => {
     const live = readOnlySource({ readOnly: undefined });
     const service = {

@@ -340,10 +340,10 @@ fn rendered_paste(pasted: &str, rows: &[String], height: usize) -> Option<String
                 |(id, count)| {
                     number(id)
                         && lines > 1
-                        && count
-                            .strip_suffix(" lines")
-                            .and_then(|count| count.parse().ok())
-                            == Some(lines - 1)
+                        // 2.1.346 renders "+1 line", older versions "+1 lines".
+                        && ((lines == 2 && count == "1 line")
+                            || count.strip_suffix(" lines").and_then(|count| count.parse().ok())
+                                == Some(lines - 1))
                 },
             )
         });
@@ -1779,6 +1779,13 @@ mod tests {
         assert!(still_tall(&one(PASTED_8, 35, 6), single, single));
         let two = "Short first line of the fixture.\nShort third line of the fixture.";
         assert_eq!(settle_tall(&one(PLACEHOLDER_8, 27, 6), two).as_deref(), Ok("[Pasted text #1 +1 lines]"));
+        let singular = PLACEHOLDER_8.replace("+1 lines", "+1 line");
+        let frame = one(&singular, 26, 6);
+        assert_eq!(settle_tall(&frame, two).as_deref(), Ok("[Pasted text #1 +1 line]"));
+        assert!(settle_tall(&frame, single).is_err());
+        assert!(settle_tall(&frame, &format!("{two}
+extra")).is_err());
+        assert!(settle_tall(&one(&singular.replace("+1 line", "+2 line"), 26, 6), two).is_err());
         // So does a full pane, and the check is Claude's alone.
         assert!(!cut("claude", EMPTY, 21));
         assert!(!cut("codex", EMPTY_7, 6));

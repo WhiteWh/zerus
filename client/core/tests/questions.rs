@@ -1453,3 +1453,45 @@ fn task_466_a_claude_bypass_permissions_warning_is_answerable_from_its_card() {
     assert!(zerus_client_core::approvals::automatic::once("claude", &raw).is_none(),
         "an automatic approval never answers the warning");
 }
+
+fn universal(can_answer: bool) -> Value {
+    json!({"question_id":"native-prompt:fixture","question_hash":"fixture","source":"native_prompt",
+        "can_answer":can_answer,"answer_transport":if can_answer {"claude_tui"} else {""},
+        "answer_unavailable_reason":if can_answer {""} else {"Answer this in Terminal."},
+        "questions":[{"id":"prompt","header":"Terminal","question":"Security notes:","body":"1. Claude can make mistakes.",
+            "multi_select":false,"allow_other":false,"options":[{"id":"continue","label":"Continue"}]}]})
+}
+
+#[test]
+fn a_universal_card_is_answerable_and_translates_continue() {
+    let form = question(universal(true));
+    let view = card(&form, &AnswerDraft::default(), &ctx());
+    let option = &view.forms[0].options[0];
+    assert_eq!(
+        (option.id.as_str(), option.enabled, option.checked),
+        ("continue", true, false)
+    );
+    // The label is Zerus's own catalog source, not the verbatim text the card carries.
+    assert_eq!(option.label.source.as_ref(), "Continue");
+    assert_eq!(option.label.english(), "Continue");
+    assert!(view.submit.visible);
+}
+#[test]
+fn a_read_only_universal_card_lists_its_options() {
+    let mut raw = universal(false);
+    raw["questions"][0]["options"] =
+        json!([{"id":"1","label":"Opus"},{"id":"2","label":"Sonnet","description":"Fast"}]);
+    let form = question(raw.clone());
+    let view = card(&form, &AnswerDraft::default(), &ctx());
+    assert_eq!(view.forms[0].options.len(), 2);
+    assert!(view.forms[0].options.iter().all(|option| !option.enabled));
+    assert!(!view.submit.visible);
+    assert!(view.status.english().contains("Terminal"));
+}
+#[test]
+fn a_body_refresh_keeps_a_universal_cards_form() {
+    let old = question(universal(true));
+    let mut raw = universal(true);
+    raw["questions"][0]["body"] = json!("Rewrapped");
+    assert!(q::same_form(&old, &question(raw)));
+}

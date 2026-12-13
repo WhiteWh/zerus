@@ -759,6 +759,8 @@ mod tests {
             || regex::Regex::new(r"\bstats\.complete\b")
                 .unwrap()
                 .replace_all(production, "")
+                // The joined generation belongs to the listing metadata store.
+                .replace("ON g.generation=m.generation AND g.complete=1 WHERE m.id=1", "")
                 .contains(".complete")
     }
 
@@ -766,7 +768,9 @@ mod tests {
     fn listing_repair_exception_only_covers_its_own_completion_field() {
         let file = "src/state/listing_metadata/repair.rs";
         let witness = "const CONTROL_DIRS: &[&str] = &[\"labels\"]; stats.complete = true;";
+        let witness = &format!("{witness}\nON g.generation=m.generation AND g.complete=1 WHERE m.id=1");
         assert!(!is_label_index_reader(file, witness));
+        assert!(is_label_index_reader(file, &witness.replace("m.id=1", "m.id=2")));
         assert!(is_label_index_reader("src/state/other.rs", witness));
         let reader = format!(
             "{witness}\nfn read_index(root: &Path) {{ std::fs::read(root.join(\"labels\").join(\".complete\")); }}"

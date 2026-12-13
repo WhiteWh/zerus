@@ -212,6 +212,7 @@ export function stateText(u: Usage) {
   if (s === "credentials_locked") return tr("Saved sign-in is in the locked macOS Keychain. Unlock it in Keychain Access, then refresh.");
   if (s === "desktop_session_unavailable") return tr("Saved sign-in requires the Mac desktop session. Log in to macOS and check the HGS installation, then refresh.");
   if (s === "credentials_unavailable") return tr("The saved Keychain sign-in could not be used. Check account access or sign in again.");
+  if (s === "unavailable" && u.provider === "opencode") return tr("The limits of this OpenCode session could not be read.");
   return tr("Usage is unavailable from this provider. Open its native account page or refresh after signing in.");
 }
 

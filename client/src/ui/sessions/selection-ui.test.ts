@@ -136,6 +136,25 @@ describe("selectionMenu", () => {
 
 describe("visibleSelected", () => {
   const card = (key: string) => ({ type: "card", id: key, session: { key } as never, expandable: false, expanded: false, compactRow: false }) as never;
+  it("does not subscribe to missing keys and keeps the visible order for sparse and large selections", async () => {
+    const { visibleSelected } = await import("./selection-ui");
+    const rows = Array.from({ length: 64 }, (_, i) => card("s" + i));
+    const selected = new Proxy<Record<string, boolean>>({}, {
+      get(target, key: string) {
+        if (!(key in target)) throw new Error("Read an unselected session");
+        return target[key];
+      },
+    });
+    const indexOf = (key: string) => key.startsWith("s") ? Number(key.slice(1)) : undefined;
+    expect(visibleSelected(rows, selected, indexOf)).toEqual([]);
+    selected.s33 = true; selected.s2 = true; selected.hidden = true;
+    selected.s4 = false;
+    expect(visibleSelected(rows, selected, indexOf).map(s => s.key)).toEqual(["s2", "s33"]);
+    for (let i = 20; i >= 0; i--) selected["s" + i] = true;
+    expect(visibleSelected(rows, selected, indexOf).map(s => s.key)).toEqual([
+      ...Array.from({ length: 21 }, (_, i) => "s" + i), "s33",
+    ]);
+  });
   it("counts only the listed card rows whose key is selected", async () => {
     const { visibleSelected } = await import("./selection-ui");
     const listed = [{ type: "header", id: "h:p" } as never, card("a"), card("b"), { type: "child", id: "a/c" } as never];

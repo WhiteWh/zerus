@@ -289,11 +289,11 @@ fn stop_waits_for_original_worker_and_resource_custody() {
     assert_eq!(f.runtime.status()["updates"]["available"], false);
 }
 #[test]
-fn retained_pipe_lease_refuses_quiet_and_future_admission() {
-    let retained = Arc::new(Mutex::new(None));
+fn maintenance_drain_waits_for_each_original_pipe_after_the_worker_joins() {
+    let retained = Arc::new(Mutex::new(Vec::new()));
     let output = retained.clone();
     let mut f = Fixture::new(Arc::new(move |_, _, lease| {
-        *output.lock().unwrap() = Some(lease);
+        output.lock().unwrap().extend([lease.clone(), lease]);
         Answer::Update(Box::new(projected()))
     }));
     f.configure(update(true), Value::Null);
@@ -301,10 +301,24 @@ fn retained_pipe_lease_refuses_quiet_and_future_admission() {
     f.settle(|r| r.error == Some("maintenance_io_unknown"));
     assert!(!f.runtime.drained());
     assert_eq!(f.configure(update(false), Value::Null)["accepted"], false);
-    retained.lock().unwrap().take();
-    // Unknown stays pinned, even after an unrelated later counter change.
+    retained.lock().unwrap().pop().unwrap();
     f.runtime.poll(&mut f.store);
     assert!(!f.runtime.drained());
+    retained.lock().unwrap().pop().unwrap();
+    f.runtime.poll(&mut f.store);
+    assert!(f.runtime.drained());
+    assert_eq!(f.runtime.status()["updates"]["available"], false);
+}
+#[test]
+fn maintenance_drain_keeps_a_failed_join_pinned_after_the_pipes_close() {
+    let mut f = Fixture::new(Arc::new(|_, _, _| panic!("unverified maintenance join")));
+    f.configure(update(true), Value::Null);
+    f.runtime.poll(&mut f.store);
+    f.settle(|r| r.error == Some("maintenance_io_unknown"));
+    assert_eq!(Arc::strong_count(&f.runtime.jobs[0].lease), 1);
+    f.runtime.poll(&mut f.store);
+    assert!(!f.runtime.drained());
+    assert_eq!(f.configure(update(false), Value::Null)["accepted"], false);
 }
 #[test]
 fn recovery_waits_for_native_local_machine_card_and_reuses_existing_sync() {

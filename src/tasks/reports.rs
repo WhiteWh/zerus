@@ -34,8 +34,8 @@ fn validate(args: &[String]) -> Result<()> {
         }
         match key {
             "--attempt" | "--considered" | "--project" if at + 1 < args.len() => at += 2,
-            "--progress" | "--ready" | "--json" => at += 1,
-            _ => return Err(fail("report-attempt accepts --attempt UUID, --progress|--ready, --considered REV and --json")),
+            "--progress" | "--ready" | "--blocked" | "--json" => at += 1,
+            _ => return Err(fail("report-attempt accepts --attempt UUID, --progress|--ready|--blocked, --considered REV and --json")),
         }
     }
     let _attempt = option(args, "--attempt")?
@@ -81,7 +81,7 @@ pub(super) fn pin(prompt: &mut String, project: &str, task: &str, attempt: &str)
     prompt.push_str(&format!(
         "\n\n[Zerus report origin: {attempt}]\nReport this execution with `{}` \
          instead of any unscoped report instruction above \
-         (add --progress while work continues). Keep this original attempt ID; never replace it \
+         (add --progress while work continues, --blocked if unable to finish). Keep this original attempt ID; never replace it \
          with a newer ID from task get or start. If the start acknowledgement explicitly says \
          this is a legacy execution with no attempt UUID, use the ordinary report command it \
          prints instead. A history-only report succeeded as a history write; it did not move \

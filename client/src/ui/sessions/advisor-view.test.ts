@@ -1,3 +1,4 @@
+import { candidateScan } from "./session-candidates";
 import { describe, expect, it, vi } from "vitest";
 import type { AdvisorBinding, AdvisorWaitEvidence } from "../../bridge";
 import { toSession } from "../../store/catalog";
@@ -5,7 +6,6 @@ import {
   advisorFieldOf,
   advisorOverdue,
   advisorStateLabel,
-  candidateScan,
   type AdvisorLiveView,
 } from "./advisor-view";
 import type { Session } from "./types";

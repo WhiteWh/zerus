@@ -615,7 +615,11 @@ fn schedule(job: &mut Value, s: &Value, time: f64) {
             stop(job, "blocked", "The session limit reset time is unknown or was already reached when the turn failed. Check Terminal or choose interval retries in Settings for future failures.");
             return;
         };
-        job["not_before"] = json!(reset.max(minimum));
+        // Z.AI truncates the hook timestamp to seconds, while the actual
+        // quota reset can occur within that second.
+        let zai_not_before = session_limits::zai_reset(&s["provider_error"])
+            .map_or(0.0, |reported| reported + 1.0);
+        job["not_before"] = json!(reset.max(minimum).max(zai_not_before));
         job["due_at"] = job["not_before"].clone();
         stop(job, "waiting", "");
         return;
@@ -1757,6 +1761,85 @@ mod tests {
         assert_eq!(repeat["class"], "rate_limit");
         assert_eq!(repeat["class_attempt"], 0);
     }
+
+    const ZAI_QUOTA: &str = "API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. Your limit will reset at 2026-12-03 07:41:39][request-id]";
+    const ZAI_FAILURE_AT: f64 = 1796248073.0;
+    const ZAI_RESET_AT: f64 = 1796254899.0; // 2026-12-02 23:41:39 UTC
+
+    #[test]
+    fn claude_zai_quota_schedules_at_the_provider_reset_for_new_and_saved_failures() {
+        let mut s = snapshot("claude");
+        journal::update_activity_at(&mut s, &json!({"hook_event_name":"StopFailure",
+            "error_message":ZAI_QUOTA,"retry_after_seconds":30}), ZAI_FAILURE_AT);
+        let failure = s["provider_error"].clone();
+        assert_eq!(failure["error_kind"], "session_limit");
+        assert_eq!(failure["reset_at"], ZAI_RESET_AT);
+        assert_eq!(failure["retry_not_before"], ZAI_FAILURE_AT + 30.0);
+
+        let legacy = json!({"source":"provider_hook","type":"StopFailure","message_id":"old",
+            "at":ZAI_FAILURE_AT,"error_kind":"provider","detail":ZAI_QUOTA});
+        for error in [failure, legacy] {
+            s["provider_error"] = error.clone();
+            let job = advance(Value::Null, &s, &on(), ZAI_FAILURE_AT + 1.0);
+            assert_eq!(job["class"], "session_limit");
+            assert_eq!(job["action"], "continue_message");
+            assert_eq!(job["state"], "waiting");
+            assert_eq!(job["reset_at"], ZAI_RESET_AT);
+            assert_eq!(job["due_at"], ZAI_RESET_AT + 1.0);
+            assert_eq!(job["not_before"], ZAI_RESET_AT + 1.0);
+            assert_eq!(advance(job.clone(), &s, &on(), ZAI_RESET_AT), job);
+            assert_eq!(advance(Value::Null, &s, &on(), ZAI_RESET_AT + 2.0)["due_at"], ZAI_RESET_AT + 1.0);
+
+            provider_errors::apply(&mut s, &error);
+            assert_eq!(s["provider_error"]["error_kind"], "session_limit");
+            assert_eq!(s["provider_error"]["reset_at"], ZAI_RESET_AT);
+        }
+    }
+
+    #[test]
+    fn ambiguous_zai_quota_and_conflicting_native_evidence_stay_manual() {
+        let mut s = snapshot("claude");
+        let original = json!({"source":"provider_hook","type":"StopFailure","message_id":"old",
+            "at":ZAI_FAILURE_AT,"error_kind":"quota","detail":ZAI_QUOTA});
+        for (key, value) in [
+            ("source", json!("assistant")),
+            ("type", json!("PostToolUseFailure")),
+            ("detail", json!(format!("quoted {ZAI_QUOTA}"))),
+            ("detail", json!(ZAI_QUOTA.replace("(429)", "(403)"))),
+            ("detail", json!(ZAI_QUOTA.replace("[1308]", "[1309]"))),
+            ("detail", json!(ZAI_QUOTA.replace("12-03", "02-30"))),
+            ("detail", json!(ZAI_QUOTA.replace("2026-12-03 07:41:39", "later"))),
+            ("native_error_code", json!("1309")),
+            ("native_error_code", json!("HTTP 403")),
+            ("native_error_code", json!({"code":"billing"})),
+            ("native_error_type", json!("overloaded_error")),
+            ("native_error_type", json!("authentication_error")),
+            ("error_kind", json!("provider_policy")),
+        ] {
+            s["provider_error"] = original.clone();
+            s["provider_error"][key] = value;
+            assert_eq!(class(&s["provider_error"]), "manual", "{key}");
+            assert!(advance(Value::Null, &s, &on(), ZAI_FAILURE_AT + 1.0).is_null());
+        }
+        journal::update_activity_at(&mut s, &json!({"hook_event_name":"StopFailure",
+            "error_message":ZAI_QUOTA,"error_type":"authentication_error"}), ZAI_FAILURE_AT);
+        assert_eq!(s["provider_error"]["error_kind"], "authentication");
+        assert!(s["provider_error"]["reset_at"].is_null());
+        assert_eq!(class(&s["provider_error"]), "manual");
+
+        for (agent, event) in [
+            ("claude", json!({"hook_event_name":"StopFailure","last_assistant_message":ZAI_QUOTA})),
+            ("kimi", json!({"hook_event_name":"StopFailure","error_message":ZAI_QUOTA})),
+        ] {
+            let mut s = snapshot(agent);
+            journal::update_activity_at(&mut s, &event, ZAI_FAILURE_AT);
+            let error = &s["provider_error"];
+            assert!(error["reset_at"].is_null(), "{event}");
+            assert_eq!(class(error), "manual", "{event}");
+            assert!(advance(Value::Null, &s, &on(), ZAI_FAILURE_AT + 1.0).is_null());
+        }
+    }
+
     #[test]
     fn missing_or_expired_reset_never_starts_a_short_retry_loop() {
         let mut s = snapshot("claude");

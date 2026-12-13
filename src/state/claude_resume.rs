@@ -33,7 +33,9 @@ fn parse(screen: &str) -> Option<Panel> {
         return None;
     }
     let footer = *panel.last()?;
-    if footer != FOOTER && footer != format!("↑/↓ to pick a row first · {FOOTER}") {
+    // Claude Code 2.1.341 prints the footer in lowercase.
+    let draft_first = format!("↑/↓ to pick a row first · {FOOTER}");
+    if !key_hint::same_hint(footer, FOOTER) && !key_hint::same_hint(footer, &draft_first) {
         return None;
     }
     let first = panel
@@ -168,21 +170,18 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
         Some("new_conversation") => 1,
         _ => return Err("Choose Resume or Start a new conversation".into()),
     };
-    kimi_tui_choice::answer(
-        record,
-        question,
-        chosen,
-        2,
-        snapshot,
-        |screen| {
-            !screen.trim().is_empty()
-                && !screen.contains(TITLE)
-                && !screen.contains("Resuming it will use")
-                && !screen.contains(DESCRIPTION)
-                && !screen.contains("Esc to resume")
-        },
-        false,
-    )
+    kimi_tui_choice::answer(record, question, chosen, 2, snapshot, acknowledged, false)
+}
+
+/// The panel is gone once its title, its warning, its description and its
+/// footer show nowhere. A redraw caught halfway, in any letter case, still counts.
+fn acknowledged(screen: &str) -> bool {
+    !screen.trim().is_empty()
+        && !screen.contains(TITLE)
+        && !screen.contains("Resuming it will use")
+        && !screen.contains(DESCRIPTION)
+        && !key_hint::shows(screen, "Enter to confirm")
+        && !key_hint::shows(screen, "Esc to resume")
 }
 
 #[cfg(test)]
@@ -192,6 +191,44 @@ mod tests {
     fn record() -> Value {
         json!({"agent":"claude","run_id":"run","run_identity_version":1,
             "supervisor":{},"launch_dir":"/work/example","conversation_id":"bound","phase":"idle"})
+    }
+    // Claude Code 2.1.341 at 100 columns, below a short earlier conversation.
+    const SCREEN_2_1_341: &str = include_str!("../../tests/fixtures/claude-resume-2.1.341.txt");
+    #[test]
+    fn lowercase_footer_of_claude_2_1_341_keeps_the_reviewed_question() {
+        let panel = parse(SCREEN_2_1_341).unwrap();
+        assert_eq!((panel.selected, panel.description.as_str()), (Some(0), DESCRIPTION));
+        let question = card(&record(), &panel).unwrap();
+        assert_eq!(question["can_answer"], true);
+        let upper = SCREEN_2_1_341.replace("enter to confirm · esc to resume", FOOTER);
+        assert_eq!(
+            card(&record(), &parse(&upper).unwrap()).unwrap()["question_hash"],
+            question["question_hash"]
+        );
+        // The native draft has focus: no row is marked and the footer says so.
+        let draft = SCREEN_2_1_341
+            .replace("❯ 1. Resume", "  1. Resume")
+            .replace(
+                "enter to confirm · esc to resume",
+                "↑/↓ to pick a row first · enter to confirm · esc to resume",
+            );
+        assert_eq!(card(&record(), &parse(&draft).unwrap()).unwrap()["can_answer"], false);
+        for invalid in [
+            SCREEN_2_1_341.replace("esc to resume", "esc to cancel"),
+            SCREEN_2_1_341.replace("enter to confirm · esc to resume", "enter to confirm"),
+        ] {
+            assert!(parse(&invalid).is_none(), "{invalid}");
+        }
+    }
+    #[test]
+    fn a_lowercase_footer_still_on_screen_is_not_acknowledged() {
+        assert!(!acknowledged(SCREEN_2_1_341));
+        assert!(!acknowledged("  Resume this conversation?\n\n enter to confirm · esc to resume"));
+        assert!(!acknowledged(" enter to confirm · esc to resume"));
+        // Caught half-drawn: the first binding alone still means the panel is up.
+        assert!(!acknowledged(" enter to confirm"));
+        assert!(!acknowledged("Esc to resume"));
+        assert!(acknowledged("● Resuming the earlier conversation."));
     }
     #[test]
     fn complete_warning_and_choices_preserve_cost_without_default_answer() {

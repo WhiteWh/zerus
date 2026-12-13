@@ -603,10 +603,20 @@ impl Screens {
                 runs
             }
             Run::Usage(r) => {
+                // A saved usage-plan key reads its limits through its own
+                // inspect; a profile through its own.
+                let read = if r.subscription {
+                    Read::SubscriptionUsage {
+                        id: r.id.clone(),
+                        key_id: r.home.clone(),
+                    }
+                } else {
+                    Read::AccountUsage { id: r.id.clone() }
+                };
                 let reply = if failed {
                     None
                 } else {
-                    reads::read(hgs, &r.host, &Read::AccountUsage { id: r.id.clone() }).ok()
+                    reads::read(hgs, &r.host, &read).ok()
                 };
                 let mut hub = self.lock();
                 hub.accounts.finish_usage(&r, reply);
@@ -639,6 +649,7 @@ impl Screens {
                         &target.host,
                         &Read::SessionAccountUsage {
                             name: target.name.clone(),
+                            plan_key: target.plan_key.clone(),
                         },
                     )
                     .ok()
@@ -1327,6 +1338,7 @@ impl Screens {
                     home: profile.home,
                     provider: profile.provider,
                     auth_revision: profile.auth_revision,
+                    subscription: false,
                 };
                 hub.accounts.ensure_usage(&r, reachable, now, force);
             }
@@ -1839,6 +1851,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use zerus_client_core::views::accounts::SubscriptionState;
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -2404,6 +2417,52 @@ mod tests {
         for call in INSPECTS {
             assert_eq!(h.count(call), 3, "{call}");
         }
+    }
+
+    // The five-minute refresh of a subscription, through the usage slots.
+    #[test]
+    fn a_saved_subscription_is_inspected_through_the_usage_slots() {
+        let catalog = json!({"host":"workstation","revision":"rev-2","defaults":{},"removed_profiles":[],"profiles":[],
+            "subscriptions":[{"id":"zai","name":"Z.ai GLM Coding Plan","host":"https://api.z.ai","key_saved":true,"label":"Work","usage":null}]});
+        let usage = r#"{"id":"zai","kind":"subscription","name":"Z.ai GLM Coding Plan","source":"Z.ai","status":"ok","windows":[{"id":"five_hour","label":"","used_percent":42,"window_minutes":300}],"identity":{"plan":"GLM Coding Plan Max"},"checked_at":1793000000,"attempted_at":1793000000,"retry_at":null,"usage_binding":{"source":"zai","credential":"7777aaaa3333ffff"}}"#;
+        let h = harness(
+            json!({"account ls": {"stdout": catalog.to_string()}, "account inspect --usage-key zai --refresh": {"stdout": usage}}),
+            true,
+        );
+        h.screens.set_visible(Screen::Accounts, true);
+        h.run(0);
+        assert_eq!(
+            h.screens.accounts(false).subscriptions[0].state,
+            SubscriptionState::Checking
+        );
+        h.drain();
+        let view = h.screens.accounts(false);
+        assert_eq!(
+            (
+                view.subscriptions[0].state,
+                view.subscriptions[0].usage.identity.plan.clone()
+            ),
+            (SubscriptionState::Ready, "GLM Coding Plan Max".into())
+        );
+        assert_eq!(h.count("account inspect --usage-key zai --refresh"), 1);
+        h.at(299_999);
+        h.screens.tick();
+        h.drain();
+        assert_eq!(
+            h.count("account inspect --usage-key zai --refresh"),
+            1,
+            "no retry inside five minutes"
+        );
+        h.at(300_000);
+        h.screens.tick();
+        h.drain();
+        assert_eq!(h.count("account inspect --usage-key zai --refresh"), 2);
+        // The header's Refresh accounts reads a saved subscription at once,
+        // inside the five minutes.
+        h.at(301_000);
+        h.screens.accounts(true);
+        h.drain();
+        assert_eq!(h.count("account inspect --usage-key zai --refresh"), 3);
     }
 
     // Controller ruling: no reads for hidden screens.
@@ -3594,6 +3653,7 @@ mod tests {
             host: ComputerId::local(),
             name: "claude/sample-project/review".into(),
             run_id: "run-1".into(),
+            plan_key: String::new(),
         };
         let first = h.screens.session_usage(Some(target.clone()), false);
         assert!(first.refreshing);

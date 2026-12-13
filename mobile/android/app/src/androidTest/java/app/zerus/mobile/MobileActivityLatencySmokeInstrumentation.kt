@@ -162,6 +162,11 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
         }.build()
         val activity = startActivitySync(Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         val model = main { activity.javaClass.getDeclaredMethod("getModel").apply { isAccessible = true }.invoke(activity) as ZerusViewModel }
+        fun openAround() {
+            model.javaClass.getDeclaredMethod("loadHistory", Target::class.java, String::class.java, String::class.java,
+                Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(model, target, "around", "fixture-cursor-100", false, false)
+        }
         try {
             await("private storage and read tracking") { main { model.storageReady && model.javaClass.getDeclaredMethod("getReadTrackingReady").apply { isAccessible = true }.invoke(model) as Boolean } }
             main {
@@ -196,8 +201,7 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
                 await("opening reads settled") { main { !model.olderLoading && !model.detailBusy } }
                 // This is the same request path used for a restored saved viewport, after its opaque cursor is verified.
                 main {
-                    model.javaClass.getDeclaredMethod("loadHistory", Target::class.java, String::class.java, String::class.java, Boolean::class.javaPrimitiveType)
-                        .apply { isAccessible = true }.invoke(model, target, "around", "fixture-cursor-100", false)
+                    openAround()
                 }
                 await("older reading window") { main { !model.olderLoading && model.hasNewer && model.conversationEvents.any { it.text == earlier } } }
                 val headsBefore = headReads.get()
@@ -255,8 +259,7 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
                     observations += "explicit_earlier_attempts=${headReads.get()-beforeEarlier}"
 
                     main {
-                        model.javaClass.getDeclaredMethod("loadHistory",Target::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType)
-                            .apply { isAccessible=true }.invoke(model,target,"around","fixture-cursor-100",false)
+                        openAround()
                     }
                     await("older viewport before an empty recent inspection") { main { !model.olderLoading && model.hasNewer && model.conversationEvents.any { it.text==earlier } } }
                     emptyInspection.set(true)
@@ -280,8 +283,7 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
                     observations += "latest_retry_inspects_without_canonical_read=true"
 
                     main {
-                        model.javaClass.getDeclaredMethod("loadHistory",Target::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType)
-                            .apply { isAccessible=true }.invoke(model,target,"around","fixture-cursor-100",false)
+                        openAround()
                     }
                     await("older viewport before pending-navigation UI check") { main { !model.olderLoading && model.hasNewer && model.conversationEvents.any { it.text==earlier } } }
 
@@ -299,8 +301,7 @@ class MobileActivityLatencySmokeInstrumentation : Instrumentation() {
                     observations += "latest_ui_supersedes_pending_older=true"
 
                     main {
-                        model.javaClass.getDeclaredMethod("loadHistory",Target::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType)
-                            .apply { isAccessible=true }.invoke(model,target,"around","fixture-cursor-100",false)
+                        openAround()
                     }
                     await("older view before delayed cache race") { main { !model.olderLoading && model.hasNewer && model.conversationEvents.any { it.text==earlier } } }
 

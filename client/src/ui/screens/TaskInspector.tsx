@@ -2,12 +2,12 @@ import { selected as selectedSession } from "../../store/ui";
 import { writingTask } from "../../store/taskBoard";
 import { openTaskAssignment } from "../../store/taskAssignment";
 import { pendingExecutor, taskExecutors, setTaskExecutorReview } from "../../store/taskExecutors";
-import { TaskReviewEditor } from "./TaskReviewEditor";
+import { TaskCompletion, TaskReviewEditor } from "./TaskReviewEditor";
 import { TaskQuickReview } from "./TaskQuickReview";
 import { TaskTeamReview } from "./TaskReviewOutcome";
 import { onTaskExecutors } from "../../bridge";
 import { taskStarts, supportsTaskStart, taskStartBlocker, pendingStart, reviewTaskStart } from "../../store/taskStart";
-import { PAUSE_REASON, requestAttemptCancellation } from "../../store/taskCancel";
+import { requestAttemptCancellation } from "../../store/taskCancel";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { attachmentPin, attachmentUnpin, inTauri, openTaskAttachment } from "../../bridge";
@@ -26,7 +26,7 @@ import { Icon } from "../lib/icons";
 import { Body } from "../sessions/Activity";
 import { advisorOutcomeLabel } from "../sessions/advisor-view";
 import { messageTimeOf } from "../lib/dates";
-import { assignmentText, assignmentLabel, reviewNext, STAGE_LABEL, stageLabel, type Stage, type Task } from "./tasks-ui";
+import { assignmentText, assignmentLabel, reviewNext, stageIcon, STAGE_LABEL, stageLabel, type Stage, type Task } from "./tasks-ui";
 import { changeRequest, deliveryError, deliveryText, historyAction } from "./task-history-ui";
 import { outcomeLabel, reviewDetail, reviewField } from "./quick-review";
 import { tr } from "../../i18n";
@@ -126,16 +126,23 @@ export function TaskInspector(props: { project: string; task: Task; presentation
   const discussion = () => detail()?.log.filter((e) => e.kind === "message" || e.kind === "comment") ?? [];
   return <>
     <div class="tv-col"><header class="tv-head"><div class="tv-title-row"><TaskTitle project={props.project} task={item()} title={detail()?.title || item().title || tr("Untitled task")} renaming={renaming()} setRenaming={setRenaming} saved={taskDetails.refresh} /><button class="icon-btn tv-more" aria-label={tr("Task actions")} title={tr("Task actions")} aria-haspopup="menu" onClick={(e) => { const box = e.currentTarget.getBoundingClientRect(); setMenu({ x: box.left, y: box.bottom, items: [{ label: tr("Rename task"), icon: "pencil", disabled: !item().writable, action: (): void => { setRenaming(true); } }, { separator: true }, ...TABS.map((name) => ({ label: name === "Task" ? tr("Task and discussion") : name, checked: tab() === name, action: () => setTab(name) }))] }); }}><Icon name="ellipsis" size={17} /></button></div>
-      <div class="tv-context"><span class={`tv-stage st-${item().stage}`}><span class={`tk-glyph st-${item().stage}`} /><span>{stageLabel(item().stage)}</span></span><span class="mono tv-id">{item().id}</span><button class="tchip tv-assign" aria-label={tr("Task executor")} disabled={["todo", "backlog"].includes(item().stage) ? !item().writable || !!writingTask() : !props.executorAvailable} onClick={(e) => { if (["todo", "backlog"].includes(item().stage)) openTaskAssignment(props.project, item(), e.currentTarget); else props.openExecutor(); }} title={`${assignmentText(item(), selectedSession())}\n${["todo", "backlog"].includes(item().stage) ? tr("Change executor assignment") : tr("Open executor Activity")}`}><Icon name={["todo", "backlog"].includes(item().stage) ? "user-round-cog" : "bot"} size={12} /><span class="ell">{assignmentText(item(), selectedSession())}</span><Icon name={["todo", "backlog"].includes(item().stage) ? "chevron-down" : "arrow-up-right"} size={12} /></button><span class="grow" /><TaskWorkflow project={props.project} task={workflowTask()} /></div>
+      <div class="tv-context"><span class={`tv-stage st-${item().stage}`}><Icon name={stageIcon(item().stage)} size={15} /><span>{stageLabel(item().stage)}</span></span><span class="mono tv-id">{item().id}</span><button class="tchip tv-assign" aria-label={tr("Task executor")} disabled={["todo", "backlog"].includes(item().stage) ? !item().writable || !!writingTask() : !props.executorAvailable} onClick={(e) => { if (["todo", "backlog"].includes(item().stage)) openTaskAssignment(props.project, item(), e.currentTarget); else props.openExecutor(); }} title={`${assignmentText(item(), selectedSession())}\n${["todo", "backlog"].includes(item().stage) ? tr("Change executor assignment") : tr("Open executor Activity")}`}><Icon name={["todo", "backlog"].includes(item().stage) ? "user-round-cog" : "bot"} size={12} /><span class="ell">{assignmentText(item(), selectedSession())}</span><Icon name={["todo", "backlog"].includes(item().stage) ? "chevron-down" : "arrow-up-right"} size={12} /></button><span class="grow" /><TaskWorkflow project={props.project} task={workflowTask()} /></div>
       <Show when={supportsTaskStart(item()) && ["todo", "backlog"].includes(item().stage) && taskStartBlocker(props.project, item())}>{(reason) => <div class="tv-blocker"><Icon name="triangle-alert" size={13} /><span>Cannot start: {reason()}</span><span class="grow" /><Show when={pendingExecutor(props.project, item().uuid)}>{(launch) => <button class="btn small" onClick={(e) => setTaskExecutorReview({ task: { ...item() }, view: { ...launch() }, origin: e.currentTarget })}><Icon name="eye" size={12} />{tr("Review executor launch")}</button>}</Show><Show when={pendingStart(props.project, item())}><button class="btn small" onClick={(e) => reviewTaskStart(props.project, item(), e.currentTarget)}><Icon name="eye" size={12} />{tr("Review task start")}</button></Show></div>}</Show>
-      <Show when={item().stage === "active"}><div class="tv-blocker quiet"><Icon name="info" size={13} /><span>{tr(PAUSE_REASON)}</span></div></Show>
+      <nav class="tv-tabs" aria-label={tr("Task details")}>
+        <For each={TABS}>{name => <button type="button" class="btn small ghost" aria-pressed={tab() === name}
+          onClick={() => setTab(name)}>{name === "Task" ? tr("Task") : name === "Result" ? tr("Result") : tr("History")}</button>}</For>
+      </nav>
     </header></div><div class="tv-scroll"><div class="tv-col tv-content">
-    <Show when={tab() !== "Task"}><div class="tv-section"><span class="eyebrow">{tab()}</span><span class="grow" /><button class="link tv-back" onClick={() => setTab("Task")}><Icon name="chevron-left" size={12} />{tr("Task and discussion")}</button></div></Show>
     <Show when={taskDetails.error()}><p class="notice danger" role="alert">Task could not be read: {taskDetails.error()}</p><button class="btn small" disabled={taskDetails.loading()} onClick={taskDetails.refresh}>{tr("Refresh")}</button></Show>
     <Show when={detail()} fallback={<p class="tasks-empty">{taskDetails.loading() ? tr("Loading task…") : tr("Task details are unavailable.")}</p>}>{(d) => <>
       <For each={d().unknownAttempts}>{(attempt) => <div class="tv-blocker"><Icon name="triangle-alert" size={13} /><span>{tr("Attempt delivery is unknown")} <code>{attempt}</code></span><span class="grow" /><button class="btn small" disabled={!d().writable || !!writingTask()} onClick={(e) => requestAttemptCancellation(props.project, d(), attempt, e.currentTarget)}>{tr("Abandon attempt…")}</button></div>}</For>
       <Show when={d().stage === "active" && !d().started}><p class="notice">Dispatched to {assignmentLabel(d())} — start unconfirmed</p></Show>
       <Show when={tab() === "Task" || tab() === "Result"}>
+        <Show when={(d().stage === "review" || d().stage === "done") && (d().summary || d().cancelReason)}><article class="act-msg tv-entry tv-result k-agent"><header><b>{item().worker || tr("Agent")}</b><span class="chip">{d().cancelledAt ? tr("Cancelled") : tr("Result")}</span></header><div class="act-body"><Body text={d().cancelReason || d().summary} /></div></article></Show>
+        <Show when={tab() === "Result" && !d().summary && !d().cancelReason}><p class="muted">{tr("No result reported yet.")}</p></Show>
+        <Show when={!d().teamRouted && ["active", "todo", "backlog"].includes(d().stage)}>
+          <TaskCompletion project={props.project} task={d()} stale={detailStale() || props.task.stage !== d().stage} />
+        </Show>
         <Switch>
           <Match when={d().teamRouted}><TaskTeamReview project={props.project} task={d()} /></Match>
           <Match when={d().stage === "review" && (d().quickReport || d().quickStatus)}>
@@ -143,7 +150,7 @@ export function TaskInspector(props: { project: string; task: Task; presentation
               showHistory={showHistory} />
           </Match>
           <Match when={true}>
-        <Show when={reviewNext(d()) || (["todo", "backlog", "active"].includes(d().stage) && d().reviewAssignment)}>
+        <Show when={reviewNext(d()) || (["todo", "backlog", "active"].includes(d().stage) && d().reviewAssignment?.owner === "technical")}>
           <section class="tv-doc" aria-label={tr("Review assignment")}>
             <header><span class="eyebrow">{tr("Review assignment")}</span></header>
             <Show when={d().stage === "review"} fallback={
@@ -160,16 +167,17 @@ export function TaskInspector(props: { project: string; task: Task; presentation
           </Match>
         </Switch>
       </Show>
-      <TaskExecution execution={d().execution} stale={detailStale()} />
+      <Show when={tab() === "History" || d().stage === "active" || d().executionUnavailable
+          || d().execution?.conflict || d().execution?.has_unknown || d().execution?.has_unexplained}>
+        <TaskExecution execution={d().execution} stale={detailStale()} />
+      </Show>
       <Show when={tab() === "Task"}>
-        <Show when={(d().stage === "review" || d().stage === "done") && (d().summary || d().cancelReason)}><article class="act-msg tv-entry tv-result k-agent"><header><b>{item().worker || "Agent"}</b><span class="chip">{d().cancelledAt ? tr("Cancelled") : tr("Result")}</span></header><div class="act-body"><Body text={d().cancelReason || d().summary} /></div></article></Show>
         <section class="tv-doc" classList={{ editing: describing() }} aria-label={tr("Description")}><header><span class="eyebrow">{tr("Description")}</span><span class="grow" /><Show when={d().writable && ["todo", "backlog"].includes(d().stage)}><Show when={describing()} fallback={<button class="btn small ghost" onClick={() => setDescribing(true)}><Icon name="pencil" size={12} />{tr("Edit description")}</button>}><span class="tv-doc-state"><Icon name="pencil" size={11} />{tr("Being edited below")}</span></Show></Show></header><div class="act-body"><Body text={d().text || tr("No description yet.")} /><TaskFiles files={d().files} project={props.project} task={props.task.uuid} /></div></section>
         <div class="tv-section"><span class="eyebrow">{tr("Discussion")}</span></div>
         <For each={discussion()}>{(entry) => <JournalEntry entry={entry} worker={d().worker} project={props.project} task={props.task.uuid} discussion />}</For>
         <Show when={!discussion().length}><div class="tv-placeholder">{tr("Messages and notes appear here.")}</div></Show>
         <Show when={d().total > d().log.length}><p class="muted">{tr("Showing recent discussion. Earlier records are available in History.")}</p></Show>
       </Show>
-      <Show when={tab() === "Result"}><article class="tasks-document"><h3>{d().cancelledAt ? tr("Cancelled") : tr("Report")}</h3><Body text={d().cancelReason || d().summary || tr("No result reported yet.")} /></article></Show>
       <Show when={tab() === "History"}>
         <div class="tasks-navigation"><Show when={count() < d().log.length || d().next}><button class="btn small" disabled={taskDetails.loading()} onClick={() => {
           if (count() < d().log.length) setCount(count() + 8); else { setCount(8); taskDetails.older(); }

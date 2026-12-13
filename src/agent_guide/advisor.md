@@ -1,13 +1,14 @@
 Consult your assigned Advisor (hgs guide advisor)
 
-Seek advice on consequential decisions or real uncertainty. Ask one focused
-question. Omit credentials, transcripts and attachments.
+Ask one focused question for important or uncertain decisions.
+Omit credentials, transcripts and attachments.
 
 Requester
 
 1. Run `printf '%s\n' '{"op":"prepare"}' | hgs task advisor-binding --json`.
    Proceed independently unless `ready` and `advisor_binding_id` matches
-   the binding in your current instructions.
+   your instructions. For `advisor session-turn` also require verified
+   composer delivery (`session_turn_ready: true`).
 2. Run `hgs wait begin --json` with a fresh UUID as `request_id`, the returned
    `producer_reference` and `advisor_binding_id`, and your question as
    `consultation_summary` (up to 8,000 characters). Use label
@@ -23,8 +24,8 @@ Requester
 4. For a managed task, run `hgs task advisor PROJECT/T-xxxxxx --attempt UUID
    --json` with `checkpoint: "before-report-attempt"`, the original question as
    `summary`, `wait_id`, and `outcome: "consulted"` plus `delivery_request_id`
-   for a completed exchange, or `outcome: "cancelled"` for a cancelled wait.
-   Ordinary turns appear in Activity automatically.
+   on completion, or `outcome: "cancelled"` on cancellation.
+   Ordinary turns appear in Activity.
 
 Advisor
 
@@ -39,5 +40,4 @@ OpenCode
 
 Use `zerus_advisor` with `operation`: `prepare`, `begin`, `list`, `cancel`,
 `ack`, `send` or `finish`. For `send` use the receiving session as `target`.
-Pass the same stdin JSON as a serialized `request` string. The tool binds
-to this OpenCode turn's native identity.
+Pass the stdin JSON as a `request` string. The tool binds to this native turn.

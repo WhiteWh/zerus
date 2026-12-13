@@ -162,7 +162,7 @@ class CodexAsync(unittest.TestCase):
             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             child.stdin.write(json.dumps(payload));child.stdin.close();child.stdin=None
-            self.wait_for(lambda:(self.root/'queued').exists())
+            fixtures.InputTransport.wait_until(self, lambda: (self.root/'queued').exists() and (self.root/'queued').read_text(), 8)
             self.assertIsNone(child.poll(),'native acknowledgment should still be pending')
             with (self.state/'receipt-index-priority.lock').open('a+b') as probe:
                 with self.assertRaises(BlockingIOError):fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)

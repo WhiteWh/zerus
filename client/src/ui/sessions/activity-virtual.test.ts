@@ -43,16 +43,17 @@ describe("Activity copy and virtual retention", () => {
       .toContain("z".repeat(TOOL_OUTPUT.first + TOOL_OUTPUT.step));
   });
 
-  it("copies thinking and an opened subagent report as their Markdown shows (zerus-5wmh.13.8.2)", async () => {
+  it("copies only the headings of collapsed reasoning and reports", async () => {
     await loadMarkdown();
     const items: TranscriptItem[] = [
       { id: "think", kind: "thinking", at: "10:00", body: "Check **the** `config` first" },
       { id: "report", kind: "report", at: "10:01", title: "Done", body: "# Result\n\n- **one** item" },
     ];
-    expect(activityText(items)).toContain("Check the config first");
-    expect(activityText(items)).not.toContain("**");
-    expect(activityText(items)).not.toContain("one item");
-    expect(activityText(items, { report: true })).toContain("Result\none item");
+    expect(activityText(items)).toBe("Thinking\n10:00\n\nDone\n10:01");
+    const expanded = activityText(items, { think: true, report: true });
+    expect(expanded).toContain("Check the config first");
+    expect(expanded).toContain("Result\none item");
+    expect(expanded).not.toContain("**");
   });
 
   it("keeps a loading or playing media row mounted while it is scrolled out", () => {

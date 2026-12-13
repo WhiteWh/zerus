@@ -33,13 +33,9 @@ pub(crate) struct PersonRequest {
 }
 
 /// Why no person request holds for this command; its text tells the agent
-/// what to do. Only Linux marks the person's own message today; on macOS
-/// (until its own mark, zerus-uav2j) and on Windows it never lets an agent
-/// act for them (review D4).
-#[cfg(target_os = "linux")]
-pub(crate) const ASK: &str = "ask the person in your own conversation; only their own message to this session, typed in the Zerus window, lets an agent act for them";
-#[cfg(target_os = "macos")]
-pub(crate) const ASK: &str = "on macOS the person's own message does not yet let an agent act for them; ask the person to do this themselves";
+/// what to do. A missing proof is specific to the command and the input.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const ASK: &str = "ask the person in your own conversation only if needed. This command requires a verified desktop message in this session. Check other commands separately";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const ASK: &str = "on Windows the person's own message does not let an agent act for them; ask the person to do this themselves";
 

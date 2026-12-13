@@ -207,37 +207,21 @@ private struct MachineColorSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let machine: Machine
-    @State private var choice: String?
+    @State private var draft = ""
     @State private var prepared = false
 
     var body: some View {
         let saving = model.machineColorSaving.contains(machine.key)
-        let preview = choice ?? MachineColors.automatic(machine.key)
+        let automatic = MachineColors.automatic(machine.key)
+        let choice = try? MachineColors.checked(draft)
+        let preview = choice ?? automatic
         NavigationStack {
             Form {
                 Section {
                     MachineLabel(name: model.machineName(machine.key, fallback: machine.name), colorHex: preview)
-                    Text("Selected: \(choice == nil ? "Automatic" : (MachineColors.palette.firstIndex(of: choice!).map { MachineColors.names[$0] } ?? "Custom")) (\(preview))")
-                        .font(.footnote)
+                    LabelColorPicker(value: $draft, automatic: automatic)
                 } footer: {
                     Text("Saved only on this phone for this machine in this workspace. You can change it while offline.")
-                }
-                Section {
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(48)), count: 4), alignment: .leading, spacing: 8) {
-                        ForEach(MachineColors.palette, id: \.self) { hex in
-                            Button { choice = hex } label: {
-                                Circle().fill(Color(projectHex: hex) ?? .gray).frame(width: 32, height: 32)
-                                    .overlay { if choice == hex { Image(systemName: "checkmark").foregroundStyle(.black) } }
-                                    .frame(width: 48, height: 48)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(MachineColors.names[MachineColors.palette.firstIndex(of: hex)!]), \(hex)")
-                            .accessibilityAddTraits(choice == hex ? .isSelected : [])
-                        }
-                    }
-                    Button { choice = nil } label: {
-                        HStack { Text("Automatic (reset)"); Spacer(); if choice == nil { Image(systemName: "checkmark").foregroundStyle(Theme.mint) } }
-                    }
                 }
                 .disabled(saving)
             }
@@ -246,14 +230,15 @@ private struct MachineColorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Saving…" : "Save") { Task { if await model.setMachineColor(machine.key, choice) { dismiss() } } }.disabled(saving)
+                    Button(saving ? "Saving…" : "Apply") { Task { if await model.setMachineColor(machine.key, choice) { dismiss() } } }
+                        .disabled(saving || (!draft.isEmpty && choice == nil))
                 }
             }
             .interactiveDismissDisabled(saving)
             .onAppear {
                 guard !prepared else { return }
                 prepared = true
-                choice = model.machineColorOverride(machine.key)
+                draft = model.machineColorOverride(machine.key) ?? ""
             }
         }
     }

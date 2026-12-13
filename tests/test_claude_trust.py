@@ -48,7 +48,9 @@ try:
 finally:termios.tcsetattr(fd,termios.TCSANOW,original)
 '''
 
-class FolderTrust(unittest.TestCase):
+class TrustFixture(unittest.TestCase):
+    """A private terminal drawing one Claude folder-trust panel, from `fixture`."""
+    fixture = 'claude-folder-trust.txt'
     script = fixtures.InputTransport.script
     tmux = fixtures.InputTransport.tmux
     wait_for = fixtures.InputTransport.wait_for
@@ -59,7 +61,7 @@ class FolderTrust(unittest.TestCase):
     answer = question_fixtures.Questions.answer
 
     def setUp(self):
-        os.environ["CLAUDE_TRUST_FIXTURE"] = str(Path(__file__).parent / "fixtures/claude-folder-trust.txt")
+        os.environ["CLAUDE_TRUST_FIXTURE"] = str(Path(__file__).parent / "fixtures" / self.fixture)
         self.addCleanup(lambda: os.environ.pop("CLAUDE_TRUST_FIXTURE", None))
         original = fixtures.FAKE_AGENT
         try:
@@ -82,6 +84,15 @@ class FolderTrust(unittest.TestCase):
         p.update(updates)
         return p
 
+    def payload_for(self, card, n, **updates):
+        # An answer to the universal card of what the pane shows: option `n` in screen order.
+        p = dict(request_id=str(uuid.uuid4()), expected_run_id=self.run_id,
+                 expected_conversation_id='', question_id=card['question_id'],
+                 expected_question_hash=card['question_hash'],
+                 answers=[dict(question_id='prompt', selected_option_ids=[str(n)], text='')])
+        p.update(updates)
+        return p
+
     def redraw(self, file, value, expected):
         (self.root/file).write_text(value)
         os.kill(self.record['pid'], signal.SIGUSR1)
@@ -100,6 +111,20 @@ class FolderTrust(unittest.TestCase):
                     +' || [ $i -ge 200 ]; do i=$((i+1));sleep .01;done\nfi\nexec '+tmux+' "$@"\n')
         return release
 
+    def test_the_hint_contract_harness_answers_this_card(self):
+        # The opt-in agent-hint contract answers a known startup card by its
+        # exact shape (tests/test_agent_hint_native.py). Every layout keeps it.
+        import test_agent_hint_native as hint
+        record = dict(agent='claude', conversation_id=None, run_id=self.run_id)
+        selected = hint.startup_answer(self.inspect(), record, set())
+        # None: the harness waits on a read-only chooser and never answers.
+        self.assertIsNotNone(selected, 'the harness would wait at this trust panel')
+        key, card, answer = selected
+        self.assertEqual(key, (self.run_id, self.card['question_id'], self.card['question_hash']))
+        self.assertEqual(answer, dict(question_id='trust', selected_option_ids=['trust_1'], text=''))
+
+
+class FolderTrust(TrustFixture):
     def test_attention_before_conversation_without_automatic_input(self):
         state = self.inspect()
         self.assertEqual(state['phase'], 'approval')
@@ -157,15 +182,22 @@ class FolderTrust(unittest.TestCase):
         before=self.received();self.assertEqual(self.answer(payload),receipt)
         self.assertEqual(self.received(),before)
 
-    def test_unknown_output_after_bitwarden_is_not_answerable(self):
+    def test_unrelated_output_above_the_trust_panel_is_one_answerable_universal_card(self):
         self.tmux('resize-window','-t','='+self.name+':','-x','120','-y','50')
         prefix='Bitwarden master password:\nunlock: SOPS_AGE_KEY loaded for this session.\nrun_claude: secrets unlocked → launching claude\nUnrelated command output\n'
         self.redraw('prelude',prefix,'Unrelated command output')
-        card=question_fixtures.terminal_only(self,'Accessing workspace:')
-        self.assertNotIn('Unrelated',card['questions'][0]['body'])
-        self.assertEqual(self.inspect()['pending_questions'][0]['question_id'],card['question_id'])
-        self.answer(self.payload(),success=False)
+        state=self.inspect();card=state['pending_questions'][0]
+        self.assertEqual((card['source'],card['can_answer'],state['phase']),('native_prompt',True,'input'))
+        body=card['questions'][0]['body']
+        self.assertIn('17 tool permissions',body)
+        self.assertNotIn('Unrelated',body);self.assertNotIn('SOPS_AGE_KEY',body)
+        self.assertEqual([o['id'] for o in card['questions'][0]['options']],['1','2'])
         self.assertEqual(self.received(),b'')
+        receipt=self.answer(self.payload_for(card,2))
+        self.assertEqual(receipt['status'],'answered')
+        # The marked option on screen is No; Yes is the second: one arrow and one Enter.
+        self.assertEqual((self.root/'submitted').read_text(),'Yes, I trust this folder')
+        self.assertEqual(self.received(),b'\x1b[B\r')
 
     def test_trust_waits_for_verified_input_after_native_startup_transition(self):
         (self.root/'transition-input').touch()
@@ -214,17 +246,48 @@ class FolderTrust(unittest.TestCase):
         self.answer(self.payload(),success=False)
         self.assertEqual(self.received(),b'')
 
-    def test_changed_folder_and_run_reject_without_input(self):
+    def test_a_panel_for_another_folder_is_a_universal_card_the_stale_answer_does_not_reach(self):
+        stale=self.card
         self.answer(self.payload(expected_run_id='other'),success=False)
         self.redraw('folder','/other/folder','/other/folder')
-        card=question_fixtures.terminal_only(self,'Accessing workspace:')
-        self.assertEqual(self.inspect()['pending_questions'][0]['question_id'],card['question_id'])
+        state=self.inspect();card=state['pending_questions'][0]
+        self.assertEqual((card['source'],card['question_id']),('native_prompt','native-prompt:'+card['question_hash']))
+        self.assertNotEqual(card['question_id'],stale['question_id'])
+        self.assertIn('/other/folder',card['questions'][0]['body'])
         self.answer(self.payload(),success=False)
         self.assertEqual(self.received(),b'')
+        self.assertEqual(self.answer(self.payload_for(card,2))['status'],'answered')
+        self.assertEqual(self.received(),b'\x1b[B\r')
 
     def test_missing_acknowledgement_is_not_retried(self):
         (self.root/'hold-dialog').touch();p=self.payload()
         self.assertIn('delivery uncertain',self.answer(p,success=False));before=self.received()
         self.assertIn('delivery uncertain',self.answer(p,success=False));self.assertEqual(self.received(),before)
+
+
+class FolderTrustCompactLayout(TrustFixture):
+    """Claude Code 2.1.341 in a short terminal: no blank rows, lowercase key hint."""
+    fixture = 'claude-folder-trust-2.1.341-compact.txt'
+
+    def test_card_shows_the_panel_and_waits_for_an_explicit_choice(self):
+        state = self.inspect()
+        card = state['pending_questions'][0]
+        self.assertEqual((card['source'], card['can_answer']), ('claude_folder_trust', True))
+        self.assertIn('Quick safety check', card['questions'][0]['body'])
+        # The disclosure is shown as Claude printed it here, without blank rows.
+        self.assertNotIn('\n\n', card['questions'][0]['body'].split('\n\n', 1)[1])
+        self.assertEqual((state['phase'], state['attention_id']), ('approval', card['question_id']))
+        self.assertEqual(self.received(), b'')
+
+    def test_explicit_trust_answers_the_lowercase_hint_once(self):
+        self.assertEqual(self.answer(self.payload())['status'], 'answered')
+        self.assertEqual((self.root/'submitted').read_text(), 'Yes, I trust this folder')
+        self.assertEqual(self.received().count(b'\r'), 1)
+        self.assertEqual(self.inspect()['pending_questions'], [])
+
+
+class FolderTrustLowercaseHint(TrustFixture):
+    """Claude Code 2.1.341 in a roomy terminal: blank rows, lowercase key hint."""
+    fixture = 'claude-folder-trust-2.1.341.txt'
 
 if __name__ == '__main__': unittest.main()

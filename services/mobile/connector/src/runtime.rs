@@ -530,6 +530,15 @@ impl<N: Native + 'static> Connector<N> {
                 .is_none_or(|flags| flags.get().send_outcome)
     }
 
+    /// The gateway also validates the favorite argv and stdin for a peer.
+    pub fn session_favorite_supported(&self) -> bool {
+        self.flags.get().session_favorite
+            && self
+                .gateway_flags
+                .as_ref()
+                .is_none_or(|flags| flags.get().session_favorite)
+    }
+
     pub(crate) fn send_outcome_encoding(&self) -> &'static str {
         if self.peer || LOCAL_MACHINE.try_with(|_| ()).is_ok() {
             "compact"
@@ -797,11 +806,9 @@ impl<N: Native + 'static> Connector<N> {
         let accounts = self.update_accounts().await;
         snapshot.insert("mobile_accounts".into(), accounts);
         self.probe_capabilities().await;
-        let capabilities = self
-            .flags
-            .get()
-            .advertised_for(self.fleet.is_some(), self.gateway_available());
-        let mut capabilities = capabilities;
+        let mut flags = self.flags.get();
+        flags.session_favorite = self.session_favorite_supported();
+        let mut capabilities = flags.advertised_for(self.fleet.is_some(), self.gateway_available());
         if !self.send_outcome_supported() {
             if let Some(operations) = capabilities["operations"].as_array_mut() {
                 operations.retain(|op| {

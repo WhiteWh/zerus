@@ -1,7 +1,8 @@
 //! Claude's workspace trust prompt is shown before SessionStart. Preserve the
 //! native disclosure and require a fresh, explicit choice for the pinned run.
 //! The frame (rule, title, folder, guide, exact choices and hint) must match;
-//! the disclosure is verbatim identity, so new native wording stays visible.
+//! the disclosure is shown verbatim and is the identity by its words, so new
+//! native wording stays visible.
 //! On Windows the folder row is a drive path (`C:\Users\…`), compared with
 //! the launch directory without case (`shown_path`).
 use super::*;
@@ -9,13 +10,23 @@ use sha2::{Digest, Sha256};
 
 const TITLE: &str = "Accessing workspace:";
 const HINT: &str = "Enter to confirm · Esc to cancel";
+const GUIDE: &str = "Security guide";
 const LABELS: [&str; 2] = ["No, exit", "Yes, I trust this folder"];
 
 struct Panel {
-    /// Claude wraps a long folder at the panel width without a marker.
-    folder: Vec<String>,
-    disclosure: String,
+    /// The rows between the title and the guide, verbatim: the folder and the
+    /// disclosure. Claude drops the blank rows between them in a short terminal.
+    rows: Vec<String>,
     selected: usize,
+}
+
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The last non-blank row before `end`.
+fn previous(rows: &[&str], end: usize) -> Option<usize> {
+    (0..end).rev().find(|&i| !rows[i].is_empty())
 }
 
 fn parse(screen: &str) -> Option<Panel> {
@@ -30,42 +41,45 @@ fn parse(screen: &str) -> Option<Panel> {
             if !prompt.starts_with('/') || !prompt.ends_with("/Library/Keychains/login.keychain-db:") { return None; }
         }
     }
-    let rows = &all[divider..];
-    if rows.len() < 15
-        || rows[0].chars().count() < 40
-        || !rows[0].chars().all(|c| c == '─')
-        || rows[1] != TITLE
-        || !rows[2].is_empty()
-        || !shown_path::absolute(rows[3])
-        || *rows.last()? != HINT
-    {
+    let rows = all.get(divider..)?;
+    // Rule, title, folder, guide, two options and the hint.
+    if rows.len() < 7 || rows[0].chars().count() < 40 || !rows[0].chars().all(|c| c == '─') || rows[1] != TITLE {
         return None;
     }
-    let blank = 3 + rows[3..].iter().position(|row| row.is_empty())?;
-    let footer = rows.len().checked_sub(6)?;
-    if rows[footer] != "Security guide"
-        || !rows[footer + 1].is_empty()
-        || !rows[footer + 4].is_empty()
-    {
-        return None;
-    }
-    // The footer has two adjacent options, followed by a blank and the hint.
+    // From the end: the hint, the two options and the guide. Claude Code 2.1.341
+    // prints the hint in lowercase and drops the blank rows in a short terminal,
+    // so any number of blank rows may stand between them.
+    if !key_hint::same_hint(rows.last()?, HINT) { return None; }
+    let second = previous(rows, rows.len() - 1).filter(|&i| i > 2)?;
+    let first = second - 1;
     // Reject clipped panels, quoted dialogs and unknown native option variants.
     let mut selected = None;
     for (i, expected) in LABELS.iter().enumerate() {
-        let row = rows[footer + 2 + i];
+        let row = rows[first + i];
         let label = if let Some(label) = row.strip_prefix("❯ ") {
             if selected.replace(i).is_some() { return None; }
             label
         } else { row };
         if label != *expected { return None; }
     }
-    // Claude itself abbreviates long permission lists. Keep its complete visible
-    // warning, including the count and "and N more", without implying expansion.
-    let disclosure = rows.get(blank + 1..footer)?.join("\n").trim().to_owned();
-    if disclosure.is_empty() { return None; }
-    let folder = rows[3..blank].iter().map(|row| row.to_string()).collect();
-    Some(Panel { folder, disclosure, selected: selected? })
+    let guide = previous(rows, first).filter(|&i| i > 1)?;
+    if rows[guide] != GUIDE { return None; }
+    // The folder and at least one row of disclosure stand under the title.
+    if rows[2..guide].iter().filter(|row| !row.is_empty()).count() < 2 { return None; }
+    Some(Panel { rows: rows[2..guide].iter().map(|row| row.to_string()).collect(), selected: selected? })
+}
+
+/// The disclosure, once the launch directory names the folder. The folder starts
+/// at the first row under the title and is the shortest run of consecutive rows
+/// that names the launch directory exactly. Every row after it is the
+/// disclosure, which must not be empty.
+fn disclosure(panel: &Panel, launch_dir: &str) -> Option<String> {
+    let rows: Vec<&str> = panel.rows.iter().map(String::as_str).collect();
+    let start = rows.iter().position(|row| !row.is_empty())?;
+    let run = rows[start..].iter().take_while(|row| !row.is_empty()).count();
+    let end = (1..=run).map(|len| start + len).find(|&end| shows(&panel.rows[start..end], launch_dir))?;
+    let disclosure = rows[end..].join("\n").trim().to_owned();
+    (!disclosure.is_empty()).then_some(disclosure)
 }
 
 /// Whether the wrapped rows show exactly this folder. A wrap may drop the
@@ -97,17 +111,20 @@ fn eligible(record: &Value) -> bool {
 
 fn card(record: &Value, panel: &Panel) -> Option<Value> {
     let folder = string(record, "launch_dir");
-    if !eligible(record) || !shows(&panel.folder, folder) { return None; }
+    let disclosure = disclosure(panel, folder)?;
+    if !eligible(record) { return None; }
+    // The same text is one request in a roomy and in a compact terminal: the
+    // identity holds the disclosure with its whitespace collapsed.
     let hash = format!("{:x}", Sha256::digest(json!([
         record["run_id"], record["pane"], record["pid"], record["process_start"],
-        record["expected_id"], folder, panel.disclosure, LABELS
+        record["expected_id"], folder, normalized(&disclosure), LABELS
     ]).to_string()));
     Some(json!({"question_id":format!("claude-trust:{hash}"),"question_hash":hash,
         "tool_call_id":"claude_folder_trust","agent_id":"main","run_id":record["run_id"],
         "conversation_id":record["conversation_id"],"created_at":0,"source":"claude_folder_trust",
         "can_answer":true,"answer_transport":"claude_tui","answer_unavailable_reason":"",
         "questions":[{"id":"trust","header":"Folder trust","question":"Trust this folder?",
-            "body":format!("{}\n\n{}",folder,panel.disclosure),"multi_select":false,"allow_other":false,
+            "body":format!("{}\n\n{}",folder,disclosure),"multi_select":false,"allow_other":false,
             "options":LABELS.iter().enumerate().map(|(i,label)|json!({"id":format!("trust_{i}"),"label":label})).collect::<Vec<_>>()}]}))
 }
 
@@ -146,8 +163,23 @@ pub(super) fn answer(record: &Value, question: &Value, answers: &Value) -> Resul
         Some("trust_1") => 1,
         _ => return Err("Choose whether to trust this folder".into()),
     };
-    kimi_tui_choice::answer(record, question, chosen, LABELS.len(), snapshot,
-        |screen| !screen.trim().is_empty() && !screen.contains(TITLE) && !screen.contains(HINT), chosen == 0)
+    kimi_tui_choice::answer(
+        record,
+        question,
+        chosen,
+        LABELS.len(),
+        snapshot,
+        acknowledged,
+        chosen == 0,
+    )
+}
+
+/// The panel is gone once neither its title nor its confirming binding shows
+/// anywhere. A redraw caught halfway, in any letter case, still counts.
+fn acknowledged(screen: &str) -> bool {
+    !screen.trim().is_empty()
+        && !screen.contains(TITLE)
+        && !key_hint::shows(screen, "Enter to confirm")
 }
 
 #[cfg(test)]
@@ -156,6 +188,109 @@ mod tests {
     const SCREEN: &str = include_str!("../../tests/fixtures/claude-folder-trust.txt");
     fn record() -> Value { json!({"agent":"claude","run_id":"run","run_identity_version":1,
         "supervisor":{},"launch_dir":"/work/example"}) }
+    // Claude Code 2.1.341 at 80 columns, in 24 rows and in 16 rows where Claude
+    // drops the blank rows, with its lowercase key hint.
+    const SCREEN_2_1_341: &str = include_str!("../../tests/fixtures/claude-folder-trust-2.1.341.txt");
+    const COMPACT: &str = include_str!("../../tests/fixtures/claude-folder-trust-2.1.341-compact.txt");
+    #[test]
+    fn claude_2_1_341_roomy_and_compact_panels_are_the_reviewed_trust_question() {
+        for screen in [SCREEN_2_1_341, COMPACT] {
+            let panel = parse(screen).unwrap();
+            assert_eq!(panel.selected, 0);
+            let question = card(&record(), &panel).unwrap();
+            assert_eq!(
+                (question["source"].clone(), question["can_answer"].clone()),
+                (json!("claude_folder_trust"), json!(true))
+            );
+            let body = string(&question["questions"][0], "body");
+            assert!(body.starts_with("/work/example\n\nQuick safety check"), "{body}");
+            let upper = screen
+                .replace("enter to confirm", "Enter to confirm")
+                .replace("esc to cancel", "Esc to cancel");
+            assert_eq!(
+                card(&record(), &parse(&upper).unwrap()).unwrap()["question_hash"],
+                question["question_hash"]
+            );
+            let moved = screen
+                .replace("❯ No, exit", "  No, exit")
+                .replace("  Yes, I trust", "❯ Yes, I trust");
+            assert_eq!(
+                card(&record(), &parse(&moved).unwrap()).unwrap()["question_hash"],
+                question["question_hash"]
+            );
+            for launch in ["/other", "/work/example/more"] {
+                let mut other = record();
+                other["launch_dir"] = json!(launch);
+                assert!(card(&other, &panel).is_none(), "{launch}");
+            }
+            for invalid in [
+                screen.replace("enter to confirm · esc to cancel", "enter to exit · esc to cancel"),
+                screen.replace("enter to confirm · esc to cancel", "enter to confirm"),
+                screen.replace("Security guide", "Security"),
+                format!("{screen}\n> "),
+            ] {
+                assert!(parse(&invalid).is_none(), "{invalid}");
+            }
+        }
+        assert!(parse(&SCREEN_2_1_341.replace("Accessing workspace:", "Accessing:")).is_none());
+    }
+    #[test]
+    fn blank_rows_do_not_change_the_request() {
+        let hash = |screen: &str| {
+            card(&record(), &parse(screen).unwrap()).unwrap()["question_hash"].clone()
+        };
+        let compact = SCREEN
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(hash(&compact), hash(SCREEN));
+        assert_ne!(hash(&SCREEN.replace("17 tool", "18 tool")), hash(SCREEN));
+    }
+    #[test]
+    fn compact_layout_keeps_a_wrapped_folder_whole() {
+        let mut record = record();
+        record["launch_dir"] = json!("/work/my example");
+        for shown in ["/work/my\n example", "/work/\n my example", "/wo\n rk/my\n example"] {
+            let screen = COMPACT.replace(" /work/example", &format!(" {shown}"));
+            let question = card(&record, &parse(&screen).unwrap()).unwrap();
+            let body = string(&question["questions"][0], "body");
+            assert!(body.starts_with("/work/my example\n\nQuick safety check"), "{shown}: {body}");
+            let mut other = record.clone();
+            other["launch_dir"] = json!("/work/example");
+            assert!(card(&other, &parse(&screen).unwrap()).is_none(), "{shown}");
+        }
+        for shown in ["/work/my ex ample", "/work/my\n\n example", "/work/my\n example more"] {
+            let screen = COMPACT.replace(" /work/example", &format!(" {shown}"));
+            assert!(
+                parse(&screen).and_then(|panel| card(&record, &panel)).is_none(),
+                "{shown}"
+            );
+        }
+    }
+    #[test]
+    fn a_short_panel_is_read_and_a_clipped_one_is_not() {
+        let rule = "─".repeat(72);
+        let short = format!(
+            "{rule}\n Accessing workspace:\n\n /work/example\n\n Quick safety check: is this a project you trust?\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n"
+        );
+        assert!(card(&record(), &parse(&short).unwrap()).is_some());
+        let no_disclosure = format!(
+            "{rule}\n Accessing workspace:\n /work/example\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n"
+        );
+        assert!(parse(&no_disclosure).is_none());
+        assert!(parse(&COMPACT.replace(" Accessing workspace:\n", "")).is_none());
+    }
+    #[test]
+    fn a_lowercase_footer_still_on_screen_is_not_acknowledged() {
+        assert!(!acknowledged(SCREEN_2_1_341));
+        assert!(!acknowledged(COMPACT));
+        assert!(!acknowledged(" enter to confirm · esc to cancel"));
+        // Caught half-drawn: the first binding alone still means the panel is up.
+        assert!(!acknowledged(" enter to confirm"));
+        assert!(!acknowledged("Enter to confirm"));
+        assert!(acknowledged("Welcome to Claude Code v2.1.341\n\n❯ for shortcuts"));
+    }
     #[test]
     fn native_panel_preserves_permissions_and_needs_explicit_choice() {
         let panel = parse(SCREEN).unwrap();
@@ -180,7 +315,10 @@ mod tests {
             SCREEN.replace("Claude Code'll be able to read, edit, and execute files here.", "Claude Code can also run project hooks here.")] {
             let panel = parse(&screen).unwrap();
             let question = card(&record(), &panel).unwrap();
-            assert_eq!(question["questions"][0]["body"], format!("/work/example\n\n{}", panel.disclosure));
+            assert_eq!(
+                question["questions"][0]["body"],
+                format!("/work/example\n\n{}", disclosure(&panel, "/work/example").unwrap())
+            );
             assert!(question["can_answer"].as_bool().unwrap());
             assert_ne!(question["question_hash"], original["question_hash"]);
         }
@@ -242,7 +380,7 @@ mod tests {
         let mut record = record();
         record["launch_dir"] = json!(WINDOWS_DIR);
         let panel = parse(WINDOWS).unwrap();
-        assert_eq!((panel.selected, panel.folder.as_slice()), (0, [WINDOWS_DIR.to_owned()].as_slice()));
+        assert_eq!(panel.selected, 0);
         let question = card(&record, &panel).unwrap();
         let body = string(&question["questions"][0], "body");
         assert!(body.starts_with(&format!("{WINDOWS_DIR}\n\nQuick safety check")), "{body}");

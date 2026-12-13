@@ -214,6 +214,184 @@ fn setup_creates_once_restores_only_exact_saved_evidence_and_keeps_keys_off_argu
 }
 
 #[test]
+fn usage_keys_travel_on_stdin_under_the_catalog_revision() {
+    use sha2::Digest;
+    use zerus_client_core::account_actions::{self, setup::Host};
+    let (scratch, binding) = setup();
+    let mut catalog: Value =
+        serde_json::from_slice(&fs::read(scratch.0.join("catalog.json")).unwrap()).unwrap();
+    catalog["subscriptions"] = serde_json::json!([{"id":"zai","name":"Z.ai GLM Coding Plan","host":"https://api.z.ai","key_saved":false,"usage":null}]);
+    fs::write(scratch.0.join("catalog.json"), catalog.to_string()).unwrap();
+    let hgs = scratch.0.join("hgs");
+    let host = Host::capture(
+        binding.computer.clone(),
+        binding.machine_id.clone(),
+        &catalog,
+    )
+    .unwrap();
+    let added = host
+        .set_usage_key(&hgs, "zai", "Work", "fixture-secret", None)
+        .unwrap();
+    // As the real CLI, the fake marks the saved key's row: the marker is the
+    // first 16 hexadecimal characters of the key's SHA-256.
+    let marker: String = format!("{:x}", sha2::Sha256::digest(b"fixture-secret"));
+    assert_eq!(
+        added["subscriptions"][0],
+        serde_json::json!({"id":"zai","name":"Z.ai GLM Coding Plan","host":"https://api.z.ai","key_saved":true,"label":"Work","usage":null,"usage_binding":{"source":"zai","credential":&marker[..16]}})
+    );
+    assert_eq!(
+        added["revision"], "r1",
+        "a key edit does not move the catalog revision"
+    );
+    // Review Focus 5: the row gained a key since this host was captured. The
+    // revision is still r1, so only the row check refuses the second Add.
+    assert_eq!(
+        host.set_usage_key(&hgs, "zai", "", "fixture-secret", None)
+            .unwrap_err(),
+        account_actions::CHANGED
+    );
+    // Replace goes through the same call with the saved key's marker.
+    let replaced = host
+        .set_usage_key(&hgs, "zai", "Home", "fixture-secret", Some(&marker[..16]))
+        .unwrap();
+    assert_eq!(
+        replaced["subscriptions"][0]["label"],
+        serde_json::json!("Home")
+    );
+    assert_eq!(replaced["revision"], "r1");
+    let removed = host
+        .remove_usage_key(&hgs, "zai", Some(&marker[..16]))
+        .unwrap();
+    assert_eq!(
+        removed["subscriptions"][0]["key_saved"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        host.remove_usage_key(&hgs, "zai", Some(&marker[..16]))
+            .unwrap_err(),
+        account_actions::CHANGED,
+        "nothing left to remove: the row check again"
+    );
+    // The fake logs each whole argv as a JSON array, `@studio
+    // --expect-machine ID account …`: the verb is the fifth word.
+    let calls: Vec<Value> = fs::read_to_string(scratch.0.join("calls.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let verbs: Vec<&str> = calls.iter().map(|call| call[4].as_str().unwrap()).collect();
+    assert_eq!(
+        verbs,
+        [
+            "ls",
+            "usage-key",
+            "ls",
+            "ls",
+            "usage-key",
+            "ls",
+            "usage-key",
+            "ls"
+        ],
+        "one fresh read before each call, and no call for a refused edit"
+    );
+    let tail = |at: usize| calls[at].as_array().unwrap()[4..].to_vec();
+    assert_eq!(
+        tail(1),
+        ["usage-key", "set", "zai", "--json", "--revision", "r1"]
+    );
+    assert_eq!(
+        tail(4),
+        ["usage-key", "set", "zai", "--json", "--revision", "r1"]
+    );
+    assert_eq!(tail(6), ["usage-key", "rm", "zai", "--revision", "r1"]);
+    assert!(!calls
+        .iter()
+        .any(|call| call.to_string().contains("fixture-secret")));
+}
+
+#[test]
+fn a_key_replaced_since_the_dialog_is_never_overwritten_or_removed() {
+    use zerus_client_core::account_actions::{setup::Host, CHANGED};
+
+    let (scratch, binding) = setup();
+    let catalog_path = scratch.0.join("catalog.json");
+    let hgs = scratch.0.join("hgs");
+    let mut catalog: Value = serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+    let marker_a = "0123456789abcdef";
+    let marker_b = "fedcba9876543210";
+    let saved = |marker, label| {
+        json!({
+            "id": "zai",
+            "key_saved": true,
+            "label": label,
+            "usage_binding": {"source":"zai","credential":marker}
+        })
+    };
+    catalog["subscriptions"] = json!([saved(marker_a, "Original")]);
+    fs::write(&catalog_path, catalog.to_string()).unwrap();
+    let host = Host::capture(binding.computer, binding.machine_id, &catalog).unwrap();
+    catalog["subscriptions"][0] = saved(marker_b, "Terminal");
+    fs::write(&catalog_path, catalog.to_string()).unwrap();
+
+    assert_eq!(
+        host.set_usage_key(&hgs, "zai", "Work", "fixture-secret", Some(marker_a)),
+        Err(CHANGED.to_owned()),
+        "the fresh listing refuses to overwrite a replacement"
+    );
+    assert_eq!(
+        host.remove_usage_key(&hgs, "zai", Some(marker_a)),
+        Err(CHANGED.to_owned()),
+        "the fresh listing refuses to remove a replacement"
+    );
+    let read = json!([
+        "@studio",
+        "--expect-machine",
+        "11111111-1111-4111-8111-111111111111",
+        "account",
+        "ls"
+    ]);
+    let calls = |dir: &Path| -> Vec<Value> {
+        fs::read_to_string(dir.join("calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        calls(&scratch.0),
+        [read.clone(), read.clone()],
+        "Replace and Remove dispatch only the two fresh reads"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+    assert_eq!(
+        after["subscriptions"][0],
+        saved(marker_b, "Terminal"),
+        "the terminal's replacement marker and label are preserved"
+    );
+
+    let (scratch, binding) = setup();
+    let catalog_path = scratch.0.join("catalog.json");
+    let hgs = scratch.0.join("hgs");
+    let mut catalog: Value = serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+    catalog["subscriptions"] = json!([{"id":"zai","key_saved":false}]);
+    fs::write(&catalog_path, catalog.to_string()).unwrap();
+    let host = Host::capture(binding.computer, binding.machine_id, &catalog).unwrap();
+    catalog["subscriptions"][0] = saved(marker_b, "Terminal");
+    fs::write(&catalog_path, catalog.to_string()).unwrap();
+
+    assert_eq!(
+        host.set_usage_key(&hgs, "zai", "Work", "fixture-secret", None),
+        Err(CHANGED.to_owned()),
+        "the fresh listing refuses an Add after a key was saved"
+    );
+    assert_eq!(
+        calls(&scratch.0),
+        [read],
+        "a refused Add dispatches only the fresh read"
+    );
+}
+
+#[test]
 fn transfer_uses_existing_hgs_copy_with_both_computer_catalog_and_auth_guards() {
     use zerus_client_core::account_actions::{setup::Host, transfer};
     for scenario in ["success", "legacy", "uncertain", "changed"] {

@@ -10,6 +10,23 @@ import subprocess
 import time
 
 
+def fixture_runner(case, hgs):
+    """Wait for detached children before the case cleans its private state."""
+    if os.name != 'posix':
+        return subprocess.run
+    helpers = HelperCustody()
+    case.addCleanup(helpers.close)
+    def settle():
+        try:
+            if (case.state / 'listing-metadata').is_dir():
+                helpers.run([str(hgs), 'listing-index', 'disable'], env=case.env,
+                            capture_output=True, check=True, timeout=15)
+        finally:
+            helpers.wait_until(time.monotonic() + 30)
+    case.addCleanup(settle)
+    return helpers.run
+
+
 class HelperCustody:
     """An inherited lifetime channel for this fixture's commands and helpers.
 

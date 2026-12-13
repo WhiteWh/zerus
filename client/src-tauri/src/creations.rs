@@ -121,6 +121,41 @@ pub enum CreationAction {
     Show,
 }
 
+/// Only the five most recent distinct prior stages go to the list. The
+/// selected card can still request the complete, bounded diagnostic text.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct CreationStep {
+    at: i64,
+    caption: &'static str,
+}
+
+fn previous_steps(operation: &Value) -> Vec<CreationStep> {
+    let mut previous = Vec::new();
+    let mut last = text(operation, "state");
+    for step in operation["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .take(creation::HISTORY)
+    {
+        let state = text(step, "state");
+        if state.is_empty() || state == last {
+            continue;
+        }
+        last = state;
+        previous.push(CreationStep {
+            at: step["at"].as_i64().unwrap_or_default(),
+            caption: creation::caption(state),
+        });
+        if previous.len() == 5 {
+            break;
+        }
+    }
+    previous.reverse();
+    previous
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CreationCard {
     id: String,
@@ -132,6 +167,10 @@ pub struct CreationCard {
     created: i64,
     updated: i64,
     group: String,
+    project: String,
+    destination: String,
+    branch: String,
+    previous_steps: Vec<CreationStep>,
     host: String,
     machine: String,
     cmd: String,
@@ -169,6 +208,18 @@ impl CreationCard {
                 .filter(|time| *time > 0)
                 .unwrap_or_else(|| operation["created"].as_i64().unwrap_or_default()),
             group: text(operation, "group").into(),
+            project: text(
+                operation,
+                if flag(operation, "new_project") {
+                    "project_name"
+                } else {
+                    "group_name"
+                },
+            )
+            .into(),
+            destination: text(operation, "destination").into(),
+            branch: text(operation, "branch").into(),
+            previous_steps: previous_steps(operation),
             host: text(operation, "host").into(),
             machine: text(operation, "machine").into(),
             cmd: text(operation, "cmd").into(),
@@ -2097,6 +2148,29 @@ mod tests {
     }
 
     #[test]
+    fn cards_show_bounded_recent_stages_without_repeating_the_current_stage() {
+        let op = serde_json::json!({
+            "state": "launching", "new_project": true, "project_name": "demo",
+            "destination": "/fixture/demo-a", "branch": "work-a",
+            "history": [
+                {"at": 1, "state": "saving"}, {"at": 2, "state": "queued"},
+                {"at": 3, "state": "checking"}, {"at": 4, "state": "verifying"},
+                {"at": 5, "state": "worktree"}, {"at": 6, "state": "verifying"},
+                {"at": 7, "state": "verifying"}, {"at": 8, "state": "launching"}
+            ]
+        });
+        let card = CreationCard::of("example", &op, false, false);
+        assert_eq!(card.project, "demo");
+        assert_eq!(card.destination, "/fixture/demo-a");
+        assert_eq!(card.branch, "work-a");
+        assert_eq!(card.previous_steps.len(), 5);
+        assert_eq!(card.previous_steps[0].caption, "Queued");
+        assert_eq!(card.previous_steps[4].at, 7);
+        assert_eq!(card.previous_steps[4].caption, "Verifying checkout…");
+        assert_eq!(op["history"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
     fn cards_carry_the_stage_clock_without_retiming_visibility_or_legacy_records() {
         let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
         let source = Arc::clone(&clock);
@@ -2522,6 +2596,8 @@ mod tests {
         );
         let unrelated = admitted(&host, plan());
         state(&host, &unrelated, "confirming");
+        // Finish the unrelated admission before failing the recovery write.
+        assert!(host.flush_journal_for_test());
         fake.probe.fail_writes.store(1, Ordering::SeqCst);
         host.recover(id.clone()).unwrap();
         state(&host, &id, "storage_error");

@@ -86,24 +86,57 @@ fn visible(screen:&str)->bool {
     rows[start..].iter().any(|r|numbered(r).is_some_and(|(mark,_,_)|mark))
 }
 
-/// The chooser at the bottom of the screen: a question, its consecutive
-/// numbered options with exactly one highlighted, wrapped option rows, then
-/// only blank rows and an optional separated "Esc to ..." footer.
-fn chooser(rows:&[&str])->Option<(usize,Vec<String>,usize)> {
+/// Ink's `↑ 64 more lines`: the panel continues above the first row.
+fn fold(row:&str)->bool {
+    row.strip_prefix("↑ ").and_then(|count|count.strip_suffix(" more lines"))
+        .is_some_and(|count|!count.is_empty()&&count.bytes().all(|b|b.is_ascii_digit()))
+}
+
+/// Where the chooser's footer starts and the screen's last non-blank row ends.
+/// Ink wraps the footer like any other text, so it is the last block of rows.
+fn footer(rows:&[&str])->(usize,usize) {
+    let end=last_row(rows);
+    let block=rows[..end].iter().rposition(|r|r.is_empty()).map_or(0,|i|i+1);
+    // A folded panel prints its count after the options, in front of the footer.
+    let start=rows[block..end].iter().rposition(|r|fold(r)).map_or(block,|i|block+i+1);
+    (start,end)
+}
+/// The footer's rows joined, as Ink may have wrapped them, read as one hint.
+fn footer_hint(rows:&[&str])->Option<key_hint::Hint> {
+    let (start,end)=footer(rows);
+    key_hint::parse(&rows[start..end].join(" "))
+}
+/// One past the screen's last non-blank row.
+fn last_row(rows:&[&str])->usize {
     let mut end=rows.len();
     while end>0&&rows[end-1].is_empty(){end-=1;}
-    // Ink wraps the footer like any other text, so it is the last block.
-    let block=rows[..end].iter().rposition(|r|r.is_empty()).map_or(0,|i|i+1);
-    if let Some(footer)=(block..end).find(|&i|rows[i].starts_with("Esc to ")) {
-        if footer!=block||block==0 {return None;}
-        end=block;
+    end
+}
+
+/// The chooser at the bottom of the screen: a question, its consecutive
+/// numbered options with exactly one highlighted, wrapped option rows, an
+/// optional fold indicator under the last option, then only blank rows and an
+/// optional separated key-hint footer that binds Esc.
+fn chooser(rows:&[&str])->Option<(usize,Vec<String>,usize)> {
+    let (footer,mut end)=footer(rows);
+    // It is a key hint that binds Esc, in any wording, order and letter case.
+    let esc_hint=|row:&str|key_hint::parse(row).is_some_and(|hint|hint.action("esc").is_some());
+    if esc_hint(&rows[footer..end].join(" ")) {
+        if footer==0 {return None;}
+        end=footer;
         while end>0&&rows[end-1].is_empty(){end-=1;}
+        // The count itself is neither option text nor part of the options.
+        if end>0&&fold(rows[end-1]) {end-=1;}
+    } else if (footer..end).any(|i|esc_hint(rows[i])) {
+        // An Esc hint under the options without a blank row is no layout this
+        // parser knows: nothing of it may reach an option.
+        return None;
     }
     let first=(0..end).rev().find(|&i|numbered(rows[i]).is_some_and(|(_,n,_)|n==1))?;
     let question=first.checked_sub(1)?;
     if !rows[question].ends_with('?')||numbered(rows[question]).is_some(){return None;}
     let mut labels:Vec<String>=Vec::new();let mut selected=None;
-    for row in &rows[first..end] {
+    for (at,row) in rows[first..end].iter().enumerate() {
         match numbered(row) {
             Some((mark,n,text)) if n==labels.len()+1 => {
                 if mark&&selected.replace(labels.len()).is_some(){return None;}
@@ -111,6 +144,8 @@ fn chooser(rows:&[&str])->Option<(usize,Vec<String>,usize)> {
             }
             Some(_) => return None,
             None if row.is_empty()||row.contains('❯') => return None,
+            // A panel taller than the pane is folded; the count says so and is no option text.
+            None if at==end-1-first&&fold(row) => {}
             None => labels.last_mut()?.push_str(&format!("\n{row}")),
         }
     }
@@ -527,8 +562,11 @@ fn bash_title(title:&str)->bool {
 fn safety_panel(screen:&str)->Option<Panel> {
     let rows:Vec<_>=screen.lines().map(str::trim).collect();
     let (question,labels,selected)=chooser(&rows)?;
+    // Esc cancels and Tab amends; Claude Code 2.1.341 prints the bindings in
+    // the other order and in lowercase, a child agent's panel adds one, and a
+    // narrow pane wraps the hint. It is the footer the options end at.
     if rows[question]!="Do you want to proceed?"||labels!=["Yes","No"]
-        ||!rows[question+1..].iter().any(|r|r.starts_with("Esc to cancel · Tab to amend")) {return None;}
+        ||!footer_hint(&rows).is_some_and(|hint|hint.binds("esc","cancel")&&hint.binds("tab","amend")) {return None;}
     let fence=rows[..question].iter().rposition(|r|rule(r,'╌')||rule(r,'─'))?;
     if !rows[fence+1..question].iter().any(|r|r.starts_with("│ ")&&!gutter(r).is_empty()) {return None;}
     if let Some(panel)=parse(screen).filter(|p|bash_title(&p.title)) {return Some(panel);}
@@ -1196,6 +1234,107 @@ pub(super) fn reconcile(record:Value)->Value {
     fn child(record:&mut Value,id:&str,command:&str) {
         questions::observe(record,&json!({"hook_event_name":"PermissionRequest","agent_id":id,
             "tool_name":"Bash","tool_input":{"command":command}}));
+    }
+    // Captured from Claude Code 2.1.341 at 120 columns; the fixture directory is /work/example.
+    const BASH_341:&str=include_str!("../../tests/fixtures/claude-approval-bash-2.1.341.txt");
+    const READ_341:&str=include_str!("../../tests/fixtures/claude-approval-read-2.1.341.txt");
+    const FETCH_341:&str=include_str!("../../tests/fixtures/claude-approval-fetch-2.1.341.txt");
+    const SAFETY_341:&str=include_str!("../../tests/fixtures/claude-bash-safety-2.1.341.txt");
+    const WORKFLOW_341:&str=include_str!("../../tests/fixtures/claude-safety-workflow-2.1.341.txt");
+    #[test] fn claude_2_1_341_approvals_are_the_reviewed_requests() {
+        let bash=record("Bash",json!({"command":"printf approved > approved.txt","description":"Create a fixture file after approval"}));
+        let q=card(&bash,BASH_341);
+        assert_eq!(q["can_answer"],true);
+        assert_eq!(q["questions"][0]["question"],"Do you want to proceed?");
+        assert_eq!(options(&q),[("Yes".into(),"once".into()),
+            ("Yes, and always allow access to /work/example from this project".into(),"broader".into()),
+            ("Yes, and switch to auto mode · auto mode handles these prompts for you".into(),"broader".into()),
+            ("No".into(),"once".into())]);
+        let read=card(&record("Read",json!({"file_path":"/outside-fixture/notes.txt"})),READ_341);
+        assert_eq!(read["can_answer"],true);
+        assert_eq!(options(&read),[("Yes".into(),"once".into()),
+            ("Yes, allow reading from /outside-fixture during this session".into(),"broader".into()),
+            ("No".into(),"once".into())]);
+        let fetch=card(&record("Fetch",json!({"url":"https://example.com","prompt":"title?"})),FETCH_341);
+        assert_eq!(fetch["can_answer"],true);
+        assert_eq!(options(&fetch)[2],("No, and tell Claude what to do differently".into(),"once".into()));
+    }
+    #[test] fn the_footer_is_whatever_key_hint_binds_esc() {
+        let r=record("Bash",json!({"command":"printf approved > approved.txt","description":"Create a fixture file after approval"}));
+        let reference=card(&r,BASH_341)["question_hash"].clone();
+        // Letter case, order, another binding and a wrap do not touch the request.
+        for footer in ["Esc to cancel · Tab to amend","ENTER TO CONFIRM · ESC TO CANCEL",
+            "tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel",
+            "tab to amend · esc to\ncancel","tab to amend ·\nesc to cancel","tab to\namend · esc to cancel"] {
+            let screen=BASH_341.replace("tab to amend · esc to cancel",footer);
+            let q=card(&r,&screen);
+            assert_eq!((q["can_answer"].clone(),q["question_hash"].clone()),(json!(true),reference.clone()),"{footer}");
+            assert_eq!(q["questions"][0]["options"][3]["label"],"No","{footer}");
+        }
+        // A last block that binds no Esc is option text or another panel: nothing is answered.
+        for footer in ["No, and tell Claude what to do differently","enter to confirm · tab to amend","later rows of the option"] {
+            let screen=BASH_341.replace("tab to amend · esc to cancel",footer);
+            assert_ne!(card(&r,&screen)["can_answer"],true,"{footer}");
+        }
+    }
+    #[test] fn claude_2_1_341_safety_panels_keep_their_guards() {
+        let command="T=$PWD; test . -ef /work/example && rm -f $T/*.jsonl $T/*.port && printf approved > approved.txt";
+        let q=card(&record("Bash",json!({"command":command})),SAFETY_341);
+        assert_eq!(q["can_answer"],true);
+        assert!(string(&q["questions"][0],"body").contains("Dangerous rm operation"));
+        assert_eq!(options(&q),[("Yes".into(),"once".into()),("No".into(),"once".into())]);
+        let alone=json!({"agent":"claude","phase":"working","run_id":"run","conversation_id":"conversation","last_event_at":10});
+        let fallback=safety_card(&alone,SAFETY_341).unwrap();
+        assert_eq!((fallback["source"].clone(),fallback["can_answer"].clone()),(json!("claude_terminal_safety"),json!(false)));
+        // A child agent's panel prints a third binding.
+        let mut parent=json!({"agent":"claude","phase":"working","run_id":"run","conversation_id":"conversation"});
+        child(&mut parent,"child-a",command);
+        let q=card(&parent,WORKFLOW_341);
+        assert_eq!((q["can_answer"].clone(),q["agent_id"].clone()),(json!(true),json!("child-a")));
+        // The same keys with another meaning are not this panel's hint.
+        for hint in ["tab to cancel · esc to amend","tab to amend · esc to decline","enter to confirm · esc to cancel"] {
+            let screen=SAFETY_341.replace("tab to amend · esc to cancel",hint);
+            assert!(safety_card(&alone,&screen).is_none(),"{hint}");
+        }
+    }
+    #[test] fn a_safety_hint_wrapped_in_a_narrow_pane_is_the_same_panel() {
+        // A child agent's hint is 78 columns in its row: under that width Ink
+        // wraps it after `·`, after a key or after `to`.
+        let command="T=$PWD; test . -ef /work/example && rm -f $T/*.jsonl $T/*.port && printf approved > approved.txt";
+        let alone=json!({"agent":"claude","phase":"working","run_id":"run","conversation_id":"conversation","last_event_at":10});
+        let mut parent=json!({"agent":"claude","phase":"working","run_id":"run","conversation_id":"conversation"});
+        child(&mut parent,"child-a",command);
+        let hint="tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel";
+        for word in ["cancel","esc","background"] {
+            let wrap=|text:&str|text.replace(&format!(" {word}"),&format!("\n{word}"));
+            let screen=WORKFLOW_341.replace(hint,&wrap(hint));
+            let fallback=safety_card(&alone,&screen).unwrap_or_else(||panic!("{word}"));
+            assert_eq!(fallback["can_answer"],json!(false),"{word}");
+            let q=card(&parent,&screen);
+            assert_eq!((q["can_answer"].clone(),q["agent_id"].clone()),(json!(true),json!("child-a")),"{word}");
+            // Another meaning under the same keys is still no safety panel.
+            let changed=hint.replace("esc to cancel","esc to decline");
+            assert!(safety_card(&alone,&WORKFLOW_341.replace(hint,&wrap(&changed))).is_none(),"{word}");
+        }
+    }
+    // Claude Code 2.1.341 folds a panel taller than the pane and says so under the options.
+    const CLIPPED_341:&str=include_str!("../../tests/fixtures/claude-safety-clipped-2.1.341.txt");
+    #[test] fn a_fold_indicator_under_the_options_is_no_option_text() {
+        let alone=json!({"agent":"claude","phase":"working","run_id":"run","conversation_id":"conversation","last_event_at":10});
+        let fallback=safety_card(&alone,CLIPPED_341).unwrap();
+        assert_eq!((fallback["source"].clone(),fallback["can_answer"].clone()),(json!("claude_terminal_safety"),json!(false)));
+        assert!(string(&fallback["questions"][0],"body").contains("Dangerous rm operation"));
+        assert_eq!(fallback["questions"][0]["options"][1]["label"],"No");
+        // The top of the panel is off screen: a recorded request stays read-only and keeps the warning.
+        let r=record("Bash",json!({"command":":\n:\nrm -f cache"}));
+        let hooked=card(&r,CLIPPED_341);
+        assert_eq!(hooked["can_answer"],false);
+        assert!(string(&hooked["questions"][0],"body").contains("Dangerous rm operation"));
+        assert!(clipped(CLIPPED_341));
+        assert!(!clipped(SAFETY_341));
+        // Elsewhere, or without its count, such a row is text and refuses the panel.
+        assert!(safety_card(&alone,&SAFETY_341.replace("   2. No\n\n tab to amend","   2. No\n ↑ more lines\n\n tab to amend")).is_none());
+        assert!(safety_card(&alone,&SAFETY_341.replace("   2. No\n\n tab to amend","   2. No\n ↑ 5 more lines\n ❯ 3. Later\n\n tab to amend")).is_none());
     }
     #[test] fn workflow_request_binds_only_one_exact_child_and_refreshes_identity() {
         let mut r=json!({"agent":"claude","phase":"working","run_id":"run","conversation_id":"conversation"});

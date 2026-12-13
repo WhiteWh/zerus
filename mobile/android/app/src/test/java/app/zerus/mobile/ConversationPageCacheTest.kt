@@ -25,6 +25,48 @@ class ConversationPageCacheTest {
             assertNull(engine().read(ConversationPageKeys.storageTarget(target.copy(archiveId="archive"),"before","opaque-cursor")))
         } finally { root.deleteRecursively() }
     }
+    @Test fun durableSessionKeepsEveryCursorAndDirectionSeparateAcrossRestart() {
+        val root = Files.createTempDirectory("zerus-page-durable").toFile()
+        try {
+            val key = KeyGenerator.getInstance("AES").generateKey()
+            fun engine() = EncryptedConversationFiles(root, { key })
+            val writer = engine()
+            val session = target.copy(sessionId = "durable")
+            val selectors = listOf("" to "", "before" to "a", "after" to "a", "around" to "a", "around" to "b")
+            val targets = selectors.map { (mode, cursor) -> ConversationPageKeys.storageTarget(session, mode, cursor) }
+            targets.forEachIndexed { index, internal ->
+                writer.write(internal, ConversationPageKeys.wrap(session, internal, JSONObject().put("index", index)))
+            }
+            assertEquals(targets.size, root.listFiles()!!.size)
+            val reader = engine()
+            targets.forEachIndexed { index, internal ->
+                assertEquals(index, JSONObject(reader.read(internal)!!).getJSONObject("page").getInt("index"))
+            }
+            assertNull(reader.read(ConversationPageKeys.storageTarget(session.copy(sessionId = "another"), "around", "b")))
+            assertNull(reader.read(ConversationPageKeys.storageTarget(session.copy(archiveId = "archived"), "around", "b")))
+            assertNull(reader.read(ConversationPageKeys.storageTarget(session.copy(agentId = "child", parentConversation = "parent"), "around", "b")))
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun legacyDurablePageRequiresItsExactSelectorAndSurvivesOnlyAProvenRename() {
+        val root = Files.createTempDirectory("zerus-page-legacy").toFile()
+        try {
+            val key = KeyGenerator.getInstance("AES").generateKey()
+            val files = EncryptedConversationFiles(root, { key })
+            val session = target.copy(sessionId = "durable")
+            val internal = ConversationPageKeys.storageTarget(session, "around", "anchor").copy(sessionId = session.sessionId)
+            val page = JSONObject().put("zerus_page_window", 1).put("target", MessageCodec.targetJson(session))
+            files.write(internal, ConversationPageKeys.wrap(session, internal, page))
+            val renamed = session.copy(session = "renamed")
+            val recovered = ConversationPageKeys.read(files, renamed, "around", "anchor")!!
+            assertEquals(renamed, MessageCodec.target(recovered.getJSONObject("target")))
+            assertNull(ConversationPageKeys.read(files, session, "around", "other"))
+            assertNull(ConversationPageKeys.read(files, session, "after", "anchor"))
+            assertNull(ConversationPageKeys.read(files, session.copy(sessionId = "another"), "around", "anchor"))
+            assertNull(ConversationPageKeys.read(files, session.copy(conversation = "other"), "around", "anchor"))
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun pageEvictionDoesNotChangeSeparateDurableReadRecordOrCursor() {
         val root=Files.createTempDirectory("zerus-page-eviction-test").toFile()
         try {

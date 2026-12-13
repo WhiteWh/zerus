@@ -1737,7 +1737,8 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// A native startup request that may come before a conversation exists:
-/// folder trust, Claude's permission mode, Codex's hooks review, update and sandbox setup.
+/// folder trust, Claude's permission mode, Codex's hooks review, update and sandbox setup,
+/// and the universal card of a prompt Claude prints before its first conversation.
 fn startup_request(question: &Value) -> bool {
     let (source, transport, id, hash) = (
         field(question, "source"),
@@ -1771,6 +1772,9 @@ fn startup_request(question: &Value) -> bool {
         || (source == "codex_update"
             && transport == "codex_tui"
             && id == format!("codex-update:{hash}"))
+        || (source == "native_prompt"
+            && transport == "claude_tui"
+            && id == format!("native-prompt:{hash}"))
 }
 
 /// A Codex optional question answered asynchronously.
@@ -5916,6 +5920,29 @@ mod tests {
             answers: chosen(),
         };
         assert!(invocation(&t, &action, REQUEST).is_ok());
+        // A universal card comes before the conversation too, by its exact shape.
+        let universal = json!({"question_id": format!("native-prompt:{hash}"), "question_hash": hash,
+            "run_id": "run-1", "conversation_id": "", "source": "native_prompt",
+            "answer_transport": "claude_tui", "can_answer": true});
+        let notice = || {
+            vec![questions::AnswerItem::Choice {
+                question_id: "prompt".into(),
+                selected_option_ids: vec!["continue".into()],
+                text: String::new(),
+            }]
+        };
+        let action = Action::Answer {
+            question: universal.clone(),
+            answers: notice(),
+        };
+        assert!(invocation(&t, &action, REQUEST).is_ok());
+        let mut parked = universal;
+        parked["answer_transport"] = json!("");
+        let action = Action::Answer {
+            question: parked,
+            answers: notice(),
+        };
+        assert!(invocation(&t, &action, REQUEST).is_err());
         // A Skip of a Codex optional question that allows it.
         let skip = json!({"question_id": "cx", "question_hash": "h", "run_id": "run-1",
             "conversation_id": "conv-1", "source": "codex_async", "optional": true,
@@ -5958,6 +5985,9 @@ mod tests {
         // A startup form needs its exact id and a 64-character hash.
         let near = json!({"question_id": "claude-trust:abc", "question_hash": "abc", "run_id": "r",
             "conversation_id": "", "source": "claude_folder_trust", "answer_transport": "claude_tui", "can_answer": true});
+        assert_eq!(refused(near, chosen()), not_ready);
+        let near = json!({"question_id": "native-prompt:abc", "question_hash": "abc", "run_id": "r",
+            "conversation_id": "", "source": "native_prompt", "answer_transport": "claude_tui", "can_answer": true});
         assert_eq!(refused(near, chosen()), not_ready);
         assert_eq!(
             invocation(

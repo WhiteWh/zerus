@@ -1,4 +1,4 @@
-import { For, Show } from "solid-js";
+import { createMemo, Index, Show } from "solid-js";
 import { current, countdown, pace, period, windowText, type UsageWindow } from "../lib/usage";
 import { tr } from "../../i18n";
 
@@ -57,7 +57,12 @@ function Meter(props: { w?: UsageWindow; width: number; indicator: UsageIndicato
 export function UsageMeters(props: { windows: UsageWindow[]; loading?: boolean; compact?: boolean; indicator?: UsageIndicator; summary?: string; summaryTitle?: string; resetFrom?: number }) {
   const indicator = () => props.indicator ?? "rails";
   const bar = () => (props.compact ? 20 : 34);
-  const slots = () => (props.loading ? [undefined, undefined] : props.windows.slice(0, 2));
+  // An unknown profile may need placeholders. Preserve a single rail's
+  // footprint without retaining any readings from the previous profile.
+  const slots = createMemo<(UsageWindow | undefined)[]>((previous) => {
+    if (!props.loading) return props.windows.slice(0, 2);
+    return previous?.length === 1 ? [undefined] : [undefined, undefined];
+  });
   const countdownShown = (w?: UsageWindow) => indicator() === "marker-countdown" && !props.compact && !!w && current(w) && w.resetsIn !== null;
   return (
     <span class="usage-meters" classList={{ compact: props.compact }}>
@@ -68,27 +73,26 @@ export function UsageMeters(props: { windows: UsageWindow[]; loading?: boolean; 
           </Show>
         </span>
       }>
-        <For each={slots()}>{(w) => {
-          const fresh = () => !!w && current(w);
-          const tone = () => (w && fresh() ? pace(w).tone : undefined);
-          return (
-            <span class="um-window">
-              <Meter w={w} width={bar()} indicator={indicator()} />
-              <Show when={w} fallback={<i class="um-skeleton" />}>
+        {/* A new sample updates the same one or two physical meter slots. */}
+        <Index each={slots()}>{(slot) => (
+          <span class="um-window">
+            <Meter w={slot()} width={bar()} indicator={indicator()} />
+            <Show when={slot()} fallback={<i class="um-skeleton" />}>{(w) => (
+              <>
                 {/* Percent changes keep a stable slot ("5h 100%"); only a reset countdown widens it. */}
-                <span class="um-text tabular" style={{ color: tone() ? toneVar(tone()!) : undefined, "min-width": props.compact ? undefined : `${period(w!).length + 5}ch` }}>
-                  {windowText(w!, !countdownShown(w), props.resetFrom)}
+                <span class="um-text tabular" style={{ color: current(w()) ? toneVar(pace(w()).tone) : undefined, "min-width": props.compact ? undefined : `${period(w()).length + 5}ch` }}>
+                  {windowText(w(), !countdownShown(w()), props.resetFrom)}
                 </span>
-                <Show when={countdownShown(w)}>
+                <Show when={countdownShown(w())}>
                   <span class="um-countdown tabular">
                     <svg width="8" height="22" viewBox="0 0 8 22" aria-hidden="true"><path d="M.5 6.5H6.5L3.5 11L6.5 15.5H.5L3.5 11Z" /></svg>
-                    {countdown(w!.resetsIn!)}
+                    {countdown(w().resetsIn!)}
                   </span>
                 </Show>
-              </Show>
-            </span>
-          );
-        }}</For>
+              </>
+            )}</Show>
+          </span>
+        )}</Index>
       </Show>
     </span>
   );

@@ -3936,6 +3936,12 @@ os.execvp("codex", ["codex", *sys.argv[1:]])
         self.assertEqual([record["run_id"] for record in self.attempts()], [failed["run_id"]])
         self.assert_launcher_runs(failed["run_id"], self.binding(name)["run_id"])
 
+    def test_project_launcher_returning_zero_without_codex_is_not_an_archive(self):
+        self.gate.write_text("0")
+        name = self.launch("--new")
+        self.assertEqual(self.wait_failed(name)["exit_code"], 0)
+        self.assert_unconfirmed_not_saved(name)
+
     def test_failed_wrapper_can_retry_requested_id_under_same_name(self):
         self.gate.write_text("7")
         name = self.launch()
@@ -4645,6 +4651,10 @@ while True:
         expected["processes"]["notes"] = without_history["processes"]["notes"]
         self.assertEqual(expected.pop("user_message_bodies"), [])
         self.assertNotIn("user_message_bodies", without_history)
+        window = expected.pop("provider_window")
+        self.assertTrue(window["generation"])
+        self.assertEqual(window, dict(generation=window["generation"], partial=False, pending=False, unscanned_through=None))
+        self.assertNotIn("provider_window", without_history)
         # #2162 / zerus-wyrqg: a missing saved conversation also removes the
         # Restore offer. Failed actions still leave the archive unchanged.
         self.assertIn("restore", expected["allowed_actions"])
@@ -4745,6 +4755,33 @@ class Rename(Harness):
         path = folder / (str(uuid.uuid4()) + ".json")
         path.write_text(json.dumps(transaction) + "\n")
         return path, session_id
+
+    def test_live_rename_does_not_read_unrelated_archives(self):
+        old = self.start()
+        before = self.binding(old)
+        new = "claude/p/updated"
+        folder = self.root / "state/archives"
+        folder.mkdir(exist_ok=True)
+        unrelated = folder / (str(uuid.uuid4()) + ".json")
+        unrelated.write_bytes(b'{"unrelated":')
+        self.hgs("rename", old, "--session-id", before["session_id"], new)
+        self.assertEqual(self.binding(new)["run_id"], before["run_id"])
+        self.assertEqual(unrelated.read_bytes(), b'{"unrelated":')
+
+    def test_interrupted_rename_still_reconciles_an_archive_of_the_original_run(self):
+        old = self.start()
+        new = "claude/p/updated"
+        before = self.binding(old)
+        pending, terminal = self.interrupted_transaction(old, new)
+        self.t("rename-session", "-t", terminal, new)
+        folder = self.root / "state/archives"
+        folder.mkdir(exist_ok=True)
+        archive_id = str(uuid.uuid4())
+        path = folder / (archive_id + ".json")
+        path.write_text(json.dumps(dict(before, archive_id=archive_id)))
+        self.hgs("inspect", new)
+        self.assertFalse(pending.exists())
+        self.assertEqual(json.loads(path.read_text())["name"], new)
 
     def test_interrupted_rename_before_tmux_change_keeps_original_binding(self):
         old_name = self.start()

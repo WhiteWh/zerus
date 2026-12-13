@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_TASK_TEMPLATE: &str = "[Zerus task {ref}]\nWritten by {author}.\n{prompt}\n{history}\nWhen you finish, or find that it cannot be done, report with\n{tools}.task_report: one to three sentences on what you changed, how you\nchecked it, and what is left undone or why it cannot be done.";
+pub const DEFAULT_TASK_TEMPLATE: &str = "[Zerus task {ref}]\nWritten by {author}.\n{prompt}\n{history}\nWhen you finish, or find that it cannot be done, report with\n{tools}.task_report: one to three sentences on what you changed, how you\nchecked it, and what is left undone or why it cannot be done. Add --blocked if you cannot finish. A successful report closes ordinary tasks unless review was requested.";
 pub const DEFAULT_CANCEL_TEMPLATE: &str = "[Zerus task {ref} cancelled]\nThe person cancelled this task. Stop working on it. Do not continue and do\nnot revert anything; list what you changed and wait for the person.";
 const MAX_TEMPLATE: usize = 16 * 1024;
 

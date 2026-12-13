@@ -1,3 +1,4 @@
+import { listLayout } from "./list-layout";
 import { describe, expect, it, vi } from "vitest";
 import {
   BUTTON, NO_PENDING, OLDER, PREPARING, accessibleText, computerOf, createDetailsView, creationOfRow, creationRowId, elapsed, footerText, machineOf,
@@ -305,12 +306,12 @@ describe("a drop over a creation row (SessionList.cpp:490-528)", () => {
       { type: "card", id: s1.key, session: s1, expandable: false, expanded: false, compactRow: false },
       { type: "creation", id: creationRowId("b"), creation: card("b", { group: "gone" }) },
     ];
-    const offsets = [0, 40, 134, 228], heights = [40, 94, 94, 94];
+    const geometry = listLayout(false)([rows]);
     const item = { kind: "session" as const, id: s2.key };
     // The upper half names the card, which is no session: the drop goes to the project's end, as Qt's empty identity does.
-    expect(placement(rows, offsets, heights, creationRowId("a"), 50, item)).toEqual({ group: "alpha", before: creationRowId("a"), line: 40, inset: 12 });
+    expect(placement(rows, geometry, creationRowId("a"), 50, item)).toEqual({ group: "alpha", before: creationRowId("a"), line: 40, inset: 12 });
     // A card under an unlisted project is the default project's.
-    expect(placement(rows, offsets, heights, creationRowId("b"), 230, item).group).toBe("ungrouped");
+    expect(placement(rows, geometry, creationRowId("b"), 230, item).group).toBe("ungrouped");
   });
 });
 

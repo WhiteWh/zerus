@@ -29,7 +29,11 @@ def steady(row):
 
 
 def spawn_watch(test, *args, executable=HGS, text=False):
+    # A Watch can start the certified listing worker just like an ordinary
+    # list. Let fixtures with lifetime custody wait for those helpers too.
+    custody = getattr(test, 'custody', None)
     child = subprocess.Popen([str(executable), *args, 'watch', '--json'], env=test.env,
+                             pass_fds=(custody.writer,) if custody is not None else (),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=text)
     if worker := getattr(test, '_listing_worker', None):
@@ -222,6 +226,46 @@ class WatchStream(unittest.TestCase):
         # change on every listing, produce no delta across a safety listing.
         stream.quiet(lambda f: False, 1.5)
         stream.quiet(lambda f: f['t'] == 'delta', 6)
+        self.assertEqual(stream.close(), 0)
+
+    def test_slow_rename_keeps_the_activity_cursor(self):
+        self.check_slow_rename(False)
+
+    def test_resubscribe_during_slow_rename_waits_for_the_pinned_run(self):
+        self.check_slow_rename(True)
+
+    def check_slow_rename(self, resubscribe):
+        self.record.update(phase='working', activity='busy', last_event_at=time.time())
+        self.write_record()
+        first = self.journal('UserPromptSubmit', detail='before rename')
+        stream, *_ = self.start()
+        stream.send(op='subscribe', topic='activity', session=self.session())
+        stream.next(lambda f: f['t'] == 'state')
+        # Hold the catalog worker past the busy Activity refresh. The old
+        # label is now gone but the client still knows only that label.
+        script = (self.bin / 'tmux').read_text()
+        marker = self.root / 'delayed'
+        self.script('tmux', script.replace('exec ', (
+            f'if test "$1" = list-sessions && [ ! -e "{marker}" ]; then '
+            f'touch "{marker}"; sleep 3; fi\nexec ')))
+        renamed = 'codex/input-test/renamed'
+        result = subprocess.run([str(HGS), 'rename', self.name, renamed], env=self.env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        last = self.journal('Stop', detail='during rename')
+        if resubscribe:
+            stream.send(op='subscribe', topic='activity', session=self.session(), after=first)
+        state = stream.next(lambda f: f['t'] == 'state' and f['value'].get('name') == renamed)
+        self.assertTrue(marker.exists())
+        if not any(f['t'] == 'events' and f.get('cursor') == last for f in stream.seen):
+            stream.next(lambda f: f['t'] == 'events' and f['cursor'] == last)
+        self.assertEqual(state['value']['run_id'], self.run_id)
+        self.assertTrue(any(f['t'] == 'delta' and not f['remove'] and any(
+            x['key'] == self.key() and x['row']['name'] == renamed for x in f['upsert']) for f in stream.seen))
+        self.assertFalse(any(f['t'] in ('error', 'gap', 'replace') or
+                             f['t'] == 'state' and not f['value'].get('tracked') for f in stream.seen))
+        self.assertEqual([e['seq'] for f in stream.seen if f['t'] == 'events'
+                          for e in f['events']], [first, last])
         self.assertEqual(stream.close(), 0)
 
     def test_internal_recovery_fields_stay_selected_only_across_catalog_updates(self):
@@ -419,6 +463,58 @@ class WatchStream(unittest.TestCase):
         stream.quiet(lambda f: f['t'] == 'event', 1.5)
         self.assertNotIn('PRIVATE_REASONING', ''.join(stream.raw))
         self.assertEqual(stream.close(), 0)
+
+    def test_activity_backfills_large_tool_outputs_and_keeps_replies_on_reconnect(self):
+        transcript = (self.root / f'rollout-{self.conversation_id}.jsonl').resolve()
+        header = json.dumps(dict(type='session_meta', payload=dict(id=self.conversation_id))) + '\n'
+        image = '{"type":"response_item","payload":{"type":"custom_tool_call_output","output":"'
+        image += 'PRIVATE_IMAGE' + 'x' * (17 * 1024 * 1024) + '"}}\n'
+        with transcript.open('w') as file:
+            file.write(header + self.transcript_line('Earlier commentary.'))
+            file.write(image)
+            file.write(self.transcript_line('Later commentary.', at='2026-10-27T12:01:00Z'))
+        self.record.update(transcript=str(transcript))
+        self.write_record()
+
+        def subscribe():
+            stream, *_ = self.start()
+            stream.send(op='subscribe', topic='activity', session=self.session())
+            return stream, stream.next(lambda f: f['t'] == 'state')['value']
+
+        def details(state):
+            return [row['detail'] for row in state['provider_messages']]
+
+        stream, initial = subscribe()
+        self.assertTrue(initial['provider_window']['partial'])
+        self.assertEqual(details(initial), ['Later commentary.'])
+        complete = stream.next(lambda f: f['t'] == 'state' and not f['value']['provider_window']['partial'])['value']
+        self.assertEqual(details(complete), ['Earlier commentary.', 'Later commentary.'])
+        with transcript.open('a') as file:
+            file.write(self.transcript_line('Live commentary.', at='2026-10-27T12:02:00Z'))
+        live = stream.next(lambda f: f['t'] == 'event')['event']
+        self.assertEqual(live['detail'], 'Live commentary.')
+        with transcript.open('a') as file:
+            file.write(image)
+            file.write(self.transcript_line('After the burst.', at='2026-10-27T12:03:00Z'))
+        # Even the first partial refresh keeps indexed replies. A live-only
+        # row inside the gap is recovered once the background page lands.
+        def has_burst(frame):
+            if frame['t'] != 'state':
+                return False
+            rows = details(frame['value'])
+            self.assertEqual(rows[:2], details(complete))
+            return rows[-1] == 'After the burst.' and not frame['value']['provider_window']['partial']
+
+        finished = stream.next(has_burst, timeout=15)['value']
+        expected = details(complete) + ['Live commentary.', 'After the burst.']
+        self.assertEqual(details(finished), expected)
+        self.assertIn(live, finished['provider_messages'])
+        self.assertNotIn('PRIVATE_IMAGE', ''.join(stream.raw))
+        self.assertEqual(stream.close(), 0)
+        again, reopened = subscribe()
+        self.assertEqual(details(reopened), expected)
+        self.assertEqual(initial['provider_window']['generation'], reopened['provider_window']['generation'])
+        self.assertEqual(again.close(), 0)
 
     def test_processes_state_matches_inspect_and_follows_the_binding(self):
         stream, *_ = self.start()

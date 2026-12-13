@@ -97,7 +97,7 @@ pub struct SetupResult {
 pub(super) fn row_evidence(row: &Value) -> Value {
     serde_json::json!({"id":row["id"],"provider":row["provider"],"home":row["home"],"auth_revision":row["auth_revision"]})
 }
-fn same_machine(pump: &crate::pump::Pump, host: &HostBinding) -> bool {
+pub(super) fn same_machine(pump: &crate::pump::Pump, host: &HostBinding) -> bool {
     pump.online(&host.computer.0)
         && pump
             .machine(&host.computer)

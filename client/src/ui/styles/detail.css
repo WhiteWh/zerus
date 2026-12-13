@@ -1,3 +1,5 @@
+@import "./activity-colors.css";
+
 /* Session detail: header, tabs, Activity, composer, inspector, terminal. */
 @layer components {
   .sessions-page { display: flex; flex: 1; min-width: 0; min-height: 0; gap: 0; }
@@ -35,7 +37,8 @@
   .dh-warm:hover { background: var(--z-color-hover); color: var(--z-color-text); }
   .account-usage { border: 0; background: transparent; }
   .usage-refresh { width: 22px; height: 22px; color: var(--z-color-muted); }
-  .usage-refresh .su-spin { display: inline-flex; color: var(--z-color-accent); }
+  .usage-refresh-icon { display: inline-flex; }
+  .usage-refresh .su-spin { animation-delay: 180ms; transition: color 0s 180ms; color: var(--z-color-accent); }
   .usage-reset { margin-left: 5px; color: var(--z-color-muted); }
   /* Branch label: an 18 px chip like the provider badge (radius 4), glyph then name. */
   .dh-branch { flex: 0 1 auto; min-width: 48px; max-width: 40%; display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 7px 0 6px; border-radius: 4px; background: var(--z-list-provider-bg); color: var(--z-list-text); font-size: 11px; font-weight: 500; white-space: nowrap; }
@@ -83,12 +86,18 @@
      state) shared by the transcript, queue, questions, banners and composer.
      The scroll bar stays at the pane edge; the margins scroll with the content. */
   .activity-wrap { --col: calc(900px * var(--content-scale, 1)); flex: 1; min-height: 0; display: flex; flex-direction: column; }
-  .activity { flex: 1; min-height: 0; display: flex; }
+  .activity { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .act-tasks { display: flex; align-items: center; flex: none; overflow-x: auto; gap: 7px; padding: 5px 12px;
+    color: var(--z-color-muted); font-size: var(--fs-xs); white-space: nowrap; border-bottom: 1px solid var(--z-color-divider); }
+  .act-tasks > * { flex: none; }
+  .act-tasks button { max-width: 70%; }
+  .act-tasks .mono { flex: none; }
   .act-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scroll-behavior: smooth; will-change: transform; }
   .act-scroll[aria-busy="true"] { visibility: hidden; }
   /* It takes the focus only from code (a toolbar chip that hides), as Qt's browser does; no ring. */
   .act-scroll:focus { outline: none; }
-  .act-col { position: relative; box-sizing: border-box; min-height: 100%; width: min(var(--col), calc(100% - 32px)); margin: 0 auto; padding: 10px 0 18px; display: flex; flex-direction: column; gap: 10px; font-size: calc(var(--fs-base) * var(--content-scale, 1)); }
+  .act-scroll > .act-col { overflow-y: clip; }
+  .act-col { --act-gutter: 12px; position: relative; box-sizing: border-box; min-height: 100%; width: min(var(--col), calc(100% - 32px)); margin: 0 auto; padding: 10px 0 18px; display: flex; flex-direction: column; gap: 10px; font-size: calc(var(--fs-base) * var(--content-scale, 1)); }
   /* Column edges: 10 px handles just outside the column. A 2 px line shows on
      hover and while dragging; nothing else moves. */
   .col-edge { position: absolute; z-index: 1; top: 0; bottom: 0; left: -10px; width: 10px; cursor: ew-resize; touch-action: none; outline: none; }
@@ -108,8 +117,10 @@
      that also shrinks min-content, squeezing header labels and table columns.
      Code blocks are white-space: pre, so they keep their own horizontal scroller. */
   .act-msg, .act-thinking, .act-tools, .act-notice { overflow-wrap: break-word; }
-  .act-msg { border-radius: var(--z-radius-lg); padding: 9px 14px 11px; background: var(--z-color-tile); border-left: 3px solid var(--z-color-border); animation: rise var(--z-motion-slow) var(--ease) both; }
-  .act-msg.k-user { background: var(--z-color-bubble); border-left-color: var(--z-color-accent-muted); white-space: pre-wrap; }
+  .act-msg { --act-stripe-color: var(--z-color-border); border-radius: var(--z-radius-lg); padding: 9px 14px 11px; background: var(--z-color-tile); border-left: 3px solid var(--act-stripe-color); animation: rise var(--z-motion-slow) var(--ease) both; }
+  .act-msg.k-user { --act-stripe-color: var(--z-color-accent-muted); background: var(--z-color-bubble); white-space: pre-wrap; }
+  .act-msg.k-agent { --act-stripe-color: var(--z-color-accent); }
+  .act-col .act-msg:is(.k-user:not(.media), .k-agent) { padding-inline-end: var(--act-gutter); }
   /* Task 208, as Qt: the model's reply is plain text on the page, no card and no bar;
      left bars belong to system notices (team, member, Zerus), never to replies. */
   .act-msg.k-agent { background: transparent; border-left: 0; border-radius: 0; padding-left: 2px; padding-right: 2px; }
@@ -158,38 +169,60 @@
   .vm-row.video .vm-open { align-self: flex-end; }
   /* A fork's history from the session it began from: read-only, muted. */
   .act-msg.inherited, .act-tools.inherited, .act-thinking.inherited, .act-notice.inherited { opacity: .72; }
-  .act-msg.k-receipt { background: transparent; border-left-color: var(--z-color-violet); padding: 6px 12px; font-size: var(--fs-sm); color: var(--z-color-text-3); }
+  .act-msg.k-receipt { --act-stripe-color: var(--z-color-violet); background: transparent; padding: 6px 12px; font-size: var(--fs-sm); color: var(--z-color-text-3); }
   .act-msg header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: var(--fs-sm); }
   .act-msg header b { color: var(--z-color-accent); }
+  .act-message-head { min-height: 22px; white-space: normal; }
+  .act-message-head > :is(.act-stamp, .act-receipt) { min-width: 0; display: inline-flex; align-items: center; }
+  .k-user .act-message-head > :is(b, .act-time) { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+  .act-message-head > .act-receipt > svg { flex: none; }
   .act-msg.k-receipt header b { color: var(--z-color-violet); }
+  .act-msg:is(.k-system, .k-cleared) {
+    padding: 6px var(--act-gutter) 7px calc(var(--act-gutter) - 3px); border-radius: var(--z-radius-sm); font-size: var(--fs-sm);
+  }
+  .act-msg:is(.k-system, .k-cleared) > header > b { font-size: var(--fs-xs); }
   /* A submitted question route's line (zerus-sa9qn.33): values apart by layout. */
   .act-route-line { margin: 0; display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
   .act-route-preview { color: var(--z-color-text-2); overflow-wrap: anywhere; }
   .act-route-ref { gap: 6px; min-width: 0; }
   .act-route-ref .ell { flex: 1; min-width: 0; color: var(--z-color-text-3); }
   .act-route-text { margin: 4px 0 0; color: var(--z-color-text-2); }
-  .act-time { color: var(--z-color-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+  .act-time { color: var(--z-color-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .act-receipt { display: inline-flex; align-items: center; gap: 3px; color: var(--z-color-accent-muted); font-size: var(--fs-xs); }
-  .act-msg .act-delivery-details { width: 18px; height: 18px; margin-block: -2px; flex-shrink: 0; }
-  /* Local message rows (ActivityView.cpp:1053-1068): the stamp in place of the
-     time, the error line in the warning colour and the row's buttons. */
+  /* The local send stamp is separate from the message time. */
   .act-stamp { color: var(--z-color-dim); font-size: var(--fs-xs); }
+  .act-stamp.sent { color: var(--z-color-accent-muted); }
+  :root:not([data-reduce-motion="1"]) .act-message-head :is(.act-stamp, .act-receipt) { transition: color var(--z-motion-fast); }
   /* The warning colour, mixed toward the text colour so it keeps its
      contrast on the tinted user bubble in every skin. */
   .act-stamp.failed { color: color-mix(in srgb, var(--z-color-warn) 78%, var(--z-color-text)); }
   .act-error { margin-top: 6px; font-size: var(--fs-sm); color: color-mix(in srgb, var(--z-color-warn) 78%, var(--z-color-text)); white-space: pre-wrap; }
   .act-local-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; white-space: normal; }
   .act-outbox { position: relative; }
-  .act-outbox header { flex-wrap: wrap; row-gap: 2px; padding-inline-end: 30px; }
+  /* Keep the same line count through all delivery states. On narrow cards
+     give the stamp a dedicated line, including after the queue releases it. */
+  .act-col .act-msg.k-user:not(.media) { container-type: inline-size; }
+  .act-outbox .act-message-head > .grow { min-width: 30px; }
+  @container (max-width: 360px) {
+    .k-user .act-message-head { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr) auto; row-gap: 2px; }
+    .k-user .act-message-head > :is(b, .act-time) { max-width: none; }
+    .k-user .act-message-head > .grow { display: none; }
+    .k-user .act-message-head > :is(.act-stamp, .act-receipt) { grid-area: 2 / 1 / 3 / -1; }
+    .k-user .act-message-head > .act-copy { grid-column: 3; }
+    .act-outbox .act-time { margin-inline-end: 30px; }
+  }
   .act-outbox-preview { margin: 0; overflow-wrap: anywhere; }
   .act-outbox-actions { margin-top: 2px; }
-  .act-outbox-actions .icon-btn { position: absolute; inset-inline-end: 9px; inset-block-start: 5px; }
+  .act-outbox-actions:has(> .icon-btn:only-child) { margin-top: 0; }
+  .act-outbox .act-outbox-actions .icon-btn { position: absolute; inset-inline-end: calc(var(--act-gutter) + 30px); inset-block-start: 9px; }
   .act-outbox-confirm { margin-top: 6px; font-size: var(--fs-sm); white-space: normal; }
   .act-outbox-confirm p { margin: 0; }
   .act-inbox-hint { margin-top: 6px; font-size: var(--fs-sm); color: var(--z-color-text-muted, inherit); white-space: pre-wrap; }
   .att-chip.unavailable { color: var(--z-color-dim); }
-  .act-copy { opacity: 0; transition: opacity var(--z-motion-fast); }
-  .act-msg:hover .act-copy { opacity: 1; }
+  .act-copy { flex: none; opacity: 0; transition: opacity var(--z-motion-fast), color var(--z-motion-fast), background var(--z-motion-fast); }
+  :is(.act-msg, .act-notice):hover .act-copy,
+  .act-copy:focus-visible { opacity: 1; }
+  @media (hover: none) { .act-copy { opacity: 1; } }
   .act-body { line-height: 1.5; color: var(--z-color-text); }
   .act-body code { font-family: var(--z-font-mono); font-size: .9em; padding: 1px 5px; border-radius: 4px; background: var(--z-color-code-bg); }
   .act-body a { color: var(--z-color-accent); text-decoration: none; }
@@ -226,20 +259,33 @@
   button.att-card { cursor: pointer; }
   button.att-card:hover { border-color: var(--z-color-accent-muted); }
   .att-thumb { flex: none; width: 96px; height: 64px; display: grid; place-items: center; overflow: hidden; }
-  .att-thumb img { max-width: 96px; max-height: 64px; object-fit: contain; }
+  /* Metadata and decoded pixel dimensions must never participate in layout. */
+  .att-image { position: relative; contain: strict; border-radius: 6px; background: var(--z-color-tile); color: var(--z-color-muted); }
+  .att-image img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: scale-down; }
+  .att-image .busy-arc { margin: 0; border-color: var(--z-color-accent); border-right-color: transparent; }
   .att-caption { color: var(--z-color-accent); overflow-wrap: anywhere; }
   .att-open { flex: none; color: var(--z-color-muted); }
-  .act-tools { border: 1px solid var(--z-color-divider); border-radius: var(--z-radius-lg); padding: 6px 10px; font-size: var(--fs-sm); animation: rise var(--z-motion-slow) var(--ease) both; }
-  .act-tools-head { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; }
+  .act-tools, .act-transport-receipt {
+    border-inline-start: 2px solid var(--z-color-divider); padding-inline: calc(var(--act-gutter) - 2px) var(--act-gutter); font-size: var(--fs-sm);
+  }
+  .act-tools.warn { border-color: var(--z-color-warn); }
+  .act-tools-head { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; text-align: left; }
+  .act-tools-head:hover { color: var(--z-color-text); }
+  .act-tools-head > svg, .act-tool-event-head > svg { flex: none; color: var(--z-color-muted); }
+  .act-tools-head b { min-width: 0; overflow-wrap: anywhere; }
+  .act-tool-summary { flex: 0 1 auto; }
+  .act-transport-receipt { color: var(--z-color-muted); }
+  .act-transport-receipt > .act-body { padding: 4px 8px 6px 30px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .act-tools-head .chev { transition: rotate var(--z-motion-base) var(--ease); color: var(--z-color-dim); }
-  .act-tools.open .chev { rotate: 90deg; }
-  .act-tools-head .act-time { margin-left: auto; }
+  .act-tools-head[aria-expanded="true"] .chev { rotate: 90deg; }
+  .act-tools-head .act-time { flex: none; }
   .act-tool-cmd { padding: 4px 0 0 18px; color: var(--z-color-muted); font-size: var(--fs-xs); }
   .act-tool-lines { padding: 6px 0 2px 18px; color: var(--z-color-text-3); font-size: var(--fs-xs); display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; animation: fadeIn var(--z-motion-base) both; }
   /* Each event of an expanded tool row and its output (ActivityView.cpp:1122-1140, zerus-5wmh.13.8.1). */
   .act-tool-events { padding: 4px 0 2px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; animation: fadeIn var(--z-motion-base) both; }
   .act-tool-event { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; justify-items: start; }
-  .act-tool-event-head { display: flex; align-items: baseline; gap: 8px; color: var(--z-color-muted); font-size: var(--fs-xs); }
+  .act-tool-event-head { display: flex; align-items: center; width: 100%; gap: 8px; color: var(--z-color-muted); font-size: var(--fs-xs); }
+  .act-tool-event-head > .act-time { flex: none; }
   .act-tool-detail { justify-self: stretch; margin: 0; padding: 7px 9px; border-radius: var(--z-radius-md); background: var(--z-color-code-bg); color: var(--z-color-text-2); font-size: var(--fs-xs); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .act-tool-more { display: flex; align-items: baseline; gap: 8px; font-size: var(--fs-xs); }
   .act-tool-process, .act-tool-more .link { font-size: var(--fs-xs); }
@@ -252,20 +298,29 @@
   .typing { display: inline-flex; gap: 3px; }
   .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--z-color-accent); animation: pulse 1.05s ease-in-out infinite; }
   .typing i:nth-child(2) { animation-delay: .15s; } .typing i:nth-child(3) { animation-delay: .3s; }
-  .act-thinking { padding: 2px 14px 4px; border-left: 2px solid var(--z-color-divider); color: var(--z-color-dim); font-size: var(--fs-sm); }
+  .act-thinking { padding: 2px var(--act-gutter) 4px calc(var(--act-gutter) - 2px); border-left: 2px solid var(--z-color-divider); color: var(--z-color-dim); font-size: var(--fs-sm); }
   .act-thinking p { margin-top: 2px; font-style: italic; }
   /* Thinking as Markdown keeps its dim italic text (ActivityView.cpp:942-947). */
   .act-thinking-body.act-body { margin-top: 2px; color: inherit; font-style: italic; }
-  .act-notice { padding: 8px 12px; border-radius: var(--z-radius-lg); background: var(--z-color-violet-bg); border-left: 3px solid var(--z-color-violet); font-size: var(--fs-sm); display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+  .act-notice { --act-stripe-color: var(--z-color-violet); padding: 8px var(--act-gutter) 8px calc(var(--act-gutter) - 3px); border-radius: var(--z-radius-lg); background: var(--z-color-violet-bg); border-left: 3px solid var(--act-stripe-color); font-size: var(--fs-sm); display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+  /* WebKit paints parts of a colored side border on the opposite rounded
+     corners. Clip a background stripe with the card's fill instead. */
+  .act-col :is(.act-msg, .act-notice) {
+    border-left-color: transparent;
+    background-image: linear-gradient(to right, var(--act-stripe-color) 3px, transparent 3px);
+    background-origin: border-box;
+  }
   .act-notice .row { width: 100%; }
-  .act-notice svg { color: var(--z-color-violet); }
+  .act-notice .row > svg { color: var(--z-color-violet); }
   .act-notice-body { max-width: 100%; color: var(--z-color-text-2); animation: fadeIn var(--z-motion-base) both; }
   /* Voice and round-video messages (VoicePlayerImage.h geometry). */
   .act-msg.media { white-space: normal; }
   .act-msg.media header { margin-bottom: 0; }
   .act-msg.media header .act-time { color: var(--z-color-muted); }
-  .vm-state { flex: none; display: inline-grid; width: 18px; height: 18px; color: var(--z-color-muted); }
-  .vm-state.issue { color: var(--z-color-danger); }
+  .vm-state { display: inline-flex; gap: 4px; align-items: center; min-width: 0; color: var(--activity-quiet); font-size: var(--fs-xs); }
+  .vm-state svg { flex: none; width: 13px; height: 13px; }
+  .vm-state.issue { color: var(--activity-error); }
+  .vm-state[data-state="uncertain"] { color: var(--activity-review); }
   .vm-row { display: flex; align-items: center; gap: 8px; margin: 8px 0 4px; }
   .vp { --played: var(--z-color-accent); --rest: color-mix(in srgb, var(--z-color-accent-muted) 75%, var(--z-color-muted));
     /* The row excludes the message's 28 px padding and 3 px border. Keep the
@@ -337,13 +392,35 @@
   .q-option small { color: var(--z-color-muted); font-size: var(--fs-xs); }
   .question-card footer { display: flex; align-items: center; gap: 10px; }
 
-  /* Pending outgoing messages share the reading column and stay distinct from sent Activity. */
-  .act-queue { width: min(var(--col), calc(100% - 32px)); margin: 0 auto 8px; padding: 8px 12px; flex-shrink: 0;
-    background: var(--z-color-surface); border: 1px dashed var(--z-color-accent-muted); border-radius: var(--z-radius-md); }
-  .act-queue-head { display: flex; align-items: center; gap: 8px; }
+  /* The queue occupies one fixed toolbar slot. Its contents never size Activity. */
+  .cmp-queue b { min-width: 2ch; font-variant-numeric: tabular-nums; }
+  .att-pop.queue-pop { padding: 8px; font-size: var(--fs-sm); color: var(--z-color-text); white-space: normal; }
+  .queue-pop .att-head { align-items: center; padding: 0 3px 4px 6px; flex: none; }
+  .queue-scroll { overflow: auto; overscroll-behavior: contain; min-height: 0; overflow-wrap: anywhere; user-select: text; }
+  .queue-scroll ol { padding: 0; margin: 0; list-style: none; }
+  .queue-local, .act-queue { padding: 9px 6px; border-top: 1px solid var(--z-color-border); }
+  .queue-local header, .queue-row-actions, .act-queue-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .queue-local header { font-size: var(--fs-xs); color: var(--z-color-muted); }
+  .queue-local header > span:first-child { min-width: 20px; padding: 2px 4px; background: var(--z-color-hover); border-radius: 4px;
+    text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .queue-row-actions .icon-btn:disabled { opacity: .35; }
+  .queue-local .act-stamp { margin-left: auto; color: var(--z-color-accent); }
+  .queue-local .act-stamp.failed { color: var(--z-color-warn); }
+  .queue-copy, .queue-edit { margin-block: 7px; line-height: 1.45; font-size: var(--fs-base); }
+  .queue-copy { max-height: 10em; overflow-y: auto; }
+  .queue-edit { display: block; width: 100%; min-height: 6em; resize: vertical; padding: 6px; border: 1px solid var(--z-color-border);
+    border-radius: 6px; color: var(--z-color-text); background: var(--z-color-field); font: inherit; }
+  .queue-pop .act-outbox-actions { margin: 0 0 0 auto; }
+  .queue-row-actions > :is(p, .act-outbox-confirm, [role=status]) { flex-basis: 100%; }
+  .queue-file { margin-block: 6px; display: flex; gap: 8px; align-items: center; padding: 6px 8px;
+    background: var(--z-color-hover); border-radius: 6px; color: var(--z-color-muted); font-size: var(--fs-xs); }
+  .queue-file > div { min-width: 0; }
+  .queue-file img { flex: none; width: 72px; height: 54px; object-fit: contain; }
+  .queue-excerpt { margin: 3px 0 0; max-height: 4em; overflow: auto; white-space: pre-wrap; }
+  .queue-pop .btn { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
   .act-queue-head b { color: var(--z-color-muted); font-weight: 600; }
   .act-queue-head > svg { color: var(--z-color-muted); flex-shrink: 0; }
-  .act-queue-text { max-height: 220px; overflow-y: auto; user-select: text; }
+  .act-queue-text { min-width: 0; }
   .act-queue-message { margin-top: 8px; padding-left: 10px; border-left: 2px solid var(--z-color-accent-muted); }
   .act-queue-source { color: var(--z-color-muted); overflow-wrap: anywhere; }
   .act-queue-meta { display: flex; flex-wrap: wrap; column-gap: 12px; }
@@ -372,7 +449,7 @@
   .settings-check-confirm { display: flex; align-items: center; gap: 8px; flex: 1 1 100%; min-width: 0; }
   .settings-check .btn { flex-shrink: 0; }
 
-  /* Composer: toolbar 34, editor 76, action row 34. */
+  /* The status row, text field and external action bar share the Activity column. */
   .cmp-col { width: min(var(--col), calc(100% - 32px)); margin: 0 auto 10px; }
   .composer { border: 1px solid var(--z-color-border); border-radius: var(--z-radius-xl); background: var(--z-color-field); transition: border-color var(--z-motion-fast), box-shadow var(--z-motion-fast); }
   .composer:focus-within { border-color: var(--z-color-accent-muted); box-shadow: var(--z-shadow-focus-ring); }
@@ -394,13 +471,21 @@
      thumbnail, "[Image #1] name" over its size, and a separate remove button;
      the 320 px preview sits beside the list. */
   .att-anchor { display: contents; }
+  .tchip.cmp-attachments { width: 36px; justify-content: center; gap: 3px; padding: 0; }
   .att-pop { position: fixed; z-index: 60; width: 360px; padding: 8px; border-radius: 10px; border: 1px solid var(--z-color-border); background: var(--z-color-raised); box-shadow: var(--z-shadow-popover); display: flex; flex-direction: column; gap: 2px; animation: rise var(--z-motion-base) var(--ease) both; }
+  .att-pop.att-drafts { max-width: calc(100vw - 16px); }
+  .att-drafts .att-rows { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .att-drafts .att-rows .att-row + .att-row { margin-top: 2px; }
+  .att-drafts.att-below .att-preview { top: 0; bottom: auto; }
+  .att-drafts.pv-above .att-preview { max-width: 100%; }
+  .att-drafts.pv-above.att-below .att-preview { top: calc(100% + 8px); bottom: auto; }
   .att-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 2px 6px 6px; font-size: var(--fs-xs); }
+  .att-head .btn { flex: none; }
   .att-row { display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 4px 4px 4px 6px; border-radius: 6px; cursor: pointer; outline: none; }
   .att-row:hover, .att-row:focus-visible { background: var(--z-color-hover); }
   .att-row:focus-visible { box-shadow: inset 0 0 0 1px var(--z-color-accent); }
   .att-pop .att-thumb { flex: none; width: 30px; height: 22px; border-radius: 3px; overflow: hidden; display: grid; place-items: center; background: var(--z-color-tile); color: var(--z-color-muted); }
-  .att-pop .att-thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .att-pop .att-row .att-thumb img { object-fit: contain; }
   .att-text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 11px; line-height: 1.35; color: var(--z-color-text); }
   .att-ref { color: var(--z-color-muted); }
   .att-remove { flex: none; width: 24px; height: 24px; color: var(--z-color-muted); }
@@ -411,13 +496,28 @@
   .att-pop { outline: none; }
   .att-pop.pv-left .att-preview { left: auto; right: calc(100% + 8px); }
   .att-pop.pv-above .att-preview { left: 0; bottom: calc(100% + 8px); }
-  .att-preview img { display: block; width: 100%; height: auto; max-height: 240px; object-fit: contain; border-radius: 6px; }
+  .att-pop .att-preview .att-image { width: 100%; height: min(240px, 30vh); border-radius: 6px; }
   .att-preview pre { margin: 0; max-height: 200px; overflow: hidden; padding: 8px 10px; border-radius: 6px; background: var(--z-color-code-bg); font-size: 11px; line-height: 1.45; white-space: pre-wrap; color: var(--z-color-text-2); }
   .att-preview-cap { display: flex; gap: 8px; justify-content: space-between; padding: 6px 2px 0; font-size: var(--fs-xs); }
   /* Fixed slots: the record chip keeps one width for Voice, Video and Stop (0:07), so
      switching the mode or starting a recording never moves the other chips. */
   .tchip.rec-slot { width: 96px; justify-content: flex-start; }
-  .cmp-toolbar { display: flex; align-items: center; gap: 6px; height: 32px; padding: 4px 8px 0; overflow: hidden; }
+  .tv-composer .cmp-toolbar { display: flex; align-items: center; gap: 6px; height: 32px; padding: 4px 8px 0; overflow: hidden; }
+  .cmp-toolbar-tools { display: flex; align-items: center; gap: 4px; min-width: 0; min-height: 32px; overflow-x: auto; scrollbar-width: none; }
+  .cmp-toolbar-tools::-webkit-scrollbar { display: none; }
+  /* The scrollport clips both axes, including the first and last button's outline. */
+  .cmp-toolbar-tools :is(.tchip, .cmp-attach):focus-visible { outline-offset: -2px; }
+  .composer.stacked .cmp-toolbar { grid-template-columns: minmax(0, 1fr); }
+  .composer.stacked .cmp-actions { justify-content: safe flex-end; }
+  .composer.compact .cmp-toolbar-tools { gap: 3px; }
+  .composer.compact .rec-slot { width: 28px; justify-content: center; padding: 0; }
+  .composer.compact .rec-slot .rec-label { display: none; }
+  .composer.compact .cmp-live-detail { display: none; }
+  .composer.stacked .cmp-elapsed { margin-inline-start: 1px; }
+  .composer.stacked .cmp-session-status { gap: 4px; }
+  .composer.narrow-status .cmp-status-row { min-height: 34px; }
+  .composer.narrow-status .cmp-session-status { display: grid; grid-template-columns: 14px minmax(0, 1fr); grid-template-rows: repeat(2, 16px); gap: 0 4px; }
+  .composer.narrow-status .cmp-elapsed { grid-column: 2; grid-row: 2; margin-inline-start: 0; }
   .tchip { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 12px; font-size: var(--fs-xs); color: var(--z-color-muted); background: var(--z-color-hover); transition: background var(--z-motion-fast), color var(--z-motion-fast); }
   .tchip:hover { color: var(--z-color-text); }
   .tchip.icon { padding: 0; width: 24px; justify-content: center; }
@@ -428,7 +528,8 @@
   .tchip.rec { color: var(--z-color-danger); background: var(--z-color-danger-bg); }
   .tchip.rec svg { animation: pulse 1.2s ease-in-out infinite; }
   .ctx-ring { width: 12px; height: 12px; border-radius: 50%; background: conic-gradient(currentColor var(--p), color-mix(in srgb, currentColor 20%, transparent) 0); }
-  .cmp-editor { display: block; width: 100%; height: 76px; max-height: none; padding: 6px 14px; border: 0; background: transparent; resize: none; outline: none; color: var(--z-color-text); font-size: calc(var(--fs-base) * var(--content-scale, 1)); line-height: 1.45; }
+  .cmp-editor { display: block; width: 100%; height: 76px; max-height: none; padding: 6px 14px; border: 0; background: transparent;
+    resize: none; outline: none; color: var(--z-color-text); font-size: calc(var(--fs-base) * var(--content-scale, 1)); line-height: 1.45; }
   .cmp-editor::placeholder { color: var(--z-color-dim); }
   .cmp-actions { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 6px 6px; }
   .cmp-files { flex: none; display: inline-flex; align-items: center; gap: 2px; }
@@ -437,19 +538,14 @@
   .file-ref-body { display: flex; flex-direction: column; gap: 10px; }
   .file-ref-row { display: flex; align-items: center; gap: 8px; }
   .file-ref-row .field { flex: 1 1 auto; min-width: 0; }
+  .tv-composer .cmp-status { min-width: 0; font-size: var(--fs-xs); color: var(--z-color-dim); }
   .cmp-attach { width: 32px; height: 32px; }
   /* Reference an existing file (FileReferenceDialog.tsx): the path field and Browse… in one row. */
   .file-reference-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
   .file-reference-row .field { flex: 1; min-width: 0; }
   .file-reference .dlg-detail.error { color: var(--z-color-danger); }
 
-  .cmp-status { font-size: var(--fs-xs); color: var(--z-color-dim); }
   .cmp-model { gap: 4px; max-width: 330px; font-size: var(--fs-xs); }
-  /* The status line's colours (MessageComposer updateControls 1224-1226): an
-     error, or a send that waits; the field while the session status blocks it. */
-  .cmp-status { min-width: 0; }
-  .cmp-status.error { color: var(--z-color-danger); }
-  .cmp-status.waiting { color: var(--z-color-warn); }
   .composer.blocked .cmp-editor { color: var(--z-color-muted); }
   /* Cancel send: a borderless link-like button (SessionsWindow.cpp:961). */
   .tchip.link { background: transparent; padding: 0 6px; }
@@ -478,16 +574,32 @@
   .recovery-history-dialog { width: min(560px, calc(100vw - 32px)); }
   .recovery-history-dialog .dlg-body { display: flex; min-height: 0; }
   .recovery-history { width: 100%; height: 240px; resize: none; padding: 10px; border: 1px solid var(--z-color-border); border-radius: var(--z-radius-md); background: var(--z-color-field); color: var(--z-color-text-2); font: 12px/1.45 var(--z-font-mono); white-space: pre-wrap; }
-  .cmp-history-hint { margin: 0; padding: 0 12px 4px; color: var(--z-color-muted); font-size: var(--fs-xs); }
-
-  /* A disabled Send shows the status at the field for 5 s (Qt's QToolTip there). */
-  .cmp-draft-status { margin: 4px 12px; color: var(--z-color-muted); overflow-wrap: anywhere; }
+  /* The notice shares the status row. Its full text opens above it in a popover. */
+  .cmp-draft-status { min-width: 0; display: flex; align-items: center; gap: 4px; color: var(--z-color-muted); }
   .cmp-draft-status.error { color: var(--z-color-danger); }
-  .cmp-draft-status.dismissible { display: flex; align-items: center; gap: 8px; }
-  .cmp-draft-status.dismissible button { flex: none; }
+  .cmp-draft-status.waiting { color: var(--z-color-warn); }
+  .cmp-draft-notice { display: flex; min-width: 0; padding: 0; border-radius: 3px; text-align: start; color: inherit; line-height: inherit; }
+  .cmp-draft-notice:hover { text-decoration: underline; }
+  .cmp-draft-status > .icon-btn { flex: none; }
+  .att-pop.cmp-notice-pop { max-height: min(45vh, 280px); overflow-y: auto; padding: 10px 12px; color: var(--z-color-text); }
+  .cmp-notice-pop p { margin: 0; font-size: var(--fs-xs); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
   .cmp-hint { position: absolute; z-index: 2; left: 12px; bottom: 46px; max-width: calc(100% - 24px); padding: 4px 8px; border-radius: var(--z-radius-sm);
     border: 1px solid var(--z-color-border); background: var(--z-color-raised); box-shadow: var(--z-shadow-popover); color: var(--z-color-text);
     font-size: var(--fs-xs); white-space: pre-line; pointer-events: none; animation: fadeIn var(--z-motion-fast) both; }
+  /* WhiteWh fork: its composer keeps the toolbar, status line and draft notice layout,
+     and the queue panel stays above the composer in the reading column. */
+  .act-queue { width: min(var(--col), calc(100% - 32px)); margin: 0 auto 8px; padding: 8px 12px; flex-shrink: 0;
+    background: var(--z-color-surface); border: 1px dashed var(--z-color-accent-muted); border-radius: var(--z-radius-md); }
+  .act-queue-head { display: flex; align-items: center; gap: 8px; }
+  .act-queue-text { max-height: 220px; overflow-y: auto; user-select: text; }
+  .cmp-toolbar { display: flex; align-items: center; gap: 6px; height: 32px; padding: 4px 8px 0; overflow: hidden; }
+  .cmp-status { font-size: var(--fs-xs); color: var(--z-color-dim); }
+  .cmp-status { min-width: 0; }
+  .cmp-status.error { color: var(--z-color-danger); }
+  .cmp-status.waiting { color: var(--z-color-warn); }
+  .cmp-draft-status { margin: 4px 12px; color: var(--z-color-muted); overflow-wrap: anywhere; }
+  .cmp-draft-status.dismissible { display: flex; align-items: center; gap: 8px; }
+  .cmp-draft-status.dismissible button { flex: none; }
 
   /* Inspector: a pane-colored panel of grouped, collapsible cards. It slides
      in from the right and fades (~200 ms); while leaving it is taken out of
@@ -669,6 +781,13 @@
 @keyframes vm-drift { to { transform: rotate(360deg); } }
 @keyframes insp-out { to { opacity: 0; translate: 24px 0; } }
 @keyframes cmp-progress { from { translate: -100% 0; } to { translate: 250% 0; } }
+@keyframes cmp-flower-turn {
+  0% { transform: rotate(0deg) scale(.9); }
+  25% { transform: rotate(90deg) scale(1.15); }
+  50% { transform: rotate(180deg) scale(.9); }
+  75% { transform: rotate(270deg) scale(1.15); }
+  100% { transform: rotate(360deg) scale(.9); }
+}
 
 /* A required question card hides the composer's input without unmounting it. */
 .composer [hidden] { display: none !important; }
@@ -820,10 +939,11 @@ dialog.session-file { width: min(520px, calc(100vw - 32px)); max-width: calc(100
 }
 
 /* .9.38: Qt-only recording preview, between the mockup toolbar and editor. */
-.cmp-voice-preview { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 14px; font-size: var(--fs-sm); }
+.cmp-voice-panel { position: absolute; z-index: 10; inset-inline-end: 0; bottom: calc(100% + 8px); width: min(460px, 100%); pointer-events: none; }
+.cmp-voice-preview { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 10px; font-size: var(--fs-sm);
+  border: 1px solid var(--z-color-border); border-radius: var(--z-radius-lg); background: var(--z-color-raised); box-shadow: var(--z-shadow-popover); pointer-events: auto; }
 .cmp-voice-preview > .field { flex: 1; min-width: 140px; width: auto; font-size: var(--fs-sm); }
-.cmp-voice-hint { margin: 4px 14px; font-size: var(--fs-sm); }
-.cmp-voice-round { width: 200px; max-width: 100%; aspect-ratio: 1; border-radius: 50%; overflow: hidden; margin: 6px auto; background: var(--z-color-tile); }
+.cmp-voice-round { width: 200px; max-width: 100%; aspect-ratio: 1; border-radius: 50%; overflow: hidden; margin: 6px 0 6px auto; background: var(--z-color-tile); pointer-events: auto; }
 .cmp-voice-round > img, .cmp-voice-round > video { display: block; width: 100%; height: 100%; object-fit: cover; }
 
 /* The mockup round player keeps its geometry while real frames decode. */

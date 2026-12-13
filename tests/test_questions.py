@@ -358,6 +358,8 @@ os.execv('/bin/sh',['sh','-c',sys.argv[-1]])
                                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=self.env)
             answer.stdin.write(json.dumps(self.payload()))
             answer.stdin.close()
+            # communicate() on Python 3.12 otherwise flushes the closed pipe.
+            answer.stdin = None
             time.sleep(1.0)
             self.assertIsNone(answer.poll(),'the answer did not wait for the held commit')
             self.assertEqual(json.loads(self.record_path.read_text())['person_turn']['request_id'],request)

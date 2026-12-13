@@ -1,6 +1,5 @@
 import type { AdvisorBinding, AdvisorWaitEvidence } from "../../bridge";
 import { tr } from "../../i18n";
-import type { Session } from "./types";
 
 /**
  * The Advisor field's state, from the defined evidence (advisor design spec):
@@ -92,75 +91,10 @@ export function advisorOverdue(wait: AdvisorWaitEvidence, now: number): boolean 
   return wait.created > 0 && (wait.deadline ?? (wait.created + ADVISOR_DEADLINE_SECS)) < now;
 }
 
-/** One page of the settings picker's bounded candidate scan. */
-export interface CandidateCursor {
-  key: string;
-  index: number;
-}
-
-export interface CandidateScanPage {
-  /** The scoped matches of the rows this page read, in catalog arrival order. */
-  rows: Session[];
-  /** Resume the scan after this catalog row id; undefined once the scan
-   *  reached the end of the catalog. */
-  cursor?: CandidateCursor;
-  /** True when the scan reached the end of the catalog. */
-  done: boolean;
-}
-
-export function exactAdvisorMatch(row: Session, needle: string): boolean {
-  return !!needle && [row.name, row.title, row.sessionId, row.conversationId]
-    .some((value) => value?.toLowerCase() === needle);
-}
-
-/**
- * The settings picker's bounded candidate scan: the catalog rows of one
- * computer and search, paged by a cursor over the catalog's arrival order.
- * Each page reads at most `bound` rows starting after `after` — the last row
- * id the previous page read — so the read bound holds per page: a sparse or
- * no-match query stops at the bound instead of visiting every catalog
- * entry, and a large catalog never costs more than the bound's rows per
- * page. Advancing the cursor ("Show more") pages deeper, so a matching row
- * anywhere in the catalog is eventually reachable instead of only within a
- * fixed prefix of the global order. The bound counts rows *read*, never
- * matches collected. `needle` is the caller's already-lowercased search; a
- * row name matches when it includes it. First arrival wins: a cursor row the
- * catalog no longer holds restarts the scan from its beginning, and the
- * caller's accumulation keeps the already-shown rows in their arrival place.
- * New records arriving are appended behind the cursor and never shift the
- * shown pages.
- */
-export function candidateScan(
-  order: readonly string[],
-  rows: Record<string, Session | undefined>,
-  which: string,
-  needle: string,
-  bound: number,
-  after?: CandidateCursor,
-  requester?: string,
-  limit = bound,
-): CandidateScanPage {
-  // An append leaves the cursor valid. A replacement or removal can shift
-  // it, so restart the bounded scan and let the caller retain its matches.
-  const start = after && order[after.index] === after.key ? after.index + 1 : 0;
-  const out: Session[] = [];
-  let read = 0;
-  let index = start;
-  while (index < order.length && read < bound && out.length < limit) {
-    const row = rows[order[index]];
-    read += 1;
-    if (row?.sessionId && row.computer === which && row.sessionId !== requester
-      && !row.archiveId && row.state !== "archived"
-      && (!needle || row.name.toLowerCase().includes(needle) || row.title.toLowerCase().includes(needle) || row.sessionId.includes(needle)
-        || row.conversationId?.toLowerCase().includes(needle))) out.push(row);
-    index += 1;
-  }
-  const done = index >= order.length;
-  return {
-    rows: out,
-    done,
-    cursor: done ? undefined : index > start ? { key: order[index - 1], index: index - 1 } : after,
-  };
+/** Availability from the catalog alone. Consulting always requires a checked wait. */
+export function advisorAvailability(live: Pick<AdvisorLiveView, "processState" | "activity">): AdvisorState {
+  if (live.processState !== "running") return "unavailable";
+  return live.activity === "busy" ? "busy" : "assigned";
 }
 
 export function advisorFieldOf(
@@ -231,12 +165,7 @@ export function advisorFieldOf(
     }
     return { state: "consulting", identity, reference, openWait, waitsFailed: live.waitsFailed, key };
   }
-  const state: AdvisorState = alive
-    ? live.activity === "busy"
-      ? "busy"
-      : "assigned"
-    : "unavailable";
-  return { state, identity, reference, waitsFailed: live.waitsFailed, key };
+  return { state: advisorAvailability(live), identity, reference, waitsFailed: live.waitsFailed, key };
 }
 
 /** The state word shown in the interface; "none" and "unresolved" are distinct. */

@@ -190,13 +190,13 @@ pub(super) fn for_folder(folder: &Path) -> Option<Value> {
 /// Called while the repository and state locks are held, before deletion. The
 /// durable intent lets explicit Restore recreate the exact retained branch even
 /// if the process exits between Git removal and its success receipt.
-pub(super) fn prepare_removal(common: &Path, row: &Value) -> Result<()> {
+pub(super) fn prepare_removal(common: &Path, row: &Value, archive: Option<&str>) -> Result<()> {
     let path = Path::new(string(row, "path"));
     let ownership = owned(common, path).ok_or("Not a verified Zerus-created worktree")?;
-    if ownership["branch"] != row["branch"] {
+    if ownership["id"] != row["ownership_id"] || ownership["branch"] != row["branch"] {
         return Err("The managed worktree branch changed; review it manually".into());
     }
-    super::archive_references::visit_related(Instant::now()+PREPARE_ARCHIVES_TIME, path, string(&ownership,"id"), |mut record| {
+    super::archive_references::visit_for_removal(Instant::now()+PREPARE_ARCHIVES_TIME, path, string(&ownership,"id"), archive, |mut record| {
         let refers = ["cwd", "launch_dir"]
             .iter()
             .any(|key| Path::new(string(&record, key)).starts_with(path));
@@ -397,7 +397,7 @@ pub(super) fn after_archive(record: &Value, archive_id: &str) {
                 "--automatic".into(),
                 "--owner-id".into(),expected.into(),
             ];
-            let (result, issued, review) = super::worktree_cleanup::remove_with_review(&args);
+            let (result, issued, review) = super::worktree_cleanup::remove_with_review(&args, Some((archive_id, None)));
             attempted = issued;
             observed = review;
             result

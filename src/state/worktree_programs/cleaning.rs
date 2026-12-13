@@ -114,13 +114,38 @@ fn report(input: &Input, state: State, reason: Option<Reason>) -> Report {
         reason,
     }
 }
-fn terminal(input: &Input, result: Result<Value>, attempted: bool) -> Report {
+// Include only categories witnessed by the guarded review. Raw paths,
+// commands and Git errors do not belong in the persisted result.
+fn refusal(row: &Value) -> Reason {
+    let count = |key: &str| row[key].as_u64().unwrap_or(0);
+    if row["sessions"].as_array().is_some_and(|s| !s.is_empty()) {
+        Reason::Sessions
+    } else if count("process_count") > 0 {
+        Reason::Programs
+    } else if count("changes") > 0 || count("untracked") > 0 {
+        Reason::Changes
+    } else if count("ignored_count") > 0 && row["generated_files_only"] != true {
+        Reason::LocalFiles
+    } else {
+        Reason::Changed
+    }
+}
+fn terminal(
+    input: &Input,
+    result: Result<Value>,
+    attempted: bool,
+    observed: Option<&Value>,
+) -> Report {
     match result {
         Ok(value) if value["status"] == "removed" && value["request_id"] == input.request_id => {
             report(input, State::Removed, None)
         }
         _ if attempted => report(input, State::Unknown, Some(Reason::Unconfirmed)),
-        _ => report(input, State::Kept, Some(Reason::Changed)),
+        _ => report(
+            input,
+            State::Kept,
+            Some(observed.map_or(Reason::Changed, refusal)),
+        ),
     }
 }
 fn execute(config: &crate::config::Config, intent: &Intent, envelope: &Value) -> Result<Report> {
@@ -150,17 +175,33 @@ fn execute(config: &crate::config::Config, intent: &Intent, envelope: &Value) ->
             ))
         }
     };
-    let (result, attempted, _) =
+    let (result, attempted, observed) =
         super::super::worktree_cleanup::remove_program_cleanup(config, intent, &loan, &permit);
     // The root can now be absent. No new path adoption or membership query is
     // allowed to relabel a possible deletion as a pre-effect refusal.
     drop(permit);
-    claim.finish(terminal(&intent.input, result, attempted))
+    claim.finish(terminal(
+        &intent.input,
+        result,
+        attempted,
+        observed.as_ref(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pre_effect_refusals_explain_concrete_blockers() {
+        assert_eq!(refusal(&json!({"sessions":["other"]})), Reason::Sessions);
+        assert_eq!(refusal(&json!({"process_count":1})), Reason::Programs);
+        assert_eq!(refusal(&json!({"untracked":1})), Reason::Changes);
+        assert_eq!(
+            refusal(&json!({"ignored_count":1,"generated_files_only":false})),
+            Reason::LocalFiles
+        );
+        assert_eq!(refusal(&json!({})), Reason::Changed);
+    }
     #[test]
     fn a_possible_or_partial_deletion_never_becomes_a_retryable_refusal() {
         let input = Input {
@@ -168,7 +209,7 @@ mod tests {
             stop: Box::new(journal::tests::input()),
         };
         assert_eq!(
-            terminal(&input, Err("before effect".into()), false).state,
+            terminal(&input, Err("before effect".into()), false, None).state,
             State::Kept
         );
         for result in [
@@ -176,13 +217,17 @@ mod tests {
             Ok(json!({"status":"partial"})),
             Ok(json!({"status":"removed","request_id":uuid::Uuid::new_v4().to_string()})),
         ] {
-            assert_eq!(terminal(&input, result, true).state, State::Unknown);
+            assert_eq!(
+                terminal(&input, result, true, Some(&json!({"changes":1}))).state,
+                State::Unknown
+            );
         }
         assert_eq!(
             terminal(
                 &input,
                 Ok(json!({"status":"removed","request_id":input.request_id})),
-                true
+                true,
+                None
             )
             .state,
             State::Removed

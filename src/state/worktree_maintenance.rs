@@ -97,10 +97,16 @@ fn database() -> Result<Connection> {
     crate::sqlite_file::bind_private(&db, &path, identity).map_err(|e| e.to_string())?;
     db.busy_timeout(DATABASE_BUSY_TIME)
         .map_err(|e| e.to_string())?;
+    initialize(&db)?;
+    Ok(db)
+}
+
+fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS checkouts (
         path TEXT PRIMARY KEY, common_dir TEXT NOT NULL, owner TEXT NOT NULL,
         next_check REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', detail TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS due ON checkouts(next_check,path) WHERE status != 'unconfirmed';
+        CREATE INDEX IF NOT EXISTS deferred ON checkouts(next_check,path) WHERE status = 'deferred';
         CREATE TABLE IF NOT EXISTS removals (
         path TEXT PRIMARY KEY, common_dir TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL,
         fingerprint TEXT NOT NULL, request_id TEXT NOT NULL, reserved_at REAL NOT NULL,
@@ -109,13 +115,13 @@ fn database() -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS removal_volumes (
         path TEXT PRIMARY KEY, folder TEXT NOT NULL, repository TEXT NOT NULL);")
         .map_err(|e| e.to_string())?;
-    Ok(db)
+    Ok(())
 }
 pub(super) fn register(owner: &Value) -> Result<()> {
     let db = database()?;
-    register_in(&db, owner)
+    register_in(&db, owner, false)
 }
-fn register_in(db: &Connection, owner: &Value) -> Result<()> {
+fn register_in(db: &Connection, owner: &Value, import: bool) -> Result<()> {
     // Importing old receipts is discovery only, never ownership authority.
     if owner["version"] != 1
         || !Path::new(string(owner, "path")).is_absolute()
@@ -125,17 +131,147 @@ fn register_in(db: &Connection, owner: &Value) -> Result<()> {
     {
         return Ok(());
     }
+    if import {
+        // Git may reuse a metadata directory name after a manual removal.
+        let marker = Path::new(string(owner, "metadata")).join("zerus-owner.json");
+        if labels::read_file(&marker, 16384)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .as_ref()
+            != Some(owner)
+        {
+            return Ok(());
+        }
+    }
     db.execute(
         "INSERT INTO checkouts(path,common_dir,owner) VALUES (?1,?2,?3)
         ON CONFLICT(path) DO UPDATE SET common_dir=excluded.common_dir,owner=excluded.owner,
-        next_check=0,status='pending',detail='' WHERE checkouts.owner != excluded.owner",
+        next_check=0,status='pending',detail='' WHERE checkouts.owner != excluded.owner AND NOT ?4",
         params![
             string(owner, "path"),
             string(owner, "common_dir"),
-            string(owner, "id")
+            string(owner, "id"),
+            import
         ],
     )
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// A sweep is a snapshot, not an exclusive claim. The repository lock has
+// already been released when its result is published. A different owner,
+// newer deferral or an intervening removal reservation must win.
+struct Due {
+    path: String,
+    common: String,
+    owner: String,
+    status: String,
+    next: f64,
+    detail: String,
+}
+
+impl Due {
+    fn next(db: &Connection, only_deferred: bool) -> Result<Option<Self>> {
+        let condition = if only_deferred {
+            "status = 'deferred'"
+        } else {
+            "status != 'unconfirmed'"
+        };
+        db.query_row(
+            &format!(
+                "SELECT path,common_dir,owner,status,next_check,detail FROM checkouts
+            WHERE {condition} AND next_check <= ?1 ORDER BY next_check,path LIMIT 1"
+            ),
+            [now()],
+            |r| {
+                Ok(Self {
+                    path: r.get(0)?,
+                    common: r.get(1)?,
+                    owner: r.get(2)?,
+                    status: r.get(3)?,
+                    next: r.get(4)?,
+                    detail: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    fn keep(&self, db: &Connection, status: &str, detail: &str) -> Result<bool> {
+        db.execute(
+            "UPDATE checkouts SET status=?5,detail=?6,next_check=?7
+            WHERE path=?1 AND owner=?2 AND status=?3 AND next_check=?4 AND status!='unconfirmed'",
+            params![
+                self.path,
+                self.owner,
+                self.status,
+                self.next,
+                status,
+                detail,
+                now() + 3600.
+            ],
+        )
+        .map(|n| n == 1)
+        .map_err(|e| e.to_string())
+    }
+
+    // Retire only advisory rows. A missing folder with an extant Git
+    // registration still has to pass the normal missing-worktree guards.
+    fn retire_gone(&self, db: &Connection, until: Instant) -> Result<bool> {
+        let common = Path::new(&self.common);
+        let path = Path::new(&self.path);
+        if !path.is_absolute()
+            || !common.is_absolute()
+            || !missing(&self.path)
+            || !path.parent().is_some_and(Path::is_dir)
+            || crate::platform::canonical(common).ok().as_deref() != Some(common)
+        {
+            return Ok(false);
+        }
+        let Ok(actual) = super::worktrees::git(
+            common,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            until,
+        ) else {
+            return Ok(false);
+        };
+        if std::str::from_utf8(&actual).map(str::trim_end).ok() != Some(self.common.as_str()) {
+            return Ok(false);
+        }
+        let Ok((rows, false)) = super::worktrees::list(common, common, until) else {
+            return Ok(false);
+        };
+        if rows.iter().any(|row| row["path"] == self.path) || !missing(&self.path) {
+            return Ok(false);
+        }
+        db.execute("DELETE FROM checkouts WHERE path=?1 AND owner=?2 AND status=?3
+            AND next_check=?4 AND status!='unconfirmed' AND NOT EXISTS(SELECT 1 FROM removals WHERE path=?1)",
+            params![self.path,self.owner,self.status,self.next]).map(|n| n == 1).map_err(|e| e.to_string())
+    }
+}
+
+/// A verified pre-effect process refusal only. Nothing here is permission
+/// to stop programs. Each retry requires the same archive, owner and head.
+pub(super) fn defer_archive(row: &Value, id: &str) -> Result<()> {
+    let p = policy()?;
+    if !p.enabled || !p.after_session {
+        return Ok(());
+    }
+    let detail = serde_json::to_string(&(id, string(row, "head"))).map_err(|e| e.to_string())?;
+    database()?
+        .execute(
+            "UPDATE checkouts SET status='deferred',detail=?3,next_check=?4
+        WHERE path=?1 AND owner=?2 AND status!='unconfirmed'",
+            params![
+                string(row, "path"),
+                string(row, "ownership_id"),
+                detail,
+                now() + 60.
+            ],
+        )
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -180,14 +316,14 @@ impl Sweep {
                 .map_err(|e| e.to_string())
                 .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
             {
-                register_in(db, &value)?;
+                register_in(db, &value, true)?;
             }
         }
         Ok(())
     }
     pub(super) fn tick(&mut self) -> Result<Value> {
         let p = policy()?;
-        if !p.enabled || (!p.unused_integrated && !p.missing) {
+        if !p.enabled || (!p.after_session && !p.unused_integrated && !p.missing) {
             return Ok(json!({"status":"disabled"}));
         }
         let db = database()?;
@@ -196,47 +332,69 @@ impl Sweep {
         else {
             return Ok(json!({"status":"busy"}));
         };
-        let next: Option<(String,String)> = db.query_row(
-            "SELECT path,common_dir FROM checkouts WHERE status != 'unconfirmed' AND next_check <= ?1 ORDER BY next_check,path LIMIT 1",
-            [now()], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
-        let Some((path, common)) = next else {
-            return Ok(json!({"status":"waiting","import_complete":self.imported}));
+        let until = Instant::now() + Duration::from_secs(2);
+        // Drain dead registrations in small bounded batches, but run at
+        // most one actual checkout evaluation per round.
+        let mut retired = 0;
+        let due = loop {
+            let mut selected = if p.after_session {
+                Due::next(&db, true)?
+            } else {
+                None
+            };
+            if selected.is_none() && (p.unused_integrated || p.missing) {
+                selected = Due::next(&db, false)?;
+            }
+            let Some(due) = selected else {
+                return Ok(json!({"status":"waiting","import_complete":self.imported}));
+            };
+            if !due.retire_gone(&db, until)? {
+                break due;
+            }
+            retired += 1;
+            if retired >= 32 || Instant::now() >= until {
+                return Ok(json!({"status":"waiting","retired":retired}));
+            }
         };
-        let args = vec![
+        let mut args = vec![
             "--path".into(),
-            path.clone(),
+            due.path.clone(),
             "--common-dir".into(),
-            common,
+            due.common.clone(),
             "--fingerprint".into(),
             "automatic".into(),
             "--automatic".into(),
-            "--periodic".into(),
+            "--owner-id".into(),
+            due.owner.clone(),
         ];
-        let (outcome, attempted) = super::worktree_cleanup::remove_with_outcome(&args);
-        let value = match outcome {
-            Ok(value) => {
-                db.execute("DELETE FROM checkouts WHERE path=?1", [&path])
-                    .map_err(|e| e.to_string())?;
-                value
-            }
+        let deferred = (due.status == "deferred" && p.after_session)
+            .then(|| serde_json::from_str::<(String, String)>(&due.detail).ok())
+            .flatten();
+        if deferred.is_none() {
+            args.push("--periodic".into());
+        }
+        let (outcome, attempted, _) = super::worktree_cleanup::remove_with_review(
+            &args,
+            deferred
+                .as_ref()
+                .map(|(id, head)| (id.as_str(), Some(head.as_str()))),
+        );
+        match outcome {
+            // Success was already dequeued under the repository lock.
+            Ok(value) => Ok(value),
             Err(reason) => {
-                // Once Git may have started, the outcome stays for manual review,
-                // whatever the message; it is never rescheduled as kept.
                 let status = if attempted || reason.starts_with("Removal could not be confirmed") {
                     "unconfirmed"
                 } else {
                     "kept"
                 };
-                db.execute(
-                    "UPDATE checkouts SET status=?2,detail=?3,next_check=?4 WHERE path=?1",
-                    params![path, status, reason, now() + 3600.],
-                )
-                .map_err(|e| e.to_string())?;
-                json!({"status":status,"path":path,"reason":reason})
+                let value = json!({"status":status,"path":due.path,"reason":reason});
+                if due.keep(&db, status, &reason)? || attempted {
+                    atomic(&directory().join("last-result.json"), &format!("{value}\n"))?;
+                }
+                Ok(value)
             }
-        };
-        atomic(&directory().join("last-result.json"), &format!("{value}\n"))?;
-        Ok(value)
+        }
     }
 }
 
@@ -277,13 +435,16 @@ pub(super) fn command(args: &[String]) -> Result<Value> {
 /// Every automatic trigger, including archive cleanup, reserves in the same
 /// durable queue under the repository lock. A later sweep cannot retry a lost
 /// lifecycle outcome. Manual review/removal remains available.
-pub(super) fn reserve(common: &Path, path: &Path) -> Result<()> {
+pub(super) fn reserve(common: &Path, path: &Path, expected: &str) -> Result<()> {
     let owner =
         super::worktree_lifecycle::owned(common, path).ok_or("Worktree ownership changed")?;
     let db = database()?;
-    register_in(&db, &owner)?;
-    let changed=db.execute("UPDATE checkouts SET status='unconfirmed',detail='Automatic removal interrupted; review manually' WHERE path=?1 AND status!='unconfirmed'",
-        [path.to_string_lossy().as_ref()]).map_err(|e|e.to_string())?;
+    if expected.is_empty() || owner["id"] != expected {
+        return Err("Worktree ownership changed".into());
+    }
+    register_in(&db, &owner, true)?;
+    let changed=db.execute("UPDATE checkouts SET status='unconfirmed',detail='Automatic removal interrupted; review manually' WHERE path=?1 AND owner=?2 AND status!='unconfirmed'",
+        params![path.to_string_lossy(),expected]).map_err(|e|e.to_string())?;
     if changed != 1 {
         return Err(
             "Removal could not be confirmed: an earlier automatic attempt requires manual review"
@@ -292,11 +453,11 @@ pub(super) fn reserve(common: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn removed(path: &Path, result: &Value) -> Result<()> {
+pub(super) fn removed(path: &Path, owner: &str, result: &Value) -> Result<()> {
     let db = database()?;
     db.execute(
-        "DELETE FROM checkouts WHERE path=?1",
-        [path.to_string_lossy().as_ref()],
+        "DELETE FROM checkouts WHERE path=?1 AND owner=?2",
+        params![path.to_string_lossy().as_ref(), owner],
     )
     .map_err(|e| e.to_string())?;
     atomic(
@@ -433,13 +594,30 @@ fn upsert(db: &Connection, r: &Removal) -> Result<()> {
 
 /// Fails closed at the bound: unresolved leftovers must stay visible, so a new
 /// removal is refused rather than evicting an older record.
-pub(super) fn reserve_removal(removal: &Removal) -> Result<()> {
+pub(super) fn reserve_removal(removal: &Removal, automatic: bool) -> Result<()> {
     let mut db = database()?;
     // Count and insert in one write transaction: concurrent removals in other
     // repositories cannot exceed the bound together.
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    // A previous attempt can still own the journal even when no path
+    // change is visible. Never overwrite its evidence during preparation.
+    if automatic
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM checkouts WHERE path=?1 AND status='unconfirmed')
+             OR EXISTS(SELECT 1 FROM removals WHERE path=?1)",
+                [&removal.path],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "Removal could not be confirmed: an earlier automatic attempt requires manual review"
+                .into(),
+        );
+    }
     let count = |tx: &Connection| -> Result<i64> {
         tx.query_row(
             "SELECT count(*) FROM removals WHERE path != ?1",
@@ -636,6 +814,32 @@ pub(super) fn worker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_sweep_result_cannot_overwrite_a_reservation_replacement_or_retry() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        db.execute(
+            "INSERT INTO checkouts(path,common_dir,owner) VALUES ('work','common','first')",
+            [],
+        )
+        .unwrap();
+        let original = Due::next(&db, false).unwrap().unwrap();
+        db.execute("UPDATE checkouts SET status='unconfirmed'", [])
+            .unwrap();
+        assert!(!original.keep(&db, "kept", "late").unwrap());
+        assert!(Due::next(&db, false).unwrap().is_none());
+        db.execute("UPDATE checkouts SET status='pending',owner='second'", [])
+            .unwrap();
+        assert!(!original.keep(&db, "kept", "late").unwrap());
+        let next = Due::next(&db, false).unwrap().unwrap();
+        db.execute("UPDATE checkouts SET status='deferred',next_check=1", [])
+            .unwrap();
+        assert!(!next.keep(&db, "kept", "late").unwrap());
+        let deferred = Due::next(&db, true).unwrap().unwrap();
+        assert!(deferred.keep(&db, "kept", "fresh").unwrap());
+        assert!(!deferred.keep(&db, "kept", "late").unwrap());
+    }
 
     /// zerus-ty94 #5: a missing path is gone only on its recorded filesystem.
     #[test]

@@ -67,6 +67,7 @@ pub(super) fn answer(action: &str, out: &Value, place: usize, caller: &str, dest
             _ => format!("{it} has no review assignment."),
         },
         "comment" => format!("Added your comment to {it}."),
+        "report" if out["moved_to_done"] == true => format!("{it} is Done."),
         "report" if out["moved_to_review"] == true => format!("{it} is In review."),
         "report" if out["stale"].is_string() => {
             let why = match out["stale"].as_str() {

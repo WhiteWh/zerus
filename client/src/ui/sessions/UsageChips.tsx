@@ -1,17 +1,19 @@
-import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { steadyTitle } from "../lib/steady-title";
 import { AgentBadge } from "./SessionCard";
+import { Dropdown } from "../lib/Dropdown";
 import { Icon } from "../lib/icons";
 import { ChipPopover } from "./ChipPopover";
 import { UsageMeters, type UsageIndicator } from "../components/UsageMeter";
 import { useNow } from "../../store/latest";
-import { followSessionUsage, refreshSessionUsage, sessionUsage, startSessionUsage, stopSessionUsage } from "../../store/sessionUsage";
+import { followSessionUsage, footerUsage, refreshSessionUsage, sessionUsage, startSessionUsage, stopSessionUsage } from "../../store/sessionUsage";
 import { accountsPage, setAccountMachine, setRequestedProfile, loadAccounts } from "../../store/accounts";
 import { requestAccountSwitch, switchable } from "../../store/accountSwitch";
 import { accountNameForId } from "../provider-selection";
 import { setPage } from "../../store/ui";
 import { openInspector } from "../../store/inspector";
-import { text } from "../../store/settings";
+import { setSetting, settingsLoaded, text } from "../../store/settings";
+import { PLAN_KEYS, planChoices, planScope, withPlanChoice } from "./session-plan-keys";
 import { composer } from "../../store/composer";
 import { computerOffline } from "../../store/catalog";
 import { followedFor } from "../../store/actions";
@@ -36,13 +38,25 @@ function sessionAccount(session: Session): LocalAccount[] {
 /** AccountUsage::Button and RefreshButton in the bottom status bar. */
 export function AccountUsageChip(props: { session: Session }) {
   const now = useNow(30_000);
+  const scope = () => {
+    const s = props.session;
+    return s.cmd === "opencode" ? planScope(s.computer, s.conversationId, s.runId) : "";
+  };
+  const choices = createMemo(() => planChoices(text(PLAN_KEYS)));
+  const override = () => scope() ? choices().get(scope()) ?? "" : "";
   onMount(startSessionUsage);
   createEffect(() => {
     const s = props.session;
-    followSessionUsage(s.tracked && !s.archiveId ? { host: s.computer, name: s.name, run_id: s.runId ?? "" } : null, s.cmd);
+    const plan = override();
+    const target = s.tracked && !s.archiveId ? {
+      host: s.computer, name: s.name, run_id: s.runId ?? "", ...(plan ? { plan_key: plan } : {}),
+    } : null;
+    const profile = s.accountReported && s.accountProvider === s.cmd && s.accountId && s.accountHome
+      ? { id: s.accountId, home: s.accountHome } : undefined;
+    followSessionUsage(target, s.cmd, profile);
   });
   onCleanup(() => { followSessionUsage(null); stopSessionUsage(); });
-  const u = sessionUsage;
+  const u = createMemo(() => footerUsage(now()));
   const [open, setOpen] = createSignal(false);
   let chip!: HTMLButtonElement;
   const online = () => !computerOffline(props.session.computer);
@@ -52,6 +66,11 @@ export function AccountUsageChip(props: { session: Session }) {
     const id = props.session.accountId || `native-${provider}`;
     return accountNameForId(accountsPage(), props.session.computer, provider, id)
       || u().id || props.session.accountId || tr("the native account");
+  };
+  const keys = () => u().plan_keys ?? [];
+  const defaultLabel = () => {
+    const key = keys().find(k => k.opencode);
+    return key ? tr("Default (%1)", key.label) : tr("No default");
   };
   const openAccount = () => {
     setOpen(false);
@@ -75,7 +94,7 @@ export function AccountUsageChip(props: { session: Session }) {
     <Show when={props.session.tracked && !props.session.archiveId}>
       <span class="session-usage-strip">
         <button ref={chip} type="button" class="sb-usage account-usage" title={local.server() ? local.title() : accountTip.title()} onPointerEnter={accountTip.enter} onPointerLeave={accountTip.leave} aria-label={`${tr("Account usage")}\n${local.server() ? local.title() : `${exhausted(u(), now())}\n${accountTooltip(u(), now())}`}`} aria-haspopup="menu" aria-expanded={open()} onClick={() => setOpen(!open())}>
-          <Show when={u().provider}><AgentBadge agent={props.session.agent} /></Show>
+          <AgentBadge agent={props.session.agent} />
           <Show when={local.server()} fallback={<>
             <UsageMeters windows={windowsAt(u().windows, now())} loading={usageLoading(u())} summary={footerUsageSummary(u())} summaryTitle={footerUsageTitle(u())} indicator={text("workspace/usageIndicator") as UsageIndicator} />
             <Show when={rateLimitNotice(u(), now())}><span class="dim">{rateLimitNotice(u(), now())}</span></Show>
@@ -83,9 +102,23 @@ export function AccountUsageChip(props: { session: Session }) {
             <UsageMeters windows={[]} summary={local.text()} summaryTitle={local.title()} />
           </Show>
         </button>
+        <Show when={scope() && keys().length && (keys().length > 1 || override())}>
+          <Dropdown class="usage-plan-key" disabled={!online() || !settingsLoaded()}
+            aria-label={tr("Plan limits for this session")}
+            title={tr("Choose which limits to display for this session. OpenCode keeps its own credentials.")}
+            value={override()} options={[
+              { value: "", label: defaultLabel() },
+              ...(override() && !keys().some(k => k.id === override())
+                ? [{ value: override(), disabled: true, label: tr("Key removed") }] : []),
+              ...keys().map(key => ({ value: key.id, label: key.label })),
+            ]} onChange={id => {
+              if (id && !keys().some(k => k.id === id)) return;
+              void setSetting(PLAN_KEYS, withPlanChoice(text(PLAN_KEYS), scope(), id));
+            }} />
+        </Show>
         <button type="button" class="icon-btn small usage-refresh" disabled={!online() || u().refreshing || usageRetryWaiting(u(), now())} aria-label={tr("Refresh usage")}
           title={refreshTip.title()} onPointerEnter={refreshTip.enter} onPointerLeave={refreshTip.leave} onClick={() => void refreshSessionUsage(true)}>
-          <Show when={!u().refreshing} fallback={<span class="su-spin"><Icon name="refresh-cw" size={12} /></span>}><Icon name="refresh-cw" size={12} /></Show>
+          <span class="usage-refresh-icon" classList={{ "su-spin": u().refreshing }}><Icon name="refresh-cw" size={12} /></span>
         </button>
         <ChipPopover open={open()} anchor={chip} label={tr("Account usage")} keyboard={false} class="usage-limit-pop" onClose={(focus) => { setOpen(false); if (focus) chip.focus(); }}>
           <p class="muted">{tr("This session runs on %1.", accountName())}</p>

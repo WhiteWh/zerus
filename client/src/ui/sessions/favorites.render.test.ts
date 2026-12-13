@@ -2,10 +2,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
-vi.mock("@tanstack/solid-virtual", () => ({ createVirtualizer: (opts: { count: number; getItemKey(n: number): string }) => ({
-  measure() {}, _willUpdate() {}, scrollToIndex() {}, getTotalSize: () => opts.count * 94,
-  getVirtualItems: () => Array.from({ length: opts.count }, (_, index) => ({ key: opts.getItemKey(index), start: index * 94, index })),
-}) }));
+import { useSessionViewport } from "./list-viewport.testing";
+useSessionViewport();
 import { SessionList, sessionMenu } from "./SessionList";
 import { applyBatch, catalog } from "../../store/catalog";
 import { applyMachines } from "../../store/machines";

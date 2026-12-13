@@ -93,6 +93,21 @@ object MessageChanges {
             if (it.requestId == current.requestId) current.copy(deliveryDismissed = true) else it
         })
     }
+    /** Only an explicit, exact local removal may drop a rejected payload. Unknown sends retain their proof. */
+    fun removeOutgoing(state: MessageState, captured: OutgoingMessage, recoverInterruptedSending: Boolean = false): MessageState {
+        if (captured.requestId.isBlank() || !captured.inDrafts) return state
+        val saved = state.outgoing.singleOrNull { it.requestId == captured.requestId } ?: return state
+        val row = if (recoverInterruptedSending && saved.status == "sending") saved.recover() else saved
+        if (row != captured) return state
+        return when (row.status) {
+            "failed" -> state.copy(outgoing = state.outgoing.filterNot { it.requestId == row.requestId })
+            "uncertain" -> state.copy(outgoing = state.outgoing.map {
+                if (it.requestId == row.requestId) row.copy(deliveryDismissed = true, removedFromDrafts = true) else it
+            })
+            else -> state
+        }
+    }
+
     fun result(state: MessageState, requestId: String, update: (OutgoingMessage) -> OutgoingMessage): MessageState = state.copy(outgoing = state.outgoing.map {
         if (it.requestId == requestId && it.status !in listOf("recorded", "reviewed")) update(it) else it
     })

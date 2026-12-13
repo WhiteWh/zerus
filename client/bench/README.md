@@ -88,6 +88,30 @@ samples the WebKit processes for 10 s. Xvfb has no vsync, so WebKitGTK paces
 frames with its own 60 Hz timer: these numbers check the code path and the
 engine's cost, not a display.
 
+### Project switches with 100,000 sessions
+
+Build this separate entry with the client dependencies installed. The command
+runs the production session list on synthetic data in a private WebKitGTK
+window. Allow several GiB for WebKit. It never connects to a native session.
+
+```sh
+mkdir -p artifacts/test-results
+cd client
+./node_modules/.bin/vite build bench/project-filter --config vite.config.ts --outDir ../build/project-filter --emptyOutDir
+bench/run-webkitgtk.sh --dist bench/build/project-filter --timeout 120 --idle-seconds 1 \
+  --out ../artifacts/test-results/project-filter.json
+```
+
+This fixed scenario shares its fixture with `src/store/list-refresh.perf.test.ts`.
+It mounts the panel, applies 500 projects, sends 100 unchanged and working
+pairs and switches from one project back to all 20 times. The report's
+`samples` are milliseconds. `filter` and `clear` measure synchronous work.
+`clearFrames` includes the same clear plus two animation frame callbacks.
+Check both tails and monitor host load. The runner also checks rendered rows,
+the end of the list, a selection across projects and the collapsed strip.
+The [Linux measurements](../../docs/benchmarks/2026-12-13-refresh.md#mounted-project-switches)
+describe what these checks cover.
+
 ## macOS: display rate
 
 1. Window-less check of the SPI (safe over SSH, opens no window):

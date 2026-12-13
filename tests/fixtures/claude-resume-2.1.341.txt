@@ -1,0 +1,25 @@
+
+ ▐▛███▛█   Claude Code v2.1.341
+▝▜██████▀  Sonnet 4.6 · Claude Pro
+ ▝▝   ▝▝   ~/work
+
+
+❯ Synthetic earlier request.
+
+● Synthetic earlier reply.
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+  Resume this conversation?
+
+  This conversation has been inactive for 2h and is 200k tokens long. Resuming
+  it will use about 20% of your 5-hour usage limit.
+
+  ❯ 1. Resume
+    2. Start a new conversation  Claude can look this one up if you refer to
+                                 it later
+
+  enter to confirm · esc to resume

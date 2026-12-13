@@ -7,6 +7,18 @@ SQLite is an exclusive local backend. The production image contains the Rust
 binary and its system libraries, without Python. The Python outbound connector
 and installed Android clients use their existing protocol and credentials.
 
+## Session favorites
+
+The additive `session_favorite` operation uses the normal durable request and
+receipt path. The gateway and selected host must advertise
+`session-favorite-v1`. Its five payload fields match
+[`hgs favorite`](../../../docs/reference.md). The independently verified
+selector must match the session ID in the payload. A success echoes the three
+identities, favorite value, applied flag and resulting revision. A known refusal
+returns a typed error. An invalid reply leaves the result uncertain, so the
+client must check the original receipt. The operation has no effect on
+notification suppression, message delivery or session lifecycle.
+
 ## Build and verify
 
 From this directory:

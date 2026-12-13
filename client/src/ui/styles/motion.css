@@ -20,14 +20,14 @@
    layers, so they win over the component styles. */
 
 /* Working sessions: the list's halo (cards, compact rows, strip tiles), the
-   project header's working count, status dots and the typing dots of "Agent is
-   running" in Activity. */
+   project header's working count and the status dots. */
 :root[data-animate-activity="0"] .sbadge.k-working .sb-mark::after,
 :root[data-animate-activity="0"] .gb-count.working,
 :root[data-animate-activity="0"] .status.working .dot,
 :root[data-animate-activity="0"] .state-dot.working,
 :root[data-animate-activity="0"] .typing i,
 :root[data-animate-activity="0"] .pt-working-mark > svg { animation: none; }
+:root[data-animate-activity="0"] .cmp-working-flower { animation: none; }
 
 /* Reduce motion: the working indicators above, the Zerus mark, the loading
    shimmer and spinner, the connecting machine's ring, the recording chip, the
@@ -43,9 +43,11 @@
 :root[data-reduce-motion="1"] .wfn.current::after,
 :root[data-reduce-motion="1"] .tab .tab-dot,
 :root[data-reduce-motion="1"] .pt-working-mark > svg,
+:root[data-reduce-motion="1"] .cmp-working-flower,
 :root[data-reduce-motion="1"] .skeleton::before,
 :root[data-reduce-motion="1"] .busy-arc,
 :root[data-reduce-motion="1"] .su-spin,
+:root[data-reduce-motion="1"] .cr-spin,
 :root[data-reduce-motion="1"] .set-spinner,
 :root[data-reduce-motion="1"] .atm-spin,
 :root[data-reduce-motion="1"] .tchip.rec svg,
@@ -76,9 +78,11 @@
 :root[data-motion-unfocused="1"] .state-dot.working,
 :root[data-motion-unfocused="1"] .typing i,
 :root[data-motion-unfocused="1"] .pt-working-mark > svg,
+:root[data-motion-unfocused="1"] .cmp-working-flower,
 :root[data-motion-unfocused="1"] .skeleton::before,
 :root[data-motion-unfocused="1"] .busy-arc,
 :root[data-motion-unfocused="1"] .su-spin,
+:root[data-motion-unfocused="1"] .cr-spin,
 :root[data-motion-unfocused="1"] .set-spinner,
 :root[data-motion-unfocused="1"] .atm-spin,
 :root[data-motion-unfocused="1"] .tchip.rec svg,

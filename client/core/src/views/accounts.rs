@@ -23,10 +23,12 @@ const NOTICES: usize = 16;
 /// The most OpenCode providers a row lists (OpenCodeModels::providers).
 const OPENCODE_PROVIDERS: usize = 64;
 
-/// A profile's usage is kept per host, profile ID and home (AccountUsageRef::key).
+/// A profile's or a subscription's usage is kept per host, ID and home
+/// (AccountUsageRef::key); a subscription uses its key ID as home, empty on legacy peers.
 pub type UsageKey = (ComputerId, String, String);
 
-/// The profile an inspect reads (AccountUsageRef::profile).
+/// The profile an inspect reads (AccountUsageRef::profile), or a saved
+/// usage-plan key (a subscription) through the same usage slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageRef {
     pub host: ComputerId,
@@ -34,6 +36,9 @@ pub struct UsageRef {
     pub home: String,
     pub provider: String,
     pub auth_revision: String,
+    /// The ref is a subscription's ([`subscription_ref`]), not a profile's:
+    /// its inspect is `account inspect --usage-key ID --refresh`.
+    pub subscription: bool,
 }
 
 impl UsageRef {
@@ -56,7 +61,7 @@ pub struct CatalogSlot {
     pub error: Option<String>,
 }
 
-/// One profile's inspect (an AccountUsageStore entry).
+/// One profile's or one subscription's inspect (an AccountUsageStore entry).
 #[derive(Clone, Debug, Default)]
 pub struct UsageSlot {
     /// The credential revision the data belongs to.
@@ -195,6 +200,51 @@ pub struct Profile {
     pub opencode: Option<OpenCode>,
 }
 
+/// A subscription's state on its machine.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubscriptionState {
+    /// No key is saved there; nothing is read.
+    NoKey,
+    /// The saved key's usage has not answered yet.
+    Checking,
+    Offline,
+    Ready,
+    RateLimited,
+    /// The last read failed.
+    Unavailable,
+}
+
+/// One usage-plan key of one machine (a `subscriptions` row of its `account
+/// ls`), as the Subscriptions list shows it. It is no account: it has no
+/// sign-in and joins none of the account groups. No field carries the key's
+/// marker or the fingerprint in its revision: both stay in the core.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Subscription {
+    /// Host, plan ID and optional key ID, separated by U+001F.
+    pub key: String,
+    pub host: ComputerId,
+    pub machine: String,
+    pub online: bool,
+    /// The plan's source id (`zai`).
+    pub id: String,
+    /// The plan's name ("Z.ai GLM Coding Plan").
+    pub name: String,
+    /// The person's name for the key; empty without a saved key.
+    pub label: String,
+    pub key_saved: bool,
+    pub key_id: String,
+    /// Absent on a peer that supports only the original single-key commands.
+    pub key_count: Option<usize>,
+    pub opencode: bool,
+    pub key_hint: String,
+    pub state: SubscriptionState,
+    /// The status line under the row; None while the usage is ready.
+    pub detail: Option<Text>,
+    /// The plan's limits; a default for a row without a key.
+    pub usage: Usage,
+}
+
 /// One account: the profiles of one identity across machines.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Account {
@@ -242,6 +292,9 @@ pub struct AccountsView {
     pub accounts: Vec<Account>,
     /// The Overview's cards: the same grouping without the hidden native profiles.
     pub overview: Vec<Account>,
+    /// The Subscriptions list: the usage-plan keys of every computer. An older
+    /// hgs lists none.
+    pub subscriptions: Vec<Subscription>,
     /// A first snapshot exists ("Loading accounts…" until then).
     pub snapshot: bool,
     /// A shown profile's usage is still loading ("Loading account details…").
@@ -319,6 +372,7 @@ pub fn launchable(entry: &FleetEntry, provider: &str) -> bool {
     provider != "agy"
 }
 
+/// A `profiles` row's ref.
 fn usage_ref(host: &ComputerId, raw: &Value) -> UsageRef {
     UsageRef {
         host: host.clone(),
@@ -326,10 +380,81 @@ fn usage_ref(host: &ComputerId, raw: &Value) -> UsageRef {
         home: text(raw, "home"),
         provider: text(raw, "provider"),
         auth_revision: text(raw, "auth_revision"),
+        subscription: false,
     }
 }
 
-/// The installed profiles an inspect reads, with whether their host is reachable.
+pub fn valid_key_id(id: &str) -> bool {
+    id == "legacy"
+        || (id.len() == 12
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// A `subscriptions` row of `account ls`'s ref, or None for a row without an
+/// id. A row without a key gets its ref as well,
+/// and only [`refs`] leaves such a row out. The revision is the `credential`
+/// of the saved key's marker: the one the row carries at its top level
+/// (`usage_binding`), there whether or not a snapshot is cached, or else the
+/// one in the listing's cached snapshot (a listing of an hgs without the
+/// field). It is the revision when it is exactly 16 hexadecimal characters,
+/// else "none" (a listing that names no credential of the key).
+/// `ensure_usage` reads "none" as a revision like any other.
+pub fn subscription_ref(host: &ComputerId, raw: &Value) -> Option<UsageRef> {
+    let id = text(raw, "id");
+    if id.is_empty() {
+        return None;
+    }
+    let key_id = text(raw, "key_id");
+    if raw.get("key_count").is_some()
+        && (id.contains(char::is_control)
+            || (raw["key_saved"] == true
+                && (raw["usage_binding"]["source"] != id
+                    || raw["usage_binding"]["credential"].as_str().is_none_or(|v| {
+                        v.len() != 16 || !v.bytes().all(|b| b.is_ascii_hexdigit())
+                    }))))
+    {
+        return None;
+    }
+    match raw.get("key_count") {
+        Some(n) => match (n.as_u64()?, raw["key_saved"].as_bool()?) {
+            (0, false) if raw.get("key_id").is_none() => {}
+            (1..=16, true) if valid_key_id(&key_id) && raw["opencode"].is_boolean() => {}
+            _ => return None,
+        },
+        None if raw.get("key_id").is_some() => return None,
+        None => {}
+    }
+    let credential = raw
+        .get("usage_binding")
+        // A listing of an hgs without the field names the key in its snapshot.
+        .or_else(|| {
+            raw.get("usage")
+                .and_then(|usage| usage.get("usage_binding"))
+        })
+        .map_or_else(String::new, |marker| text(marker, "credential"));
+    Some(UsageRef {
+        host: host.clone(),
+        id,
+        home: key_id,
+        provider: String::new(),
+        // The marker carries the first 16 characters of the key's hexadecimal
+        // fingerprint; anything else is no credential this version knows.
+        auth_revision: if credential.len() == 16
+            && credential.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            credential
+        } else {
+            "none".to_owned()
+        },
+        subscription: true,
+    })
+}
+
+/// The installed profiles an inspect reads, with whether their host is
+/// reachable, then those of each saved usage-plan key (a `subscriptions` row
+/// with `key_saved`).
 pub fn refs(fleet: &[FleetEntry], state: &AccountsState) -> Vec<(UsageRef, bool)> {
     let mut out = Vec::new();
     for entry in account_fleet(fleet) {
@@ -347,6 +472,14 @@ pub fn refs(fleet: &[FleetEntry], state: &AccountsState) -> Vec<(UsageRef, bool)
                 && !r.id.is_empty()
                 && launchable(entry, &r.provider)
             {
+                out.push((r, reachable(entry)));
+            }
+        }
+        for raw in items(data, "subscriptions").iter().take(PROFILES_PER_HOST) {
+            if !flag(raw, "key_saved") {
+                continue;
+            }
+            if let Some(r) = subscription_ref(&entry.computer, raw) {
                 out.push((r, reachable(entry)));
             }
         }
@@ -370,10 +503,18 @@ pub fn provider_name(provider: &str) -> String {
     .to_owned()
 }
 
-/// AccountUsageStore::data plus the seeding of AccountsPage::profiles.
-fn profile_usage(entry: &FleetEntry, raw: &Value, r: &UsageRef, state: &AccountsState) -> Usage {
+/// AccountUsageStore::data plus the seeding of AccountsPage::profiles, for a
+/// profile or a subscription: the ref's inspect from its slot and, until that
+/// answers, the catalog's cached snapshot (`seed`) in its place.
+fn inspected_usage(
+    entry: &FleetEntry,
+    raw: &Value,
+    r: &UsageRef,
+    state: &AccountsState,
+    seed: Option<&Value>,
+) -> Usage {
     let slot = state.usage.get(&r.key());
-    // A snapshot of another credential revision is not this profile's any more.
+    // A snapshot of another credential revision is not this row's any more.
     let data = slot
         .filter(|slot| r.auth_revision.is_empty() || slot.auth_revision == r.auth_revision)
         // Only a real reply counts as a successful inspect, never a stub.
@@ -402,11 +543,7 @@ fn profile_usage(entry: &FleetEntry, raw: &Value, r: &UsageRef, state: &Accounts
     u.refreshing = slot.is_some_and(|slot| slot.pending);
     u.refresh_error = slot.is_some_and(|slot| slot.failed);
     u.offline = !reachable;
-    if let Some(cached) = raw
-        .get("account_status")
-        .filter(|cached| cached.is_object())
-    {
-        let cached = usage::usage(cached);
+    if let Some(cached) = seed.filter(|cached| cached.is_object()).map(usage::usage) {
         let (cached_status, cached_auth) = (cached.status.clone(), cached.auth_status.clone());
         if data.is_none() {
             // Until the first inspect answers, the cached inspection stands in
@@ -443,6 +580,67 @@ fn profile_usage(entry: &FleetEntry, raw: &Value, r: &UsageRef, state: &Accounts
     u
 }
 
+/// A profile's usage, seeded from its catalog row's cached `account_status`.
+fn profile_usage(entry: &FleetEntry, raw: &Value, r: &UsageRef, state: &AccountsState) -> Usage {
+    inspected_usage(entry, raw, r, state, raw.get("account_status"))
+}
+
+/// A saved key's plan usage, seeded from the listing row's cached snapshot
+/// (`usage`). The saved key's marker, on the row or in that snapshot, is the
+/// ref's revision ([`subscription_ref`]), never a field of the usage.
+fn subscription_usage(
+    entry: &FleetEntry,
+    raw: &Value,
+    r: &UsageRef,
+    state: &AccountsState,
+) -> Usage {
+    let seed = raw
+        .get("usage")
+        .filter(|cached| r.home.is_empty() || cached["usage_binding"] == raw["usage_binding"]);
+    inspected_usage(entry, raw, r, state, seed)
+}
+
+/// The state and status line of a subscription row. A failed refresh comes
+/// before the rate limit: the slot keeps the previous reply, so a filed
+/// rate-limited reply followed by a failed one still says `rate_limited` with
+/// the error set, and the latest outcome is the one the row names.
+fn subscription_state(online: bool, u: &Usage, machine: &str) -> (SubscriptionState, Option<Text>) {
+    use SubscriptionState::*;
+    let m = || machine.to_owned();
+    let (state, detail) = if !online {
+        (Offline, Some(crate::text!("%1 is offline.", m())))
+    } else if u.refresh_error {
+        (
+            Unavailable,
+            Some(if u.windows.is_empty() {
+                crate::text!(
+                    "Plan usage could not be read on %1. Refresh to try again.",
+                    m()
+                )
+            } else {
+                crate::text!("The last update failed. Showing the previous windows.")
+            }),
+        )
+    } else if u.status == "rate_limited" {
+        (
+            RateLimited,
+            Some(if u.windows.is_empty() {
+                crate::text!("Usage refresh is rate limited. Try again in a few minutes.")
+            } else {
+                crate::text!("Usage refresh is rate limited. The last windows remain.")
+            }),
+        )
+    } else if u.status != "ok" {
+        (
+            Checking,
+            Some(crate::text!("Checking plan usage on %1…", m())),
+        )
+    } else {
+        (Ready, None)
+    };
+    (state, detail)
+}
+
 /// The state and status line of a profile (AccountsPage.cpp:637-654).
 fn member(
     online: bool,
@@ -452,7 +650,14 @@ fn member(
     machine: &str,
 ) -> (MemberState, Text, bool) {
     use MemberState::*;
-    let status = u.status.as_str();
+    // A plan-bound reply's `status` describes the plan's usage, so only
+    // `auth_status` speaks for the account's own sign-in: plan usage never
+    // makes an account signed in.
+    let status = if u.plan_bound {
+        u.auth_status.as_str()
+    } else {
+        u.status.as_str()
+    };
     let signed_in = status == "ok" || status == "expired" || u.auth_status == "signed_in";
     let m = || machine.to_owned();
     let (state, detail) = if !online {
@@ -906,6 +1111,16 @@ fn named(label: &str) -> bool {
     !label.is_empty() && label != "Default account" && label != "Native DeepSeek account"
 }
 
+/// Whether the account is signed out. A plan-bound reply's `status` describes
+/// the plan's usage, so there `auth_status` alone speaks for the sign-in.
+fn signed_out(u: &Usage) -> bool {
+    (if u.plan_bound {
+        u.auth_status.as_str()
+    } else {
+        u.status.as_str()
+    }) == "signed_out"
+}
+
 /// AccountCatalog::key, with or without the account ID.
 fn identity_key(p: &Profile, with_account: bool) -> String {
     let identity = &p.usage.identity;
@@ -915,7 +1130,7 @@ fn identity_key(p: &Profile, with_account: bool) -> String {
     } else {
         ""
     };
-    if p.usage.status == "signed_out" || (email.is_empty() && account.is_empty()) {
+    if signed_out(&p.usage) || (email.is_empty() && account.is_empty()) {
         return format!("profile:{}", p.key);
     }
     let who = if account.is_empty() {
@@ -997,10 +1212,7 @@ pub fn group(profiles: &[Profile]) -> Vec<Account> {
     let mut known: HashMap<String, BTreeSet<String>> = HashMap::new();
     for p in profiles {
         let identity = &p.usage.identity;
-        if identity.account_id.is_empty()
-            || identity.email.is_empty()
-            || p.usage.status == "signed_out"
-        {
+        if identity.account_id.is_empty() || identity.email.is_empty() || signed_out(&p.usage) {
             continue;
         }
         known
@@ -1150,6 +1362,87 @@ fn resolving(p: &Profile) -> bool {
     p.installed && p.online && (p.usage.refreshing || p.usage.status == "loading")
 }
 
+/// The Subscriptions list: each `subscriptions` row of the account hosts'
+/// catalogs, in fleet and listing order, at most [`PROFILES_PER_HOST`] per
+/// host. A malformed row gives none: one that is not an object, has no id, or
+/// says other than a boolean whether a key is saved. An older hgs lists none
+/// at all.
+pub fn subscriptions(fleet: &[FleetEntry], state: &AccountsState) -> Vec<Subscription> {
+    let mut out = Vec::new();
+    for entry in account_fleet(fleet) {
+        let Some(data) = state
+            .catalogs
+            .get(&entry.computer)
+            .and_then(|slot| slot.data.as_ref())
+        else {
+            continue;
+        };
+        for raw in items(data, "subscriptions").iter().take(PROFILES_PER_HOST) {
+            out.extend(subscription(entry, raw, state));
+        }
+    }
+    out
+}
+
+/// One `subscriptions` row of a host's catalog, or None for a malformed row:
+/// one without an id, or whose `key_saved` is missing or not a boolean. The
+/// saved key's marker, on the row or in its cached snapshot, stays with the
+/// ref, in the core: no field of the row carries it.
+fn subscription(entry: &FleetEntry, raw: &Value, state: &AccountsState) -> Option<Subscription> {
+    let r = subscription_ref(&entry.computer, raw)?;
+    let machine = entry.name();
+    let online = online(entry);
+    let key_saved = raw.get("key_saved").and_then(Value::as_bool)?;
+    // Without a saved key no slot is read: whatever a leftover one holds is
+    // not this row's.
+    let (row_state, detail, usage) = if key_saved {
+        let usage = subscription_usage(entry, raw, &r, state);
+        let (row_state, detail) = subscription_state(online, &usage, &machine);
+        (row_state, detail, usage)
+    } else {
+        (
+            SubscriptionState::NoKey,
+            Some(crate::text!("No key is saved on %1.", machine.clone())),
+            Usage {
+                label: text(raw, "label"),
+                offline: !online,
+                ..Usage::default()
+            },
+        )
+    };
+    let mut key = format!("{}\u{1f}{}", entry.computer.0, r.id);
+    if !r.home.is_empty() {
+        key.push('\u{1f}');
+        key.push_str(&r.home);
+    }
+    let key_count = raw["key_count"].as_u64().map(|n| n as usize);
+    let key_hint = if key_count.is_some_and(|n| n > 1)
+        && text(raw, "label").is_empty()
+        && r.auth_revision.len() == 16
+    {
+        r.auth_revision[12..].to_owned()
+    } else {
+        String::new()
+    };
+    Some(Subscription {
+        key,
+        key_count,
+        key_hint,
+        key_id: r.home,
+        opencode: flag(raw, "opencode"),
+        host: entry.computer.clone(),
+        machine,
+        online,
+        id: r.id,
+        name: text(raw, "name"),
+        label: text(raw, "label"),
+        key_saved,
+        state: row_state,
+        detail,
+        usage,
+    })
+}
+
 /// The Accounts screen and the Overview cards from the fleet and the reads so far.
 pub fn project(
     fleet: &[FleetEntry],
@@ -1280,6 +1573,7 @@ pub fn project(
         busy: pending > 0 || state.catalogs.values().any(|slot| slot.pending),
         accounts,
         overview,
+        subscriptions: subscriptions(fleet, state),
         truncated,
         snapshot: display.snapshot,
         pending,
@@ -1546,6 +1840,51 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_out_plan_bound_profile_with_an_email_stays_its_own_row() {
+        let marker = json!({"source": "zai", "credential": "7777aaaa3333ffff"});
+        // With the account ID of the e-mail's account row, and with the e-mail alone.
+        for identity in [
+            json!({"email": "person@example.com", "account_id": "acct-1"}),
+            json!({"email": "person@example.com"}),
+        ] {
+            let mut state = with_inspects();
+            let mut reply = json!({"id": "native-claude", "home": "/home/example/.claude",
+                "provider": "claude", "status": "ok", "auth_status": "signed_out",
+                "usage_binding": marker, "windows": [{"id": "five_hour", "used_percent": 20}],
+                "balances": []});
+            reply["identity"] = identity.clone();
+            inspected(
+                &mut state,
+                "",
+                "native-claude",
+                "/home/example/.claude",
+                "b1",
+                reply,
+            );
+            let view = project(
+                &[entry("", "live", 0)],
+                &state,
+                &mut AccountsDisplay::default(),
+            );
+            let row = |id: &str| {
+                view.accounts
+                    .iter()
+                    .find(|a| a.members.iter().any(|m| m.id == id))
+                    .unwrap()
+            };
+            let own = row("native-claude");
+            assert_eq!(own.label, "person@example.com", "{identity}");
+            assert_eq!(own.members.len(), 1, "{identity}");
+            assert_eq!(
+                row("claude-work").members.len(),
+                1,
+                "the signed-out profile does not join the e-mail's account row"
+            );
+            assert_eq!(own.members[0].state, MemberState::SignedOut);
+        }
+    }
+
+    #[test]
     fn member_states_and_texts_follow_qt() {
         use MemberState::*;
         let member = |view: &AccountsView, id: &str| -> Profile {
@@ -1691,6 +2030,32 @@ mod tests {
         let mut console = entry("", "live", 0);
         console.local_sessions = false;
         assert!(!online(&console) && reachable(&console));
+    }
+
+    #[test]
+    fn plan_usage_does_not_make_a_signed_out_account_signed_in() {
+        let marker = json!({"source": "zai", "credential": "7777aaaa3333ffff"});
+        let bound = usage::usage(
+            &json!({"status": "ok", "auth_status": "signed_out", "usage_binding": marker}),
+        );
+        assert!(bound.plan_bound);
+        let row = member(true, true, "claude", &bound, "studio");
+        assert_eq!(row.0, MemberState::SignedOut);
+        assert!(!row.2);
+        let signed_in = usage::usage(
+            &json!({"status": "ok", "auth_status": "signed_in", "usage_binding": marker}),
+        );
+        assert_eq!(
+            member(true, true, "claude", &signed_in, "studio").0,
+            MemberState::Ready
+        );
+        assert!(member(true, true, "claude", &signed_in, "studio").2);
+        let other = usage::usage(&json!({"status": "ok", "provider": "kimi"}));
+        assert!(!other.plan_bound);
+        assert!(
+            member(true, true, "kimi", &other, "studio").2,
+            "unchanged for every other provider"
+        );
     }
 
     #[test]
@@ -1899,6 +2264,697 @@ mod tests {
         assert!(refs(std::slice::from_ref(&local), &loaded()).is_empty());
         local.host = Some("workstation".into());
         assert_eq!(hosts(std::slice::from_ref(&local)).len(), 1);
+    }
+
+    #[test]
+    fn subscription_keys_keep_distinct_reads_and_drop_stale_replies() {
+        let local = ComputerId::local();
+        let hosts = std::slice::from_ref(&local);
+        let fleet = [entry("", "live", 0)];
+        let mut state = AccountsState::default();
+        let row = |id: &str, marker: &str| json!({"id":"zai","key_count":2,"key_id":id,"opencode":id=="legacy","key_saved":true,"usage_binding":{"source":"zai","credential":marker}});
+        let first = row("legacy", "1111222233334444");
+        let second = row("000011112222", "aaaabbbbccccdddd");
+        let catalog = json!({"profiles":[],"subscriptions":[first,second]});
+        state.finish_catalog(&local, Ok(catalog.clone()), 0, hosts);
+        let rows = subscriptions(&fleet, &state);
+        assert!(rows[0].opencode && !rows[1].opencode);
+        assert_ne!(rows[0].key, rows[1].key);
+        assert_eq!(rows[1].key_hint, "dddd");
+        assert_eq!(rows[1].key, "\u{1f}zai\u{1f}000011112222");
+        for (r, _) in refs(&fleet, &state) {
+            state.ensure_usage(&r, true, 0, false);
+        }
+        state.finish_catalog(&local, Ok(catalog), 1, hosts);
+        assert_eq!((state.usage.len(), state.queue.len()), (2, 2));
+        let in_flight = state.dispatch(&|_| true);
+        let (a, b) = (&in_flight[0], &in_flight[1]);
+        let reply = |r: &UsageRef| {
+            Some(
+                json!({"id":"zai","key_id":r.home,"status":"ok","usage_binding":{"source":"zai","credential":r.auth_revision}}),
+            )
+        };
+        state.finish_usage(b, reply(a));
+        assert!(state.usage[&b.key()].failed && state.usage[&b.key()].data.is_none());
+        let next = UsageRef {
+            auth_revision: "0000111122223333".into(),
+            ..a.clone()
+        };
+        state.ensure_usage(&next, true, 2, false);
+        state.finish_usage(a, reply(a));
+        assert!(state.usage[&a.key()].pending && state.usage[&a.key()].data.is_none());
+        assert_eq!(state.dispatch(&|_| true), vec![next.clone()]);
+        state.finish_usage(&next, reply(&next));
+        assert_eq!(state.usage[&a.key()].data, reply(&next));
+        state.finish_catalog(
+            &local,
+            Ok(json!({"profiles":[],"subscriptions":[first]})),
+            2,
+            hosts,
+        );
+        assert!(!state.usage.contains_key(&b.key()));
+    }
+
+    #[test]
+    fn subscriptions_become_refs_only_with_a_saved_key_and_carry_their_marker_as_revision() {
+        let local = ComputerId::local();
+        let mut state = AccountsState::default();
+        let catalog = |rows: Value| json!({"revision":"r1","profiles":[],"subscriptions":rows});
+        // The row's own marker names another credential than its snapshot's:
+        // the revision is the row's.
+        state.finish_catalog(&local, Ok(catalog(json!([
+            {"id":"zai","key_saved":true,"label":"Work","usage_binding":{"source":"zai","credential":"7777aaaa3333ffff"},"usage":{"status":"ok","usage_binding":{"source":"zai","credential":"ffff2222bbbb1111"}}},
+            {"id":"other","key_saved":false},
+            {"id":"","key_saved":true}]))), 0, std::slice::from_ref(&local));
+        let fleet = [entry("", "live", 0)];
+        let saved = refs(&fleet, &state);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (
+                saved[0].0.id.as_str(),
+                saved[0].0.auth_revision.as_str(),
+                saved[0].0.subscription,
+                saved[0].0.home.is_empty()
+            ),
+            ("zai", "7777aaaa3333ffff", true, true),
+            "the row's own marker is the revision, not its snapshot's"
+        );
+        // The subscription's inspect gives it a usage slot and a queued read.
+        state.ensure_usage(&saved[0].0, true, 0, false);
+        assert!(state.usage.contains_key(&saved[0].0.key()));
+        assert_eq!(state.queue.len(), 1);
+        // Review Focus 2: the key was replaced and its snapshot is gone.
+        state.finish_catalog(
+            &local,
+            Ok(catalog(json!([{"id":"zai","key_saved":true,"usage":null}]))),
+            1,
+            std::slice::from_ref(&local),
+        );
+        assert_eq!(refs(&fleet, &state)[0].0.auth_revision, "none");
+        assert!(
+            state.usage.contains_key(&saved[0].0.key()),
+            "a listed row keeps its slot"
+        );
+        assert_eq!(state.queue.len(), 1, "and its queued read");
+        // Review Focus 4: an older hgs lists no subscriptions at all.
+        state.finish_catalog(
+            &local,
+            Ok(json!({"revision":"r3","profiles":[]})),
+            2,
+            std::slice::from_ref(&local),
+        );
+        assert!(refs(&fleet, &state).is_empty() && state.usage.is_empty());
+        assert_eq!(state.queue.len(), 0, "no read of it stays queued");
+    }
+
+    // A removed key keeps neither the slot with the old key's last windows nor
+    // the read queued while the key was saved.
+    #[test]
+    fn a_subscription_whose_key_was_removed_keeps_neither_its_slot_nor_its_queued_read() {
+        let local = ComputerId::local();
+        let hosts = std::slice::from_ref(&local);
+        let fleet = [entry("", "live", 0)];
+        let listing = |revision: &str, saved: bool| {
+            json!({"revision": revision, "profiles": [],
+                   "subscriptions": [{"id": "zai", "key_saved": saved}]})
+        };
+        let mut state = AccountsState::default();
+        state.finish_catalog(&local, Ok(listing("r1", true)), 0, hosts);
+        let r = refs(&fleet, &state).remove(0).0;
+        state.ensure_usage(&r, true, 0, false);
+        assert!(
+            state.usage.contains_key(&r.key()) && state.queue.len() == 1,
+            "a saved key has its slot and its queued read"
+        );
+        state.finish_catalog(&local, Ok(listing("r2", false)), 1, hosts);
+        assert!(
+            state.usage.is_empty(),
+            "the old key's slot goes with the key"
+        );
+        assert!(
+            state.queue.is_empty(),
+            "and so does the read queued while it was saved"
+        );
+        assert!(refs(&fleet, &state).is_empty());
+    }
+
+    // The credential is the start of a key's hexadecimal fingerprint: a
+    // revision only when it is exactly 16 characters, all hexadecimal. A
+    // row's own marker that is null names none; the snapshot's below it does
+    // not stand in.
+    #[test]
+    fn a_subscription_revision_needs_a_credential_of_exactly_16_hexadecimal_characters() {
+        let local = ComputerId::local();
+        let row = |id: &str, credential: &str| {
+            json!({"id": id, "key_saved": true,
+                   "usage": {"usage_binding": {"source": "zai", "credential": credential}}})
+        };
+        let mut state = AccountsState::default();
+        state.finish_catalog(
+            &local,
+            Ok(json!({"revision": "r1", "profiles": [], "subscriptions": [
+                row("fifteen", "7777aaaa3333fff"),
+                row("sixteen", "7777aaaa3333ffff"),
+                row("seventeen", "7777aaaa3333ffff0"),
+                row("nonhex", "7777aaaa3333fffZ"),
+                {"id": "null", "key_saved": true, "usage_binding": null,
+                 "usage": {"usage_binding": {"source": "zai", "credential": "7777aaaa3333ffff"}}},
+            ]})),
+            0,
+            std::slice::from_ref(&local),
+        );
+        let found = refs(&[entry("", "live", 0)], &state);
+        let revisions: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(r, _)| (r.id.as_str(), r.auth_revision.as_str()))
+            .collect();
+        assert_eq!(
+            revisions,
+            [
+                ("fifteen", "none"),
+                ("sixteen", "7777aaaa3333ffff"),
+                ("seventeen", "none"),
+                ("nonhex", "none"),
+                ("null", "none"),
+            ],
+            "the row's null marker names no credential, and its snapshot's does not stand in"
+        );
+    }
+
+    // Review Focus 4: a listing that is not the agreed shape gives no ref,
+    // leaves no slot, and panics nowhere.
+    #[test]
+    fn malformed_subscriptions_leave_no_ref_and_no_slot() {
+        let local = ComputerId::local();
+        let hosts = std::slice::from_ref(&local);
+        let fleet = [entry("", "live", 0)];
+        let row = json!({"id": "zai", "key_saved": true});
+        let mut state = AccountsState::default();
+        state.finish_catalog(
+            &local,
+            Ok(json!({"revision": "r1", "profiles": [], "subscriptions": [row]})),
+            0,
+            hosts,
+        );
+        let r = refs(&fleet, &state).remove(0).0;
+        state.ensure_usage(&r, true, 0, false);
+        assert!(state.usage.contains_key(&r.key()) && state.queue.len() == 1);
+        // Not an array: no row is listed.
+        let not_an_array = json!({"revision": "r2", "profiles": [], "subscriptions": row});
+        state.finish_catalog(&local, Ok(not_an_array), 1, hosts);
+        assert!(
+            refs(&fleet, &state).is_empty()
+                && !state.usage.contains_key(&r.key())
+                && state.queue.is_empty()
+        );
+        // Rows that are not objects, a row without an id, and a `key_saved`
+        // that is not a boolean.
+        let odd_rows = json!({"revision": "r3", "profiles": [], "subscriptions": [
+            "zai", 7, null, {"key_saved": true}, {"id": "zai", "key_saved": "true"}]});
+        state.finish_catalog(&local, Ok(odd_rows), 2, hosts);
+        assert!(
+            refs(&fleet, &state).is_empty(),
+            "a row that is not an object, or not a saved key, gives no ref"
+        );
+        assert_eq!(
+            (
+                subscription_ref(&local, &json!("zai")),
+                subscription_ref(&local, &json!(7)),
+                subscription_ref(&local, &json!(null))
+            ),
+            (None, None, None),
+            "a row that is not an object names no subscription"
+        );
+    }
+
+    /// A `subscriptions` row for the test's key when `saved`, else a row
+    /// without a key. As hgs prints it, a saved key carries its marker
+    /// (`usage_binding`) at the top level whatever its snapshot says.
+    fn sub_row(saved: bool, usage: Value) -> Value {
+        let mut row = json!({"id":"zai","name":"Z.ai GLM Coding Plan","host":"https://api.z.ai","key_saved":saved,"label":"Work","usage":usage});
+        if saved {
+            row["usage_binding"] = json!({"source":"zai","credential":"7777aaaa3333ffff"});
+        }
+        row
+    }
+
+    /// A `subscriptions` row of the saved key whose marker carries
+    /// `credential` ([`sub_row`] builds the test's own), as hgs prints it: the
+    /// marker at the top level whatever the snapshot says, and the label.
+    fn sub_row_of_key(credential: &str, usage: Value) -> Value {
+        json!({"id":"zai","name":"Z.ai GLM Coding Plan","host":"https://api.z.ai","key_saved":true,"label":"Work","usage":usage,"usage_binding":{"source":"zai","credential":credential}})
+    }
+
+    #[test]
+    fn subscriptions_project_into_rows_with_their_own_state_and_words() {
+        let hosts = [
+            ComputerId::local(),
+            ComputerId::from("studio"),
+            ComputerId::from("old"),
+        ];
+        let fleet = [
+            entry("", "live", 0),
+            entry("studio", "live", 0),
+            entry("old", "live", 0),
+        ];
+        let mut state = AccountsState::default();
+        let marker = json!({"source":"zai","credential":"7777aaaa3333ffff"});
+        state.finish_catalog(&hosts[0], Ok(json!({"profiles":[],"subscriptions":[sub_row(true, json!({"status":"ok",
+            "identity":{"plan":"GLM Coding Plan Max"},"windows":[{"id":"five_hour","used_percent":42,"window_minutes":300}],"usage_binding":marker}))]})), 0, &hosts);
+        state.finish_catalog(
+            &hosts[1],
+            Ok(json!({"profiles":[],"subscriptions":[sub_row(false, Value::Null)]})),
+            0,
+            &hosts,
+        );
+        state.finish_catalog(&hosts[2], Ok(json!({"profiles":[]})), 0, &hosts);
+        let rows = subscriptions(&fleet, &state);
+        assert!(
+            !serde_json::to_string(&rows)
+                .unwrap()
+                .contains("7777aaaa3333ffff"),
+            "the marker stays in the core"
+        );
+        assert_eq!(
+            rows.iter().map(|s| s.host.clone()).collect::<Vec<_>>(),
+            hosts[..2].to_vec(),
+            "Review Focus 4: an older hgs adds no row"
+        );
+        let words = |d: &Option<Text>| d.as_ref().map(|d| d.source.clone());
+        assert_eq!(
+            (rows[0].state, words(&rows[0].detail)),
+            (
+                SubscriptionState::Checking,
+                Some("Checking plan usage on %1…".into())
+            )
+        );
+        assert!(
+            rows[0].usage.seeded
+                && rows[0].usage.identity.plan == "GLM Coding Plan Max"
+                && rows[0].usage.windows.len() == 1
+        );
+        assert_eq!(
+            (rows[1].state, words(&rows[1].detail)),
+            (
+                SubscriptionState::NoKey,
+                Some("No key is saved on %1.".into())
+            )
+        );
+        let (r, _) = refs(&fleet[..1], &state).remove(0);
+        let file = |s: &mut AccountsState, at: u64, reply: Option<Value>| {
+            s.ensure_usage(&r, true, at, false);
+            s.finish_usage(&r, reply);
+        };
+        file(
+            &mut state,
+            0,
+            Some(
+                json!({"id":"zai","status":"ok","identity":{"plan":"GLM Coding Plan Pro"},"windows":[{"id":"five_hour","used_percent":60}],"usage_binding":marker}),
+            ),
+        );
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (
+                rows[0].state,
+                rows[0].detail.clone(),
+                rows[0].usage.identity.plan.clone()
+            ),
+            (SubscriptionState::Ready, None, "GLM Coding Plan Pro".into())
+        );
+        // hgs keeps the last windows on 429 and on a failed refresh (delivery 1), so both replies carry one.
+        file(
+            &mut state,
+            400_000,
+            Some(
+                json!({"id":"zai","status":"rate_limited","windows":[{"id":"five_hour","used_percent":60}],"usage_binding":marker}),
+            ),
+        );
+        assert_eq!(
+            words(&subscriptions(&fleet, &state)[0].detail),
+            Some("Usage refresh is rate limited. The last windows remain.".into())
+        );
+        file(
+            &mut state,
+            800_000,
+            Some(
+                json!({"id":"zai","status":"unavailable","windows":[{"id":"five_hour","used_percent":60}],"usage_binding":marker}),
+            ),
+        );
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (rows[0].state, rows[0].usage.windows.len()),
+            (SubscriptionState::Unavailable, 1)
+        );
+        assert_eq!(
+            words(&rows[0].detail),
+            Some("The last update failed. Showing the previous windows.".into())
+        );
+        // The key was replaced and its snapshot is gone: the next listing
+        // carries the new key's marker and no usage. The previous reply is
+        // dropped and the new key is read at once; the row reads `checking`
+        // until that read answers.
+        let replaced = json!({"source":"zai","credential":"ffff2222bbbb1111"});
+        state.finish_catalog(
+            &hosts[0],
+            Ok(json!({"profiles":[],"subscriptions":[sub_row_of_key("ffff2222bbbb1111", Value::Null)]})),
+            800_001,
+            &hosts,
+        );
+        let (next, _) = refs(&fleet[..1], &state).remove(0);
+        assert_eq!(next.key(), r.key(), "the same subscription, another key");
+        state.ensure_usage(&next, true, 800_001, false);
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (rows[0].state, words(&rows[0].detail)),
+            (
+                SubscriptionState::Checking,
+                Some("Checking plan usage on %1…".into())
+            )
+        );
+        assert!(
+            rows[0].usage.windows.is_empty()
+                && rows[0].usage.identity.plan != "GLM Coding Plan Pro",
+            "none of the previous key's usage"
+        );
+        assert!(
+            state.queue.back() == Some(&next) && state.usage[&r.key()].pending,
+            "the new key is read at once, not five minutes later"
+        );
+        // The new key's first read fails before any window is known.
+        state.finish_usage(&next, None);
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (rows[0].state, rows[0].usage.windows.len()),
+            (SubscriptionState::Unavailable, 0)
+        );
+        assert_eq!(
+            words(&rows[0].detail),
+            Some("Plan usage could not be read on %1. Refresh to try again.".into())
+        );
+        // Refresh reads again, and the reply names the new key's plan.
+        state.ensure_usage(&next, true, 800_002, true);
+        state.finish_usage(
+            &next,
+            Some(json!({"id":"zai","status":"ok","identity":{"plan":"GLM Coding Plan Lite"},"windows":[{"id":"five_hour","used_percent":10}],"usage_binding":replaced})),
+        );
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (
+                rows[0].state,
+                rows[0].detail.clone(),
+                rows[0].usage.identity.plan.clone()
+            ),
+            (
+                SubscriptionState::Ready,
+                None,
+                "GLM Coding Plan Lite".into()
+            )
+        );
+        let wire = serde_json::to_string(&rows).unwrap();
+        assert!(
+            !wire.contains("7777aaaa3333ffff") && !wire.contains("ffff2222bbbb1111"),
+            "the markers stay in the core"
+        );
+    }
+
+    // The outcomes the scenario above does not reach: a reply the rate limit
+    // refused before any window was known, and a peer whose stream failed.
+    #[test]
+    fn a_rate_limited_row_without_windows_and_an_offline_row_have_their_own_words() {
+        let hosts = [ComputerId::local(), ComputerId::from("studio")];
+        let fleet = [entry("", "live", 0), entry("studio", "live", 0)];
+        let marker = json!({"source":"zai","credential":"7777aaaa3333ffff"});
+        let snapshot = json!({"status":"ok","windows":[{"id":"five_hour","used_percent":42}],"usage_binding":marker});
+        let mut state = AccountsState::default();
+        state.finish_catalog(
+            &hosts[0],
+            Ok(json!({"profiles":[],"subscriptions":[sub_row(true, Value::Null)]})),
+            0,
+            &hosts,
+        );
+        state.finish_catalog(
+            &hosts[1],
+            Ok(json!({"profiles":[],"subscriptions":[sub_row(true, snapshot)]})),
+            0,
+            &hosts,
+        );
+        // The first read is refused by the rate limit: no window was ever known.
+        let (r, _) = refs(&fleet[..1], &state).remove(0);
+        state.ensure_usage(&r, true, 0, false);
+        state.finish_usage(
+            &r,
+            Some(json!({"id":"zai","status":"rate_limited","windows":[],"usage_binding":marker})),
+        );
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (rows[0].state, rows[0].detail.clone().map(|d| d.source)),
+            (
+                SubscriptionState::RateLimited,
+                Some("Usage refresh is rate limited. Try again in a few minutes.".into())
+            )
+        );
+        // studio's stream failed: nothing is asked there, and the listing's
+        // snapshot stands in.
+        let away = [entry("", "live", 0), entry("studio", "ended", 0)];
+        let rows = subscriptions(&away, &state);
+        assert_eq!(
+            (
+                rows[1].state,
+                rows[1].online,
+                rows[1].detail.clone().map(|d| d.english())
+            ),
+            (
+                SubscriptionState::Offline,
+                false,
+                Some("studio is offline.".into())
+            )
+        );
+        assert!(rows[1].usage.offline && rows[1].usage.seeded);
+        assert_eq!(rows[1].usage.windows.len(), 1);
+    }
+
+    // Review Focus 2, the case `subscriptions_project_into_rows…` leaves open.
+    // Neither listing has a snapshot (Add, then Replace; or two Replaces in a
+    // row: each edit's own listing comes before its first read), so a
+    // revision read from the snapshot's marker alone leaves the slot's
+    // revision "none", the same as the replaced key reads, and the previous
+    // key's reply stays. The row's own marker tells the new key apart.
+    #[test]
+    fn a_replaced_key_without_a_snapshot_drops_the_reply_filed_before_any_marker_was_known() {
+        let local = ComputerId::local();
+        let hosts = std::slice::from_ref(&local);
+        let fleet = [entry("", "live", 0)];
+        let marker = |credential: &str| json!({"source":"zai","credential":credential});
+        let listing = |revision: &str, credential: &str| {
+            json!({"revision": revision, "profiles": [],
+            "subscriptions": [sub_row_of_key(credential, Value::Null)]})
+        };
+        let mut state = AccountsState::default();
+        // A key was added: it has no snapshot until its first read.
+        state.finish_catalog(&local, Ok(listing("r1", "7777aaaa3333ffff")), 0, hosts);
+        let (r, _) = refs(&fleet, &state).remove(0);
+        state.ensure_usage(&r, true, 1_000, false);
+        state.dispatch(&|_: &ComputerId| true);
+        state.finish_usage(
+            &r,
+            Some(json!({"id":"zai","status":"ok","identity":{"plan":"GLM Coding Plan Max"},
+                "windows":[{"id":"five_hour","used_percent":42}],"usage_binding":marker("7777aaaa3333ffff")})),
+        );
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (
+                rows[0].state,
+                rows[0].usage.identity.plan.as_str(),
+                rows[0].usage.windows.len(),
+            ),
+            (SubscriptionState::Ready, "GLM Coding Plan Max", 1,),
+            "the first key's reply is the row's usage"
+        );
+        // The key was replaced a millisecond later: no snapshot again, so the
+        // listing carries the new key's marker alone.
+        state.finish_catalog(&local, Ok(listing("r2", "ffff2222bbbb1111")), 1_001, hosts);
+        let (next, _) = refs(&fleet, &state).remove(0);
+        assert_eq!(next.key(), r.key(), "the same subscription, another key");
+        state.ensure_usage(&next, true, 1_001, false);
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (rows[0].state, rows[0].detail.clone().map(|d| d.source),),
+            (
+                SubscriptionState::Checking,
+                Some("Checking plan usage on %1…".into())
+            )
+        );
+        assert_eq!(
+            rows[0].usage,
+            Usage {
+                status: "loading".to_owned(),
+                label: "Work".to_owned(),
+                refreshing: true,
+                ..Usage::default()
+            },
+            "none of the previous key's reply"
+        );
+        assert_eq!(
+            (
+                state.queue.len(),
+                state.queue.front().cloned(),
+                state.usage[&r.key()].attempted,
+            ),
+            (1, Some(next.clone()), Some(1_001)),
+            "the new key is read at once, not five minutes later"
+        );
+    }
+
+    // The two rules the review of the refs handed on, for the rows. A row
+    // without a saved key reads no slot at all, whatever a leftover one holds.
+    // And no row carries the key's marker or the fingerprint in its revision:
+    // it has exactly the webview's fields (`Subscription` in
+    // client/src/types.ts), the state in kebab case, a label and a usage always.
+    #[test]
+    fn a_row_without_a_key_reads_no_slot_and_no_row_carries_the_marker() {
+        let hosts = [ComputerId::local(), ComputerId::from("studio")];
+        let fleet = [entry("", "live", 0), entry("studio", "live", 0)];
+        let marker = json!({"source":"zai","credential":"7777aaaa3333ffff"});
+        let snapshot = json!({"status":"ok","windows":[{"id":"five_hour","used_percent":42}],"usage_binding":marker});
+        let mut state = AccountsState::default();
+        // A malformed listing names one id twice: the saved key's slot is the
+        // one the other row must not read. hgs prints no label without a key.
+        state.finish_catalog(&hosts[0], Ok(json!({"profiles":[],"subscriptions":[sub_row(true, snapshot), sub_row(false, Value::Null)]})), 0, &hosts);
+        state.finish_catalog(&hosts[1], Ok(json!({"profiles":[],"subscriptions":[{"id":"zai","name":"Z.ai GLM Coding Plan","host":"https://api.z.ai","key_saved":false,"usage":null}]})), 0, &hosts);
+        let first_row_of = |host: &ComputerId| {
+            state.catalogs[host].data.as_ref().unwrap()["subscriptions"][0].clone()
+        };
+        assert_eq!(
+            (
+                first_row_of(&hosts[0]).get("usage_binding"),
+                first_row_of(&hosts[1]).get("usage_binding"),
+            ),
+            (Some(&marker), None),
+            "as hgs prints it, the saved key's row alone carries the marker"
+        );
+        let (r, _) = refs(&fleet[..1], &state).remove(0);
+        state.ensure_usage(&r, true, 0, false);
+        state.finish_usage(&r, Some(json!({"id":"zai","status":"ok","windows":[{"id":"five_hour","used_percent":60}],"usage_binding":marker})));
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(
+            (rows[0].state, rows[0].usage.windows.len()),
+            (SubscriptionState::Ready, 1),
+            "the saved key's row reads its slot"
+        );
+        assert_eq!(
+            (
+                rows[1].state,
+                rows[1].detail.clone().map(|d| d.english()),
+                rows[1].usage.clone()
+            ),
+            (
+                SubscriptionState::NoKey,
+                Some("No key is saved on workstation.".into()),
+                Usage {
+                    label: "Work".to_owned(),
+                    offline: false,
+                    ..Usage::default()
+                }
+            )
+        );
+        assert_eq!(rows[2].label, "", "no label without a key");
+        // Offline, a row without a key is still no-key.
+        let away = [entry("", "live", 0), entry("studio", "ended", 0)];
+        let row = &subscriptions(&away, &state)[2];
+        assert_eq!(
+            (row.state, row.online, row.usage.offline),
+            (SubscriptionState::NoKey, false, true)
+        );
+        // The wire shape, while the listing's row, its snapshot and the filed
+        // reply all carry the marker.
+        assert_eq!(
+            serde_json::to_value([
+                SubscriptionState::NoKey,
+                SubscriptionState::Checking,
+                SubscriptionState::Offline,
+                SubscriptionState::Ready,
+                SubscriptionState::RateLimited,
+                SubscriptionState::Unavailable,
+            ])
+            .unwrap(),
+            json!([
+                "no-key",
+                "checking",
+                "offline",
+                "ready",
+                "rate-limited",
+                "unavailable"
+            ])
+        );
+        let mut fields = [
+            "key",
+            "host",
+            "machine",
+            "online",
+            "id",
+            "name",
+            "label",
+            "key_saved",
+            "key_id",
+            "key_count",
+            "key_hint",
+            "opencode",
+            "state",
+            "detail",
+            "usage",
+        ];
+        fields.sort_unstable();
+        for row in &rows {
+            let value = serde_json::to_value(row).unwrap();
+            let mut keys: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, fields, "{}", row.key);
+            assert!(
+                value["label"].is_string() && value["usage"].is_object(),
+                "{}",
+                row.key
+            );
+            assert!(value["detail"].is_object() || value["detail"].is_null());
+        }
+        let wire = serde_json::to_string(&rows).unwrap();
+        assert!(
+            !wire.contains("usage_binding") && !wire.contains("7777aaaa3333ffff"),
+            "the marker and the fingerprint stay in the core"
+        );
+    }
+
+    // Review Focus 4, and the bound of a catalog: rows that are not objects,
+    // have no id, or say other than a boolean whether a key is saved add no
+    // row, and a host's rows are cut where its profiles are.
+    #[test]
+    fn malformed_subscription_rows_add_no_row_and_a_host_lists_at_most_256() {
+        let local = ComputerId::local();
+        let fleet = [entry("", "live", 0)];
+        let mut state = AccountsState::default();
+        let odd = json!({"profiles":[],"subscriptions":["zai", 7, null, {"key_saved": true}, {"id":"", "key_saved": true}, {"name":"Z.ai GLM Coding Plan","key_saved":true}, {"id":"text","key_saved":"true"}, {"id":"num","key_saved":1}, {"id":"bare"}]});
+        state.finish_catalog(&local, Ok(odd), 0, std::slice::from_ref(&local));
+        let listed: Vec<(String, SubscriptionState)> = subscriptions(&fleet, &state)
+            .into_iter()
+            .map(|row| (row.id, row.state))
+            .collect();
+        assert_eq!(listed, [], "a malformed row adds no row");
+        let many: Vec<Value> = (0..300)
+            .map(|n| json!({"id": format!("s{n}"), "key_saved": false}))
+            .collect();
+        state.finish_catalog(
+            &local,
+            Ok(json!({"profiles":[],"subscriptions": many})),
+            1,
+            std::slice::from_ref(&local),
+        );
+        let rows = subscriptions(&fleet, &state);
+        assert_eq!(rows.len(), 256);
+        assert_eq!(rows[255].id, "s255");
     }
 
     #[test]

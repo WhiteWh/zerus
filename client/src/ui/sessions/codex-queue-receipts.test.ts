@@ -40,7 +40,7 @@ describe("Codex queue acceptance in Activity", () => {
     expect(rows).toMatchObject([{ id, kind: "receipt", body: text }, { id: `local-${second}`, kind: "receipt", body: text }, { kind: "user", body: text }]);
   });
 
-  it("keeps the exact still-pending row at the live end, then preserves its native position after consumption and restart", () => {
+  it("keeps pending rows at their displayed time and uses the native position after consumption", () => {
     const equalClient = "00000005-2222-4444-8888-000000000005";
     const equalFile = { ...file, request_id: second, name: "equal.md" };
     const pending = { ...receipt, codex_client_id: client, native_queue_state: "queued" };
@@ -58,9 +58,9 @@ describe("Codex queue acceptance in Activity", () => {
     const checkPending = (events: ActivityEvent[], snapshot: Record<string, unknown>) => {
       const held = p.build(events, snapshot);
       expect(held).toHaveLength(18);
-      expect(held[0]).toMatchObject({ id: `local-${second}`, body: text, attachments: [displayFile(equalFile)] });
-      expect(held.at(-1)).toMatchObject({ id, kind: "receipt", label: "Queued in Codex", body: text, attachments: [displayFile(file)] });
-      expect(held.at(-2)).toMatchObject({ body: "Unrelated 16" });
+      expect(held[0]).toMatchObject({ id, kind: "receipt", label: "Queued in Codex", body: text, attachments: [displayFile(file)] });
+      expect(held[1]).toMatchObject({ id: `local-${second}`, body: text, attachments: [displayFile(equalFile)] });
+      expect(held.at(-1)).toMatchObject({ body: "Unrelated 16" });
     };
     checkPending([otherEcho, ...unrelated], pendingSummary);
 
@@ -80,6 +80,22 @@ describe("Codex queue acceptance in Activity", () => {
     checkHistory();
     p.reset();
     checkHistory();
+  });
+
+  it("keeps live Codex queue receipts either side of later-loaded native output by timestamp", () => {
+    const first = { ...receipt, codex_client_id: client, native_queue_state: "queued" };
+    const newest = { ...receipt, at: 30, detail: "Newest", attachments: [], request_id: second, message_id: second,
+      native_queued_message_id: second, codex_client_id: "00000005-2222-4444-8888-000000000005", native_queue_state: "queued" };
+    const snapshot = summary([newest, first]);
+    const p = createTranscriptProjection();
+    const newestLocal = { ...local, id: second, submitted_at: newest.at, text: newest.detail, message_id: second, attachments: [] };
+    expect(p.build([], summary([first]), [newestLocal]).map(row => row.id)).toEqual([id, `local-${second}`]);
+    const reply = { type: "AgentMessage", source: "codex_transcript", message_id: "reply", at: 20, detail: "Native output" };
+    const history = { ...snapshot, provider_messages: [reply] };
+    const order = [text, reply.detail, newest.detail];
+    expect(p.build([], history, [newestLocal])).toMatchObject(order.map(body => ({ body })));
+    expect(p.build([], history)).toMatchObject(order.map(body => ({ body })));
+    expect(createTranscriptProjection().build([], history)).toMatchObject(order.map(body => ({ body })));
   });
 
   it("keeps local-only, unproved and ambiguously owned receipts in their historical order", () => {

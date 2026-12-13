@@ -1,3 +1,4 @@
+import { Dropdown } from "../lib/Dropdown";
 import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { changeTaskQuickReview } from "../../bridge";
 import { tr } from "../../i18n";
@@ -12,6 +13,15 @@ import { sessionLabel, type Task } from "./tasks-ui";
 type Draft = ReportGuard & { project: string; task: string; kind: QuickDisposition["kind"]; text: string; assignee: string };
 const KINDS = ["ready", "check", "rework", "parked"] as const;
 const PAGE = 50;
+
+function reviewAction(kind: Draft["kind"]) {
+  switch (kind) {
+    case "ready": return tr("Mark ready");
+    case "check": return tr("Assign check");
+    case "rework": return tr("Request changes");
+    case "parked": return tr("Defer");
+  }
+}
 
 function reviewFailure(error: unknown): string {
   const reason = String(error).trim().replace(/^hgs: /, "");
@@ -61,12 +71,12 @@ export function TaskQuickReview(props: { project: string; task: Task; stale: boo
     return !!view && view.project === props.project && view.task === props.task.uuid
       && view.mode === "note" && !view.recovery && !taskEditor.locked();
   };
-  const edit = () => {
+  const edit = (kind?: Draft["kind"]) => {
     const current = report();
     if (!available() || !current) return;
     setFailed(""); setSearch(""); setPage(0);
     const disposition = current.disposition;
-    setDraft({ ...guard(current), project: props.project, task: props.task.uuid, kind: disposition?.kind ?? "ready",
+    setDraft({ ...guard(current), project: props.project, task: props.task.uuid, kind: kind ?? disposition?.kind ?? "ready",
       text: reviewDetail(disposition), assignee: disposition?.kind === "check" ? assigneeKey(disposition.assignee) : "" });
   };
   const fromDraft = (current: Draft): QuickDisposition | undefined => {
@@ -122,9 +132,8 @@ export function TaskQuickReview(props: { project: string; task: Task; stale: boo
     </header>
     <Show when={props.task.quickStatus === "unresolved"}><p role="status">{tr("Review history must be reconciled before a verdict can be recorded.")}</p></Show>
     <Show when={report()}>{(current) => <>
-      <div>{current().disposition ? outcomeLabel(current().disposition!.kind) : tr("Review needed")}</div>
       <Show when={disposition()}>{(saved) => <div class="tv-quick-evidence">
-        <b>{reviewField(saved().kind)}</b><div>{reviewDetail(saved())}</div>
+        <b>{outcomeLabel(saved().kind)}</b><div>{reviewDetail(saved())}</div>
         <Show when={assigneeLabel()}>{(label) => <div>{label()}</div>}</Show>
       </div>}</Show>
       <Show when={failed()}><p role="alert">{failed()}</p></Show>
@@ -132,30 +141,37 @@ export function TaskQuickReview(props: { project: string; task: Task; stale: boo
         <Show when={disposition()?.kind === "ready"}><button type="button" class="btn small primary" disabled={!available()} onClick={accept}>{tr("Accept result")}</button></Show>
         <Show when={disposition()?.kind === "rework"}><button type="button" class="btn small primary"
           disabled={!available() || !editorReady() || !executor()} onClick={rework}>{executor() ? tr("Send rework to %1", executor()!) : tr("Original executor unavailable")}</button></Show>
-        <button type="button" class="btn small ghost" disabled={!available()} onClick={edit}>
+        <Show when={!disposition()} fallback={
+          <button type="button" class="btn small ghost" disabled={!available()} onClick={() => edit()}>
           {disposition()?.kind === "parked" ? tr("Review again…") : tr("Record review outcome…")}
-        </button>
+          </button>
+        }>
+          <For each={KINDS}>{kind => <button type="button" class="btn small" classList={{ primary: kind === "ready" }}
+            disabled={!available()} onClick={() => edit(kind)}>{reviewAction(kind)}</button>}</For>
+        </Show>
       </div>}>{(d) => <form class="tv-review-editor" onSubmit={(event) => { event.preventDefault(); save(d()); }}>
-        <label>{tr("Review outcome")}
-          <select value={d().kind} disabled={busy() || editedReportChanged(d())} onChange={(event) => {
-            setDraft({ ...d(), kind: event.currentTarget.value as Draft["kind"], text: "", assignee: "" });
-            setSearch(""); setPage(0);
-          }}><For each={KINDS}>{(kind) => <option value={kind}>{outcomeLabel(kind)}</option>}</For></select>
-        </label>
-        <label>{reviewField(d().kind)}<TextArea rows={2} value={d().text} maxLength={1024}
+        <div class="tv-outcomes" role="group" aria-label={tr("Review outcome")}>
+          <For each={KINDS}>{kind => <button type="button" class="btn small" aria-pressed={kind === d().kind}
+            disabled={busy() || editedReportChanged(d())} onClick={() => {
+              if (kind === d().kind) return;
+              setDraft({ ...d(), kind, text: "", assignee: "" });
+              setSearch(""); setPage(0);
+            }}>{reviewAction(kind)}</button>}</For>
+        </div>
+        <label>{reviewField(d().kind)}<TextArea class="field" rows={3} value={d().text} maxLength={1024}
           disabled={busy() || editedReportChanged(d())} onInput={(event) => setDraft({ ...d(), text: event.currentTarget.value })} /></label>
         <Show when={d().kind === "check"}>
-          <label>{tr("Find a session on this computer")}<TextInput value={search()}
+          <label>{tr("Find a session on this computer")}<TextInput class="field" value={search()}
             onInput={(event) => { setSearch(event.currentTarget.value); setPage(0); }} /></label>
           <label>{tr("Check assignee")}
-            <select value={d().assignee} disabled={busy() || editedReportChanged(d())}
-              onChange={(event) => setDraft({ ...d(), assignee: event.currentTarget.value })}>
-              <option value="">{tr("Choose a session")}</option>
-              <Show when={d().assignee && picked(d().assignee) && !shown().some(([key]) => key === d().assignee)}>
-                <option value={d().assignee}>{picked(d().assignee)!.label}</option>
-              </Show>
-              <For each={shown()}>{([key, row]) => <option value={key}>{row?.label}</option>}</For>
-            </select>
+            <Dropdown aria-label={tr("Check assignee")} value={d().assignee} disabled={busy() || editedReportChanged(d())}
+              onChange={assignee => setDraft({ ...d(), assignee })}
+              options={[
+                { value: "", label: tr("Choose a session") },
+                ...(d().assignee && picked(d().assignee) && !shown().some(([key]) => key === d().assignee)
+                  ? [{ value: d().assignee, label: picked(d().assignee)!.label }] : []),
+                ...shown().map(([value, row]) => ({ value, label: row!.label })),
+              ]} />
           </label>
           <Show when={!reviewSessionChoices().size}><p role="status">{tr("No verified sessions on this computer.")}</p></Show>
           <Show when={filtered().length > PAGE}><div class="tv-review-buttons">

@@ -8,20 +8,8 @@ import { menu, setCompactRows, setMenu, setSelectedKey, setStripMode, setSubagen
 import { emptyBatch, type ViewRow } from "../../types";
 import { SessionList } from "./SessionList";
 
-vi.mock("@tanstack/solid-virtual", () => ({
-  createVirtualizer: (options: { count: number; getItemKey(index: number): string; estimateSize(index: number): number }) => ({
-    measure() {}, _willUpdate() {}, scrollToIndex() {},
-    getTotalSize: () => Array.from({ length: options.count }, (_, i) => options.estimateSize(i)).reduce((a, b) => a + b, 0),
-    getVirtualItems: () => {
-      let start = 0;
-      return Array.from({ length: options.count }, (_, index) => {
-        const item = { key: options.getItemKey(index), start, index };
-        start += options.estimateSize(index);
-        return item;
-      });
-    },
-  }),
-}));
+import { useSessionViewport } from "./list-viewport.testing";
+useSessionViewport();
 
 const machine = "11111111-1111-4111-8111-111111111111";
 const name = (depth: number) => `claude/example/parent-${depth}`;

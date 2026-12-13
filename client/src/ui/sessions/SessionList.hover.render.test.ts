@@ -9,9 +9,7 @@ import { render } from "solid-js/web";
 
 vi.mock("../../bridge", async (original) => ({ ...await original<object>(), gitRows: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("./model", async (original) => ({ ...await original<object>(), listRows: () => [] }));
-vi.mock("@tanstack/solid-virtual", () => ({
-  createVirtualizer: () => ({ measure() {}, _willUpdate() {}, scrollToIndex() {}, getTotalSize: () => 0, getVirtualItems: () => [] }),
-}));
+
 import { SessionList } from "./SessionList";
 import { setSetting } from "../../store/settings";
 import { peek, setPage, setPeek, setStripMode } from "../../store/ui";

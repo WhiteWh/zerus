@@ -12,10 +12,10 @@ export function emptyActivity(summary: Record<string, unknown> | undefined, trac
     return { title: tr("No messages yet"), text: tr("After signing in, send a message below to start this session.") };
   }
   if (native && summary.activity === "idle") {
-    return { title: tr("Ready for your first message"), text: tr("Send a message below. The agent's replies, tools and approvals will appear here.") };
+    return { title: tr("Ready for your first message"), text: tr("Send a message below to start the conversation.") };
   }
   return {
     title: tr("Activity will appear here"),
-    text: tracked ? tr("Messages, tools and approvals will appear as your agent works.") : tr("This session has no recorded activity. Open its terminal to see the agent."),
+    text: tracked ? tr("Messages and approvals will appear as your agent works.") : tr("This session has no recorded activity. Open its terminal to see the agent."),
   };
 }

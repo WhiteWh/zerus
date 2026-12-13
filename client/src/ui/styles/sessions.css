@@ -60,7 +60,7 @@
   .sp-foot .cleanup-review.attention { color: var(--z-color-accent); }
   .sp-foot .cleanup-review.warn { color: var(--z-color-warn); }
   .worktree-review-count { font-size: 10px; font-weight: 600; }
-  .sp-empty { flex: 1; }
+  .sp-empty { min-height: 100%; }
   .sp-paused { align-content: center; }
   /* Task 176: hgs's refusal of the state folder, selectable to copy. */
   .sp-refused { align-content: center; }
@@ -77,7 +77,9 @@
 
   /* Virtual rows: absolutely placed, moved with transforms only. */
   .sp-scroll.keep-scroll, .strip-scroll.keep-scroll { overflow-anchor: none; }
+  .sp-rows { overflow-y: clip; }
   .vrow { position: absolute; top: 0; left: 0; right: 0; contain: layout style; }
+  .sp-exit-layer { position: absolute; inset-inline: 0; z-index: 1; overflow: clip; pointer-events: none; }
   .rowhit { position: absolute; inset: 0; cursor: default; }
   .rowhit, .group-band { user-select: none; -webkit-user-select: none; }
   /* Drag to organise (SessionList.cpp): a 2 px accent line between rows, or a
@@ -163,14 +165,20 @@
   .sc-review { flex: none; margin-right: 4px; color: var(--z-list-tone-attention); }
   .muted .sc-review { color: var(--z-list-badge-muted); }
   .sc-model { flex: 0 1 auto; }
-  /* Account marks (zerus-sa9qn.1): a filled circle with the label's letter, or its emoji in a tinted ring. */
+  /* Keep the same slot in compact rows, expanded cards and the editor. */
   .acct-mark {
     --mark-size: 16px;
-    flex: none; display: inline-grid; place-items: center; width: var(--mark-size); height: var(--mark-size); border-radius: 50%;
-    background: var(--mark); color: var(--mark-ink, #000); font-size: calc(var(--mark-size) * .62); font-weight: 650; line-height: 1;
-    font-variant-numeric: tabular-nums; overflow: hidden; user-select: none;
+    flex: none; display: inline-grid; place-items: center; width: var(--mark-size); height: var(--mark-size);
+    line-height: 1; user-select: none;
   }
-  .acct-mark.emoji { background: color-mix(in srgb, var(--mark) 22%, transparent); box-shadow: inset 0 0 0 1px var(--mark); font-size: calc(var(--mark-size) * .7); font-weight: 400; }
+  .acct-mark:not(.emoji) {
+    background: var(--mark); color: var(--mark-ink, #000); border-radius: 50%; overflow: hidden;
+    font-size: calc(var(--mark-size) * .62); font-weight: 650; font-variant-numeric: tabular-nums;
+  }
+  .acct-mark.emoji {
+    font: 400 calc(var(--mark-size) * .84)/1 "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+    font-variant-emoji: emoji;
+  }
   .acct-chip { flex: 0 1 auto; min-width: 0; max-width: 140px; display: inline-flex; align-items: center; gap: 5px; margin-left: 8px; color: var(--z-list-muted); }
   .acct-chip-label { min-width: 0; }
   .cc-mark { flex: none; display: inline-flex; margin-right: 6px; }
@@ -197,6 +205,8 @@
      is cut with an ellipsis inside the badge, never by the card. */
   .sbadge { position: relative; flex: 0 0 auto; min-width: 26px; max-width: 100%; display: inline-flex; align-items: center; height: 20px; padding: 0 8px 0 23px; border-radius: 5px; font-size: 11px; font-weight: 500; white-space: nowrap; overflow: hidden;
     background: var(--z-list-badge-neutral-bg); color: var(--z-list-badge-neutral-fg); }
+  :root:not([data-reduce-motion="1"]) .sbadge { transition: background-color var(--z-motion-fast), color var(--z-motion-fast); }
+  .sbadge { font-variant-numeric: tabular-nums; }
   .sbadge.k-neutral { padding-left: 7px; }
   .sbadge .sb-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .sbadge .sb-glyph { position: absolute; left: 5px; top: 4px; }
@@ -369,7 +379,8 @@
   :root[data-tree-lines="indent"] .child-row .tree, :root[data-tree-lines="indent"] .vrow.has-kids-open::before { display: none; }
 
   /* Skeleton cards while the first snapshot arrives. */
-  .skel-card { height: 84px; margin: 4px 2px 6px; padding: 8px 12px; display: grid; gap: 9px; align-content: start; border-radius: 8px; border: 1px solid var(--z-color-divider); }
+  .sp-preview-name { min-width: 0; color: var(--z-color-muted); font-size: 13px; line-height: 14px; }
+  .skel-card { grid-template-columns: minmax(0, 1fr); height: 84px; margin: 4px 2px 6px; padding: 8px 12px; display: grid; gap: 9px; align-content: start; border-radius: 8px; border: 1px solid var(--z-color-divider); }
 
   /* Archive browser. */
   .archive-bar { display: flex; align-items: center; gap: 8px; padding: 4px 4px 8px; }

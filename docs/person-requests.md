@@ -65,7 +65,7 @@ P = product check, I = written rule only.
 | I5 | startup trust and permission changes remain manual | D only | AGENTS.md and CLAUDE.md, automatic approvals paragraph |
 | I6 | Teams window confirmation and the team pages' Never lists | M1-M7, T8 | `team.md:32-37`, `:49`; `team-lead.md:42-43`, `:51-54`; `team-planning.md:42-43`; `team-rework.md:34-35` |
 | I7 | cancel-attempt and plans are the person's | T4, T6 | `tasks.md:26`, `:35`, `:37` |
-| I8 | commit, push, gateway, status semantics, Stable publication | none; already at request | AGENTS.md and CLAUDE.md |
+| I8 | commit, push, gateway, status semantics, Stable publication | Standing owner authorization covers ordinary Astra delivery through local Arch and Mac updates. Separate owner decisions still apply to gateways, status semantics and Stable publication. | AGENTS.md and CLAUDE.md |
 
 Trust, approvals and sign-in are kept out of the parent question route
 (`src/state/parent_link.rs:267-289`, `src/desktop/question_route.rs:16-18`); that
@@ -135,42 +135,44 @@ Forwarding to a peer (F1) stays refused until S6.
 directly; the same level as today's ancestry checks. It removes accidental use
 and leaves evidence. The window gesture stays for decisions made in the window.
 
-## S1 as built (desktop mark and person turn)
+## Desktop marks and person turns
 
-- **Mark.** The deferred-send frontend admission writes `desktop_person_marks`
-  (desktop store schema 43) in the same transaction as its original row: request,
-  session, run, conversation, origin `desktop`, the SHA-256 of the exact
-  `hgs send` stdin and the time. At most 4096 rows, immutable, removed 13 hours
-  after admission. Nothing else writes it.
-- **Turn.** The prompt hook of Claude or Codex (`UserPromptSubmit`) or Kimi (its
-  user `TurnStarted`) records `person_turn` only for the pending request with a
-  mark for exactly that session, run and conversation, whose receipt carries the
-  admitted stdin and whose text the prompt is, reported after the send and
-  outside any running tool call, within 12 hours of admission, once per message.
-  Any other main prompt, any input receipt, any answer delivered into the
-  session, a run or conversation change, or 12 hours from the hook end it.
-- **Delivery.** A recorded turn grants nothing until the send itself witnessed
-  that the native agent accepted exactly that input. The hook records the
-  native identity of the input it reports (Claude's `prompt_id`, Codex's
-  `turn_id`, Kimi's user `turn_id`); without one nothing binds. Claude's send
-  writer records the exact typed user row that proved its submission in its
-  receipt (`native_input`: the row's `promptId` and `uuid`), and use requires
-  the hook's `prompt_id` to be exactly that `promptId`; no fresh text-and-time
-  match is made. A queue entry, which no recorded consumer joins to a turn,
-  witnesses nothing, and neither do Codex and Kimi sends, whose senders record
-  no native input identity: those sends still work, but grant nothing. A send
-  left uncertain never grants anything.
-- **Use.** `caller::person_request()` proves all of it again for each command
-  from the caller's live record, the mark (read only from the store of its own
-  configuration) and the receipt; `hgs self --json` shows `person_request`.
+A deferred send records a person mark in the transaction that admits the
+original. The local Claude and Codex Composer also has direct, verified and
+outbox routes. Before offering a message on these routes, the native frontend
+requests a separate `PersonComposerInput` permit for the exact CLI input bytes,
+request ID, session, run and conversation. The desktop service checks the
+current ownership, configuration and epoch. The permit only records an
+immutable mark in `desktop_person_marks` (schema 43). The older
+`AdvisorComposerInput` operation remains consultation-only.
 
-Platforms:
+The service retains up to 4096 marks and prunes entries older than 13 hours
+on admission. A missing service, a full ledger or an unknown conversation
+leaves the send available without granting authority. A repeated offer cannot
+replace an existing mark. A cancelled offer without a receipt grants nothing.
+Messages from other sessions, CLI tools, task dispatches, question routes,
+recovery and timers do not receive Composer permits.
 
-| Platform | Status |
-|---|---|
-| Linux | Marks at the deferred-send admission, in desktop-service mode. |
-| macOS | No mark yet: the deferred-send runtime refuses every original before any row until its child seam is qualified, and the window's direct route writes none. The person turn never starts; agents keep today's refusals. A window-admitted mark for the direct route is the follow-up. |
-| Windows | No mark: the deferred-send runtime is not built for Windows. The person turn never starts; agents keep today's refusals. |
+The main prompt hook binds a mark once, within 12 hours of admission, outside
+a running tool call. Its text must match the pending receipt, whose session,
+run, conversation, digest and submission time must agree with the admission.
+A later input, answer, run or conversation change ends that turn. Each use
+checks the live turn again and requires a submitted receipt with independent
+native evidence for the same input.
+
+- Claude must have observed the typed transcript row. Its recorded
+  `native_input.prompt_id` must match the prompt hook.
+- Codex must have observed a new turn at Enter. The terminal receipt's
+  `codex_terminal_turn_id` must match the prompt hook. A busy append or queue
+  receipt cannot establish this proof.
+- Kimi has no equivalent delivery witness for person commands. An uncertain
+  outcome never authorizes a command.
+
+Linux supports deferred and direct paths in service mode. On macOS the local
+Composer can use the direct permit in service mode while the deferred writer
+remains fenced. Windows does not write these marks. A task or Advisor refusal
+applies to that operation. Archive and terminate follow their own checks and
+the person's instructions in `hgs guide stop`.
 
 ## S3 as built (Teams)
 

@@ -384,13 +384,16 @@ fn unsatisfiable(len: usize) -> Response<Vec<u8>> {
     )
 }
 
+fn decimal(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
 /// `{handle}/{list}/{index}`, each plain decimal digits.
 pub(super) fn draft_numbers(rest: &str) -> Option<[u64; 3]> {
-    let mut parts = rest.split('/').map(|part| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse::<u64>().ok())
-            .flatten()
-    });
+    let mut parts = rest.split('/').map(decimal);
     let numbers = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(numbers)
 }
@@ -412,6 +415,21 @@ fn draft_file(composers: &Composers, rest: &str) -> Option<Arc<[u8]>> {
         .attachments
         .get(usize::try_from(index).ok()?)?;
     Some(Arc::clone(&attachment.bytes))
+}
+
+/// A preview names an immutable queued payload, never a FIFO position.
+pub(super) fn waiting_file(composers: &Composers, rest: &str) -> Option<Arc<[u8]>> {
+    let (handle, rest) = rest.split_once('/')?;
+    let (request, index) = rest.split_once('/')?;
+    let (handle, index) = (decimal(handle)?, decimal(index)?);
+    let hub = composers.lock();
+    let composer = hub.composers.get(hub.open_key.as_ref()?)?;
+    if hub.closed || composer.handle != handle {
+        return None;
+    }
+    let entry = composer.outbox.iter().find(|row| row.request_id == request)?;
+    let file = entry.attachments.get(usize::try_from(index).ok()?)?;
+    Some(Arc::clone(&file.bytes))
 }
 
 /// The bytes a type is sniffed from.
@@ -597,8 +615,12 @@ pub fn respond_with(
             header::HeaderValue::from_static(APP_ORIGIN),
         );
         response
-    } else if let Some(rest) = path.strip_prefix("draft/") {
-        let Some(bytes) = draft_file(composers, rest) else {
+    } else if path.starts_with("draft/") || path.starts_with("waiting/") {
+        let bytes = match path.strip_prefix("waiting/") {
+            Some(rest) => waiting_file(composers, rest),
+            None => draft_file(composers, &path["draft/".len()..]),
+        };
+        let Some(bytes) = bytes else {
             return status(StatusCode::NOT_FOUND);
         };
         answer(request, bytes.len(), |part| {

@@ -36,6 +36,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    fn ready(&self, now: Instant) -> bool {
+        self.meta.is_some()
+            && self.snapshot
+            && self
+                .last_frame
+                .is_some_and(|at| now.saturating_duration_since(at) <= SILENCE)
+    }
+
     /// Applies one frame line. An error ends the stream.
     pub fn apply(&mut self, line: &[u8], now: Instant) -> Result<(), String> {
         let frame: Value =
@@ -94,14 +102,10 @@ impl Catalog {
     /// The listing `ls --json --local --no-archives` prints, once the stream
     /// sent its catalog and meta and is not silent.
     pub fn listing(&self, now: Instant) -> Option<Value> {
-        let meta = self.meta.as_ref()?;
-        if !self.snapshot
-            || self
-                .last_frame
-                .is_none_or(|at| now.saturating_duration_since(at) > SILENCE)
-        {
+        if !self.ready(now) {
             return None;
         }
+        let meta = self.meta.as_ref()?;
         // `ls` orders sessions by name.
         let mut sessions: Vec<&Value> = self.rows.values().collect();
         sessions.sort_by(|a, b| {
@@ -288,7 +292,7 @@ async fn run(
                 if catalog.apply(&line, now).is_err() {
                     break;
                 }
-                live |= catalog.listing(now).is_some();
+                live |= catalog.ready(now);
             }
             // Silence, the end of the stream or an unreadable frame.
             _ => break,
@@ -323,6 +327,7 @@ mod tests {
             "items":[{"key":"run:b","row":{"name":"codex/zeta","run_id":"b"}}]})), now).unwrap();
         catalog.apply(&line(json!({"v":1,"seq":3,"t":"snapshot","topic":"catalog","page":1,"last":true,"cursor":1,
             "items":[{"key":"run:a","row":{"name":"claude/VaRest","run_id":"a"}},{"key":"run:c","row":{"name":"claude/alpha","run_id":"c"}}]})), now).unwrap();
+        assert!(!catalog.ready(now));
         assert!(catalog.listing(now).is_none(), "meta has not arrived");
         catalog.apply(&line(json!({"v":1,"seq":4,"t":"snapshot","topic":"catalog.meta","page":0,"last":true,"cursor":1,
             "value":{"host":"fixture","ok":true,"peers":["mac"]}})), now).unwrap();
@@ -375,6 +380,8 @@ mod tests {
             .listing(now + SILENCE + Duration::from_secs(1))
             .is_none());
         assert!(catalog.listing(now + SILENCE).is_some());
+        assert!(catalog.ready(now + SILENCE));
+        assert!(!catalog.ready(now + SILENCE + Duration::from_secs(1)));
     }
 
     #[test]

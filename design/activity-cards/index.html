@@ -1,0 +1,788 @@
+<!doctype html>
+<html lang="en" data-mode="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zerus — Activity</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--page:#14191f;--surface:#1c2229;--text:#e8edf4;--muted:#a2adbc;--border:#333c47;--accent:#8bdfc0;--type:system-ui,sans-serif}
+[data-mode=light]{color-scheme:light}
+body{margin:0;color:var(--text);background:var(--page);font:14px/1.53 var(--type)}
+button,select,input{font:inherit;color:inherit}
+button,select{cursor:pointer} button{padding:0;border:0;background:none}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+svg{display:block;flex:none}
+b,strong{font-weight:650}
+p,h1,h2,h3{margin:0}
+a{color:var(--accent);text-underline-offset:3px}
+.wrap{width:min(1400px,94%);margin:auto}
+.top{background:var(--surface);border-bottom:1px solid var(--border);position:sticky;z-index:5;top:0}
+.bar,.brand,nav,.right,.line,.toggle,.actions,.tools,.chipset,.hintrow,summary,.tag,.part,.mini,.brandmark,.label,.control,.sides,.legend{display:flex;align-items:center}
+.bar{min-height:64px;gap:32px}
+.brand{font-size:17px;font-weight:650;gap:10px;letter-spacing:-.4px;white-space:nowrap}
+.brandmark{color:var(--accent)}
+.brand span{font-weight:450;color:var(--muted);font-size:14px;border-left:1px solid var(--border);padding-left:12px;margin-left:4px}
+nav{gap:20px;align-self:stretch}
+nav button{border-bottom:2px solid transparent;padding:2px 3px 0;height:100%;font-size:14px;color:var(--muted);font-weight:550}
+nav button[aria-pressed=true]{border-color:var(--accent);color:var(--text)}
+nav button:hover,.toggle:hover,.control:hover,summary:hover{color:var(--accent)}
+.right{margin-left:auto;gap:10px}
+.control,select,input[type=search]{border:1px solid var(--border);background:var(--surface);border-radius:8px;min-height:34px;padding:5px 10px;font-size:13px;gap:7px;min-width:0}
+.control[aria-pressed=true],.chipset button[aria-pressed=true]{background:var(--text);color:var(--page);border-color:var(--text)}
+.control:hover,select:hover{border-color:var(--muted)}
+main{padding:36px 0 42px}
+h1{font-size:clamp(25px,2.4vw,36px);line-height:1.2;font-weight:620;letter-spacing:-1.15px;text-wrap:balance}
+.lead{max-width:900px;color:var(--text-2);margin-top:11px;font-size:15px;line-height:1.55}
+.tools{justify-content:space-between;margin:24px 0 15px;gap:12px;flex-wrap:wrap}
+.actions{gap:15px;flex-wrap:wrap}
+.toggle{font-size:13px;font-weight:520;gap:7px;color:var(--text-2);cursor:pointer}
+.toggle input{margin:0;accent-color:var(--accent);width:15px;height:15px}
+.chipset{gap:3px;background:var(--surface);padding:3px;border:1px solid var(--border);border-radius:10px;flex-wrap:wrap}
+.chipset button{font-size:13px;font-weight:550;padding:6px 12px;border-radius:7px;color:var(--text-2)}
+.chipset button[aria-pressed=false]:hover{background:var(--hover)}
+.deck,.pair,.guide,.palette,.footgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.panel,.sample,.note,.paint{border:1px solid var(--border);border-radius:13px;overflow:hidden;background:var(--surface);min-width:0}
+.sectiontitle,.coltitle{padding:12px 17px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;font-weight:620;justify-content:space-between}
+.small,small,.count,.part{color:var(--muted);font-size:12px;font-weight:450;letter-spacing:0}
+.sectiontitle .count{font-variant-numeric:tabular-nums}
+.sectiontitle span:first-child,.label{display:flex;align-items:center;gap:8px}
+.sectiontitle .proposed,.after .coltitle{color:var(--agent)}
+.sectiontitle>span{min-width:0}
+.deck .stack{display:flex;flex-direction:column;gap:10px;padding:16px}
+.stack>div{min-width:0}
+.legend{gap:16px;margin:17px 0 22px;flex-wrap:wrap}
+.legend button{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2)}
+.legend button:hover{text-decoration:underline;text-underline-offset:3px}
+.swatch{width:12px;height:12px;display:inline-block;background:var(--ink);border-radius:4px}
+h2{font-size:21px;letter-spacing:-.52px;line-height:1.29;margin:28px 0 12px}
+h3{font-size:15px;line-height:1.4;letter-spacing:-.15px}
+.guide{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.note,.paint{padding:17px 18px}
+.note p,.paint p,.about p,.copy p{color:var(--text-2);margin-top:6px;font-size:13px}
+.note h3{display:flex;gap:9px;align-items:center}
+.tag{gap:7px;color:var(--muted);font-size:12px}
+.tag span{height:13px;border-left:1px solid var(--border)}
+.footgrid{margin-top:24px}
+.line{gap:16px;justify-content:space-between;flex-wrap:wrap}
+.go{color:var(--accent);display:inline-flex;gap:6px;align-items:center;font-size:13px;font-weight:600}
+.go:hover{text-decoration:underline}
+.about{margin-top:30px;border-top:1px solid var(--border);padding-top:16px;line-height:1.6}
+summary{cursor:pointer;color:var(--muted);gap:8px;font-size:13px;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:before{content:'›';font:20px/1 monospace}
+details[open]>summary:before{rotate:90deg}
+.about p{max-width:105ch}
+footer{padding:20px 0;color:var(--muted);font-size:12px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.catalog{display:grid;grid-template-columns:220px minmax(0,1fr);gap:24px;align-items:start}
+.rail{display:grid;gap:4px;position:sticky;top:82px}
+.rail button{display:flex;align-items:center;text-align:left;justify-content:space-between;color:var(--text-2);padding:9px 10px;border-radius:7px;gap:6px;font-size:13px}
+.rail button:hover{background:var(--surface)}
+.rail button[aria-pressed=true]{background:var(--tile);color:var(--text)}
+.rail button span{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+.rail input{width:100%;margin-bottom:9px}
+.sample{margin-bottom:18px;scroll-margin-top:100px}
+.copy{padding:15px 18px;background:color-mix(in srgb,var(--surface) 63%,var(--page))}
+.copy h3{font-size:16px}
+.copy h3 em{font-size:12px;font-weight:500;letter-spacing:0;color:var(--muted);font-style:normal;margin-right:10px}
+.copy .tag{font:11px ui-monospace,monospace;overflow-wrap:anywhere}
+.pair{gap:0;border-block:1px solid var(--border)}
+.pair>div{padding:12px 16px 16px;min-width:0}
+.pair>div+div{border-left:1px solid var(--border)}
+.coltitle{padding:0;border:0;margin:0 0 10px;font-weight:600;color:var(--muted);font-size:12px}
+.reason{display:flex;align-items:baseline;gap:10px;font-size:13px;padding:12px 17px;color:var(--text-2)}
+.reason strong{color:var(--text);flex:none}
+.hintrow{gap:7px;flex-wrap:wrap;margin-top:8px}
+.hintrow button{font-size:12px;border:1px solid var(--border);border-radius:6px;padding:3px 9px;color:var(--text-2)}
+.hintrow button:hover{border-color:var(--muted)}
+.hintrow button[aria-pressed=true]{color:var(--text);border-color:var(--muted);background:var(--tile)}
+#items>h2:first-child{margin-top:2px}
+#items>h2{display:flex;gap:12px;align-items:baseline}
+#items{min-width:0}
+.monoView .art{filter:grayscale(1)}
+.palette{gap:14px;margin:20px 0 25px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.paint{scroll-margin:100px;display:flex;flex-direction:column;gap:5px}
+.paint:target{outline:2px solid var(--accent)}
+.paint p{flex:1}
+.paint .labels{display:flex;flex-wrap:wrap;justify-content:space-between;margin-top:5px;font:12px/1.5 ui-monospace,monospace;color:var(--text-2)}
+.ink{padding:16px;border-radius:8px;font-size:14px;font-weight:650;color:var(--ink);background:var(--bg);display:flex;align-items:center;gap:10px;border-left:3px solid var(--ink);margin-bottom:8px}
+.ink b{font:600 12px ui-monospace,monospace;margin-left:auto}
+.meter{height:4px;border-radius:3px;background:var(--border);overflow:hidden;margin-top:7px}
+.meter i{display:block;background:var(--ink);width:var(--pct);height:100%}
+[hidden]{display:none!important}
+/* Reference geometry from detail.css and base.css, 13 px at 100%. */
+.art{font:13px/1.38 "Segoe UI","SF Pro Text","Noto Sans",system-ui,sans-serif;overflow-wrap:anywhere;--sm:11.44px;--xs:10.14px;--edge:var(--border);--who:var(--accent)}
+.art b{font-weight:700}
+.card{padding:9px 12px 11px 14px;border-radius:8px;background:var(--tile);border-left:3px solid var(--edge)}
+.card.user{--edge:var(--accent-muted);background:var(--bubble)}
+.card.agent{--edge:var(--accent)}
+.card.system,.card.cleared{border-radius:4px;padding:6px 12px 7px 9px;font-size:var(--sm)}
+.card.system .by,.card.cleared .by{font-size:var(--xs)}
+.card.receipt{--edge:var(--violet);--who:var(--violet);background:transparent;padding:6px 12px;font-size:var(--sm)}
+.card.report{--edge:var(--violet);--who:var(--text);background:var(--violet-bg);padding:8px 12px 8px 9px;font-size:var(--sm)}
+.report svg{color:var(--violet)}
+.art .head{display:flex;align-items:center;gap:8px;margin-bottom:4px;font-size:var(--sm);flex-wrap:wrap}
+.head.tall{min-height:22px}
+.head time,.art time{color:var(--dim);font-size:var(--xs);font-variant-numeric:tabular-nums;white-space:nowrap;flex:none}
+.by{color:var(--who);display:flex;align-items:center;gap:6px;min-width:0}
+.stamp{display:inline-flex;gap:4px;align-items:center;font-size:var(--xs);color:var(--accent-muted)}
+.stamp.local{color:var(--dim)}
+.stamp.failed,.err{color:color-mix(in srgb,var(--warn) 78%,var(--text))}
+.err{font-size:var(--sm);margin-top:5px}
+.push{margin-left:auto}
+.msg{line-height:1.5;white-space:pre-line}
+.art code,.codeblock,.cmd,.ref{font: .9em/1.5 "JetBrains Mono","Noto Sans Mono",monospace}
+.art code,.codeblock{padding:1px 5px;background:var(--code-bg);border-radius:4px}
+.codeblock{padding:9px 12px;margin:6px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--code-bg);color:var(--text-2)}
+.ref,.caption{font-size:var(--xs);color:var(--muted);margin:5px 0 0}
+.art .btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.art .btn{border-radius:6px;background:var(--raised);border:1px solid var(--border);font-size:var(--xs);padding:3px 8px;display:inline-flex;align-items:center;gap:6px}
+.art .btn.primary{background:var(--accent);color:var(--accent-text);font-weight:650}
+.art .lnk{color:var(--accent);font-size:var(--sm);margin-top:4px}
+.art .lnk:hover{text-decoration:underline}
+.art .disclose{margin-top:6px;color:var(--text-2);white-space:pre-line}
+.inherited{opacity:.72}
+.aux{border-left:2px solid var(--divider);padding:0 12px 0 10px;font-size:var(--sm)}
+.aux .head{min-height:24px;width:100%;text-align:left;gap:6px;margin:0}
+.aux .head svg{color:var(--muted)}
+.aux .head em{font-style:normal;color:var(--muted);max-width:45%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.aux.warned,.aux.warned b{border-color:var(--warn);color:var(--warn)}
+.aux.thinking,.aux.warm,.aux.slim{color:var(--dim);padding-block:2px}
+.aux.thinking .disclose{font-style:italic}
+.aux.warm{border-color:transparent}.warm b,.slim b{font-weight:400}
+.aux .cmd{padding:4px 0 0 18px;font-size:var(--xs);color:var(--muted)}
+.aux .disclose{padding:3px 0 5px 18px}
+.eyebrow,.thinking b{font-size:9.36px;letter-spacing:.5px;color:var(--dim);text-transform:uppercase;font-weight:600}
+.att{display:inline-flex;gap:8px;padding:8px;background:var(--surface);border:1px solid var(--border);border-radius:6px;font-size:var(--xs);margin-top:8px;align-items:center;color:var(--muted);max-width:100%;flex-wrap:wrap}
+.att strong{color:var(--accent)}
+.thumb{width:96px;height:64px;background:linear-gradient(145deg,#718cbe,#bfcbe3 56%,#436175 57%,#274350 66%,#162337 67%);border-radius:3px}
+.player{display:flex;gap:12px;align-items:center;margin-top:9px}
+.play,.video{display:grid;place-items:center;border-radius:50%;width:44px;height:44px;background:var(--accent);color:var(--accent-text);font-size:19px}
+.wave{display:flex;align-items:center;gap:1.45px;max-width:65%;height:28px}
+.wave i{background:var(--accent-muted);width:3px;min-width:1px;border-radius:4px}
+.video{width:min(200px,70%);aspect-ratio:1;height:auto;background:linear-gradient(150deg,#55789a,#42695e 62%,#12283a);color:white;font-size:30px}
+.art .question{border:1px solid var(--warn);border-radius:12px;background:var(--warn-bg);padding:10px 12px;display:grid;gap:6px}
+.question .head{font-size:13px}.question svg{color:var(--warn)}
+.question .btns{justify-content:flex-end}
+.art .banner{display:flex;gap:8px;align-items:flex-start;color:var(--text-2);padding:8px 10px;background:var(--info-bg);border-radius:6px;font-size:var(--sm)}
+.banner.warning{background:var(--warn-bg)}.warning svg{color:var(--warn)}
+.banner.problem{background:var(--danger-bg)}.problem svg{color:var(--danger)}
+.plain{font-size:var(--sm);color:var(--muted);padding:4px 2px}
+.plain b{display:block;color:var(--text);margin:0 0 4px}
+.plain.floating{border:1px solid var(--border);border-radius:10px;padding:8px 12px;background:var(--raised)}
+.plain.goal{color:var(--violet);background:color-mix(in srgb,var(--violet) 7%,var(--raised))}
+.plain.held{padding:9px 6px;border-top:1px solid var(--border)}
+.plain.held .msg{color:var(--text);border-left:2px solid var(--accent-muted);padding-left:10px;margin:6px 0}
+.quoted{padding:9px;background:var(--code-bg);border:1px solid var(--border);border-radius:6px;margin-top:5px}
+.quoted b{display:block;color:var(--accent);font-size:10px}
+.art mark{background:var(--warn);color:var(--page)}
+/* Keep the shipped type scale and heading geometry in both columns. */
+.after .art{--dim:var(--meta);--muted:var(--meta)}
+.after .card{background:var(--fill);border-left-color:var(--ink);--who:var(--ink)}
+.after .card.user{background:var(--bubble);border-left-color:var(--accent-muted)}
+.after .card .by,.after .aux .by{color:var(--ink);display:block}
+.after .art .stamp,.after .art .err{color:var(--state,var(--meta))}
+.after .art .stamp svg{width:1.12em;height:1.12em}
+.after .art .player+.caption{font-variant-numeric:tabular-nums}
+.after .card[data-tone=quiet],.after .card.receipt{background:transparent;border-radius:0;border-left:2px solid var(--border)}
+.after .art .head time{color:var(--meta)}
+.after .inherited{opacity:1;border-left-style:dashed}
+.after .art .aux{color:var(--meta);border-color:var(--border)}
+.after .art .aux.warned{border-color:var(--ink)}
+.after .aux .head b,.after .art .plain b,.after .art .eyebrow,.after .aux .head svg:not(:first-child){color:var(--ink)}
+.after .art .lnk{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+.after .art .banner,.after .art .question,.after .plain.floating{background:var(--fill);border-color:var(--ink);color:var(--text)}
+.after .art .banner b,.after .art .banner svg,.after .question .by,.after .question svg{color:var(--ink)}
+.after .art .question{border-radius:8px}
+.art .btn.primary{border-color:var(--accent)}
+.after .art .held .msg{border-color:var(--ink)}
+.after .art .quoted b,.after .art .att strong{color:var(--ink)}
+.after .art .reset{padding:4px 12px;text-align:center;line-height:1.5}
+.reset .head{margin:0 0 4px;justify-content:center;flex-wrap:wrap}
+.reset .by{background:var(--tile);color:var(--text-2);border-radius:16px;padding:2px 10px;font-size:var(--xs)}
+.reset p{color:var(--meta);font-size:var(--sm);margin:0}
+.session-ref,.session-ref:visited{color:var(--peer);text-decoration-line:underline;text-decoration-thickness:1px;text-underline-offset:2px;text-decoration-skip-ink:auto;text-transform:none;letter-spacing:normal;font-weight:600;overflow-wrap:anywhere}
+.session-ref:hover,.session-ref:focus-visible{color:var(--text);text-decoration-thickness:2px;background:color-mix(in srgb,var(--peer) 18%,transparent);border-radius:3px}
+.session-ref:focus-visible{outline:2px solid var(--peer);outline-offset:3px}
+#session{width:min(510px,92vw);max-height:88vh;padding:20px;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:12px;box-shadow:0 14px 80px #0005}
+#session::backdrop{background:rgb(8 14 22 / .58)}
+#session h2{margin:6px 0 16px;font-size:20px;overflow-wrap:anywhere}
+#session .art+.art{margin-top:12px}
+#session p{color:var(--muted);font-size:12px;margin:16px 0 0}
+#session .line{color:var(--muted);font-size:12px}
+#session .line button{padding:6px 10px;border:1px solid var(--border);color:var(--text);border-radius:6px}
+#session .line button:hover{background:var(--hover)}
+/* The copy affordance never changes the space for the author or message. */
+.art .head .by .problem-icon{display:inline-block;width:1.16em;height:1.16em;vertical-align:-.18em;margin-right:5px;color:var(--error)}
+.art .head .by .problem-icon svg{width:100%;height:100%;stroke-width:2.1}
+.art .clip{display:inline-grid;flex:none;width:22px;height:22px;align-items:center;justify-items:center;border-radius:6px;color:var(--muted)}
+.art .clip svg{color:inherit}
+.art .clip:hover,.art .clip:focus-visible{color:var(--text);background:var(--hover)}
+.art .clip[data-copied=yes]{opacity:1;color:var(--accent)}
+.art .clip[data-copied=no]{opacity:1;color:var(--error)}
+.art .head .clip{opacity:0;transition:opacity .1s}
+.art :is(.card,.reset):hover .clip,.art .head .clip:focus-visible,.art .head .clip[data-copied]{opacity:1}
+.art .trailing{display:inline-flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+.art .swap{display:inline-grid;grid-template-areas:"slot";justify-items:end;align-items:center}
+.art .swap>*{grid-area:slot}
+.art .swap time{transition:opacity .1s;pointer-events:none}
+.art .swap .clip{z-index:1}
+.after .card:is(.system,.report,.receipt) .trailing .clip{margin-block:-4px}
+.art :is(.card,.reset):hover .swap time,.art .swap:has(.clip:focus-visible,.clip[data-copied]) time{opacity:0}
+.art .swap .clip{width:100%;justify-content:end;padding-right:5px}
+.art .swap .clip:hover{background:transparent}
+.art .reset{position:relative;padding-inline:26px}
+.art .reset .head .clip{position:absolute;right:4px;top:3px}
+.art .ref{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.art .msg .ref-clip{vertical-align:middle;margin-left:4px}
+.art .clip[hidden]{display:none}
+#copy-feedback{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--text);color:var(--page);border-radius:8px;padding:8px 14px;box-shadow:0 5px 16px #0002;font-size:13px;font-weight:600;z-index:20;pointer-events:none}
+#copy-feedback:empty{display:none}
+.actions .chipset button{font-size:12px;padding:5px 9px}
+@media (hover:none){
+ .art .head .clip{opacity:1}
+ .art .swap{display:inline-flex}
+ .art .swap .clip{width:22px;justify-content:center;padding:0}
+ .art :is(.card,.reset):hover .swap time,.art .swap:has(.clip:focus-visible,.clip[data-copied]) time{opacity:1}
+}
+@media(prefers-reduced-motion:reduce){.art .head .clip,.art .swap time{transition:none}}
+@media(max-width:1060px){
+  .catalog{display:block}.rail{display:flex;flex-wrap:wrap;position:static;margin-bottom:15px;gap:4px}
+  .rail input{width:180px;margin:0}.rail button{gap:6px;padding:6px 9px}
+  .guide,.palette{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .brand span{display:none}.bar{gap:16px}nav{gap:12px}
+}
+@media(max-width:760px){
+  .bar{flex-wrap:wrap;gap:5px 10px;padding-top:10px}nav{order:3;flex:1 0 100%;height:42px}
+  nav button{font-size:13px}.brand{font-size:16px}.right{gap:5px}
+  .wrap{width:94%}main{padding-top:24px}.deck,.pair,.guide,.palette,.footgrid{grid-template-columns:minmax(0,1fr)}
+  .pair>div+div{border:0;border-top:1px solid var(--border)}.reason{display:block}.reason strong{display:block;margin-bottom:3px}
+  .control,select{font-size:12px;padding:4px 7px}.actions{gap:10px}.art .head{flex-wrap:wrap}
+  .deck .stack,.pair>div{padding:12px}.lead{font-size:14px}.catalog .rail input{width:100%}
+}
+@media print{.top,.actions,.rail,.go,.chipset,footer{display:none}.catalog{display:block}.sample,.panel,.paint{break-inside:avoid}*{print-color-adjust:exact}}
+</style>
+<header class="top"><div class="wrap bar" id="bar"></div></header>
+<main class="wrap" id="main"></main>
+<div id="copy-feedback" role="status" aria-live="polite"></div>
+<dialog id="session" class="after" aria-labelledby="session-name"></dialog>
+<script>
+// Color subset of client/src/skin/skins, resolved in inheritance order.
+const skins={
+  "zerus-dark": {
+    "name": "Zerus Dark",
+    "mode": "dark",
+    "colors": {
+      "page": "#161b21",
+      "surface": "#1c2229",
+      "tile": "#242d36",
+      "raised": "#1c2229",
+      "bubble": "#243730",
+      "border": "#333c47",
+      "divider": "#2b333d",
+      "hover": "#2b3540",
+      "text": "#e8edf4",
+      "text-2": "#c5cfdb",
+      "text-3": "#b9c2cd",
+      "muted": "#a2adbc",
+      "dim": "#85909e",
+      "accent": "#8bdfc0",
+      "accent-muted": "#5c9e86",
+      "accent-text": "#12372b",
+      "warn": "#edbd77",
+      "warn-bg": "rgba(237,189,119,.11)",
+      "danger": "#ff9ca8",
+      "danger-bg": "rgba(255,156,168,.11)",
+      "info": "#98bdeb",
+      "info-bg": "rgba(152,189,235,.11)",
+      "violet": "#c5a8f5",
+      "violet-bg": "rgba(197,168,245,.11)",
+      "code-bg": "#171e25"
+    }
+  },
+  "zerus-light": {
+    "name": "Zerus Light",
+    "mode": "light",
+    "colors": {
+      "page": "#f5f7f9",
+      "surface": "#ffffff",
+      "tile": "#f3f6f8",
+      "raised": "#ffffff",
+      "bubble": "#edf6f1",
+      "border": "#dce2e8",
+      "divider": "#e3e8ed",
+      "hover": "#edf2f5",
+      "text": "#1a2733",
+      "text-2": "#2c3a47",
+      "text-3": "#424a53",
+      "muted": "#627082",
+      "dim": "#6d7784",
+      "accent": "#167357",
+      "accent-muted": "#4f8f78",
+      "accent-text": "#ffffff",
+      "warn": "#9b6216",
+      "warn-bg": "rgba(168,98,15,.09)",
+      "danger": "#b52d48",
+      "danger-bg": "rgba(181,45,72,.08)",
+      "info": "#366ba9",
+      "info-bg": "rgba(47,110,163,.08)",
+      "violet": "#6c43b8",
+      "violet-bg": "rgba(111,79,216,.08)",
+      "code-bg": "#e8eef2"
+    }
+  },
+  "fjord": {
+    "name": "Fjord",
+    "mode": "dark",
+    "colors": {
+      "page": "#0b1220",
+      "surface": "#142033",
+      "tile": "#0d1626",
+      "raised": "#18263c",
+      "bubble": "#17324f",
+      "border": "#24364f",
+      "divider": "#1e2e47",
+      "hover": "#1a2a42",
+      "text": "#e3ebf5",
+      "text-2": "#c3d0df",
+      "text-3": "#a5b5c8",
+      "muted": "#8fa1b6",
+      "dim": "#6f8399",
+      "accent": "#79b8ff",
+      "accent-muted": "#4f87c2",
+      "accent-text": "#08121f",
+      "warn": "#edbd77",
+      "warn-bg": "rgba(237,189,119,.11)",
+      "danger": "#ff9ca8",
+      "danger-bg": "rgba(255,156,168,.11)",
+      "info": "#98bdeb",
+      "info-bg": "rgba(152,189,235,.11)",
+      "violet": "#c5a8f5",
+      "violet-bg": "rgba(197,168,245,.11)",
+      "code-bg": "#0d1626"
+    }
+  },
+  "paper": {
+    "name": "Paper",
+    "mode": "light",
+    "colors": {
+      "page": "#ebe5da",
+      "surface": "#fcf9f3",
+      "tile": "#f3ede2",
+      "raised": "#fffdf8",
+      "bubble": "#f1ead9",
+      "border": "#dcd3c3",
+      "divider": "#e3dccf",
+      "hover": "#f1ebdf",
+      "text": "#2b2620",
+      "text-2": "#3d362d",
+      "text-3": "#54493c",
+      "muted": "#6e6252",
+      "dim": "#857867",
+      "accent": "#8a5a12",
+      "accent-muted": "#a07a3f",
+      "accent-text": "#ffffff",
+      "warn": "#9b6216",
+      "warn-bg": "rgba(168,98,15,.09)",
+      "danger": "#b52d48",
+      "danger-bg": "rgba(181,45,72,.08)",
+      "info": "#366ba9",
+      "info-bg": "rgba(47,110,163,.08)",
+      "violet": "#6c43b8",
+      "violet-bg": "rgba(111,79,216,.08)",
+      "code-bg": "#f3ede2"
+    }
+  }
+};
+const $=id=>document.getElementById(id);
+const root=document.documentElement;
+const opts=new URLSearchParams(location.search);
+let swapDate=false;
+let ru=opts.get('lang')==='ru', skin='zerus-dark', tab=0, group=0, scenario=opts.get('view')==='attention'?2:0, mono=false, expanded=false, term='';
+const t=s=>{const [en,local]=s.split('|');return ru&&local?local:en};
+const symbols={
+  copy:'M9 8h11a1 1 0 011 1v11a1 1 0 01-1 1H9a1 1 0 01-1-1V9a1 1 0 011-1z M15 5V3H3v12h2',
+  layers:'M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5',
+  user:'M4 21v-2a6 6 0 016-6h4a6 6 0 016 6v2 M16 6a4 4 0 11-8 0 4 4 0 118 0',
+  agent:'M5 6h14a2 2 0 012 2v10a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2z M12 6V2 M9 2h3 M8 11v3 M16 11v3 M1 11v4 M23 11v4',
+  peer:'M12 3h7a2 2 0 012 2v13l-4-3h-5 M3 7l5 5-5 5 M8 12h7',
+  review:'M22 12a10 10 0 11-20 0 10 10 0 1120 0 M9 9a3 3 0 116 0c0 3-3 2-3 5 M12 17v.1',
+  error:'M22 12a10 10 0 11-20 0 10 10 0 1120 0 M12 7v6 M12 17v.1',
+  quiet:'M4 6h16M4 12h11M4 18h14',check:'M4 12l5 5L20 6',
+  clock:'M22 12a10 10 0 11-20 0 10 10 0 1120 0 M12 6v6l4 2',
+  right:'M9 5l7 7-7 7',down:'M5 9l7 7 7-7',arrow:'M3 12h18 M14 5l7 7-7 7',
+  file:'M14 2H5v20h14V7z M14 2v6h5 M9 12h6 M9 16h6',
+  terminal:'M4 6l6 6-6 6 M12 19h8',x:'M5 5l14 14M5 19L19 5',
+  route:'M4 7h15l-4-4 M20 17H5l4 4',history:'M2 10a10 10 0 111 7 M2 4v6h6 M12 7v5l3 2',
+  eye:'M2 12Q12 -3 22 12Q12 27 2 12z M15 12a3 3 0 11-6 0 3 3 0 116 0',
+  focus:'M2 8V3h5 M17 3h5v5 M22 16v5h-5 M7 21H2v-5 M16 12a4 4 0 11-8 0 4 4 0 118 0',
+  lock:'M5 10h14v11H5z M8 10V7a4 4 0 018 0v3 M12 14v3'
+};
+const icon=(name,size=15)=>`<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${symbols[name]}"/></svg>`;
+const roles={
+ user:['You|Вы','Use the current green message bubble in Zerus. Each skin keeps its own original bubble color. Only the small status changes.|Оставляем зелёную подложку Zerus. У каждой темы сохраняется исходный цвет сообщения. При отправке меняется только статус.'],
+ agent:['Agent|Агент','Blue identifies this agent on a neutral surface. The label keeps its original size.|Голубой заголовок и полоса выделяют текущего агента на нейтральном фоне. Размер подписи остаётся прежним.'],
+ peer:['Other sessions|Другие сессии','Underlined violet names open the corresponding conversation. The role and direction stay in the surrounding text.|Подчёркнутое сиреневое имя ведёт к соответствующей сессии. Роль и направление видны из текста рядом.'],
+ quiet:['History & progress|История и ход работы','Slate labels keep tools, receipts and context readable without competing with replies.|Серо-голубые подписи оставляют видимыми инструменты, квитанции и контекст, сохраняя акцент на переписке.'],
+ review:['Needs review|Нужно проверить','Amber flags a pending decision or an unknown outcome. The text tells you which action is safe.|Янтарный означает, что нужно принять решение или проверить неизвестный результат. Подпись подсказывает безопасное действие.'],
+ error:['Confirmed failure|Подтверждённый сбой','Coral marks a known failure. A stopped turn and an unknown delivery have different meanings.|Коралловый отмечает установленный сбой. Остановка по команде и неизвестный исход доставки имеют другой смысл.']
+};
+const mix=(bg,fg,f)=>'#'+[1,3,5].map(i=>Math.round(parseInt(bg.slice(i,i+2),16)*(1-f)+parseInt(fg.slice(i,i+2),16)*f).toString(16).padStart(2,'0')).join('');
+function luminance(hex){
+ const [r,g,b]=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);
+ return .2126*r+.7152*g+.0722*b;
+}
+function ratio(a,b){const x=luminance(a)+.05,y=luminance(b)+.05;return (x>y?x/y:y/x).toFixed(2)}
+let ink,fill;
+function theme(){
+ const {colors:c,mode}=skins[skin],dark=mode==='dark';
+ root.dataset.mode=mode; root.lang=ru?'ru':'en';
+ ink=dark?{user:'#8BDFC0',agent:'#9AC8FF',peer:'#CCB4FF',quiet:'#B3C0D0',review:'#F6C77F',error:'#FFA6AE'}:
+ {user:'#10684E',agent:'#205D9F',peer:'#6643A6',quiet:'#495D73',review:'#80500A',error:'#A22A42'};
+ fill={user:c.bubble,agent:c.tile,peer:mix(c.surface,ink.peer,dark?.075:.065),quiet:c.surface,review:mix(c.surface,ink.review,.09),error:mix(c.surface,ink.error,.09)};
+ for(const [k,v] of Object.entries({...c,...ink,meta:dark?'#ABB9CA':'#506175'}))root.style.setProperty('--'+k,v);
+ root.classList.toggle('monoView',mono);
+}
+const groups=['All examples|Все примеры','Conversation|Переписка','Other sessions|Другие сессии','Delivery & queues|Доставка и очереди','Tools & events|Инструменты и события','Context & history|Контекст и история','Decisions|Решения','Session state|Состояние сессии'];
+const rows=[], chosen={}, opened={};
+function row(id,g,title,why,kind,tone,label,body,options={}){
+ rows.push({id,g,title,why,kind,tone,label,body,...options});
+}
+function card(id){let e=rows.find(x=>x.id===id);return {...e,...e.variants?.[chosen[id]||0]}}
+const v=(name,patch)=>({name,...patch});
+const prompt='Check why the queue stops after a restart.|Проверь, почему очередь замирает после перезапуска.';
+const peer='Message from claude/demo/index';
+const agent='I reproduced the pause on the first request. The next one waits for <code>waiting_for_idle</code>. I’m checking whether the original process accepts it once.|Воспроизвёл зависание на первом запросе. Следующий ждёт <code>waiting_for_idle</code>. Проверю, что исходный процесс принимает запрос ровно один раз.';
+const assign='I’ll handle the index. I checked the session list and left the test results in <code>queue.log</code>.|Индекс беру на себя. Список сессий проверил, результаты тестов оставил в <code>queue.log</code>.';
+row('you',1,'Your message|Ваше сообщение','Keep the author visible while the small delivery label changes. A check only indicates submission.|Автор виден независимо от статуса. Галочка подтверждает только отправку.','user','user','You',prompt,{stamp:'Sent',time:'14:01'});
+row('agent',1,'Reply or progress update|Ответ или промежуточный отчёт','Keep a blue stripe and title for this agent. A progress message and a final reply have the same author.|Голубые полоса и заголовок выделяют текущего агента. У промежуточного и итогового ответов один автор.','agent','agent','Agent',agent,{time:'14:03'});
+row('answer',1,'Recorded answer|Ответ на вопрос','Keep the question next to the green answer. A recorded reply needs no further decision.|Оставляем вопрос рядом с ответом на зелёной подложке. Решение уже записано.','user','user','You (answer)','Which tests should run?|Какие тесты запустить?',{answer:'Only the queue tests.|Только тесты очереди.',stamp:'Sent'});
+row('files',1,'Attachments|Вложения','Group files with the message. The filename remains a link and inherits the author’s hue.|Файл остаётся частью сообщения. Ссылка с именем получает цвет автора.','user','user','You','Compare these results.|Сравни результаты.',{stamp:'Sent',variants:[v('Document|Документ',{file:'queue.log'}),v('Image|Изображение',{file:'preview.png'})]});
+const recording=['Sending recording…','Waiting for recognition','Recognizing…','Ready to deliver','Waiting for agent','Delivering…','Accepted by native app','Voice message failed','Cancelled','Delivery not confirmed'];
+const mediaStates=recording.map((name,i)=>v(name,{stamp:name,state:i===7?'error':i===9?'review':'quiet',glyph:i===6?'check':i===8?'x':i===7||i===9?'error':'clock'}));
+for(const [id,title] of [['voice','Voice message|Голосовое сообщение'],['video','Video message|Видеосообщение']]){
+ row(id,1,title,'The current icon hides several stages in a tooltip. Show the stage in words. Native acceptance says nothing about reading.|Один значок сейчас скрывает несколько этапов в подсказке. Подпись уточняет этап. Приём приложением не гарантирует прочтение.','media','user','You ('+id+')','Check the latest build.|Проверь последнюю сборку.',{variants:mediaStates,fold:true});
+ chosen[id]=id==='voice'?6:2;
+}
+row('peer',2,'Message from a peer|Сообщение другой сессии','The underlined name opens the other session. A violet stripe and the original compact heading distinguish the sender from the local agent.|Подчёркнутое имя открывает другую сессию. Сиреневая полоса и исходный компактный заголовок отличают её от текущего агента.','system','peer',peer,assign,{time:'14:02',origin:'peer_message'});
+row('report',2,'Subagent report|Отчёт субагента','Open the session by its name or expand the report in place. These actions have separate links.|Нажатие на имя открывает сессию, а «Show report» раскрывает отчёт на месте. У каждого действия своя ссылка.','report','peer','Queue tests finished','All 12 queue tests passed. The log is attached to the review.|Прошли все 12 тестов очереди. Журнал приложен к ревью.',{from:'codex/demo/tests',fold:true,icon:'file',origin:'subagent_report'});
+row('advisor',2,'Advisor assignment|Назначение советника','A change of participant belongs with coordination. The text says exactly who joined or left.|Изменение состава участников относится к координации. Текст уточняет, кто подключён или снят.','system','peer','Advisor','',{variants:['Assigned claude/demo/review','Changed to codex/demo/check','Removed advisor codex/demo/check'].map((body,i)=>v(['Assigned','Changed','Removed'][i],{body}))});
+row('consult',2,'Advisor consultation|Консультация советника','Keep both parties visible. An unavailable advisor is a recorded outcome, so only a live choice should call for attention.|Сохраняем обе стороны. Недоступность советника фиксирует исход консультации. Яркое предупреждение нужно, только если требуется действие.','system','peer','Advisor consultation','',{variants:['consulted','unavailable','cancelled','late'].map(name=>v(name,{body:name+' — with claude/demo/review (Claude)\nRequested by codex/demo/queue\nAccount Demo\nCheckpoint 3, wait W-24'}))});
+row('refused',2,'Provider refusal in a child|Отказ провайдера в дочерней сессии','The small alert stays within the line and works without color. The link opens the affected session.|Значок отказа помещается в строку и различим без цвета. По ссылке открывается затронутая дочерняя сессия.','system','error','Child provider refusal','The provider blocked a request in codex/demo/tests.',{origin:'zerus_child_policy'});
+row('route',2,'Question routing|Пересылка вопроса','Distinguish direction and result. Unknown delivery calls for verification. A known refusal is final for this attempt.|Разделяем направление и результат. При неизвестной доставке нужна проверка. Явный отказ завершает эту попытку.','receipt','peer','Question sent to the parent session','Which test should run first?|Какой тест запустить первым?',{route:true,icon:'route',variants:[
+ v('To parent|Родителю',{}),v('From child|От дочерней сессии',{label:'Question from a child session',fold:true}),v('Uncertain|Неизвестно',{tone:'review',icon:'review',label:'Question delivery to main uncertain'}),v('Not sent|Не отправлен',{tone:'error',icon:'error',label:'Question not sent to main'})]});
+const queueText='Run the same check after resume.|Повтори проверку после возобновления.';
+row('matched',3,'Matched text in a busy Codex turn|Совпадение текста в занятом Codex','A native prompt may have the same text without proving delivery. Move this caveat from the tooltip into the visible status.|Похожая запись в Codex не подтверждает доставку. Вынесем эту оговорку из подсказки к статусу.','user','user','You',queueText,{stamp:'Delivery not confirmed',local:true,state:'review',match:true,origin:'codexBusyMatch'});
+row('local',3,'Local send|Локальная отправка','Use separate labels for a pending send, a known failure and an unknown outcome. Retry only follows a definite failure.|Разные подписи для отправки, отказа и неизвестного исхода. Повтор доступен только при достоверном отказе.','user','user','You',queueText,{local:true,variants:[
+ v('Sending…',{stamp:'Sending…'}),v('Sent',{stamp:'Sent'}),v('Not sent',{stamp:'Not sent',error:'The session is no longer available.',state:'error',buttons:['Retry','Delete']}),v('Unknown|Неизвестно',{stamp:'Delivery not confirmed',state:'review',error:'Check the original before sending again.',buttons:['Check Terminal','Delete']})]});
+row('outbox',3,'Zerus outbox|Очередь Zerus','Keep local waiting distinct from native acceptance. Highlight a blocked queue only when the person can resolve it.|Ожидание в Zerus отличается от приёма агентом. Подсвечиваем блокировку, когда человеку нужно вмешаться.','user','user','You',queueText,{local:true,variants:[
+ v('Waiting|Ожидание',{stamp:'Queued in Zerus'}),v('Reserved|Проверка',{stamp:'Checking delivery'}),v('Unknown|Неизвестно',{stamp:'Delivery not confirmed',state:'review',error:'Delivery unknown. Check Terminal before removing this message.',buttons:['Check delivery','Check Terminal','Skip and continue']}),
+ v('Check delivery|Проверить доставку',{stamp:'Delivery not confirmed',state:'review',caption:'Delivery remains unconfirmed.',buttons:['Check delivery','Skip and continue']}),
+ v('No input|Ввод не передан',{stamp:'Delivery not confirmed',state:'review',caption:'Confirmed — no input was offered for this message.',buttons:['Skip and restore draft','Skip and continue']}),
+ v('Accepted|Принято',{stamp:'Delivery not confirmed',caption:'Native acceptance observed. This does not confirm the model read the message.'}),
+ v('Remove|Удалить',{stamp:'Queued in Zerus',caption:'Remove this message from the Zerus queue? This cannot undo delivery to the agent.',buttons:['Cancel','Remove queued message']}),
+ v('Failed|Сбой',{stamp:'Not sent',error:'The agent did not accept this message.',state:'error'}),
+ v('Blocked|Заблокировано',{stamp:'Queued in Zerus',caption:'Waiting on the first queued message (delivery not confirmed).',state:'review'}),
+ v('Changed target|Смена сессии',{stamp:'Queued in Zerus',caption:'The original session changed.',state:'review'}),
+ v('Cleared|Контекст очищен',{stamp:'Queued in Zerus',caption:'This message belongs to the cleared context. Restore it as a draft or remove it.',state:'review',buttons:['Restore as draft','Remove queued message']})]});
+row('queued',3,'Native message queue|Очередь агента','The current check appears even on “Not delivered”. OpenCode keeps that input for the next turn. Replace the check with a clock and keep the explanation.|Сейчас галочка появляется даже у «Not delivered». OpenCode сохраняет это сообщение. Меняем галочку на часы и сохраняем пояснение.','user','user','You',queueText,{variants:[
+ v('Queued at this time',{label:'You (queued)',stamp:'Queued at this time'}),v('OpenCode queue',{stamp:'Queued',time:'Queued at Dec 12 14:01'}),v('Not delivered',{stamp:'Not delivered',state:'review',glyph:'clock',buttons:['Remove'],caption:'Still waiting in OpenCode’s queue. It runs first with your next message unless you remove it.'}),v('Unconfirmed|Без подтверждения',{stamp:'Delivery not confirmed',state:'review',unconfirmed:true})]});
+chosen.queued=2;
+row('queueReceipt',3,'Codex receipt|Квитанция Codex','A receipt describes a transport event. Keep the verb, use a compact neutral row and avoid a second author.|Квитанция описывает событие доставки. Сохраняем глагол, делаем строку компактной и нейтральной.','receipt','quiet','',queueText,{variants:['Accepted into the Codex queue','Queued in Codex','Received by Codex'].map(label=>v(label,{label})),icon:'clock'});
+row('terminal',3,'Terminal receipt|Квитанция терминала','Keep a duplicate transport receipt folded. Explicitly name the boundary that acknowledged the message.|Повторную квитанцию оставляем свёрнутой. Подпись показывает, где именно зафиксирована отправка.','slim','quiet','Sent',queueText,{next:'Sent to Terminal',fold:true,icon:'terminal'});
+row('pending',3,'Pending peer submission|Ожидание приёма сообщения','A sender declaration has weaker evidence than an accepted peer message. Keep the qualifier visible.|Отправитель только указан в квитанции. До подтверждения приёма оставляем явную оговорку.','plain','quiet','Zerus submission recorded at Dec 12 14:01','Sender declared as claude/demo/index',{origin:'PendingZerusSubmission',icon:'clock'});
+row('held',3,'Held during compaction|Отправка после сжатия','Explain when the held input will leave the composer. It is still pending.|Показываем, когда сообщение уйдёт из поля ввода. Сейчас оно ещё ожидает отправки.','held','quiet','Sends after compaction',queueText,{caption:'The agent is compacting its context. This exact message is sent once, automatically, when compaction completes, and can no longer be cancelled. If it is not sent, it returns to the composer.',icon:'clock'});
+row('queuePanel',3,'Queue popover|Панель очереди','This view belongs to the composer. Label the queue owner because Zerus and the provider can both hold messages.|Панель открывается из поля ввода. Указываем владельца очереди, поскольку сообщения могут ждать и в Zerus, и у провайдера.','held','quiet','Queued in Claude',queueText,{origin:'QueuePanel',caption:'Sender shown by agent — claude/demo/index',icon:'clock',buttons:['Send queued messages now']});
+row('thinking',4,'Thinking|Размышление','Keep this optional reading quiet. The disclosure reveals the recorded detail.|Это необязательная часть истории. Сохраняем спокойную строку с раскрытием.','thinking','quiet','Thinking','Compare the original request with the received row.|Сравнить исходный запрос с принятой записью.',{fold:true,icon:'eye'});
+const actions=['Session started','Session closed','Turn started','Tool started / Bash','Tool running / Bash','Tool finished / Bash','Command execution','Approval resolved','Response finished','Compacting context','Context compacted','Subagent started','Subagent finished','Background task started','Agent notification'];
+row('tool',4,'Single event|Одиночное событие','Use neutral metadata for normal operations. Keep commands and output in monospace.|Для штатных операций достаточно нейтральной подписи. Команды и вывод сохраняют моноширинный шрифт.','tool','quiet','','',{fold:true,icon:'terminal',variants:actions.map(label=>v(label,{label,body:label.includes('Bash')||label.includes('Command')?'cargo test queue':'demo / queue'}))});
+chosen.tool=3;
+row('tools',4,'Event group|Группа событий','Show one line for up to 24 adjacent operations. Expand to inspect each event in order.|До 24 соседних операций занимают одну строку. При раскрытии виден порядок событий.','tools','quiet','2 tool calls, 4 events','Read, Bash',{fold:true,icon:'terminal',variants:[v('Group|Группа',{}),v('Running|В работе',{label:'2 tool calls, 1 running'}),v('No tools|Без вызовов',{label:'3 activity events',body:'Session started'})]});
+row('attention',4,'Events that break a group|События вне группы','The existing amber covers four meanings. Use coral for failures and neutral text for an interruption or a past request. The active decision is separate.|Сейчас четыре события выделены янтарным. Сбои получат коралловый, остановка и прошлый запрос — нейтральный. Текущий выбор выделен отдельно.','tool','quiet','Turn interrupted','User interrupted this turn.',{warn:true,fold:true,variants:[
+ v('Approval requested',{label:'Approval requested',body:'cargo test queue',icon:'lock'}),v('Tool failed',{label:'Tool failed / Bash',body:'queue_test exited with code 1',tone:'error'}),v('Response failed',{label:'Response failed',body:'Connection closed before the response.',tone:'error'}),v('Turn interrupted',{icon:'x'})]});
+chosen.attention=1;
+row('warm',4,'Keep-warm ping|Поддержание кэша','An automated exchange is only useful for diagnosis. Keep it folded in the detailed view.|Автоматический обмен важен при диагностике. Оставляем его свёрнутым в подробном режиме.','warm','quiet','Cache kept warm','Keep the cache warm.\nReady.',{fold:true,icon:'clock'});
+row('background',4,'Background task|Фоновая задача','The source is automation. Give the notification a distinct label and reserve failure color for an explicit failure signal.|Источник — автоматизация. Нужна явная подпись. Цвет ошибки уместен только при достоверном сигнале сбоя.','system','quiet','Background task','The queue check finished. The log is ready.|Проверка очереди завершена. Журнал готов.',{icon:'terminal',origin:'task_notification'});
+row('compact',5,'Compaction report|Отчёт о сжатии','OpenCode reuses the subagent report. Keep a neutral heading for compaction, with coral reserved for a confirmed failure.|OpenCode использует оформление отчёта субагента. Заголовок сжатия остаётся нейтральным, коралловый отмечает подтверждённый сбой.','report','quiet','','Conversation summary available.|Доступна сводка переписки.',{fold:true,icon:'history',variants:['Compacting context','Context compacted','Context compaction failed','Context compaction cancelled'].map((label,i)=>v(label,{label,tone:i===2?'error':'quiet',body:['Compaction started.','Summary saved.','The summary could not be saved.','Compaction was cancelled.'][i]}))});
+chosen.compact=1;
+row('cleared',5,'Context reset|Очистка контекста','A centered label and time mark where the new context begins. The short explanation says what remains visible to the agent.|Метка по центру и время обозначают начало нового контекста. Пояснение под ней говорит, что видит агент.','cleared','quiet','Session cleared','The agent no longer sees the activity above. New messages start with a fresh conversation context.',{icon:'history'});
+row('history',5,'Timeline boundaries|Границы истории','An explicit heading separates a fork, a snapshot or a missing stretch of history. It stays outside the dialogue.|Заголовок отделяет развилку, снимок или пробел в истории от самой переписки.','context','quiet','','',{variants:['Recorded activity','Recorded context — outside the available timeline','Inherited from codex/demo/main — the history this fork began from','Forked here — this session’s own activity continues below','Some inherited Codex history is unavailable.','Older events have expired from the journal.','Reading earlier activity…'].map((label,i)=>v(['Timeline','Snapshot','Inherited','Fork','Partial','Expired','Loading'][i],{label,kind:i>3?'plain':'context'}))});
+row('inherited',5,'Inherited history|Унаследованная история','A dashed stripe and an explicit prefix preserve the original sender without lowering the contrast of the entire message.|Пунктир и префикс сохраняют автора и читаемость. Сейчас приглушается вся плашка.','agent','agent','Agent','The first check passed.|Первая проверка прошла.',{inherited:true,variants:[v('Agent',{}),v('You',{kind:'user',tone:'user',label:'You'}),v('Report',{kind:'report',tone:'peer',label:'Test report',fold:true}),v('Thinking',{kind:'thinking',tone:'quiet',label:'Thinking',fold:true}),v('Tools',{kind:'tools',tone:'quiet',label:'2 activity events',fold:true})]});
+row('snapshot',5,'Recorded context|Сохранённый контекст','The source label matters because this excerpt has no verified place on the timeline.|Сохраняем явную подпись, поскольку место фрагмента в хронологии неизвестно.','user','user','You (recorded request)',prompt,{time:'',variants:[v('Request|Запрос',{}),v('Answer|Ответ',{label:'You (recorded answer)',body:'Use both tests.'}),v('Response|Реплика агента',{label:'Agent (recorded response)',kind:'agent',tone:'agent',body:agent})]});
+row('search',5,'Search excerpt|Фрагмент из поиска','Highlight only the match and keep the original author. The excerpt is incomplete.|Подсвечиваем только совпадение. Сохраняем автора и предупреждение о неполном тексте.','agent','agent','Agent','… the <mark>queue</mark> is still waiting for the original process …',{caption:'Excerpt around the match. This message is too long to display in full.',origin:'Search result'});
+row('goal',5,'Goal and subagent navigation|Цель и переход к субагенту','These stay pinned while scrolling. Neutral chrome makes their position distinct from messages.|Эти элементы остаются на месте при прокрутке. Нейтральная рамка отделяет навигацию от сообщений.','floating','quiet','Goal','Restore the queue after resume.',{icon:'focus',variants:[v('Goal|Цель',{}),v('Subagent|Субагент',{label:'Main activity',body:'codex/demo/tests',icon:'agent'})]});
+row('question',6,'Open question|Вопрос к человеку','A blocking decision gets the strongest amber frame. An optional answer uses a quieter outline and an explicit Skip action.|Обязательный выбор получает янтарную рамку. Необязательный вопрос — спокойную рамку и явное действие «Пропустить».','question','review','Question','Which suite should run next?|Какой набор тестов проверить дальше?',{buttons:['Open Terminal','Submit'],origin:'QuestionCard',variants:[v('Required|Обязательный',{}),v('Optional|Необязательный',{label:'Optional question',tone:'quiet',buttons:['Skip','Submit']}),v('Multiple|Несколько',{label:'Question 2 of 3',buttons:['Previous','Next']}),v('Answer uncertain|Нет подтверждения',{caption:'Answer delivery not confirmed.',buttons:['Check Terminal','Allow retry']})]});
+row('approval',6,'Approval or trust|Разрешение или доверие','The amber frame signals a pending decision. Allow once retains the primary button color of the selected skin. Folder trust is separate.|Янтарная рамка показывает, что нужно принять решение. У Allow once сохраняется цвет основной кнопки темы. Доверие к папке запрашивается отдельно.','question','review','Approval required','Allow this command to run?|Разрешить выполнение команды?',{code:'cargo test queue',buttons:['Deny','Allow once'],icon:'lock',origin:'QuestionCard',variants:[v('Command|Команда',{}),v('Trust|Доверие',{label:'Trust folder?',body:'Review the selected project folder.',code:'~/demo/queue',buttons:['Cancel','Trust folder']})]});
+row('signIn',6,'Sign-in required|Требуется вход','Restore access through the official app. Keep this prompt outside message history.|Вход выполняется в официальном приложении. Блок располагается отдельно от истории сообщений.','question','review','','Sign in to DeepSeek to start using this session. Complete sign-in in the official DeepSeek UI, then return here.',{next:'Sign-in required',buttons:['Sign in to DeepSeek…'],icon:'lock',origin:'SessionDetail'});
+row('status',7,'Session banners|Состояние сессии','Separate stale data from confirmed errors and a request that needs an answer. Keep the last known history visible.|Различаем устаревшие данные, подтверждённую ошибку и ожидание ответа. Последняя доступная история остаётся видимой.','banner','quiet','','',{variants:[
+ v('Offline',{label:'Laptop is offline.',body:'This is the last activity received. It updates again when the machine reconnects.',style:'warning',icon:'clock'}),
+ v('Delayed',{label:'List update delayed',icon:'clock'}),v('Archived',{label:'This conversation is archived.',icon:'history'}),
+ v('Left list',{label:'This session left the list. Its Activity stopped here.',icon:'history'}),
+ v('Question',{label:'Question waiting.',body:'Answer it in the agent’s terminal or in the Zerus app.',style:'warning',tone:'review'}),
+ v('Error',{label:'Session error.',body:'The native agent exited unexpectedly.',tone:'error',style:'problem'}),
+ v('Read failed',{label:'Activity could not be read.',tone:'error',style:'problem'})]});
+row('empty',7,'Loading and empty states|Загрузка и пустая лента','Keep normal waiting quiet. Show a recovery action for an actual read timeout or a session that only supports Terminal.|Обычное ожидание остаётся спокойным. При тайм-ауте или работе только в терминале показываем доступное действие.','plain','quiet','','',{origin:'ActivityPending',variants:[
+ v('Reading',{body:'Reading activity…'}),v('First message',{label:'Ready for your first message',body:'Send a message below to start the conversation.'}),v('Empty',{label:'Activity will appear here',body:'Messages and approvals will appear as your agent works.'}),
+ v('Untracked',{label:'Activity will appear here',body:'This session has no recorded activity. Open its terminal to see the agent.'}),v('Sign in',{label:'No messages yet',body:'After signing in, send a message below to start this session.',tone:'review'}),
+ v('Shell',{label:'No recorded activity',body:'Activity is not recorded for shell sessions. Use Terminal to work in this shell.',buttons:['Open Terminal']}),
+ v('Timeout',{label:'Activity did not load',body:'The session’s computer did not answer in time.',tone:'error',buttons:['Retry']})]});
+chosen.empty=6;
+const tones=(tone,state)=>`--ink:${ink[tone]};--fill:${fill[tone]};--state:${ink[state||'quiet']}`;
+function copyButton(text,ref=false){
+ const name=ref?t('Copy demo session link|Скопировать ссылку на демо-сессию'):t('Copy as Markdown|Скопировать как Markdown');
+ return `<button class="clip${ref?' ref-clip':''}" type="button" data-clip="${encodeURIComponent(text)}" title="${name}" aria-label="${name}">${icon('copy',12)}</button>`;
+}
+let feedbackTimer;
+async function copyFromCard(button){
+ let ok=false;
+ try{
+  await navigator.clipboard.writeText(decodeURIComponent(button.dataset.clip));
+  ok=true;
+ }catch{}
+ const label=ok?t('Copied|Скопировано'):t('Clipboard unavailable|Буфер обмена недоступен');
+ const notice=$('copy-feedback');
+ notice.textContent=label;
+ button.dataset.copied=ok?'yes':'no';
+ button.innerHTML=icon(ok?'check':'error',13);
+ button.title=label;
+ clearTimeout(feedbackTimer);
+ feedbackTimer=setTimeout(()=>{notice.textContent=''},1700);
+ clearTimeout(button.resetTimer);
+ button.resetTimer=setTimeout(()=>{
+   delete button.dataset.copied;
+   button.title=button.getAttribute('aria-label');
+   button.innerHTML=icon('copy',12);
+ },1400);
+}
+function example(e,after){
+ const {id,kind,tone,stamp,fold,caption,error,state,buttons}=e;
+ const open=opened[id]??expanded, body=t(e.body);
+ const label=(after&&e.inherited?'Inherited / ':'')+(after&&e.next||e.label);
+ const clock=e.time===''?'':`<time>Dec 12 ${e.time||'14:04'}</time>`.replace('Dec 12 Queued','Queued');
+ const issue=after&&id==='refused'?`<span class="problem-icon">${icon('error',12)}</span>`:'';
+ const by=`<b class="by">${issue}${label}</b>`;
+ const markdown=(body+(e.answer?'\n\n'+t(e.answer):'')).replace(/<\/?code>/g,'\x60').replace(/<\/?mark>/g,'');
+ const copy=body&&!e.route&&id!=='search'?copyButton(markdown):'';
+ function meta(sender,stamp=''){
+   const atLeft=kind==='user'||kind==='agent';
+   if(after&&swapDate&&copy&&clock)return sender+stamp+`<span class="trailing swap">${clock}${copy}</span>`;
+   if(after||atLeft)return sender+clock+stamp+(copy?`<span class="trailing">${copy}</span>`:'');
+   return sender+`<span class="trailing">${copy}${clock}</span>`;
+ }
+ const extra=(e.match&&after?'<p class="caption">Matching Codex input at 14:04. Delivery remains unconfirmed.</p>':'')+(error?`<p class="err">${error}</p>`:'')+(caption?`<p class="caption">${caption}</p>`:'')+(buttons?`<div class="btns">${buttons.map((x,i)=>`<span class="btn ${kind==='question'&&id!=='signIn'&&i===buttons.length-1&&(!after||id!=='approval'||x==='Allow once')?'primary':''}">${x}</span>`).join('')}</div>`:'');
+ const toggle=`data-open="${id}" type="button" aria-expanded="${open}"`;
+ const reveal=(what,contents)=>`<button class="lnk" ${toggle}>${open?'▾ Hide':'▸ Show'} ${what}</button>${open?`<div class="disclose">${contents}</div>`:''}`;
+ const mark=state==='error'?'error':id==='queued'&&e.glyph?'clock':state==='review'?'review':stamp==='Sent'?'check':e.glyph||'clock';
+ const badge=stamp?`<span ${e.match?'title="Codex input at 14:04. The match does not confirm delivery of the Zerus send."':''} class="stamp ${e.local&&stamp!=='Sent'?'local':''} ${e.local&&(state==='error'||state==='review')?'failed':''}">${after?icon(mark,13):''}${stamp}${!after&&!e.local&&!e.unconfirmed?icon('check',11):''}</span>`:'';
+ let out;
+ if(['tool','tools','warm','thinking','slim'].includes(kind)){
+  const single=kind==='tool',think=kind==='thinking',multi=kind==='tools';
+  const detail=think||kind==='slim'||kind==='warm'?body:`<div>${multi?'Tool finished / Read':label}</div><pre class="codeblock">${multi?'tests/queue.rs':body}</pre>${multi?'<div>Tool finished / Bash</div><pre class="codeblock">12 passed, 0 failed</pre>':''}`;
+  out=`<div class="aux ${kind} ${e.warn?'warned':''}"><button ${toggle} class="head">${icon(open?'down':'right',12)}${think?'':icon(kind==='warm'?'quiet':'terminal',13)}<b>${label}</b>${multi?`<em>${body}</em>`:''}<span class="push"></span>${clock}</button>${single&&!open?`<div class="cmd">${body}</div>`:''}${open?`<div class="disclose">${detail}</div>`:''}</div>`;
+ }else if(kind==='banner'){
+  out=`<div class="banner ${e.style||''}">${icon(after?e.icon||tone:e.style?'error':'history',14)}<div><b>${label}</b> ${body}</div></div>`;
+ }else if(kind==='cleared'&&after){
+  out=`<div class="reset"><div class="head">${by}${clock}${copy}</div><p>${body}</p></div>`;
+ }else if(kind==='context'){
+  out=`<div class="eyebrow">${label}</div>`;
+ }else if(kind==='question'){
+  out=`<div class="question">${label?`<div class="head">${after?icon('review',16)+by:icon('review',16)+'<b>'+label+'</b>'}<time class="push">Asked ${e.time||'14:04'}</time></div>`:''}<div class="msg">${body}</div>${e.code?`<pre class="codeblock">${e.code}</pre>`:''}${id==='question'?'<div class="btns"><span class="btn">○ Queue</span><span class="btn">○ All tests</span></div>':''}${extra}</div>`;
+ }else if(['plain','held','floating'].includes(kind)){
+  out=`<div class="plain ${kind} ${id==='goal'&&label==='Goal'?'goal':''}">${label?`<b>${label}</b>`:''}<p class="msg">${body}</p>${extra}</div>`;
+ }else if(kind==='media'){
+  const audio=`<span class="play">▶</span><div class="wave">${Array.from({length:64},(_,i)=>`<i style="height:${3+Math.round(Math.abs(Math.cos(i*12.7)*Math.sin(i*28))*24)}px"></i>`).join('')}</div>`;
+  out=`<div class="card user"><div class="head">${by}${after?clock+badge:'<span class="push"></span>'+clock}${after?'':`<span title="${stamp}" style="color:var(--${e.glyph==='error'?'danger':'muted'})">${icon(e.glyph,18)}</span>`}</div><div class="player">${id==='voice'?audio:'<span class="video">▶</span>'}</div><div class="caption">0:00 / 0:18</div>${reveal('transcript',body)}</div>`;
+ }else if(kind==='report'){
+  out=`<div class="card report" data-tone="${tone}"><div class="head">${after?'':icon('agent',13)}${meta(by+(e.from?`<span style="color:var(--muted)">from ${e.from}</span>`:''))}</div>${reveal('report',body)}</div>`;
+ }else{
+  const tall=kind==='agent'||kind==='user';
+  let text=body;
+  if(e.answer)text=`<div class="caption">Question</div>${body}<div class="quoted"><b>Your answer</b>${t(e.answer)}</div>`;
+  if(e.file)text+=`<br><span class="att">${e.file.endsWith('png')?'<span class="thumb"></span>':icon('file')}<strong>${e.file}</strong> 24 KB <span>Open →</span></span>`;
+  if(e.route){
+    const who=fold?'claude/demo/child':'codex/demo/main';
+    const link=copyButton(location.href.split('#')[0]+'#session/'+who,true);
+    text=`<code>${who}</code>${after?link:''} “${body}”${after?'':`<div class="ref">zerus://session?host=demo&amp;name=…${link}</div>`}${fold?reveal('the received message',body):''}`;
+  }
+  out=`<div data-tone="${tone}" class="card ${kind} ${e.inherited?'inherited':''}"><div class="head ${tall?'tall':''}">${meta(by,badge)}</div><div class="msg">${text}</div>${extra}</div>`;
+ }
+ return `<div class="art" style="${tones(tone,state)}">${after?sessionLinks(out):out}</div>`;
+}
+// Local fixtures stand in for the resolved conversation references in a real client.
+const sessions={
+ 'claude/demo/index':['Check the session index.|Проверь индекс сессий.',assign],
+ 'claude/demo/child':['Select a suite to run first.|Выбери первый набор тестов.','I sent the question to the parent session.|Передал вопрос родительской сессии.'],
+ 'claude/demo/review':['Review the queue behavior.|Проверь поведение очереди.','I checked the receipt. The request is still in the queue.|Проверил квитанцию. Запрос пока в очереди.'],
+ 'codex/demo/check':['Verify the status label.|Проверь текст статуса.','Waiting and failed sends now have different labels.|Для ожидания и сбоя теперь разные подписи.'],
+ 'codex/demo/main':['Start a new branch of this conversation.|Создай ветку этой переписки.','I saved the context for the new session.|Сохранил контекст для новой сессии.'],
+ 'codex/demo/queue':[prompt,agent],
+ 'codex/demo/tests':['Run the queue tests.|Запусти тесты очереди.','All 12 queue tests passed. The log is attached to the review.|Прошли все 12 тестов очереди. Журнал приложен к ревью.']
+};
+function sessionLinks(content){
+ for(const name of Object.keys(sessions)){
+  const title=t('Open session|Открыть сессию')+' '+name;
+  content=content.replaceAll(name,`<a class="session-ref" href="#session/${name}" title="${title}" aria-label="${title}" aria-haspopup="dialog">${name}</a>`);
+ }
+ return content;
+}
+function sessionView(){
+ const box=$('session'),name=location.hash.slice('#session/'.length);
+ if(!location.hash.startsWith('#session/')||!Object.hasOwn(sessions,name)){
+   if(box.open)box.close();
+   return;
+ }
+ const [question,reply]=sessions[name];
+ box.innerHTML=`<div class="line"><span>${t('Demo session|Демо-сессия')} / Activity</span><button type="button" autofocus>${t('Back|Назад')}</button></div>
+ <h2 id="session-name">${name}</h2>
+ ${example({...card('you'),body:question},true)}${example({...card('agent'),body:reply},true)}
+ <p>${t('This session is part of the local demo. Close it to return to the comparison.|Эта сессия существует только в демо. Закройте её, чтобы вернуться к сравнению.')}</p>`;
+ box.querySelector('button').onclick=()=>box.close();
+ if(!box.open)box.showModal();
+}
+$('session').addEventListener('close',()=>{
+ if(location.hash.startsWith('#session/'))history.replaceState(null,'',location.href.split('#')[0]);
+});
+$('session').addEventListener('click',ev=>{
+ if(ev.target!==$('session'))return;
+ const r=$('session').getBoundingClientRect();
+ if(ev.clientX<r.left||ev.clientX>r.right||ev.clientY<r.top||ev.clientY>r.bottom)$('session').close();
+});
+window.addEventListener('hashchange',sessionView);
+const scenarios=[
+ ['Conversation|Переписка',['you','tools','peer','agent','report','background']],
+ ['Delivery|Доставка',['you','outbox','queued','terminal','pending']],
+ ['Attention|Внимание',['attention','refused','route','approval']],
+ ['History|История',['history','inherited','compact','cleared','you']]
+];
+const tabs=['In context|В ленте','All cards|Все плашки','Palette|Палитра'];
+const total=rows.reduce((n,r)=>n+(r.variants?.length||1),0);
+const btn=(a,k,title,on)=>`<button type="button" data-${a}="${k}" aria-pressed="${on}">${title}</button>`;
+function topbar(){
+ $('bar').innerHTML=`<div class="brand"><div class="brandmark">${icon('layers',24)}</div>Zerus <span>Activity</span></div>
+ <nav>${tabs.map((x,i)=>btn('tab',i,t(x),i===tab)).join('')}</nav>
+ <div class="right"><select id="theme" aria-label="${t('Theme|Тема')}">${Object.entries(skins).map(([id,s])=>`<option value="${id}" ${skin===id?'selected':''}>${s.name}</option>`).join('')}</select><button class="control" data-lang="1" aria-label="${ru?'English':'Русский'}">${ru?'EN':'RU'}</button></div>`;
+}
+function toggles(){return `<div class="actions"><div class="chipset" role="group" aria-label="${t('Date and copy in the proposal|Дата и копирование в предлагаемом варианте')}">${btn('copy-mode','left',t('Date on the left|Дата слева'),!swapDate)}${btn('copy-mode','swap',t('Copy replaces date|Копирование вместо даты'),swapDate)}</div><label class="toggle"><input id="monochrome" type="checkbox" ${mono?'checked':''}>${t('Grayscale|Без цвета')}</label><label class="toggle"><input id="expand" type="checkbox" ${expanded?'checked':''}>${t('Expand details|Раскрыть детали')}</label></div>`}
+const title=after=>after?t('Proposed|Предлагаю'):t('Current|Сейчас');
+const intro=(a,b)=>`<h1>${t(a)}</h1><p class="lead">${t(b)}</p>`;
+function feedItem(id,i){
+ const e=card(id);
+ const moment=['14:01','14:01','14:02','14:03','14:04','14:05'][i];
+ return {...e,label:e.label.replace('Dec 12 14:01','Dec 12 '+moment),time:e.time?.startsWith('Queued')?'Queued at Dec 12 '+moment:moment};
+}
+function timeline(){
+ const feed=scenarios[scenario][1].map(feedItem);
+ return intro('Who wrote it? What needs attention?|Кто пишет и где нужен ответ?',
+ 'Hover over a message to copy it. Compare the two date positions on the right. Underlined names open demo sessions.|Наведите на сообщение, чтобы скопировать его. Сравните два положения даты в правой колонке. Подчёркнутые имена открывают демо-сессии.')+
+ `<div class="tools"><div class="chipset">${scenarios.map(([name],i)=>btn('scenario',i,t(name),i===scenario)).join('')}</div>${toggles()}</div>
+ <div class="deck">${[false,true].map(after=>`<section class="panel ${after?'after':''}"><div class="sectiontitle"><span class="${after?'proposed':''}">${icon(after?'layers':'history',17)}${title(after)}</span><span class="count">${after?t('Author + outcome|Автор и результат'):skins[skin].name}</span></div><div class="stack">${feed.map(e=>example(e,after)).join('')}</div></section>`).join('')}</div>
+ <div class="legend">${Object.entries(roles).map(([k,[name]])=>`<button data-tone-link="${k}"><i class="swatch" style="--ink:${ink[k]}"></i>${t(name)}</button>`).join('')}</div>
+ <div class="line"><h2 style="margin:5px 0 12px">${t('What changes|Что меняется')}</h2><button class="go" data-tab="1">${t('Browse all cards|Смотреть все плашки')} (${rows.length}) ${icon('arrow')}</button></div>
+ <div class="guide">${[
+ ['peer','The pair in the screenshot|Пара со скриншота','The two mint headings are easy to confuse. Violet links identify other sessions. Blue identifies this agent. The original font sizes and row heights stay in place.|Два мятных заголовка легко перепутать. Сиреневые ссылки ведут в другие сессии, голубой заголовок обозначает текущего агента. Размер шрифта и высота строк сохранены.'],
+ ['user','Your messages|Ваши сообщения','Keep the green bubble and the original Allow once color. A status change affects only the label and small symbol.|Зелёная подложка и цвет Allow once остаются прежними. При смене статуса меняются только подпись и маленький значок рядом с ней.'],
+ ['copy','Date and copy|Дата и копирование',swapDate?'On hover, copy takes the place of the date. Nothing shifts, but the time disappears under the pointer. Touch screens keep both visible.|При наведении копирование занимает место даты. Строка не прыгает, но время скрывается. На сенсорном экране видны оба элемента.':'I recommend keeping the time next to the author. A reserved space on the right shows Copy on hover or keyboard focus. The time stays visible.|Предлагаю оставить время у автора. Для копирования справа отведено место. Кнопка появляется при наведении или фокусе с клавиатуры, время остаётся на виду.']
+ ].map(([k,a,b])=>`<article class="note"><h3><span style="color:${ink[k]||ink.quiet}">${icon(k,17)}</span>${t(a)}</h3><p>${t(b)}</p></article>`).join('')}</div>`;
+}
+function sample(r){
+ const e=card(r.id);
+ const num=String(rows.indexOf(r)+1).padStart(2,'0');
+ return `<article class="sample" id="sample-${r.id}"><div class="copy">
+ <div class="line"><h3><em>${num}</em>${t(e.title)}</h3><span class="tag">${e.kind}${e.origin?' / '+e.origin:''}</span></div>
+ ${e.variants?`<div class="hintrow">${e.variants.map((item,k)=>btn('variant',e.id+'-'+k,t(item.name),k===(chosen[e.id]||0))).join('')}</div>`:''}</div>
+ <div class="pair">${[false,true].map(a=>`<div class="${a?'after':''}"><div class="coltitle">${title(a)}</div>${example(e,a)}</div>`).join('')}</div>
+ <div class="reason"><strong>${t('Why|Зачем')}</strong><span>${t(e.why)}</span></div></article>`;
+}
+function items(){
+ const matches=r=>[r.id,r.kind,r.title,r.label,r.origin,r.why,r.body,r.stamp,...(r.variants||[]).map(x=>[x.name,x.label,x.body,x.stamp,x.caption].join(' '))].join(' ').toLowerCase().includes(term.trim().toLowerCase());
+ const result=groups.slice(1).map((g,i)=>{
+  const list=rows.filter(r=>r.g===i+1&&(!group||group===r.g)&&matches(r));
+  return list.length?`<h2>${t(g)} <span class="count">${list.length}</span></h2>${list.map(sample).join('')}`:'';
+ }).join('');
+ $('items').innerHTML=result||`<p>${t('No matching cards in this group.|В этой группе нет совпадений.')}</p>`;
+}
+function catalog(){
+ return intro('Activity card catalog|Каталог плашек Activity',ru?`${rows.length} примеров по назначению, ${total} состояний с учётом переключателей. Выберите состояние над парой плашек. Под каждой парой — объяснение решения.`:`${rows.length} examples grouped by purpose, ${total} selectable variants. Choose a state above a pair to compare both versions. Each pair includes a rationale.`)+
+ `<div class="tools"><span class="small">${t('Copy, session links and disclosures work. Other actions are illustrative.|Копирование, переходы и раскрытие работают. Остальные кнопки показаны для примера.')}</span>${toggles()}</div>
+ <section class="catalog"><div class="rail"><input id="search" type="search" aria-label="${t('Search|Найти')}" placeholder="${t('Find a card…|Найти плашку…')}">${groups.map((x,i)=>btn('group',i,t(x)+'<span>'+rows.filter(e=>!i||i===e.g).length+'</span>',group===i)).join('')}</div><div id="items"></div></section>`;
+}
+function palette(){
+ const c=skins[skin].colors;
+ const metric=(fg,bg)=>`<strong>${ratio(fg,bg)}∶1</strong>`;
+ return intro('Six roles for Activity|Шесть ролей в Activity','Use a separate color for the delivery label when a message needs review. The body keeps its author. Each swatch shows the actual heading on its proposed surface.|Статус доставки может получить свой цвет, при этом фон сохраняет автора. В каждом образце заголовок показан на предлагаемой подложке.')+
+ `<div class="palette">${Object.entries(roles).map(([k,[name,why]])=>`<article id="role-${k}" class="paint" style="--ink:${ink[k]};--bg:${fill[k]}">
+ <div class="ink">${icon(k,18)}${t(name)}<b>${ratio(ink[k],fill[k])}∶1</b></div>
+ <p>${t(why)}</p><div class="labels"><span>${t('Text|Текст')} ${ink[k]}</span><span>${t('Fill|Фон')} ${fill[k].toUpperCase()}</span></div>
+ <div class="meter" aria-hidden="true"><i style="--pct:${Math.min(100,ratio(ink[k],fill[k])/14*100)}%"></i></div></article>`).join('')}</div>
+ <h2>${t('Small text on real surfaces|Мелкий текст на реальном фоне')}</h2>
+ <div class="deck"><article class="note"><h3>${t('Timestamp on the reply|Время на плашке ответа')}</h3>
+ <p>${title(false)} ${metric(c.dim,c.tile)} &nbsp; → &nbsp; ${title(true)} ${metric(skins[skin].mode==='dark'?'#ABB9CA':'#506175',c.tile)}</p>
+ <p>${t('Keep the original 10.14 px at default scale. The date stays beside the author, with a fixed space for Copy on the right.|Оставляем исходные 10,14 пикселя при стандартном масштабе. По умолчанию дата стоит у автора, место под копирование справа всегда зарезервировано.')}</p></article>
+ <article class="note"><h3>${t('Delivery label on your message|Статус на вашей плашке')}</h3>
+ <p>${title(false)} ${metric(c['accent-muted'],c.bubble)} &nbsp; → &nbsp; ${title(true)} ${metric(ink.quiet,fill.user)}</p>
+ <p>${t('A regular stamp uses a neutral text color. A warning on the same bubble reaches|Обычная отметка нейтральна. На том же фоне предупреждение даёт')} ${metric(ink.review,fill.user)}, ${t('a failure|ошибка')} ${metric(ink.error,fill.user)}.</p></article></div>
+ <h2>${t('Rules for implementation|Как перенести в клиент')}</h2>
+ <div class="guide">${[
+ ['Session links|Ссылки на сессии','Use the verified session reference and retain the full name as link text. The demo opens its own local conversations. Live links must resolve on the owning computer.|Для перехода использовать проверенную ссылку на сессию и показывать её полное имя. В демо открываются локальные примеры. В клиенте переход должен учитывать компьютер, которому принадлежит сессия.'],
+ ['Keep evidence intact|Сохранить смысл статусов','Use the exact delivery state for each glyph. Display unknown results separately from failures and keep each existing action bound to its original request.|Брать значок из состояния доставки. Показывать неизвестный исход отдельно от сбоя и сохранять привязку каждого действия к исходному запросу.'],
+ ['Scope the change|Ограничить область','Add role colors inside Activity only. Test narrow widths, inherited messages and each skin. This design targets a minimum ratio of 4.5∶1 for small text.|Ввести цвета ролей внутри Activity. Проверить узкие колонки, унаследованную историю и все темы. Целевой контраст мелкого текста в этом проекте — от 4,5∶1.']
+ ].map(([h,p])=>`<article class="note"><h3>${t(h)}</h3><p>${t(p)}</p></article>`).join('')}</div>
+ <p class="lead">${t('Ratios use relative sRGB luminance for the indicated solid color pairs. No transparency or font smoothing is included in the calculation.|Коэффициенты рассчитаны по относительной яркости sRGB для указанных сплошных цветов. Сглаживание текста и прозрачность в расчёт не входят.')}</p>`;
+}
+function render(){
+ theme();topbar();
+ $('main').innerHTML=[timeline,catalog,palette][tab]()+`
+ <details class="about"><summary>${t('Sources and coverage|Источники и границы сравнения')}</summary>
+ <p>${t('Local interactive study of Zerus desktop Dev 5312 at 886107ed6. All messages and identities are synthetic. Current cards reproduce the key colors, hierarchy and spacing using the built-in skins. Icons, long messages, playback and actions are simplified. No operation affects a session.|Локальный макет настольного Zerus Dev 5312 на 886107ed6. Сообщения и имена вымышлены. В левой колонке воспроизведены основные цвета, иерархия и отступы встроенных тем. Значки, длинные сообщения, проигрыватели и действия упрощены. Демо не влияет на сессии.')}</p>
+ <p>${t('Inventory follows the rows emitted by transcript.ts, Activity.tsx, OutboxMessage.tsx and ToolEvents.tsx. It includes notices and the adjacent QuestionCard, HeldMessage, PendingZerusSubmission and queue popover. Questions and approvals appear next to the composer. Recordings share media. Task entries use the user and agent roles.|Перечень собран по transcript.ts, Activity.tsx, OutboxMessage.tsx и ToolEvents.tsx. Включены уведомления и соседние элементы QuestionCard, HeldMessage, PendingZerusSubmission и панель очереди. Вопросы и подтверждения живут у поля ввода. Записи используют media. В задачах переиспользуются роли пользователя и агента.')}</p>
+ <p>${t('Style sources|Стили')} — client/src/ui/styles/detail.css, base.css, client.css, client/src/skin/skins/*.json. ${t('Variants count distinct examples, including alternatives in the catalog, without multiplying by theme or disclosure state.|В число вариантов входят переключаемые состояния каталога. Темы и раскрытие не умножают счётчик.')}</p></details>
+ <footer><span>Zerus Desktop &nbsp; / &nbsp; Dev 5312 &nbsp; / &nbsp; 886107ed6</span><button class="go" data-top="1">${t('Back to top|Наверх')} ↑</button></footer>`;
+ if(tab===1){$('search').value=term;items()}
+}
+document.addEventListener('click',ev=>{
+ const el=ev.target.closest('button');if(!el)return;
+ if(el.hasAttribute('data-clip')){copyFromCard(el);return}
+ if(el.closest('dialog'))return;
+ const d=el.dataset;
+ if(d.top){window.scrollTo(0,0);return}
+ let reset=false;
+ if(d.tab!==undefined){tab=+d.tab;reset=true}
+ if(d.scenario!==undefined)scenario=+d.scenario;
+ if(d.lang)ru=!ru;
+ if(d.copyMode)swapDate=d.copyMode==='swap';
+ if(d.group!==undefined){group=+d.group;reset=true}
+ if(d.variant){const [id,i]=d.variant.split('-');chosen[id]=+i}
+ if(d.open)opened[d.open]=!(opened[d.open]??expanded);
+ if(d.toneLink)tab=2;
+ const parent=el.closest('.after')?'.after ':'';
+ const key=Object.keys(d)[0], focus=el.matches(':focus-visible'), y=el.getBoundingClientRect().top;
+ if(d.variant||d.open){
+   const id=d.open||d.variant.split('-')[0];
+   if(tab===1){
+     const node=$('sample-'+id);
+     node.outerHTML=sample(rows.find(x=>x.id===id));
+   }else{
+     document.querySelectorAll('.stack').forEach((stack,i)=>{
+       const n=scenarios[scenario][1].indexOf(id);
+       stack.children[n].outerHTML=example(feedItem(id,n),!!i);
+     });
+   }
+ }else render();
+ const match=[...document.querySelectorAll(parent+'button')].find(x=>x.dataset[key]===d[key]);
+ if(match&&focus)match.focus({preventScroll:true});
+ if(d.toneLink)$('role-'+d.toneLink).scrollIntoView({block:'center'});
+ else if(reset)window.scrollTo(0,0);
+ else if(match&&(d.variant||d.open))window.scrollBy(0,match.getBoundingClientRect().top-y);
+});
+document.addEventListener('input',ev=>{
+ if(ev.target.id==='search'){term=ev.target.value;items();window.scrollTo(0,0)}
+});
+document.addEventListener('change',ev=>{
+ const {id,value,checked}=ev.target;
+ if(id==='theme'){skin=value;render();$('theme').focus({preventScroll:true})}
+ if(id==='monochrome'){mono=checked;theme()}
+ if(id==='expand'){expanded=checked;for(const k of Object.keys(opened))delete opened[k];render();$('expand').focus({preventScroll:true})}
+});
+render();
+sessionView();
+</script>
+</html>

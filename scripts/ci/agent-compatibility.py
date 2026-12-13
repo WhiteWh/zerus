@@ -44,7 +44,7 @@ AGENTS = {
                  WINDOWS: 'package/vendor/x86_64-pc-windows-msvc/bin/codex.exe'},
         coverage='clear, draft preservation, literal at-mentions with file/mention completion, identity, resumed clear and pause before SessionStart, async question panels and their unviewed growth, '
                  'two terminal sizes, animation modes, manual rate-limit model choices and the session-start task instructions',
-        timeout=180,
+        timeout=420,
         suites=['test_clear_context_native.NativeCodexClear', 'test_codex_update.NativeCodexUpdate',
                 'test_codex_rate_limit.NativeCodexRateLimit',
                 'test_external_agents_native.NativeExternalAgents', 'test_codex_async_questions_native',
@@ -57,16 +57,17 @@ AGENTS = {
         tarball='https://registry.npmjs.org/@anthropic-ai/claude-code-{target}/-/claude-code-{target}-{version}.tgz',
         metadata='https://registry.npmjs.org/@anthropic-ai/claude-code-{target}/{version}', published='{version}',
         members={'linux-x64': 'package/claude', 'darwin-arm64': 'package/claude', WINDOWS: 'package/claude.exe'},
-        coverage='input, dim prompt suggestions and draft preservation, questions, approvals, trust, resume, usage-limit and auto-mode choices, clear, compaction, session-only model settings and '
+        coverage='input, dim prompt suggestions and draft preservation, questions, approvals, trust, resume, usage-limit and auto-mode choices, the first-run security notice, clear, compaction, session-only model settings and '
                  'status line context capacity and the session-start task instructions',
-        timeout=900,
+        timeout=1200,
         suites=['test_claude_input_native', 'test_claude_suggestions_native', 'test_busy_input_native.NativeBusyClaude', 'test_busy_input_native.NativeHookedImagesClaude', 'test_terminal_native_accept.NativeClaudeNext', 'test_clear_input_native.NativeClearInputClaude', 'test_claude_questions_native', 'test_claude_approval_native', 'test_claude_safety_native',
                 'test_claude_trust_native', 'test_claude_resume_native', 'test_claude_usage_limit_native', 'test_clear_context_native.NativeClearContext',
                 'test_compact_context_native', 'test_claude_settings_native', 'test_claude_statusline_native',
                 'test_claude_permission_native', 'test_task_context_native.NativeClaudeTaskContext',
                 'test_terminate_native.NativeClaudeTermination',
                 'test_claude_session_start_native.NativeClaudeSessionStartJSON',
-                'test_claude_theme_native.NativeClaudeTheme', 'test_claude_loops_native.NativeClaudeLoops'],
+                'test_claude_theme_native.NativeClaudeTheme', 'test_claude_notice_native.NativeClaudeNotice',
+                'test_claude_loops_native.NativeClaudeLoops'],
         windows=dict(suites=['test_windows_native_agents.NativeWindowsClaude',
                             'test_claude_session_start_native.NativeClaudeSessionStartJSON'], timeout=1200,
                      coverage=HOST_COVERAGE + '; exec-form answer channel for questions and approvals, Terminal answers, '
@@ -656,9 +657,9 @@ def qualify(agent, package, work, results, hgs, hint_inputs=None, package_cache=
                                 ZERUS_NATIVE_EXPECTED_IDS=json.dumps(suites), ZERUS_NATIVE_FAILFAST='1')
             arguments = (suites, test_env, timeout, work / agent / version, directory / (case + '.log'))
             if hint_inputs is None and not teams and (agent, target) in (('claude', 'darwin-arm64'), ('codex', 'linux-x64')):
-                # The 57 Codex cases outgrew a serial 180 s row in CI
-                # 43228147234/43238924877. Preserve that end and every occurrence;
-                # use the same checked, private partitioner as macOS Claude.
+                # Codex now includes held native queues, child policy and
+                # duplicate Clear coverage. Keep all occurrences under one
+                # deadline per geometry and animation mode, including cleanup.
                 status, stdout = run_partitioned_suites(*arguments, native_variable=spec['variable'])
             elif hint_inputs is None:
                 status, stdout = run_suites(*arguments)

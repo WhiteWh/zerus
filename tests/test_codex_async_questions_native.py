@@ -155,9 +155,7 @@ class NativeCodexAsyncQuestions(unittest.TestCase):
         self.provider_url = 'http://127.0.0.1:' + str(self.server.server_port) + '/v1'
         native.NativeCodexClear.setUp(self)
         self.ids = ['codex-async:' + CALL + ':' + str(index) for index in range(len(self.questions))]
-        self.tmux('send-keys', '-t', self.pane, '-l', PROMPT)
-        self.wait_for(lambda: PROMPT in self.screen())
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        native.type_in_terminal(self, PROMPT)
         self.wait_for(lambda: any(request['texts'][-1:] == [PROMPT] for request in self.server.requests))
         tools = next(request['tools'] for request in self.server.requests if request['texts'][-1:] == [PROMPT])
         self.assertIn('request_user_input_async', tools, 'Codex did not offer its async question tool')
@@ -297,9 +295,7 @@ class NativeCodexAsyncQuestions(unittest.TestCase):
         self.wait_for(lambda: 'Fixture turn complete.' in self.screen() and not self.cards())
         self.server.release.clear()
         self.server.collaboration = True
-        self.tmux('send-keys', '-t', self.pane, '-l', COLLAB_PROMPT)
-        self.wait_for(lambda: COLLAB_PROMPT in self.screen())
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        native.type_in_terminal(self, COLLAB_PROMPT)
         self.wait_for(lambda: self.server.parent_answer.is_set())
         self.assertTrue(self.server.child_question.is_set(), self.server.requests)
         self.assertTrue(any(row.get('child') and 'child_question' in row.get('outputs', [])

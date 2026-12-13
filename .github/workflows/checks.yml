@@ -1059,15 +1059,13 @@ jobs:
     needs: source
     if: needs.source.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
-    # Regular runs take 27-30 minutes; the keyless agent checks and the larger
-    # Python suites need headroom.
-    timeout-minutes: 75
+    # Budget the cold CLI build, integrations, release and native contracts.
+    timeout-minutes: 105
     env:
       CARGO_TERM_COLOR: always
       HOMEBREW_NO_AUTO_UPDATE: 1
-      # Python integration jobs mostly wait on terminals and subprocesses: twice
-      # the 4 Linux runner vCPUs.
-      ZERUS_PYTHON_JOBS: 8
+      # Each fixture can run several native processes and background workers.
+      ZERUS_PYTHON_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1141,9 +1139,9 @@ jobs:
     needs: source
     if: needs.source.outputs.run_macos == 'true'
     runs-on: macos-15
-    # Unit and debug builds ran to the 35-minute cap on the standard runner;
-    # give the larger Python suites headroom.
-    timeout-minutes: 60
+    # Cold unit and debug builds alone took 52 minutes on macos-15.
+    # Allow the same-source Effort build and artifact checks to finish too.
+    timeout-minutes: 90
     outputs:
       artifact_id: ${{ steps.debug-upload.outputs.artifact-id }}
       manifest_sha256: ${{ steps.seal.outputs.manifest_sha256 }}
@@ -1229,11 +1227,11 @@ jobs:
     if: >-
       !cancelled() && needs.source.result == 'success' && needs.source.outputs.run_macos == 'true' && needs.cli-macos-debug.result == 'success'
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 75
     env:
       CARGO_TERM_COLOR: always
       HOMEBREW_NO_AUTO_UPDATE: 1
-      ZERUS_PYTHON_JOBS: 6
+      ZERUS_PYTHON_JOBS: 3
       SOURCE_COMMIT: ${{ needs.source.outputs.commit }}
       MAC_DEBUG_ID: ${{ needs.cli-macos-debug.outputs.artifact_id }}
       MAC_DEBUG_SHA: ${{ needs.cli-macos-debug.outputs.manifest_sha256 }}
@@ -1421,9 +1419,9 @@ jobs:
     needs: source
     if: needs.source.outputs.run_arch == 'true'
     runs-on: ubuntu-24.04
-    # The recipe's cold release build and full check() take about 30 minutes
-    # on a fast standard runner and over 45 on a slow one (zerus-wnm5z).
-    timeout-minutes: 75
+    # A cold run reached the connector suite at the old 75-minute limit.
+    # Keep the complete check() within the same budget as the source recipe.
+    timeout-minutes: 105
     container:
       image: archlinux@sha256:996c3a1d6b0d87b01242f6fcd8cfa3ad3eece1a67ab5c8f108e20af1d7b97bdd
     env:

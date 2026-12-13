@@ -755,6 +755,11 @@ class Swarm(unittest.TestCase):
     def fence_check(self, node, task):
         return self.task(node, 'cutover', '--project', 'a', '--task', task, '--check')
 
+    def assertExcludedWriter(self, check, node, reason):
+        # Fence v2 reports optional failures on the individual node.
+        self.assertIsNone(check['universe_closed'], check)
+        self.assertEqual(check['universe']['nodes'][node]['closed'], reason, check)
+
     def test_the_fence_check_covers_every_writer_over_verified_routes(self):
         # zerus-cg5h.4 S2b.2 C3c1 (review-n's A-B-C chain): a has only b as a
         # peer, and c holds a's tasks through b. The writer universe covers c
@@ -770,7 +775,7 @@ class Swarm(unittest.TestCase):
         self.join('c', 'b'); self.join('b', 'c')
         self.converge()
         self.assertEqual(sorted(self.call('b', 'hello')['replica']['peers']), sorted([ids['a'], ids['c']]))
-        self.assertEqual(self.call('b', 'hello')['replica']['fence'], 1)
+        self.assertEqual(self.call('b', 'hello')['replica']['fence'], 2)
         check = self.fence_check('a', task['id'])
         nodes = check['universe']['nodes']
         self.assertEqual(set(nodes), {ids['b'], ids['c']}, check)
@@ -778,7 +783,7 @@ class Swarm(unittest.TestCase):
         self.assertEqual(nodes[ids['c']]['route'], [ids['b'], ids['c']])
         for node in nodes.values():
             self.assertEqual((node['protocol'], node['task_schema'], node['fence'], node['closed']),
-                             (1, 7, 1, None), node)
+                             (1, 8, 2, None), node)
             self.assertRegex(node['store'], r'^[0-9a-f-]{36}$')
         self.assertEqual(nodes[ids['c']]['store'], self.call('c', 'hello')['replica']['store'])
         self.assertEqual((check['universe_closed'], check['proof'], check['task']), (None, None, task['uuid']))
@@ -796,35 +801,31 @@ class Swarm(unittest.TestCase):
         # A node answering as another computer behind the relay is unverified.
         (self.root / 'spoil-c').write_text(json.dumps({'command': 'hello', 'field': 'node_id',
                                                         'value': str(uuid.UUID(int=3))}))
-        self.assertEqual(self.fence_check('a', task['id'])['universe_closed'],
-                         {'node': ids['c'], 'reason': 'unverified'})
+        self.assertExcludedWriter(self.fence_check('a', task['id']), ids['c'], 'unverified')
         (self.root / 'spoil-c').unlink()
         # A hop that answers the relay from another store, or names none,
         # breaks the route's binding to the store its hello showed.
         for value in [{'value': str(uuid.UUID(int=5))}, {}]:
             (self.root / 'spoil-b').write_text(json.dumps({'command': 'replica-relay', 'field': 'store', **value}))
-            self.assertEqual(self.fence_check('a', task['id'])['universe_closed'],
-                             {'node': ids['c'], 'reason': 'unverified'}, value)
+            self.assertExcludedWriter(self.fence_check('a', task['id']), ids['c'], 'unverified')
         (self.root / 'spoil-b').unlink()
         # The same for a direct peer, which only this computer checks.
         (self.root / 'spoil-b').write_text(json.dumps({'command': 'hello', 'field': 'node_id',
                                                         'value': str(uuid.UUID(int=4))}))
-        self.assertEqual(self.fence_check('a', task['id'])['universe_closed'],
-                         {'node': ids['b'], 'reason': 'unverified'})
+        self.assertExcludedWriter(self.fence_check('a', task['id']), ids['b'], 'unverified')
         (self.root / 'spoil-b').unlink()
-        # A node that does not answer keeps the fence closed.
+        # A node that does not answer is explicitly excluded.
         (self.root / 'offline-c').touch()
-        self.assertEqual(self.fence_check('a', task['id'])['universe_closed'],
-                         {'node': ids['c'], 'reason': 'unreachable'})
+        self.assertExcludedWriter(self.fence_check('a', task['id']), ids['c'], 'unreachable')
         (self.root / 'offline-c').unlink()
         # A hop without task replication excludes only itself: the node
-        # behind it, still a catalog machine, has no route and closes it.
+        # behind it, still a catalog machine, has no route and cannot participate.
         (self.root / 'noreplica-b').touch()
         check = self.fence_check('a', task['id'])
         nodes = check['universe']['nodes']
         self.assertEqual((nodes[ids['b']]['no_replica'], nodes[ids['b']]['closed']), (True, None))
         self.assertEqual((nodes[ids['c']]['route'], nodes[ids['c']]['closed']), ([], 'unroutable'))
-        self.assertEqual(check['universe_closed'], {'node': ids['c'], 'reason': 'unroutable'})
+        self.assertExcludedWriter(check, ids['c'], 'unroutable')
         (self.root / 'noreplica-b').unlink()
         # The check runs only with --check, and changes no task.
         self.assertEqual(self.task('a', 'get', task['id'], '--project', 'a')['task']['stage'], task['stage'])
@@ -838,23 +839,23 @@ class Swarm(unittest.TestCase):
         ids = {n: self.call(n, 'hello')['node_id'] for n in 'abc'}
         baseline = self.fence_check('a', task['id'])
         self.assertEqual(baseline['universe_closed'], None, baseline)
-        # A member whose replica cannot be read stays a writer and closes it.
+        # A member whose replica cannot be read stays listed as unavailable.
         replica = self.root / 'b/state/replica'
         replica.rename(self.root / 'b-replica')
         replica.write_text('not a directory')
         check = self.fence_check('a', task['id'])
         node = check['universe']['nodes'][ids['b']]
         self.assertEqual((node['no_replica'], node['closed']), (False, 'unavailable'), node)
-        self.assertEqual(check['universe_closed'], {'node': ids['b'], 'reason': 'unavailable'})
+        self.assertExcludedWriter(check, ids['b'], 'unavailable')
         replica.unlink(); (self.root / 'b-replica').rename(replica)
         self.assertEqual(self.fence_check('a', task['id'])['universe_closed'], None)
         # A writer that only joined b (b never enrolled it) holds a's tasks
-        # through b; b's catalog knows it, so a covers it: no route closes it.
+        # through b. The catalog still identifies it even without a route.
         self.join('c', 'b')
         self.call('c', 'sync')
         self.assertNotIn(ids['c'], self.call('b', 'hello')['replica']['peers'])
         self.assertIn(ids['c'], self.call('b', 'hello')['replica']['writers'])
-        self.assertEqual(self.fence_check('a', task['id'])['universe_closed'], {'node': ids['c'], 'reason': 'unroutable'})
+        self.assertExcludedWriter(self.fence_check('a', task['id']), ids['c'], 'unroutable')
         self.join('b', 'c')
         self.converge()
         reached = self.fence_check('a', task['id'])
@@ -863,7 +864,7 @@ class Swarm(unittest.TestCase):
         # store unchanged, is another incarnation.
         before = reached['incarnation']
         self.call('a', 'disconnect', 'b')
-        self.assertEqual(self.fence_check('a', task['id'])['universe_closed']['reason'], 'unroutable')
+        self.assertExcludedWriter(self.fence_check('a', task['id']), ids['b'], 'unroutable')
         self.join('a', 'b')
         again = self.fence_check('a', task['id'])
         self.assertEqual(again['universe_closed'], None, again)
@@ -986,7 +987,10 @@ class Swarm(unittest.TestCase):
         damaged = self.task(owner, 'list', '--project', 'a')['damaged']
         self.assertEqual(len(damaged), 1)
         self.assertFalse(record['complete'], record)
-        self.assertEqual(record.get('reason'), 'damaged_tasks', record)
+        # On an initial outbound offer the receiver cannot adopt the
+        # sender's sealed task from a request. Refusals take precedence
+        # over damage in the final inventory (Shown::outcome).
+        self.assertEqual(record.get('reason'), 'refused_documents' if owner == 'a' else 'damaged_tasks', record)
 
     def test_absent_or_unreadable_exchange_evidence_is_never_complete(self):
         # review-n on #1432 R3: a replica answer that leaves out, or garbles,
@@ -1032,7 +1036,14 @@ class Swarm(unittest.TestCase):
                     self.assertTrue(record['complete'], record)
                 else:
                     self.assertFalse(record['complete'], record)
-                    self.assertEqual(record.get('reason'), 'malformed', record)
+                    # A missing exchange store also prevents the first
+                    # import of this sealed task. Verify that specific
+                    # refusal separately from a malformed inventory.
+                    if spoil[:2] == ('replica-exchange', 'store'):
+                        self.assertEqual(record.get('reason'), 'refused_documents', record)
+                        self.assertNotIn(f'Exchange evidence fixture {n}', self.tasks('a'))
+                    else:
+                        self.assertEqual(record.get('reason'), 'malformed', record)
         flag.unlink(missing_ok=True)
         self.task('b', 'add', '--project', 'a', text='Exchange evidence fixture, healthy again')
         self.call('a', 'sync')
@@ -1109,6 +1120,9 @@ class Swarm(unittest.TestCase):
         # After the update it receives the tasks and the notice clears.
         (self.root / 'noreplica-c').unlink()
         self.assertTrue(self.call('b', 'sync')['c']['ok'])
+        # An unsolicited update cannot establish the initial store pin.
+        self.assertEqual(self.tasks('c'), [])
+        self.assertTrue(self.call('c', 'sync')['b']['ok'])
         self.assertEqual(self.tasks('c'), ['Add rate limiting'])
         self.assertNotIn('tasks_outdated', self.call('b', 'get')['peers']['c'])
 
@@ -1328,10 +1342,16 @@ class Swarm(unittest.TestCase):
             deadline = time.monotonic() + 10
             while self.call('a', 'get')['peers']['b']['last_sync'] == synced and time.monotonic() < deadline:
                 time.sleep(.1)
+            before = self.exchanges('b')
             self.task('a', 'add', '--project', 'a', text='Add rate limiting')
             deadline = time.monotonic() + 10
-            while self.tasks('b') != ['Add rate limiting'] and time.monotonic() < deadline:
+            while self.exchanges('b') == before and time.monotonic() < deadline:
                 time.sleep(.2)
+            self.assertGreater(self.exchanges('b'), before, 'worker did not offer the new task')
+            # Only a pull bound to the sender's fresh hello may bootstrap
+            # this task. A worker push alone must leave it unadmitted.
+            self.assertEqual(self.tasks('b'), [])
+            self.assertTrue(self.call('b', 'sync')['a']['ok'])
             self.assertEqual(self.tasks('b'), ['Add rate limiting'])
         finally:
             self.stop_worker(worker)

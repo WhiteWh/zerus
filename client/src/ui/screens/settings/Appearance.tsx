@@ -2,7 +2,7 @@ import { For, Show, createMemo, createSignal, onCleanup, lazy, Suspense } from "
 import { windowLayer, setWindowLayer } from "../../../store/windowLayer";
 import { Icon } from "../../lib/icons";
 import { setContentScale, toast } from "../../../store/ui";
-import { previewColumn } from "../../sessions/Activity";
+import { activityDetails, previewColumn, setActivityDetails } from "../../sessions/Activity";
 import { flag, num, setSetting, settingsLoaded, text } from "../../../store/settings";
 import { appearanceFor, chooseSkin, chooseTheme, chosenSkin, skin, skinList, skins, systemLight, theme, type Theme } from "../../../skin/runtime";
 import type { ResolvedSkin } from "../../../skin/skin";
@@ -236,6 +236,9 @@ export function AppearanceSection() {
               disabled={flag("workspace/activityFullWidth")} onInput={activity.input} onCommit={activity.commit} onEnd={activity.end} />
             <Check label={trNoop("Full-width Activity")} checked={flag("workspace/activityFullWidth")} onChange={(v) => void setSetting("workspace/activityFullWidth", v)} />
           </div>
+        </Row>
+        <Row label={trNoop("Activity display")} hint={trNoop("Show tool activity and collapsed reasoning alongside messages.")}>
+          <Check label={trNoop("Detailed output")} checked={activityDetails()} onChange={setActivityDetails} />
         </Row>
         <Row label={trNoop("Overview width")} wide hint={trNoop("In a wide window, Overview stays centered at this width. Drag its edges to adjust it; double-click an edge to return to this width. Full-width Overview fills the whole page.")}>
           <div class="col" style={{ gap: "8px", "align-items": "stretch" }}>

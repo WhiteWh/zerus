@@ -14,21 +14,70 @@ const BALANCES: usize = 8;
 
 /// A failed quota read may still positively identify a changed native account.
 /// Last-good display fallback must not carry the previous account's windows.
+/// Under the same plan marker the plan name is no identity field: it names the
+/// plan, or Claude's own tier when a failed refresh came without a seed.
 pub(super) fn changed_claude_account(previous: &Value, current: &Value) -> bool {
     let next = current.get("identity").unwrap_or(&Value::Null);
     let old = previous.get("identity").unwrap_or(&Value::Null);
-    text(current, "provider") == "claude"
+    if !(text(current, "provider") == "claude"
         && text(current, "auth_status") == "signed_in"
-        && !text(next, "email").is_empty()
-        && [
-            "email",
-            "organization",
-            "organization_id",
-            "plan",
-            "auth_method",
-        ]
-        .iter()
-        .any(|field| text(old, field) != text(next, field))
+        && !text(next, "email").is_empty())
+    {
+        return false;
+    }
+    // The same plan marker on both replies: only a failed refresh that came
+    // without a seed names Claude's own tier where the retained reply named
+    // the plan, and that is no change of account. Every other field counts.
+    let same_plan = matches!(
+        (binding(previous), binding(current)),
+        (Binding::Plan(old), Binding::Plan(new)) if old == new
+    );
+    [
+        "email",
+        "organization",
+        "organization_id",
+        "plan",
+        "auth_method",
+    ]
+    .iter()
+    .filter(|field| !same_plan || **field != "plan")
+    .any(|field| text(old, field) != text(next, field))
+}
+
+/// What an inspect reply's `usage_binding` field says about the usage it
+/// reports.
+pub(super) enum Binding {
+    /// The marker object: the reply describes that coding plan's credential,
+    /// whatever its status.
+    Plan(Value),
+    /// The field is absent: the reply is about no plan.
+    None,
+    /// The field is `null`: the binding could not be determined.
+    Unknown,
+}
+
+/// The marker of one reply. Every object is a marker, also for a source this
+/// version does not know; a field of any other kind says nothing and is no
+/// plan.
+pub(super) fn binding(value: &Value) -> Binding {
+    match value.get("usage_binding") {
+        None => Binding::None,
+        Some(Value::Null) => Binding::Unknown,
+        Some(marker) if marker.is_object() => Binding::Plan(marker.clone()),
+        Some(_) => Binding::None,
+    }
+}
+
+/// Whether `current` reports another plan than `previous`, or none. The
+/// retained values then belong to a credential that is no longer in use and
+/// are replaced, even by an unavailable reply. An undetermined binding and the
+/// same plan replace nothing: such a failed refresh keeps the retained reply.
+pub(super) fn replaces_plan(previous: &Value, current: &Value) -> bool {
+    match (binding(previous), binding(current)) {
+        (Binding::Plan(old), Binding::Plan(new)) => old != new,
+        (Binding::Plan(_), Binding::None) => true,
+        _ => false,
+    }
 }
 
 /// One limit window.
@@ -191,6 +240,14 @@ fn local_usage(value: &Value) -> Option<LocalUsage> {
     })
 }
 
+/// Safe display choices on an OpenCode session inspection only.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlanKey {
+    pub id: String,
+    pub label: String,
+    pub opencode: bool,
+}
+
 /// One account's usage as the screens show it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Usage {
@@ -226,6 +283,13 @@ pub struct Usage {
     /// The windows, balances and credits come from the cached `account_status`
     /// of `account ls`; the view shows "Checked HH:MM" until inspect answers.
     pub seeded: bool,
+    /// The reply carried a `usage_binding` marker: the usage describes the
+    /// coding plan of a key, so `status` says nothing about the sign-in.
+    /// The marker itself stays in the core.
+    #[serde(skip)]
+    pub plan_bound: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plan_keys: Vec<PlanKey>,
 }
 
 const MONTH_DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -386,6 +450,7 @@ pub fn usage(value: &Value) -> Usage {
                 balance: text(c, "balance"),
                 unlimited: flag(c, "unlimited"),
             }),
+        plan_bound: matches!(binding(value), Binding::Plan(_)),
         ..Usage::default()
     }
 }
@@ -588,5 +653,91 @@ mod tests {
             serde_json::to_value(usage(&json!({"status": "ok"}))).unwrap()["balance_available"],
             json!(null)
         );
+    }
+
+    #[test]
+    fn binding_reads_three_states_and_flags_the_usage_without_sending_it() {
+        let marker = json!({"source": "zai", "credential": "7777aaaa3333ffff"});
+        assert!(matches!(
+            binding(&json!({"usage_binding": marker})),
+            Binding::Plan(_)
+        ));
+        assert!(matches!(
+            binding(&json!({"usage_binding": null})),
+            Binding::Unknown
+        ));
+        assert!(matches!(
+            binding(&json!({"usage_binding": "zai"})),
+            Binding::None
+        ));
+        assert!(matches!(binding(&json!({})), Binding::None));
+        let bound = usage(&json!({"status": "unavailable", "usage_binding": marker}));
+        assert!(bound.plan_bound);
+        assert!(!serde_json::to_string(&bound)
+            .unwrap()
+            .contains("7777aaaa3333ffff"));
+        assert!(!usage(&json!({"status": "ok"})).plan_bound);
+    }
+
+    #[test]
+    fn plan_bound_is_not_serialized() {
+        let bound = Usage {
+            plan_bound: true,
+            status: "ok".into(),
+            ..Usage::default()
+        };
+        let json = serde_json::to_string(&bound).unwrap();
+        assert!(!json.contains("plan_bound"), "{json}");
+        assert!(serde_json::to_value(&bound)
+            .unwrap()
+            .get("plan_bound")
+            .is_none());
+        assert!(
+            json.contains(r#""status":"ok""#),
+            "the other fields still are"
+        );
+    }
+
+    #[test]
+    fn the_same_plan_marker_leaves_out_the_plan_name_and_no_other_field() {
+        let marker = json!({"source": "zai", "credential": "7777aaaa3333ffff"});
+        let reply = |marker: Option<Value>, identity: Value| {
+            let mut reply =
+                json!({"provider": "claude", "auth_status": "signed_in", "identity": identity});
+            if let Some(marker) = marker {
+                reply["usage_binding"] = marker;
+            }
+            reply
+        };
+        let plan = json!({"email": "person@example.test", "plan": "GLM Coding Plan Max", "auth_method": "oauth"});
+        let tier = json!({"email": "person@example.test", "plan": "max", "auth_method": "oauth"});
+        let retained = reply(Some(marker.clone()), plan.clone());
+        // Under the same marker only the plan name differs: no change of account.
+        assert!(!changed_claude_account(
+            &retained,
+            &reply(Some(marker.clone()), tier.clone())
+        ));
+        // Every other field is compared as before.
+        for (field, value) in [
+            ("email", "other@example.test"),
+            ("organization", "Another"),
+            ("organization_id", "org-2"),
+            ("auth_method", "claude.ai"),
+        ] {
+            let mut other = reply(Some(marker.clone()), tier.clone());
+            other["identity"][field] = json!(value);
+            assert!(changed_claude_account(&retained, &other), "{field}");
+        }
+        // Without a marker on either side the plan name counts, as before.
+        let unbound = |identity: Value| reply(None, identity);
+        assert!(changed_claude_account(
+            &unbound(plan.clone()),
+            &unbound(json!({"email": "person@example.test", "plan": "pro"}))
+        ));
+        assert!(changed_claude_account(&retained, &unbound(tier.clone())));
+        assert!(changed_claude_account(
+            &unbound(plan),
+            &reply(Some(marker), tier)
+        ));
     }
 }

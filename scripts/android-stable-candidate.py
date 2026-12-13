@@ -183,6 +183,32 @@ def source_check(request):
                     (ROOT / 'mobile/android/VERSION_CODE').read_text(), request)
 
 
+def wait_for_qualification(env):
+    """Pin main on dispatch. This read-only job has no release environment."""
+    request = context(env)
+    source_check(request)
+    deadline = time.monotonic() + 180 * 60
+    while True:
+        before(deadline, time.monotonic)
+        run = json_api('actions/runs/' + str(request['ci_run_id']), deadline)
+        require(run.get('id') == request['ci_run_id'] and run.get('head_sha') == request['source_commit']
+                and run.get('head_branch') == 'main'
+                and run.get('head_repository', {}).get('full_name') == REPOSITORY
+                and run.get('repository', {}).get('full_name') == REPOSITORY
+                and run.get('path') in ('.github/workflows/ci.yml', '.github/workflows/nightly.yml',
+                                        '.github/workflows/release.yml'),
+                'A full upstream main run for this exact commit is required.')
+        if run.get('status') == 'completed':
+            require(run.get('conclusion') == 'success', 'Qualification did not succeed.')
+            # Validate the suite inventory here and independently in the signing job.
+            main_ci(request, min(deadline, time.monotonic() + 120))
+            print('Full qualification succeeded. Protected admission can start.')
+            return
+        require(run.get('status') in ('queued', 'requested', 'waiting', 'pending', 'in_progress'),
+                'Unknown qualification state.')
+        time.sleep(min(60, max(0, deadline - time.monotonic())))
+
+
 def admit(env):
     request = context(env)
     end = time.monotonic() + WHOLE_SECONDS
@@ -572,11 +598,11 @@ def cleanup(env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=('admit', 'build', 'cleanup'))
+    parser.add_argument('phase', choices=('wait', 'admit', 'build', 'cleanup'))
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit('Candidate interrupted.'))
     try:
-        {'admit': admit, 'build': build, 'cleanup': cleanup}[args.phase](os.environ)
+        {'wait': wait_for_qualification, 'admit': admit, 'build': build, 'cleanup': cleanup}[args.phase](os.environ)
     except (ValueError, OSError, KeyError, json.JSONDecodeError, subprocess.SubprocessError, tarfile.TarError):
         print('Stable Android candidate refused or failed; no artifact/publication admitted.', file=sys.stderr)
         return 1

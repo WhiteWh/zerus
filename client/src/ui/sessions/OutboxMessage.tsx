@@ -1,14 +1,15 @@
 import { createContext, createEffect, createSignal, onCleanup, Show, useContext } from "solid-js";
 import { composerCheckDelivery } from "../../bridge";
 import { tr } from "../../i18n";
-import type { ClearedWaiting, DeliveryObservation, SkipWaiting } from "../../types";
+import type { ClearedWaiting, DeliveryObservation, QueueBinding } from "../../types";
 import { composer } from "../../store/composer";
 import { setDetailTab } from "../../store/ui";
 import { askedTimeOf, zonedTimeOf } from "../lib/dates";
 import { Icon } from "../lib/icons";
-import type { OutboxItem } from "./types";
+import { statusMotion } from "./row-motion";
+import type { ActivityItem, OutboxItem } from "./types";
 
-export const OutboxScope = createContext<{ rows: () => readonly OutboxItem[]; done: () => void }>();
+export const OutboxScope = createContext<{ rows: () => readonly OutboxItem[]; inbox?: () => ActivityItem[]; done: () => void }>();
 
 const queuedDate = (at?: number) =>
   at !== undefined && at > 0 && at < 253_402_300_800 ? new Date(at * 1000) : undefined;
@@ -22,16 +23,46 @@ export const outboxStamp = (item: OutboxItem) => {
   }
 };
 
-export function OutboxHeader(props: { item: OutboxItem }) {
+/** One time and one status slot for the lifetime of an outgoing message.
+ * The queue actions still disappear as soon as the composer releases them. */
+export function DeliveryHeader(props: { item: ActivityItem } | { outbox: OutboxItem }) {
+  const it: Partial<ActivityItem> = "item" in props ? props.item : props;
+  const queued = () => queuedDate(it.queuedAt ?? it.outbox?.queued_at);
+  const label = () => it.outbox ? outboxStamp(it.outbox) : it.local?.stamp ?? it.receipt;
+  const hint = () => {
+    const match = it.codexBusyMatch;
+    const transport = it.local ? it.local.stampHint ?? it.local.stamp : it.receiptHint;
+    if (match) return [transport, tr("Codex input at %1", match.at), tr("The match does not confirm delivery of the Zerus send.")]
+      .filter(Boolean).join("\n");
+    return it.outbox?.state === "waiting" && !it.outbox.target_changed && !it.outbox.blockedBy
+      ? tr("Waiting for the agent to become ready") : transport;
+  };
+  const delivery = () => {
+    const queue = it.outbox;
+    if (queue?.state === "failed") return "failed";
+    if (queue?.state === "unknown" || queue?.blockedBy || queue?.target_changed || it.local?.uncertain || it.receiptUnconfirmed) return "unknown";
+    if (it.local?.error) return "failed";
+    if (queue || it.inbox || it.receiptQueued) return "waiting";
+    return it.receipt || it.local?.stampHint ? "sent" : "waiting";
+  };
+  let stamp: HTMLSpanElement | undefined;
+  statusMotion(() => stamp, label);
   return <>
-    <span class="act-stamp" classList={{ failed: props.item.state === "unknown" || props.item.state === "failed" }}
-      title={props.item.state === "waiting" && !props.item.target_changed && !props.item.blockedBy ? tr("Waiting for the agent to become ready") : undefined}>
-      {outboxStamp(props.item)}
-    </span>
-    <Show when={queuedDate(props.item.queued_at)} fallback={<span class="act-time">{tr("Queue time unavailable")}</span>}>{(at) =>
+    <Show when={queued()} fallback={<Show when={it.at || it.outbox}>
+      <span class="act-time">{it.outbox ? tr("Queue time unavailable") : it.at}</span>
+    </Show>}>{(at) =>
       <time class="act-time" dateTime={at().toISOString()} title={tr("Queued in Zerus at %1", zonedTimeOf(at()))}>
         {askedTimeOf(at())}
       </time>
+    }</Show>
+    <Show when={label()}>{(text) =>
+      <span ref={stamp} data-delivery={delivery()} data-undelivered={it.inbox?.state === "not_delivered" || undefined} class={it.receipt ? "act-receipt" : "act-stamp"} title={hint()}
+        classList={{ failed: it.outbox?.state === "unknown" || it.outbox?.state === "failed" || !!it.local?.error || !!it.local?.uncertain,
+          sent: !!it.local?.stampHint }}>
+        <Icon name={delivery() === "failed" ? "circle-alert" : delivery() === "unknown" ? "circle-question-mark"
+          : delivery() === "sent" ? "check" : "clock"} size={11} />
+        <span class="ell">{text()}</span>
+      </span>
     }</Show>
   </>;
 }
@@ -39,7 +70,7 @@ export function OutboxHeader(props: { item: OutboxItem }) {
 export function OutboxActions(props: { item: OutboxItem }) {
   const scope = useContext(OutboxScope);
   const [review, setReview] = createSignal<{
-    handle: number; requestId: string; skipScope?: string; skipBinding?: SkipWaiting; cleared?: ClearedWaiting;
+    handle: number; requestId: string; binding?: QueueBinding; skipScope?: string; skipBinding?: QueueBinding; cleared?: ClearedWaiting;
   }>();
   const [check, setCheck] = createSignal<{ scope: string; observation?: DeliveryObservation }>();
   let removeButton: HTMLButtonElement | undefined;
@@ -68,7 +99,8 @@ export function OutboxActions(props: { item: OutboxItem }) {
     const observed = await composerCheckDelivery(row.handle, row.request_id).catch(() => "unresolved" as const);
     if (activeCheck() === attempt) setCheck({ ...attempt, observation: observed });
   };
-  const removable = () => !!current() && !composer.operationLocked() && composer.waitingMessages()[0]?.state !== "reserved";
+  const removable = () => !!current() && !composer.operationLocked() && composer.waitingMessages()[0]?.state !== "reserved"
+    && !!(cleared() || skippable() || current()?.binding);
   const cleared = () => {
     const item = current();
     return item?.state === "waiting" ? composer.clearedWaitingBinding(item.handle, item.request_id) : undefined;
@@ -90,6 +122,7 @@ export function OutboxActions(props: { item: OutboxItem }) {
   const confirming = () => {
     const action = review(), item = current();
     return action && item?.handle === action.handle && item.request_id === action.requestId
+      && JSON.stringify(item.binding) === JSON.stringify(action.binding)
       && JSON.stringify(cleared()) === JSON.stringify(action.cleared)
       && (!action.skipScope || (action.skipBinding && skippable() === item && deliveryScope(item) === action.skipScope
         && JSON.stringify(composer.skipWaitingBinding(item.handle, item.request_id)) === JSON.stringify(action.skipBinding))) ? action : undefined;
@@ -111,8 +144,9 @@ export function OutboxActions(props: { item: OutboxItem }) {
       if (!bound.skipBinding) return;
       void composer.removeWaiting(bound.handle, bound.requestId,
         { kind: "skip_unknown", binding: bound.skipBinding, ...(restore ? { restore: true } : {}) });
-    } else {
-      void composer.removeWaiting(bound.handle, bound.requestId);
+    } else if (bound.binding) {
+      void composer.removeWaiting(bound.handle, bound.requestId,
+        { kind: "change", binding: bound.binding, action: { kind: "remove" } });
     }
   };
   return <>
@@ -155,7 +189,7 @@ export function OutboxActions(props: { item: OutboxItem }) {
           title={removalLabel()} aria-label={removalLabel()} onClick={() => {
             const item = current();
             if (item && removable()) setReview({ handle: item.handle, requestId: item.request_id,
-              cleared: cleared(),
+              binding: item.binding, cleared: cleared(),
               skipScope: skippable() === item ? deliveryScope(item) : undefined,
               skipBinding: skippable() === item ? composer.skipWaitingBinding(item.handle, item.request_id) : undefined });
           }}><Show when={skippable() || cleared()} fallback={<Icon name="trash" size={14} />}>{removalLabel()}</Show></button>

@@ -93,6 +93,14 @@ export function messageRole(e: ActivityEvent): Role {
 /** Approvals and failures open their group and are never merged with others. */
 const attention = (e: ActivityEvent) => e.type === "PermissionRequest" || e.type === "PostToolUseFailure" || e.type === "StopFailure" || e.type === "Interrupt";
 
+const DETAIL_EVENTS = new Set([
+  "AgentThinking", "PreToolUse", "ToolProgress", "PostToolUse", "PostToolUseFailure", "CommandExecution",
+  "SessionStart", "SessionEnd", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "TaskStarted",
+]);
+
+export const isDetailedActivityEvent = (e: ActivityEvent) =>
+  DETAIL_EVENTS.has(e.type ?? "") || (e.type === "Stop" && !messageRole(e));
+
 const openCodeCompaction = (e: ActivityEvent) => e.source === "opencode_native"
   && (e.type === "PreCompact" || e.type === "PostCompact" || e.type === "CompactFailure" || e.type === "CompactCancelled");
 
@@ -368,9 +376,13 @@ function outputOf(e: ActivityEvent): () => string {
 /** An operational event as an expanded tool row shows it; its output stays in the event. */
 function toolEvent(e: ActivityEvent): ToolEvent {
   const process = typeof e.process_id === "string" && e.process_id ? e.process_id : undefined;
+  const tool = e.tool?.toLowerCase();
+  const icon = tool === "read" || tool === "read_file" || tool === "view_image" ? "eye"
+    : tool === "edit" || tool === "write" || tool === "apply_patch" ? "pencil"
+    : tool === "bash" || tool === "exec_command" || e.type === "CommandExecution" ? "terminal" : "settings";
   return {
     label: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}${childEvent(e) ? tr(" (subagent %1)", e.agent_id) : ""}`,
-    at: timeText(e.at), size: (e.detail ?? "").length, process, detail: outputOf(e),
+    icon, at: timeText(e.at), size: (e.detail ?? "").length, process, detail: outputOf(e),
   };
 }
 
@@ -398,7 +410,8 @@ function recordedContext(summary: Record<string, unknown> | undefined): Transcri
 
 const PROMPTS = new Set(["UserPromptSubmit", "UserPromptQueued", "TurnStarted"]);
 const OUTBOX_SOURCE = "zerus_outbox";
-const LOCAL_STAMP: Record<LocalMessage["status"], string> = { sending: trNoop("Sending…"), error: trNoop("Not sent"), sent: trNoop("Submitted to terminal") };
+const LOCAL_STAMP: Record<LocalMessage["status"], string> = { sending: trNoop("Sending…"), error: trNoop("Not sent"), sent: trNoop("Sent") };
+const TERMINAL_SUBMITTED = trNoop("Submitted to terminal");
 const OPENCODE_SOURCE = "opencode_native";
 const CLAUDE_OUTBOX_SOURCE = "zerus_claude_outbox";
 const DSH_OUTBOX_SOURCE = "zerus_dsh_outbox";
@@ -445,6 +458,8 @@ export function localItem(row: LocalMessage, summary?: Record<string, unknown>):
     id: row.id,
     stamp: failed && row.uncertain ? tr("Delivery not confirmed")
       : tr(row.status === "sent" && row.source === OPENCODE_SOURCE ? OPENCODE_SUBMITTED : LOCAL_STAMP[row.status] ?? LOCAL_STAMP.sent),
+    stampHint: row.status === "sent" && row.source !== OPENCODE_SOURCE
+      ? row.codex_task_queue_id ? tr("Accepted into the Codex queue") : tr(TERMINAL_SUBMITTED) : undefined,
     error: failed ? row.error : "",
     uncertain: failed && row.uncertain,
     actions,
@@ -806,7 +821,7 @@ export function mergeRoutes(events: readonly ActivityEvent[], routes: readonly R
   const out: DisplayEvent[] = events.slice();
   for (const route of [...routes].sort((a, b) => a.at - b.at)) {
     const line: RouteLine = { requestId: route.requestId, role: route.role, child: route.child.name, reference: route.child.reference,
-      parent: route.parent.name, preview: route.question.preview, ...(route.outcome ? { outcome: route.outcome } : {}) };
+      parent: route.parent.name, parentId: route.parent.sessionId, childId: route.child.sessionId, preview: route.question.preview, ...(route.outcome ? { outcome: route.outcome } : {}) };
     const event: DisplayEvent = { type: "QuestionRoute", at: route.at, activity_display_key: `route-${route.requestId}`, [ROUTE]: line };
     const text = route.text;
     const folds = text === undefined ? [] : out.flatMap((e, i) => !routeOf(e) && e.type !== "LocalMessage" && e.source !== "hgs_voice"
@@ -826,9 +841,9 @@ export function mergeRoutes(events: readonly ActivityEvent[], routes: readonly R
   return out;
 }
 
-function detachedHistory(summary?: Record<string, unknown>): TranscriptItem[] | undefined {
+function detachedHistory(summary?: Record<string, unknown>, detailed = true): TranscriptItem[] | undefined {
   if (summary?.inherited_history_detached === true && Array.isArray(summary.inherited_history)) {
-    return transcriptItems(summary.inherited_history);
+    return transcriptItems(summary.inherited_history, undefined, false, detailed);
   }
 }
 
@@ -855,7 +870,7 @@ function pingStop(events: readonly ActivityEvent[], from: number): number {
 }
 
 /** Journal identity stays intact in the store; only rendered rows adopt a send's key. */
-function transcriptItems(events: readonly ActivityEvent[], summary?: Record<string, unknown>, context = false): TranscriptItem[] {
+function transcriptItems(events: readonly ActivityEvent[], summary?: Record<string, unknown>, context = false, detailed = true): TranscriptItem[] {
   const items: TranscriptItem[] = context ? recordedContext(summary) : [];
   // A fork's history from its sources (zerus-b4qk): each source's rows under
   // its own label, then a marker where this session's own activity begins.
@@ -866,10 +881,12 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
   };
   for (let i = 0; i < events.length;) {
     const e = events[i];
+    const warm = e.turn_origin === "keep_warm" || e.origin === "keep_warm";
+    if (!detailed && !warm && isDetailedActivityEvent(e)) { i++; continue; }
     const id = typeof e.activity_display_key === "string" ? e.activity_display_key : eventKey(e);
     if (e.inherited_from !== source) {
       inherit();
-      if (e.inherited_from) items.push({ id: `inherited-${id}`, kind: "context", at: "", body: tr("Inherited from %1: the history this fork began from", e.inherited_from) });
+      if (e.inherited_from) items.push({ id: `inherited-${id}`, kind: "context", at: "", mentions: [{ name: e.inherited_from }], body: tr("Inherited from %1: the history this fork began from", e.inherited_from) });
       else if (source) items.push({ id: `forked-${id}`, kind: "context", at: "", body: tr("Forked here: this session's own activity continues below") });
       source = e.inherited_from;
       marked = items.length;
@@ -884,10 +901,10 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     const route = routeOf(e);
     if (route) {
-      items.push({ id, kind: "receipt", at, sender: route.outcome === "not_sent" ? tr("Question not sent to %1", route.parent.split("/").at(-1) ?? route.parent) : route.outcome === "uncertain" ? tr("Question delivery to %1 uncertain", route.parent.split("/").at(-1) ?? route.parent) : route.role === "child" ? tr("Question sent to the parent session") : tr("Question from a child session"), route });
+      items.push({ id, kind: "receipt", at, tone: route.outcome === "not_sent" ? "error" : route.outcome === "uncertain" ? "review" : "peer", sender: route.outcome === "not_sent" ? tr("Question not sent to %1", route.parent.split("/").at(-1) ?? route.parent) : route.outcome === "uncertain" ? tr("Question delivery to %1 uncertain", route.parent.split("/").at(-1) ?? route.parent) : route.role === "child" ? tr("Question sent to the parent session") : tr("Question from a child session"), route });
       i++; continue;
     }
-    if (e.turn_origin === "keep_warm" || e.origin === "keep_warm") {
+    if (warm) {
       // A keep-warm ping is not the person's message: its prompt, the reply
       // and its Stop are one dim row. An untagged provider copy of the reply
       // before the ping's Stop folds in too; a row without its prompt hides.
@@ -902,7 +919,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
         if (body && (n.origin === "keep_warm" || messageRole(n) === "assistant") && lines[lines.length - 1] !== body) lines.push(body);
         if (j === stop) { j++; break; }
       }
-      if (e.origin === "keep_warm") items.push({ id, kind: "warm", at, title: tr("Cache kept warm"), lines });
+      if (detailed && e.origin === "keep_warm") items.push({ id, kind: "warm", at, title: tr("Cache kept warm"), lines });
       i = j; continue;
     }
     if (e.type === "SessionCleared") {
@@ -910,7 +927,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       i++; continue;
     }
     if (openCodeCompaction(e)) {
-      items.push({ id, kind: "report", at, title: eventTitle(e.type), body: e.detail });
+      items.push({ id, kind: "report", at, tone: e.type === "CompactFailure" ? "error" : "quiet", title: eventTitle(e.type), body: e.detail });
       i++; continue;
     }
     if (e.type === "AgentThinking") {
@@ -920,7 +937,8 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     if (role === "notice") {
       const child = e.child_policy_advisory?.child?.name;
       if (e.type === "Notification" && e.source === "zerus_child_policy" && typeof child === "string" && child) {
-        items.push({ id, kind: "system", at, sender: tr("Child provider refusal"),
+        items.push({ id, kind: "system", at, tone: "error", sender: tr("Child provider refusal"),
+          mentions: [{ name: child, sessionId: e.child_policy_advisory?.child.session_id, conversation: e.child_policy_advisory?.child.conversation_id }],
           body: tr("The provider blocked a request in %1.", child) });
         i++; continue;
       }
@@ -930,7 +948,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
         const body = assignment.change === "assigned" ? tr("Assigned %1", name)
           : assignment.change === "changed" ? tr("Changed to %1", name)
           : tr("Removed advisor %1", name);
-        items.push({ id, kind: "system", at, sender: tr("Advisor"), body });
+        items.push({ id, kind: "system", at, tone: "peer", mentions: [{ name, reference: assignment.advisor_reference }], sender: tr("Advisor"), body });
         i++; continue;
       }
       const advisor = e.advisor_consultation;
@@ -943,7 +961,9 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
           typeof advisor.requester_name === "string" && advisor.requester_name
             ? tr("Requested by %1", advisor.requester_name)
             : undefined;
-        items.push({ id, kind: "system", at, sender: tr("Advisor consultation"),
+        items.push({ id, kind: "system", at, tone: "peer", sender: tr("Advisor consultation"),
+          mentions: [{ name: advisor.advisor_name, reference: advisor.advisor_reference },
+            ...(requester ? [{ name: advisor.requester_name, reference: advisor.requester_reference }] : [])],
           body: [
             `${advisorOutcomeLabel(advisor.outcome)} — ${tr("with %1 (%2)", advisor.advisor_name, advisor.advisor_agent)}`,
             ...(requester ? [requester] : []),
@@ -953,13 +973,14 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
         i++; continue;
       }
       const report = typeof e.report === "string" ? e.report : "";
-      if (e.origin === "subagent_report") items.push({ id, kind: "report", at, title: preview(e.detail) || tr("Subagent report"), body: report || e.detail, sender: e.sender || undefined });
-      else {
+      const mentions = typeof e.sender === "string" && e.sender ? [{ name: e.sender, reference: e.sender_reference }] : undefined;
+      if (e.origin === "subagent_report") items.push({ id, kind: "report", at, tone: "peer", mentions, title: preview(e.detail) || tr("Subagent report"), body: report || e.detail, sender: e.sender || undefined });
+      else if (e.origin === "peer_message") {
         // A session's message may carry a team header (Qt reads it inside the envelope).
-        const notice = e.origin === "peer_message" ? systemNotice(report || e.detail || "") : undefined;
-        items.push({ id, kind: "system", at, sender: notice?.from ?? (e.origin === "peer_message" ? tr("Message from %1", e.sender ?? tr("another session")) : tr("Background task")), body: report || e.detail, notice,
-          teamNotice: notice ? notice.from !== "You" : e.origin === "peer_message" });
-      }
+        const notice = systemNotice(report || e.detail || "");
+        items.push({ id, kind: "system", at, tone: "peer", mentions, mentionsInHeader: true, sender: notice?.from ?? tr("Message from %1", e.sender ?? tr("another session")), body: report || e.detail, notice,
+          teamNotice: notice ? notice.from !== "You" : true });
+      } else items.push({ id, kind: "system", at, sender: tr("Background task"), body: report || e.detail, teamNotice: false });
       i++; continue;
     }
     if (role === "user" && e.source === "hgs_voice") {
@@ -967,9 +988,9 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       i++; continue;
     }
     if (e.type === "LocalMessage" && role === "user") {
-      // The stamp stands in for the time and the receipt (ActivityView.cpp:1053-1055).
+      // Use the original local submission time even while its status is changing.
       const row = e.local as LocalMessage;
-      items.push({ id: `local-${row.id}`, kind: "user", at: "", body: row.text, attachments: attachments(e), local: localItem(row, summary) });
+      items.push({ id: `local-${row.id}`, kind: "user", at, body: row.text, attachments: attachments(e), local: localItem(row, summary) });
       i++; continue;
     }
     // Task 208: what Zerus pasted into the session (a team message, a doorbell)
@@ -983,7 +1004,9 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     if (role) {
       let receipt: string | undefined;
+      let receiptHint: string | undefined;
       let receiptUnconfirmed = false;
+      let receiptQueued = false;
       let inbox: InboxItem | undefined;
       let displayTime = at;
       // OpenCode reports its inbox: a waiting message is queued, and after
@@ -995,7 +1018,8 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
         receipt = receiptUnconfirmed ? tr("Delivery not confirmed") : tr("Sent");
       } else if (role === "user" && (codexTerminalReceiptId(e) || (e as DisplayEvent)[TERMINAL_ACK]
         || (e.source === "hgs_delivery" && (e.codex_terminal === true || e.claude_terminal === true || e.claude_queued_outbox === true)))) {
-        receipt = tr("Submitted to terminal");
+        receipt = tr("Sent");
+        receiptHint = tr(TERMINAL_SUBMITTED);
       } else if (delivery === "queued" || delivery === "not_delivered") {
         receipt = delivery === "queued" ? tr("Queued") : tr("Not delivered");
         const messageId = typeof e.message_id === "string" ? e.message_id : "";
@@ -1012,6 +1036,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
           const next = events[j];
           if ((next.type === "UserPromptSubmit" || next.type === "TurnStarted") && next.detail === e.detail) accepted = true;
         }
+        receiptQueued = !accepted;
         receipt = accepted ? tr("Sent") : tr("Queued at this time");
       }
       // An answer to a question card, or a message holding Codex replies (ActivityView.cpp:1036-1038).
@@ -1020,15 +1045,16 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
       const label = role !== "user" ? undefined : e.type === "UserPromptQueued" ? tr("You (queued)")
         : e.type === "QuestionAnswered" || replies ? tr("You (answer)") : undefined;
       items.push({ id, kind: role === "user" ? "user" : "agent", at: displayTime, body: role === "user" ? ownMessageText(e) : e.detail ?? "",
-        ...(role === "user" ? { bodyTruncated: ownMessageTruncated(e) } : {}),
+        ...(role === "user" ? { bodyTruncated: ownMessageTruncated(e) } : {}), ...(receiptQueued && { receiptQueued }),
         echoBody: typeof e.attachment_echo === "string" ? e.attachment_echo : undefined,
-        attachments: attachments(e), receipt, label, replies, ...(receiptUnconfirmed ? { receiptUnconfirmed } : {}), ...(inbox ? { inbox } : {}) });
+        attachments: attachments(e), receipt, ...(receiptHint ? { receiptHint } : {}), label, replies, ...(receiptUnconfirmed ? { receiptUnconfirmed } : {}), ...(inbox ? { inbox } : {}) });
       i++; continue;
     }
     // Adjacent operational events form one group; messages and attention stay boundaries.
     const group = [e];
     i++;
     while (i < events.length && group.length < GROUP_LIMIT && events[i].type !== "AgentThinking" && events[i].type !== "SessionCleared" && !routeOf(events[i]) && !(events[i] as QueueReceiptEvent)[CODEX_QUEUE_RECEIPT] && !openCodeCompaction(events[i])
+      && (detailed || !isDetailedActivityEvent(events[i]))
       && events[i].inherited_from === e.inherited_from
       && !messageRole(events[i]) && !attention(e) && !attention(events[i])) group.push(events[i++]);
     const tools: string[] = [];
@@ -1044,7 +1070,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     const pictures = toolMedia(group.filter((g) => g.type === "PostToolUse").map((g) => ({ tool: g.tool ?? "", detail: g.detail ?? "" })));
     const shown = pictures.length ? pictures : undefined;
     if (group.length === 1) {
-      items.push({ id, kind: "tool", at: timeText(last.at), title: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}`, body: preview(e.detail), events: toolEvents, warn: attention(e), media: shown });
+      items.push({ id, kind: "tool", at: timeText(last.at), title: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}`, body: preview(e.detail), events: toolEvents, warn: attention(e), media: shown, tone: e.type === "PermissionRequest" ? "review" : e.type === "PostToolUseFailure" || e.type === "StopFailure" ? "error" : "quiet" });
     } else {
       const running = group.filter(event => event.type === "ToolProgress").length;
       const count = calls === 1 ? tr("1 tool call") : tr("%1 tool calls", calls);
@@ -1059,6 +1085,7 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
 
 type OutboxIdentity = Pick<OutboxItem, "run_id" | "conversation_id"> & { terminalOnly?: "queue" | "local" };
 interface OriginalChanges {
+  detailed?: boolean;
   removed?: readonly string[];
   removedNative?: readonly string[];
   terminalOnly?: readonly TerminalOutboxReceipt[];
@@ -1192,6 +1219,60 @@ function groupCodexBusyActivity(items: TranscriptItem[], events: readonly Activi
     requests.add(request);
   }
   return groups.size ? items.flatMap(item => groups.get(item.id) ?? (consumed.has(item.id) ? [] : [item])) : items;
+}
+
+/** Presentation only. Keep both records and never infer delivery from text.
+ * A terminal acknowledgement can fold beside a prompt. For an explicit
+ * task queue admission, leave the original in place and fold the adjacent
+ * prompt instead. The native queue ID is not a turn or journal identity. */
+function compactCodexTransportCopies(items: TranscriptItem[], events: readonly ActivityEvent[],
+  receipts: readonly TerminalOutboxReceipt[], local: readonly LocalMessage[],
+  summary?: Record<string, unknown>, scope?: OutboxIdentity): TranscriptItem[] {
+  if (!scope || scope.run_id !== summary?.run_id || scope.conversation_id !== summary?.conversation_id
+    || (!receipts.length && !local.some(row => row.codex_task_queue_id))) return items;
+  const pending = new Map(receipts.map(receipt => ["local-" + receipt.request_id, receipt]));
+  const admissions = new Map(local.filter(row => row.codex_task_queue_id && row.status === "sent" && !row.uncertain
+    && (row.source === OUTBOX_SOURCE || row.source === "zerus_terminal_status")
+    && row.message_id === row.id && !row.attachments.length).map(row => [row.id, row]));
+  type Original = { id: string; at: number; queued: boolean; next?: string };
+  const originals = new Map<string, Original[]>();
+  const shown = new Set<string>();
+  for (const [i, item] of items.entries()) {
+    if (item.kind !== "user") continue;
+    shown.add(item.id);
+    if (!item.body || item.codexBusyMatch || item.attachments?.length) continue;
+    const queue = item.local && admissions.get(item.local.id);
+    const receipt = terminalReceipt(item) ? pending.get(item.id) : undefined;
+    const source = queue ?? receipt;
+    const at = queue?.submitted_at ?? receipt?.queued_at;
+    if (!source || source.run_id !== scope.run_id || source.conversation_id !== scope.conversation_id
+      || source.attachments.length || source.text !== item.body || typeof at !== "number" || !Number.isFinite(at) || at <= 0) continue;
+    const entry = { id: item.id, at, queued: !!queue, next: items[i + 1]?.id };
+    const same = originals.get(item.body);
+    if (same) same.push(entry); else originals.set(item.body, [entry]);
+  }
+  if (!originals.size) return items;
+  const unique = new Map<Original, string | null>();
+  for (const event of events) {
+    if (event.type !== "UserPromptSubmit" || (event.source && event.source !== "journal")
+      || !event.codex_activity_turn || event.run_id !== scope.run_id || !exactOutboxScope(event, scope, summary)
+      || childEvent(event) || !ordinaryTurn(event) || event.inherited_from || event.activity_display_key || outboxReceiptId(event)
+      || event.codex_client_id || event.message_text_truncated !== false || event.attachments?.length || !shown.has(eventKey(event))) continue;
+    const at = eventAt(event);
+    const matches = originals.get(ownMessageText(event))?.filter(row => at >= row.at && at - row.at <= (row.queued ? NEAREST : 2)) ?? [];
+    for (const row of matches) unique.set(row, matches.length === 1 && !unique.has(row) ? eventKey(event) : null);
+  }
+  const compact = new Map<string, "queue" | "terminal">();
+  for (const [row, prompt] of unique) {
+    if (!prompt) continue;
+    if (!row.queued) compact.set(row.id, "terminal");
+    else if (row.next === prompt) compact.set(prompt, "queue");
+  }
+  return compact.size ? items.map(item => {
+    const kind = compact.get(item.id);
+    if (kind === "queue") return { ...item, compactCodexInput: true };
+    return kind === "terminal" ? { ...item, compactTerminalReceipt: true } : item;
+  }) : items;
 }
 /** Resolve a direct terminal receipt through the typed Claude transcript. */
 function directClaudePromptMatcher(events: readonly ActivityEvent[], summary: Record<string, unknown>) {
@@ -1451,7 +1532,7 @@ function placeOriginals(positions: Map<string, OriginalRow>, items: readonly Tra
         const previous = old.attachments?.[index];
         return previous?.name === file.name ? { ...previous, ...file } : file;
       }) ?? old.attachments;
-      item = { ...item, at: old.at || item.at, attachments: files,
+      item = { ...item, at: old.at || item.at, queuedAt: old.queuedAt ?? item.queuedAt, attachments: files,
         echoBody: old.attachments?.length ? undefined : item.echoBody };
       original.item = item;
     } else {
@@ -1518,7 +1599,8 @@ export function createTranscriptProjection() {
     reset() { recent.clear(); bindings.clear(); outboxRequests.clear(); positions.clear(); directProofs.clear(); },
     build(given: readonly ActivityEvent[], summary?: Record<string, unknown>, local: readonly LocalMessage[] = [],
       routes: readonly RouteActivity[] = [], outbox: readonly OutboxItem[] = [], changes: OriginalChanges = {}): TranscriptItem[] {
-      const detached = detachedHistory(summary);
+      const detailed = changes.detailed ?? true;
+      const detached = detachedHistory(summary, detailed);
       if (detached) return detached;
       const discarded = new Set(changes.removed);
       const nativeDiscarded = new Set(changes.removedNative);
@@ -1614,7 +1696,24 @@ export function createTranscriptProjection() {
         return event.activity_display_key === id && proof?.request === request
           && proof.run === run && sameClaudeInput(proof.input, input);
       };
+      // The exact Codex prompt can beat the attachment page (and that page
+      // can later rotate out). Its terminal text includes private host paths.
+      // Keep the author's text on the already bound row. Only a receipt can
+      // supply an openable file reference, never a path from the prompt.
+      const attachmentText = new Map<string, string>();
+      for (const row of [...queued, ...terminalOnly]) {
+        if ("target_changed" in row && row.target_changed) continue;
+        if (row.attachments?.length && row.text !== undefined) attachmentText.set(row.request_id, row.text);
+      }
       const aliased = bindOriginals(provider, outboxRequests, summary, conflicts, prior).map(event => {
+        const request = codexTerminalReceiptId(event);
+        if (request && outboxRequests.has(request) && event.activity_display_key === `local-${request}` && !event.attachments?.length
+          && !conflicts.has(event.activity_display_key) && !event.inherited_from && (!event.attachment_request_id || event.attachment_request_id === request)) {
+          const previous = positions.get(event.activity_display_key)?.item;
+          const text = attachmentText.get(request) ?? (previous?.attachments?.length
+            ? previous.outbox ? previous.outbox.text : previous.body : undefined);
+          if (text !== undefined) return { ...event, detail: text, message_text: text, message_text_truncated: false };
+        }
         if (event.activity_display_key || outboxReceiptId(event)) return event;
         const key = keyFor(event, eventKey(event)), id = bindings.get(key);
         if (!id || conflicts.has(id)) return event;
@@ -1636,17 +1735,18 @@ export function createTranscriptProjection() {
       const files = mergeDirectClaudeAttachments(mergeAttachmentMessages(events, summary, undefined, exact),
         directClaude, summary, scope, remember, cached, prior);
       const timeline = mergeRoutes(files, routes);
-      const verified = mergeCodexQueueReceipts(timeline, summary, [...local, ...missing], receiptFiles);
-      const items = transcriptItems(verified, summary, !provider.length);
+      const originals = [...local, ...missing];
+      const verified = mergeCodexQueueReceipts(timeline, summary, originals, receiptFiles);
+      const items = transcriptItems(verified, summary, !provider.length, detailed);
       // Waiting entries appear at the live end in FIFO order. Legacy
       // entries without a timestamp keep their place as well.
-      for (const row of queued) items.push({ id: `local-${row.request_id}`, kind: "user", at: timeText(row.queued_at),
+      for (const row of queued) items.push({ id: `local-${row.request_id}`, kind: "user", at: timeText(row.queued_at), queuedAt: row.queued_at,
         body: row.text ?? row.preview, attachments: attachments({ attachments: row.attachments }), outbox: row });
       for (const row of terminalOnly) {
         const receipt: TerminalReceiptItem = {
           id: `local-${row.request_id}`, kind: "user", at: timeText(row.queued_at ?? undefined),
           body: row.text ?? row.preview, attachments: attachments({ attachments: row.attachments }),
-          receipt: tr("Submitted to terminal"), [TERMINAL_RECEIPT]: true,
+          receipt: tr("Sent"), receiptHint: tr(TERMINAL_SUBMITTED), [TERMINAL_RECEIPT]: true,
         };
         items.push(receipt);
       }
@@ -1659,11 +1759,12 @@ export function createTranscriptProjection() {
         trimBindings();
         return groupCodexBusyActivity(items, verified, summary, scope, discarded);
       }
-      // Include inherited Watch rows in native occurrence-time provenance.
+      // Native transcript rows have occurrence times even without journal
+      // sequence numbers. They also anchor outgoing rows inserted around them.
       const journalTimes = new Map(provider.filter(event => opencodePromptId(event)
-        || (eventAt(event) > 0 && !!event.inherited_from && PROVIDER_SOURCES.has(event.source ?? ""))
+        || (eventAt(event) > 0 && PROVIDER_SOURCES.has(event.source ?? ""))
         || (Number.isSafeInteger(event.seq) && event.seq! > 0
-          && (!event.source || event.source === "journal" || PROVIDER_SOURCES.has(event.source) || event.source === "dsh_native"
+          && (!event.source || event.source === "journal" || event.source === "dsh_native"
             || (event.source === "zerus_advisor" && event.type === "Notification"
               && (event.advisor_assignment || event.advisor_consultation)))))
         .map(event => [keyFor(event, eventKey(event)), eventAt(event)]));
@@ -1671,6 +1772,10 @@ export function createTranscriptProjection() {
       for (const event of verified) {
         const key = eventKey(event);
         const display = typeof event.activity_display_key === "string" ? event.activity_display_key : key;
+        if ((event as QueueReceiptEvent)[CODEX_QUEUE_RECEIPT]) {
+          displayTimes.set(display, eventAt(event));
+          continue;
+        }
         if (event.source === "hgs_delivery") {
           if (event.message_id && display === key) {
             const proof = prior.get(event.message_id);
@@ -1685,9 +1790,9 @@ export function createTranscriptProjection() {
       }
       const placed = placeOriginals(positions, items, active, discarded, conflicts, displayTimes, separateReceipts);
       const grouped = groupCodexBusyActivity(placed, verified, summary, scope, discarded);
-      const projected = hideProvenClaudeCopies(grouped, verified, summary, [...local, ...missing], scope, remember);
+      const projected = hideProvenClaudeCopies(grouped, verified, summary, originals, scope, remember);
       trimBindings();
-      return projected;
+      return compactCodexTransportCopies(projected, verified, terminalOnly, originals, summary, scope);
     },
   };
 }

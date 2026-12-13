@@ -78,7 +78,7 @@ describe("motion styles", () => {
 
   it("stops each working indicator under both settings", () => {
     const working = stopped('data-animate-activity="0"', /animation:\s*none/);
-    expect(working).toEqual(expect.arrayContaining([".sbadge.k-working .sb-mark::after", ".gb-count.working", ".typing i"]));
+    expect(working).toEqual(expect.arrayContaining([".sbadge.k-working .sb-mark::after", ".gb-count.working", ".cmp-working-flower"]));
     const reduced = stopped('data-reduce-motion="1"', /animation:\s*none/);
     expect(working.filter((s) => !reduced.includes(s))).toEqual([]);
   });

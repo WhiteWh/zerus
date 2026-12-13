@@ -89,6 +89,7 @@ pub enum Lane {
     Read,
     /// A shared notification change: Qt tracks these apart from `m_pending`.
     Notifications,
+    Favorite,
     /// A Keep cache warm change.
     KeepWarm,
     /// A change of where a child's questions go (zerus-sa9qn.32).
@@ -1470,20 +1471,37 @@ pub async fn dispatch_as(
     action: Action,
     request_id: String,
 ) -> Result<Outcome, String> {
+    dispatch_composer_as(state, target, action, request_id, None).await
+}
+
+pub(crate) async fn dispatch_composer_as(
+    state: &Actions,
+    target: Target,
+    action: Action,
+    request_id: String,
+    service: Option<Arc<crate::desktop_service::Service>>,
+) -> Result<Outcome, String> {
     if crate::desktop_service::mode() && matches!(action, Action::MarkRead { .. }) {
         return Err("Read marks are unavailable until the background service is ready.".into());
     }
     if blocked() {
         return Ok(failed(REPLAY_NEEDS_HGS));
     }
+    let service = service.filter(|_| matches!(action, Action::Send { agent_id: None, .. }));
+    let original = target.clone();
     dispatch_with_plan(
         state,
         target,
         action,
         request_id,
-        |hgs, inv, read| match read {
-            Some(read) => read.run(hgs, inv),
-            None => run(hgs, inv),
+        move |hgs, inv, read| {
+            if let (Some(service), Some(id), Some(stdin)) = (&service, &inv.request_id, &inv.stdin) {
+                crate::desktop_service::deferred_send::composer_input(Some(service.clone()), &original, id, stdin);
+            }
+            match read {
+                Some(read) => read.run(hgs, inv),
+                None => run(hgs, inv),
+            }
         },
         None,
     )
@@ -1499,6 +1517,7 @@ pub(crate) async fn dispatch_outbox_as(
     action: Action,
     request_id: String,
     admission: crate::composer::OutboxAdmission,
+    service: Option<Arc<crate::desktop_service::Service>>,
 ) -> Result<Option<Outcome>, String> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1509,6 +1528,7 @@ pub(crate) async fn dispatch_outbox_as(
         return Err("Expected a guarded Send.".into());
     }
     let probe = session_selector::probe(&target.computer);
+    let composer_target = target.clone();
     let request = request_id.clone();
     let unoffered = Arc::new(AtomicBool::new(false));
     let was_unoffered = Arc::clone(&unoffered);
@@ -1523,6 +1543,9 @@ pub(crate) async fn dispatch_outbox_as(
             }
             if inv.request_id.as_deref() != Some(request.as_str()) {
                 return zerus_client_core::Exit::StartFailed("Guarded Send changed.".into());
+            }
+            if let Some(stdin) = &inv.stdin {
+                crate::desktop_service::deferred_send::composer_input(service.clone(), &composer_target, &request, stdin);
             }
             let admission = admission.clone();
             let unoffered = Arc::clone(&unoffered);
@@ -2154,6 +2177,27 @@ pub async fn set_notifications(
     Ok(confirmed)
 }
 
+/// A star is a preference on the session host. It cannot change a read mark.
+#[tauri::command]
+pub async fn set_session_favorite(
+    state: State<'_, Actions>,
+    target: Target,
+    session_id: String,
+    favorite: bool,
+    expected_revision: i64,
+) -> Result<i64, String> {
+    if blocked() {
+        return Err(REPLAY_NEEDS_HGS.into());
+    }
+    let _claim = state.claim_lane_checked(&target.computer, &target.name, Lane::Favorite)?;
+    let hgs = default_hgs();
+    tauri::async_runtime::spawn_blocking(move || {
+        zerus_client_core::favorite::change(&hgs, &target, &session_id, favorite, expected_revision)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Turns Keep cache warm on (1 to 7 hours or always) or off for a session and
 /// returns the host's confirmed `keep_warm`. One change per session at a time,
 /// in its own lane (`Err("busy")` otherwise); the core probes `hgs --help`.
@@ -2414,6 +2458,22 @@ pub async fn select_advisor(
         &computer,
         serde_json::json!({"op": "select", "requester": requester, "reference": reference}),
     ).await.map(|_| ())
+}
+
+/// Change the reviewed set of assignments on the advisor's own computer.
+#[tauri::command]
+pub async fn replace_advisor(
+    computer: String,
+    advisor: String,
+    reference: String,
+    revision: String,
+) -> Result<usize, String> {
+    let response = advisor_call(
+        &computer,
+        serde_json::json!({"op":"replace", "advisor":advisor, "reference":reference, "revision":revision}),
+    ).await?;
+    response["replaced"].as_u64().and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| "The advisor replacement result is unknown.".to_owned())
 }
 
 /// Clear one saved session's advisor assignment.

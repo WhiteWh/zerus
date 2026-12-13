@@ -50,25 +50,37 @@ fn readable(format: cpal::SampleFormat) -> Option<SampleFormat> {
     }
 }
 
-fn choose(device: &cpal::Device) -> Option<(cpal::StreamConfig, cpal::SampleFormat)> {
-    let ranges: Vec<_> = device
-        .supported_input_configs()
-        .map(Iterator::collect)
-        .unwrap_or_default();
+type InputConfig = (cpal::StreamConfig, cpal::SampleFormat);
+
+fn choose(device: &cpal::Device) -> Result<InputConfig, cpal::ErrorKind> {
+    let ranges: Vec<_> = match device.supported_input_configs() {
+        Ok(ranges) => ranges.collect(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Err(error.kind());
+        }
+        Err(_) => Vec::new(),
+    };
     let wanted = ranges.iter().find(|range| {
         range.channels() == 1
             && range.sample_format() == cpal::SampleFormat::I16
             && range.contains_rate(SAMPLE_RATE)
     });
     if let Some(range) = wanted {
-        return Some((
+        return Ok((
             range.with_sample_rate(SAMPLE_RATE).config(),
             cpal::SampleFormat::I16,
         ));
     }
-    let preferred = device.default_input_config().ok()?;
+    let preferred = device
+        .default_input_config()
+        .map_err(|error| error.kind())?;
     if readable(preferred.sample_format()).is_some() {
-        return Some((preferred.config(), preferred.sample_format()));
+        return Ok((preferred.config(), preferred.sample_format()));
     }
     // A preferred format the converter cannot read: one it can, at the same
     // rate and channels.
@@ -90,6 +102,45 @@ fn choose(device: &cpal::Device) -> Option<(cpal::StreamConfig, cpal::SampleForm
         let config = range.with_sample_rate(preferred.sample_rate());
         (config.config(), config.sample_format())
     })
+    .ok_or(cpal::ErrorKind::UnsupportedConfig)
+}
+
+fn select_input(id: &str) -> Result<(cpal::Device, InputConfig), (Failure, &'static str)> {
+    let host = cpal::default_host();
+    let device = if id.is_empty() {
+        host.default_input_device()
+    } else {
+        id.parse::<cpal::DeviceId>()
+            .ok()
+            .and_then(|id| host.device_by_id(&id))
+    };
+    let device = device.ok_or((Failure::Other, UNAVAILABLE))?;
+    let chosen = choose(&device);
+    // The ALSA default can point to missing hardware while a sound server
+    // still has a configured default input. Keep it a system-default choice.
+    #[cfg(target_os = "linux")]
+    if id.is_empty() && matches!(chosen, Err(cpal::ErrorKind::DeviceNotAvailable)) {
+        for route in ["pipewire", "pulse"] {
+            let id = cpal::DeviceId::new(cpal::HostId::Alsa, route);
+            let Some(device) = host.device_by_id(&id) else {
+                continue;
+            };
+            match choose(&device) {
+                Ok(config) => return Ok((device, config)),
+                Err(cpal::ErrorKind::PermissionDenied) => {
+                    return Err((Failure::PermissionDenied, DENIED));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    chosen
+        .map(|config| (device, config))
+        .map_err(|kind| match kind {
+            cpal::ErrorKind::DeviceNotAvailable => (Failure::Other, UNAVAILABLE),
+            cpal::ErrorKind::PermissionDenied => (Failure::PermissionDenied, DENIED),
+            _ => (Failure::Other, UNSUPPORTED),
+        })
 }
 
 fn opening(error: &cpal::Error) -> (Failure, &'static str) {
@@ -108,16 +159,7 @@ pub(crate) fn open(
     mut bytes: impl FnMut(Vec<u8>) + Send + 'static,
     mut failed: impl FnMut() + Send + 'static,
 ) -> Result<(cpal::Stream, InputFormat), (Failure, &'static str)> {
-    let host = cpal::default_host();
-    let device = if id.is_empty() {
-        host.default_input_device()
-    } else {
-        id.parse::<cpal::DeviceId>()
-            .ok()
-            .and_then(|id| host.device_by_id(&id))
-    };
-    let device = device.ok_or((Failure::Other, UNAVAILABLE))?;
-    let (config, raw) = choose(&device).ok_or((Failure::Other, UNSUPPORTED))?;
+    let (device, (config, raw)) = select_input(id)?;
     let format = InputFormat {
         sample_rate: config.sample_rate,
         channels: config.channels,
@@ -134,4 +176,63 @@ pub(crate) fn open(
         .map_err(|error| opening(&error))?;
     stream.play().map_err(|error| opening(&error))?;
     Ok((stream, format))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{env, fs, path::PathBuf, process::Command};
+
+    #[test]
+    fn a_missing_alsa_default_uses_the_sound_server_only_for_system_default() {
+        const CHILD: &str = "ZERUS_ALSA_ROUTE_FIXTURE_CHILD";
+        const CASE: &str =
+            "device::tests::a_missing_alsa_default_uses_the_sound_server_only_for_system_default";
+        if env::var_os(CHILD).is_some() {
+            let (device, _) = select_input("").expect("the sound server input is available");
+            assert_eq!(device.id().unwrap().id(), "pipewire");
+            assert!(matches!(
+                select_input("alsa:default"),
+                Err((Failure::Other, UNAVAILABLE))
+            ));
+            return;
+        }
+
+        struct Config(PathBuf);
+        impl Drop for Config {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let config = Config(env::temp_dir().join(crate::video::folder_name() + ".conf"));
+        fs::write(
+            &config.0,
+            r#"
+</usr/share/alsa/alsa.conf>
+!@hooks []
+pcm.!default {
+    type empty
+    slave.pcm "missing-draft-test-pcm"
+    hint { show on description "Unavailable fixture" }
+}
+pcm.!pipewire {
+    type null
+    hint { show on description "Synthetic PipeWire input" }
+}
+"#,
+        )
+        .unwrap();
+        let result = Command::new(env::current_exe().unwrap())
+            .args(["--exact", CASE, "--nocapture"])
+            .env(CHILD, "1")
+            .env("ALSA_CONFIG_PATH", &config.0)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }

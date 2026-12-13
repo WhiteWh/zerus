@@ -346,7 +346,7 @@ class NativeClaudeSettings(unittest.TestCase):
         injection = (
             "if args[:1]==['send-keys'] and args[-1:] == ['Enter']:\n"
             ' screen=subprocess.check_output(' + repr(capture) + ',text=True)\n'
-            " if 'Select model' in screen and 'Enter to expand' in screen:\n"
+            " if 'Select model' in screen and 'enter to expand' in screen.lower():\n"
             '  pathlib.Path(' + repr(str(ignored)) + ").write_text('ignored once')\n"
             '  sys.exit(0)\n')
         logger.write_text(logger.read_text().replace('sys.exit(subprocess.call(',

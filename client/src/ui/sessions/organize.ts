@@ -1,3 +1,4 @@
+import type { ListLayout } from "./list-layout";
 import { batch, createSignal } from "solid-js";
 import { listRows, type Row } from "./model";
 import { archive } from "../../store/archive";
@@ -18,7 +19,7 @@ const cardKeys = () => listRows().filter((r) => r.type === "card").map((r) => r.
 
 export const multiCount = () => Object.values(multi).filter(Boolean).length;
 /** Ends a bulk selection, and its range: the next Shift key starts again from the open conversation (Qt's clearBulkSelection, zerus-m0dem). */
-export const clearMulti = () => batch(() => { anchor = cursor = undefined; for (const k of Object.keys(multi)) if (multi[k]) setMulti(k, false); });
+export const clearMulti = () => batch(() => { anchor = cursor = undefined; for (const k of Object.keys(multi)) if (multi[k]) setMulti(k, undefined); });
 /** A plain click or arrow on a card: a later range starts there. */
 export const setAnchor = (key: string) => { anchor = cursor = key; };
 
@@ -57,7 +58,7 @@ export function bulkSelect(key: string, additive: boolean, range: boolean) {
       const j = keys.indexOf(key);
       const i = keys.indexOf(from) < 0 ? j : keys.indexOf(from);
       const span = new Set(keys.slice(Math.min(i, j), Math.max(i, j) + 1));
-      if (!additive) for (const k of Object.keys(multi)) if (multi[k] && !span.has(k)) setMulti(k, false);
+      if (!additive) for (const k of Object.keys(multi)) if (multi[k] && !span.has(k)) setMulti(k, undefined);
       span.forEach((k) => setMulti(k, true));
       // Qt: an anchor that is no longer listed restarts at the target.
       anchor = i >= 0 ? keys[i] : from;
@@ -67,7 +68,7 @@ export function bulkSelect(key: string, additive: boolean, range: boolean) {
     // A toggle starts from the open conversation, which is already selected.
     const open = selectedKey();
     if (!multiCount() && open && open !== key) setMulti(open, true);
-    setMulti(key, !multi[key]);
+    setMulti(key, multi[key] ? undefined : true);
     anchor = cursor = key;
   });
 }
@@ -87,9 +88,9 @@ export const [drop, setDrop] = createSignal<Drop>();
 export const endDrag = () => batch(() => { setDragItem(undefined); setDrop(undefined); });
 
 /** SessionList::placement for a pointer at content offset `y` over row `overId`. */
-export function placement(rows: Row[], offsets: number[], heights: number[], overId: string | undefined, y: number, item: DragItem): Drop {
-  const end = rows.length ? offsets[rows.length - 1] + heights[rows.length - 1] : 0;
-  let i = overId ? rows.findIndex((r) => r.id === overId) : -1;
+export function placement(rows: Row[], layout: ListLayout, overId: string | undefined, y: number, item: DragItem): Drop {
+  const end = layout.total;
+  let i = overId ? (layout.get(overId) ?? -1) : -1;
   // The blank area after the list is an explicit move to the end of the Inbox, whichever project is the default (SessionList.cpp:482-484).
   if (i < 0) return item.kind === "group" ? { group: "", line: end, inset: 8 } : { group: INBOX, line: end, inset: 12 };
   // A subagent row is not a target of its own: the whole family is one session.
@@ -97,23 +98,23 @@ export function placement(rows: Row[], offsets: number[], heights: number[], ove
   const over = rows[i];
   const group = over.type === "header" || over.type === "container" ? over.project : over.type === "card" ? groupOf(over.session.key)
     : over.type === "creation" ? projectOf(over.creation, grouping()) : groupOf(over.parent.key);
-  const top = offsets[i];
-  let bottom = top + heights[i];
-  if (item.kind === "session") for (let n = i + 1; n < rows.length && rows[n].type === "child"; n++) bottom = offsets[n] + heights[n];
+  const top = layout.start(i);
+  let bottom = top + layout.height(i);
+  if (item.kind === "session") for (let n = i + 1; n < rows.length && rows[n].type === "child"; n++) bottom = layout.start(n + 1);
   const nextHeader = () => { let n = i + 1; while (n < rows.length && rows[n].type !== "header") n++; return n; };
   if (item.kind === "group") {
     // The upper half of a header places before its group; anything else, after it.
     if (over.type === "header" && y <= (top + bottom) / 2) return { group, before: group, line: top, inset: 8 };
     const n = nextHeader();
     const next = rows[n];
-    return next?.type === "header" ? { group, before: next.project, line: offsets[n], inset: 8 } : { group, line: end, inset: 8 };
+    return next?.type === "header" ? { group, before: next.project, line: layout.start(n), inset: 8 } : { group, line: end, inset: 8 };
   }
   // A session over a header moves into that project (frame around the band).
   if (over.type === "header") return { group, box: { top: top + 6, height: 30 } };
   // The middle of another card on the same computer nests the dragged session under it.
   const moving = catalog.rows[item.id];
   if (over.type === "card" && moving && nestable(moving, over.session)) {
-    const height = heights[i];
+    const height = layout.height(i);
     if (y > top + height * 0.3 && y < top + height * 0.7) return { group, nest: over.session.key, box: { top: top + 4, height: height - 10 } };
   }
   // An ended parent's container (zerus-sa9qn.17) is no rank position: the session moves into its project.

@@ -15,6 +15,7 @@ use zerus_client_core::account_actions::{
 use zerus_client_core::text::{Arg, Text};
 pub mod distribution;
 pub mod setup;
+pub mod usage_keys;
 
 #[derive(Default)]
 pub(super) struct Edits(Mutex<EditState>);
@@ -23,6 +24,7 @@ struct EditState {
     plans: VecDeque<(String, Plan)>,
     setups: VecDeque<(String, setup::Plan)>,
     distributions: VecDeque<(String, distribution::Plan)>,
+    usage_keys: VecDeque<(String, usage_keys::Plan)>,
     busy: bool,
 }
 struct Plan {

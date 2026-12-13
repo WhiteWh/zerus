@@ -44,7 +44,11 @@ internal class RelayResultStream(private val client: OkHttpClient) {
             sessions[key]?.let { finish(it, failed = false) }
         }
     }
-    fun available(connection: Connection): Boolean = synchronized(lock) { key(connection) in supported }
+    // Both admission and the cheaper caller preflight observe the same
+    // cooldown. Avoid opening the protected journal for a watch we cannot use.
+    private fun available(key: Key) = key in supported &&
+        cooldown[key]?.let { it - System.nanoTime() > 0 } != true
+    fun available(connection: Connection): Boolean = synchronized(lock) { available(key(connection)) }
 
     private inner class Session(val key: Key) : WebSocketListener() {
         val watches = linkedMapOf<String, Watch>()
@@ -85,12 +89,12 @@ internal class RelayResultStream(private val client: OkHttpClient) {
     private fun finish(session: Session, failed: Boolean) {
         if (sessions[session.key] !== session) return
         sessions.remove(session.key); session.idle?.cancel()
-        session.watches.values.forEach { it.ready.complete(false) }
-        session.socket?.cancel()
         if (failed) {
             cooldown[session.key] = System.nanoTime() + 30_000_000_000L
             while (cooldown.size > 8) cooldown.remove(cooldown.keys.first())
         }
+        session.watches.values.forEach { it.ready.complete(false) }
+        session.socket?.cancel()
     }
 
     fun close(connectionId: String? = null) = synchronized(lock) {
@@ -106,21 +110,27 @@ internal class RelayResultStream(private val client: OkHttpClient) {
     suspend fun ready(connection: Connection, id: String, timeoutMs: Long): Boolean {
         val key = key(connection)
         val pair = synchronized(lock) {
-            if (key !in supported) return false
-            if ((cooldown[key] ?: 0) > System.nanoTime()) return false
+            if (!available(key)) return false
             val session = sessions[key] ?: run {
                 if (sessions.size >= 8) return false
                 Session(key).also { next ->
                     sessions[key] = next
-                    val request = Request.Builder().url(key.url + "/v2/stream")
-                        .header("Authorization", "Bearer ${key.token}").build()
-                    next.socket = client.newWebSocket(request, next)
+                    try {
+                        val request = Request.Builder().url(key.url + "/v2/stream")
+                            .header("Authorization", "Bearer ${key.token}").build()
+                        next.socket = client.newWebSocket(request, next)
+                    } catch (_: RuntimeException) {
+                        finish(next, failed = true)
+                        return false
+                    }
+                    // A client may reject a new socket synchronously.
+                    if (sessions[key] !== next) return false
                 }
             }
             if (id !in session.watches && session.watches.size >= 16) return false
             session.idle?.cancel(); session.idle = null
-            val watch = session.watches.getOrPut(id) { Watch() }; watch.users++
-            session.publish()
+            val watch = session.watches.getOrPut(id) { Watch() }
+            if (++watch.users == 1) session.publish()
             session to watch
         }
         val (session, watch) = pair
@@ -128,10 +138,10 @@ internal class RelayResultStream(private val client: OkHttpClient) {
             return withTimeoutOrNull(timeoutMs) { watch.ready.await() } ?: false
         } finally {
             synchronized(lock) {
-                if (sessions[key] === session) {
-                    if (--watch.users == 0) session.watches.remove(id)
+                if (sessions[key] === session && --watch.users == 0) {
+                    session.watches.remove(id)
                     session.publish()
-                    if (session.watches.isEmpty()) session.idle = scope.launch {
+                    if (sessions[key] === session && session.watches.isEmpty()) session.idle = scope.launch {
                         delay(10_000)
                         synchronized(lock) {
                             if (session.watches.isEmpty()) finish(session, failed = false)

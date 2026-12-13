@@ -15,12 +15,13 @@ vi.mock("../../bridge", async (original) => ({ ...await original<object>(), gitR
   } },
 }));
 vi.mock("./model", async (original) => ({ ...await original<object>(), listRows: () => fixture.rows() }));
-vi.mock("@tanstack/solid-virtual", async () => {
+vi.mock("./list-viewport", async (original) => {
+  const view = await original<typeof import("./list-viewport")>();
   const { createSignal } = await import("solid-js");
   const [range, setRange] = createSignal(0); fixture.range = range; fixture.setRange = setRange;
-  return { createVirtualizer: (options: { count: number; getItemKey(n: number): string }) => ({
-    measure() {}, _willUpdate() {}, scrollToIndex() {}, getTotalSize: () => options.count * 94,
-    getVirtualItems: () => options.count ? [{ key: options.getItemKey(range()), start: range() * 94, index: range() }] : [],
+  return { ...view, listViewport: (layout: Parameters<typeof view.listViewport>[0]) => ({
+    ...view.listViewport(layout),
+    keys: () => Array.from({ length: Math.min(1, Math.max(0, layout().count - range())) }, (_, i) => layout().keyAt(range() + i)),
   }) };
 });
 import { SessionList } from "./SessionList";

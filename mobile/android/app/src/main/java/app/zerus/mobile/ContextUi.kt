@@ -40,8 +40,10 @@ import kotlinx.coroutines.delay
     val muted = Color(ContextPresentation.color(ContextTone.Muted, dark))
     val operation = model.contextOperation(target)
     val status = operation?.let { contextOperationLabel(it.operation, it.status) }.orEmpty()
+    val compact = shortWindow() &&
+        status.isBlank() && view.compactionSummary.isBlank()
     Surface(onClick = { details = true }, color = MaterialTheme.colorScheme.background,
-        modifier = Modifier.fillMaxWidth().height(48.dp)) {
+        modifier = Modifier.fillMaxWidth().height(if(compact) 28.dp else 48.dp)) {
         Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(view.summary, Modifier.weight(1f), color = Color(ContextPresentation.color(view.tone, dark)),
@@ -51,7 +53,7 @@ import kotlinx.coroutines.delay
                 Icon(Icons.Default.Info, "Context and cache details", Modifier.size(16.dp), tint = muted)
             }
             // Whether the conversation is current is the status strip's (zerus-a4mub.10), not this footer's.
-            Text(status.ifBlank { view.compactionSummary }.ifBlank { "Context and cache details" },
+            if (!compact) Text(status.ifBlank { view.compactionSummary }.ifBlank { "Context and cache details" },
                 color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

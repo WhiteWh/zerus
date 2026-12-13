@@ -310,7 +310,7 @@ mod read_pressure {
         assert!(interrupted.is_err());
         assert_eq!(f.connector.journal.pressure_fixture_row(&p.id), old);
         drop(f.connector);
-        let reopened = Journal::open(&state, "encrypted-test", now).unwrap();
+        let reopened = Journal::reopen_fixture(&state, "encrypted-test", now).unwrap();
         reopened.encrypted_init(now).unwrap();
         for _ in 0..8 {
             turn(&reopened, &profile, now, p.result.len(), used);

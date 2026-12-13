@@ -1,3 +1,4 @@
+import { previewRename } from "../../store/rename";
 import { TextInput } from "../lib/TextField";
 import { For, Show, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack } from "solid-js";
 import { Icon } from "../lib/icons";
@@ -199,14 +200,16 @@ function* listedRows(): Iterable<Session> {
   }
 }
 
-/**
- * The Rename dialog's call (Qt's renameSession, then writeDone): a rename
- * cancels a pending restore's follow (Qt clears m_restoreKey) and a success
- * reloads the archive pages (1917).
- */
-export function renameSession(row: ActionRow, newName: string): Promise<Outcome> {
-  cancelRestoreFollow();
-  return perform(row, { kind: "rename", new_name: newName, archive_id: row.archiveId ?? null }).then(refreshArchiveWhenDone);
+export async function renameSession(row: ActionRow, newName: string): Promise<Outcome> {
+  const action = { kind: "rename", new_name: newName, archive_id: row.archiveId ?? null } as const;
+  if (row.archiveId) {
+    cancelRestoreFollow();
+    return perform(row, action).then(refreshArchiveWhenDone);
+  }
+  const cancel = previewRename(row, newName);
+  const out = await perform(row, action);
+  if (out.outcome !== "done") cancel();
+  return out;
 }
 
 /** Qt's rename dialog: the agent and project stay; only the tag after them is edited. */
@@ -334,9 +337,9 @@ export function TerminateDialog(props: { row: ActionRow; close: () => void }) {
             .catch((error) => notify("error", String(error), true));
         } : undefined} /></Show>
         <Show when={offer()}>
-          <label class="check" style={{ "margin-top": "10px" }}><input type="checkbox" checked={remove()} onChange={(e) => setRemove(e.currentTarget.checked)} /> {tr("Remove the working folder after stopping")}</label>
+          <label class="check" style={{ "margin-top": "10px" }}><input type="checkbox" checked={remove()} onChange={(e) => setRemove(e.currentTarget.checked)} /> {programs().length ? tr("Stop programs using the folder and remove it") : tr("Remove the working folder after stopping")}</label>
           <Show when={remove()}><TerminationPrograms programs={programs()} /></Show>
-          <p class="hint" style={{ "margin-top": "6px" }}>{tr("Removal runs in the background after exact successful termination, only for a verified generated worktree. Unknown local data keeps the folder for review. Computer: %1", props.row.machine)}</p>
+          <p class="hint" style={{ "margin-top": "6px" }}>{programs().length ? tr("Archive cleanup keeps your branch and checks for local changes. This option also stops the listed programs on %1.", props.row.machine) : tr("Archive cleanup keeps your branch and checks for local changes on %1.", props.row.machine)}</p>
         </Show>
         <ChildSessions action="terminate" offer={children} checked={alsoChildren()} onChange={setAlsoChildren} />
       </div>

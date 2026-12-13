@@ -2,7 +2,19 @@ package app.zerus.mobile
 
 import android.content.Context
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -57,6 +69,27 @@ object NotificationSettings {
     private fun nextGeneration(value: Long) = if (value == Long.MAX_VALUE) 0 else value + 1
 }
 
+@Composable internal fun NotificationToggle(caption: String, checked: Boolean, enabled: Boolean = true,
+    hint: String = "", onChange: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val thumb by animateDpAsState(if (checked) 16.dp else 0.dp, label = "Notification switch")
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+        .padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(caption, color = if (enabled) colors.onSurface else colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium, fontSize = 13.sp, lineHeight = 17.sp)
+            if (hint.isNotBlank()) Text(hint, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
+        Box(Modifier.size(36.dp, 20.dp).alpha(if (enabled) 1f else .45f)
+            .background(if (checked) colors.primary else colors.outline, CircleShape).padding(3.dp)) {
+            Box(Modifier.offset(x = thumb).size(14.dp)
+                .background(if (checked) colors.onPrimary else colors.onSurfaceVariant, CircleShape))
+        }
+    }
+}
+
 @Composable internal fun NotificationTypeSettings(master: Boolean) {
     val context = LocalContext.current.applicationContext
     val preferences by NotificationSettings.state.collectAsState()
@@ -68,53 +101,86 @@ object NotificationSettings {
         try { NotificationSettings.load(context); ready = true }
         catch (_: Exception) { error = true }
     }
-    listOf(Triple(SessionAlertKind.Input, "Input and approvals", preferences.input),
+    val choices = listOf(Triple(SessionAlertKind.Input, "Input and approvals", preferences.input),
         Triple(SessionAlertKind.Optional, "Optional questions", preferences.optional),
         Triple(SessionAlertKind.Error, "Errors", preferences.errors),
-        Triple(SessionAlertKind.Finished, "Turn finished", preferences.finished)).forEach { (kind, caption, enabled) ->
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(caption, Modifier.weight(1f))
-            Switch(enabled, onCheckedChange = { value ->
-                saving = true
-                scope.launch {
-                    try { withContext(Dispatchers.IO) { NotificationSettings.set(context, kind, value) }; error = false }
-                    catch (_: Exception) { error = true }
-                    finally { saving = false }
+        Triple(SessionAlertKind.Finished, "Turn finished", preferences.finished))
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = if (maxWidth >= 328.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) 2 else 1
+        Column {
+            choices.chunked(columns).forEach { group ->
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    group.forEach { (kind, caption, checked) ->
+                        Box(Modifier.weight(1f)) {
+                            NotificationToggle(caption, checked, enabled = master && ready && !saving) { value ->
+                                if (saving) return@NotificationToggle
+                                saving = true
+                                scope.launch {
+                                    try { withContext(Dispatchers.IO) { NotificationSettings.set(context, kind, value) }; error = false }
+                                    catch (_: Exception) { error = true }
+                                    finally { saving = false }
+                                }
+                            }
+                        }
+                    }
                 }
-            }, enabled = master && ready && !saving)
+            }
         }
     }
     if (error) Text("Notification choices could not be saved. Try again.", style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.error)
 }
 
-/** One shared choice per workspace; the gateway computer's hgs stores it for every swarm desktop. */
+/** A gateway stores one delivery schedule shared by all computers in this workspace. */
 @Composable internal fun MobileDeliverySettings(model: ZerusViewModel) {
     if (model.connections.isEmpty()) return
-    Text("When I'm not at a computer, send notifications to my phone", Modifier.padding(start = 16.dp))
+    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
     model.connections.forEach { connection ->
         val gateway = model.mobileDeliveryGateway(connection.id)
         val action = model.mobileDeliveryAction(connection.id)
         val reason = model.mobileDeliveryReason(connection.id)
         val now = System.currentTimeMillis()
         val selected = MobileDelivery.shown(gateway?.mobileDelivery.orEmpty(), action, now)
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp).selectableGroup(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (model.connections.size > 1) Text(connection.displayName, style = MaterialTheme.typography.labelLarge)
-            MobileDelivery.values.forEach { value ->
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected = value == selected, enabled = reason.isBlank(),
-                    role = Role.RadioButton, onClick = { model.setMobileDelivery(connection.id, value) }),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(selected = value == selected, onClick = null, enabled = reason.isBlank())
-                    Spacer(Modifier.width(8.dp))
-                    Text(MobileDelivery.label(value))
-                }
-            }
-            Text(MobileDelivery.status(gateway?.name.orEmpty(), gateway?.mobileDelivery.orEmpty(), action, reason, now),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        DeliveryChoice(connection.displayName.takeIf { model.connections.size > 1 }, selected, reason.isBlank(),
+            MobileDelivery.status(gateway?.name.orEmpty(), gateway?.mobileDelivery.orEmpty(), action, reason, now),
+            connection.id) { value -> model.setMobileDelivery(connection.id, value) }
     }
-    if (model.mobileDeliveryError.isNotBlank()) Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    if (model.mobileDeliveryError.isNotBlank()) Row(verticalAlignment = Alignment.CenterVertically) {
         Text(model.mobileDeliveryError, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        TextButton(onClick = { model.dismissMobileDeliveryError() }) { Text("Dismiss") }
+        CompactAction("Dismiss") { model.dismissMobileDeliveryError() }
+    }
+}
+
+@Composable internal fun DeliveryChoice(workspace: String?, selected: String, enabled: Boolean,
+    status: String, identity: String, onChange: (String) -> Unit) {
+    var expanded by remember(identity, enabled, selected) { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, role = Role.Button) { expanded = true }
+            .padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(if (workspace == null) "Phone delivery" else "Phone delivery / " + workspace,
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                Text(MobileDelivery.label(selected).ifBlank { "Not reported" },
+                    style = MaterialTheme.typography.bodyMedium, fontSize = 13.sp, lineHeight = 18.sp,
+                    color = if (enabled) colors.primary else colors.onSurface)
+                Text(status, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            if (enabled) Icon(Icons.Default.ExpandMore, "Change phone delivery", tint = colors.primary)
+        }
+        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false },
+            modifier = Modifier.selectableGroup()) {
+            MobileDelivery.values.forEach { value ->
+                val chosen = value == selected
+                DropdownMenuItem(text = { Text(MobileDelivery.label(value), fontSize = 13.sp, lineHeight = 18.sp) },
+                    modifier = Modifier.semantics { this.selected = chosen },
+                    leadingIcon = { if (chosen) Icon(Icons.Default.Check, null, tint = colors.primary) else Spacer(Modifier.size(24.dp)) },
+                    onClick = {
+                        expanded = false
+                        if (!chosen && enabled) onChange(value)
+                    })
+            }
+        }
     }
 }

@@ -120,7 +120,7 @@ const AUTHORED: [&str; 7] = [
     "claude_native_question",
 ];
 /// Sources only Terminal can answer while the host cannot.
-const TERMINAL_ONLY: [&str; 10] = [
+const TERMINAL_ONLY: [&str; 11] = [
     "claude_tool_approval",
     "kimi_tool_approval",
     "claude_terminal_choice",
@@ -131,13 +131,18 @@ const TERMINAL_ONLY: [&str; 10] = [
     "codex_rate_limit",
     "kimi_cache_hint",
     "codex_sandbox_setup",
+    "native_prompt",
 ];
 /// Native cards whose body refreshes in place (`refreshNativeBody`).
-const REFRESHED: [&str; 3] = [
+const REFRESHED: [&str; 4] = [
     "claude_tool_approval",
     "claude_terminal_safety",
     "claude_terminal_choice",
+    "native_prompt",
 ];
+/// The one option Zerus itself names on a universal card: a notice's Continue.
+/// Every other label is the agent's own word and stays as printed.
+const CONTINUE: &str = crate::source!("Continue");
 /// The fields consent was given for (`consentIdentity`).
 pub const CONSENT_FIELDS: [&str; 16] = [
     "question_id",
@@ -1517,7 +1522,11 @@ pub fn card(question: &Question, draft: &AnswerDraft, ctx: &CardContext) -> Card
                     };
                     OptionView {
                         id: option.id.clone(),
-                        label: Text::verbatim(option.label.clone()),
+                        label: if question.source == "native_prompt" && option.id == "continue" {
+                            Text::new(CONTINUE)
+                        } else {
+                            Text::verbatim(option.label.clone())
+                        },
                         markdown: !literal && !option.broader && !option.description.is_empty(),
                         description,
                         checked: answer.options.contains(&option.id),

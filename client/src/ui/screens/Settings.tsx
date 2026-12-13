@@ -1,12 +1,9 @@
+import { CatalogSidebar } from "../components/CatalogSidebar";
 import { For, Show } from "solid-js";
 import { Dynamic } from "solid-js/web";
 import { Icon } from "../lib/icons";
 import { available, section, setSection, type SectionId } from "./settings/sections";
 import { tr } from "../../i18n";
-
-// Settings (tray/src/SettingsPage.h): a fixed section list and one scrollable
-// page at a time, at most 850 px wide, as in the approved mockup
-// (design/webui/src/screens/Settings.tsx). Up and Down move through the list.
 
 export function SettingsScreen() {
   let scroller!: HTMLDivElement;
@@ -17,17 +14,17 @@ export function SettingsScreen() {
   };
   const current = () => available().find((s) => s.id === section()) ?? available()[0];
   const onNavKey = (e: KeyboardEvent) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    if (e.altKey || e.ctrlKey || e.metaKey || !["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
     e.preventDefault();
     const list = available();
     const i = list.findIndex((s) => s.id === current().id);
-    const next = list[(i + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length];
+    const next = list[e.key === "Home" ? 0 : e.key === "End" ? list.length - 1 : (i + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length];
     open(next.id);
     document.getElementById(`set-nav-${next.id}`)?.focus();
   };
   return (
-    <div class="set-page">
-      <div class="set-shell">
+    <div class="catalog-layout set-page">
+      <CatalogSidebar>
         <nav class="set-nav" aria-label={tr("Settings sections")} onKeyDown={onNavKey}>
           <h1>{tr("Settings")}</h1>
           <div role="tablist" aria-orientation="vertical" class="set-nav-list">
@@ -42,10 +39,10 @@ export function SettingsScreen() {
             </For>
           </div>
         </nav>
-        <div class="set-scroll" ref={scroller} id="set-content" role="tabpanel" aria-labelledby={`set-nav-${current().id}`}>
-          <div class="set-content">
-            <Show when={current().component}>{(component) => <Dynamic component={component()} />}</Show>
-          </div>
+      </CatalogSidebar>
+      <div class="catalog-detail set-scroll" ref={scroller} id="set-content" role="tabpanel" aria-labelledby={`set-nav-${current().id}`}>
+        <div class="set-content">
+          <Show when={current().component}>{(component) => <Dynamic component={component()} />}</Show>
         </div>
       </div>
     </div>

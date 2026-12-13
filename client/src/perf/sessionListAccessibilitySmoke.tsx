@@ -46,7 +46,7 @@ async function run() {
   for (let i = 0; i < 30 && document.querySelectorAll('.sp-scroll [role="treeitem"]').length < 5; i++) await frame();
   const nodes = [...document.querySelectorAll<HTMLElement>('.sp-scroll [role="treeitem"]')];
   const expected = ["Full, Ready, project, Fixture PC", "Compact, Needs input, project, Fixture PC",
-    "Parent, Ready, project, Fixture PC, Subagents: 1", "Helper, Needs input, project, Fixture PC",
+    "Parent, Ready, project, Fixture PC, 1 child sessions, expanded, Subagents: 1", "Helper, Needs input, project, Fixture PC",
     "Preparing review, Fixture PC, Preparing, /fixture/next"];
   check(nodes.length === expected.length, `Expected five mounted tree rows, got ${nodes.length}`);
   for (const name of expected) check(nodes.some((node) => node.getAttribute("aria-label") === name), `Missing row name: ${name}`);

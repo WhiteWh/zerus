@@ -31,9 +31,10 @@ vi.mock("../../bridge", () => ({
 }));
 
 import * as bridge from "../../bridge";
+import { sessionTitle } from "../../store/rename";
 import { applyBatch, catalog } from "../../store/catalog";
 import { archive, archiveCount } from "../../store/archive";
-import { notices } from "../../store/actions";
+import { dismiss, notices } from "../../store/actions";
 import { bindBatchConfirm, run } from "../../store/batch";
 import { forgetArchived } from "../../store/restores";
 import { selected, selectedKey, setSelectedKey, setStateFilter, setProjectFilter, stateFilter } from "../../store/ui";
@@ -86,6 +87,48 @@ beforeEach(async () => {
   await flush();
 });
 afterEach(() => vi.useRealTimers());
+
+describe("live rename", () => {
+  it("only updates the displayed title while catalog delivery lags", async () => {
+    const row = catalog.rows["\nrun:keep"]!;
+    setSelectedKey(row.key);
+    const order = [...catalog.order], archives = mocked.archivePage.mock.calls.length;
+    let finish!: (value: Outcome) => void;
+    mocked.runAction.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const result = renameSession(snapshotOf(row), "codex/example/new");
+    expect(sessionTitle(row)).toBe("new");
+    expect(row.name).toBe("codex/example/keep");
+    finish(done());
+    await result;
+    expect(sessionTitle(row)).toBe("new");
+    const upsert = (tag: string) => applyBatch({ ...emptyBatch(), upserts: [{ computer: "", key: "run:keep",
+      row: { name: "codex/example/" + tag, title: tag, run_id: "run-keep", agent: "codex", state: "paused" } }] });
+    upsert("keep");
+    expect(sessionTitle(row)).toBe("new");
+    upsert("new");
+    expect(sessionTitle(row)).toBe("new");
+    expect(catalog.rows[row.key]).toBe(row);
+    expect(selectedKey()).toBe(row.key);
+    expect(catalog.order).toEqual(order);
+    expect(mocked.archivePage.mock.calls).toHaveLength(archives);
+    upsert("elsewhere");
+    expect(sessionTitle(row)).toBe("elsewhere");
+  });
+
+  it("rolls back a refused or unconfirmed title and never reports success", async () => {
+    const row = catalog.rows["\nrun:keep"]!;
+    for (const outcome of ["failed", "uncertain"] as const) {
+      mocked.runAction.mockResolvedValueOnce({ outcome, detail: "rename " + outcome });
+      const result = renameSession(snapshotOf(row), "codex/example/new");
+      expect(sessionTitle(row)).toBe("new");
+      await result;
+      expect(sessionTitle(row)).toBe(row.title);
+      const notice = notices().find(n => n.text === "rename " + outcome);
+      expect(notice?.tone).toBe(outcome === "failed" ? "error" : "warn");
+      dismiss(notice!.id);
+    }
+  });
+});
 
 describe("the archived row's menu entries", () => {
   it("offer Restore session and Forget archived session, Restore off while a live row has the name", async () => {

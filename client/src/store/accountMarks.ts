@@ -1,3 +1,5 @@
+import { validColor, inkFor } from "../color";
+export { validColor, inkFor } from "../color";
 import { createMemo } from "solid-js";
 import type { Account, AccountsView, Profile } from "../types";
 import { accountsPage } from "./accounts";
@@ -21,7 +23,6 @@ export const SHOW_MARKS = "sessions/showAccountMarks";
 /** One account's mark is not shown on session cards (presentation only). */
 export const ACCOUNT_HIDE = "accounts/hide/";
 const SEPARATOR = String.fromCharCode(31);
-const HEX = /^#[\da-f]{6}$/iu;
 
 export interface AccountMark {
   /** The grouped account key (Accounts screen). */
@@ -31,7 +32,7 @@ export interface AccountMark {
   letter: string;
   /** The chosen emoji, "" when none. */
   emoji: string;
-  /** What the circle shows: the emoji when the option is on and one is set. */
+  /** Either the standalone emoji or the initial displayed inside the circle. */
   glyph: string;
   isEmoji: boolean;
   /** A CSS color: the chosen hex, else the label's palette slot. */
@@ -53,9 +54,10 @@ export function labelSlot(label: string): number {
   return Math.abs(hash) % 8;
 }
 
+const Segmenter = (Intl as unknown as { Segmenter?: new (locale?: string, options?: { granularity: string }) => { segment(text: string): Iterable<{ segment: string }> } }).Segmenter;
+const segmenter = Segmenter && new Segmenter(undefined, { granularity: "grapheme" });
 function graphemes(text: string): string[] {
-  const Segmenter = (Intl as unknown as { Segmenter?: new (locale?: string, options?: { granularity: string }) => { segment(text: string): Iterable<{ segment: string }> } }).Segmenter;
-  return Segmenter ? Array.from(new Segmenter(undefined, { granularity: "grapheme" }).segment(text), (s) => s.segment) : Array.from(text);
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
 }
 
 /** The first letter or digit of the label, uppercased; the provider's initial when there is none. */
@@ -70,24 +72,6 @@ export function validEmoji(text: string): boolean {
   if (!value || value.length > 32) return false;
   const parts = graphemes(value);
   return parts.length === 1 && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(parts[0]);
-}
-
-export const validColor = (value: unknown): value is string => typeof value === "string" && HEX.test(value);
-
-/** WCAG relative luminance of a #rrggbb color. */
-function luminance(hex: string): number {
-  const channel = (at: number) => {
-    const c = parseInt(hex.slice(at, at + 2), 16) / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
-}
-const DARK_INK = "#10151b", LIGHT_INK = "#ffffff";
-/** The ink with the stronger contrast on the color (WCAG contrast ratio). */
-export function inkFor(hex: string): string {
-  const color = luminance(hex);
-  const ratio = (ink: string) => { const l = luminance(ink); return (Math.max(l, color) + 0.05) / (Math.min(l, color) + 0.05); };
-  return ratio(DARK_INK) >= ratio(LIGHT_INK) ? DARK_INK : LIGHT_INK;
 }
 
 /** A member profile with what its computer keeps of the account's mark. */

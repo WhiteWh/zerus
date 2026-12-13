@@ -1,7 +1,7 @@
 //! Read-only, descriptor-based checkout membership for an explicit program
 //! review. An object match is evidence only; this module cannot send signals.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString, OsStr},
     fs::File,
     io,
@@ -20,7 +20,9 @@ const MAX_NAMES: usize = 8 << 20;
 #[allow(dead_code)] // Object transfer is used only by the closed live holder protocol.
 pub(crate) mod loan;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Object {
     pub device: u64,
@@ -32,6 +34,7 @@ struct Entry {
     name: PathBuf,
     object: Object,
     kind: libc::mode_t,
+    links: libc::nlink_t,
     // A second complete walk refuses changes during the process census. A
     // timestamp is never used as the positive membership or process identity.
     changed: (i64, i64),
@@ -74,6 +77,7 @@ fn entry(name: PathBuf, stat: &libc::stat) -> Entry {
         name,
         object: object(stat),
         kind: stat.st_mode & libc::S_IFMT,
+        links: stat.st_nlink,
         changed: (stat.st_ctime, stat.st_ctime_nsec),
         modified: (stat.st_mtime, stat.st_mtime_nsec),
     }
@@ -249,6 +253,23 @@ impl Scope {
         )?;
         self.current(deadline)?;
         entries.sort();
+        // Cargo can link one artifact into several directories of the same
+        // checkout. An inode proves membership only when every link is
+        // accounted for here. Never infer which alias a program opened.
+        let mut aliases = BTreeMap::<Object, usize>::new();
+        for row in &entries {
+            if row.kind != libc::S_IFDIR && row.links != 1 {
+                *aliases.entry(row.object).or_default() += 1;
+            }
+        }
+        for row in &entries {
+            if let Some(count) = aliases.get(&row.object) {
+                if *count != row.links as usize {
+                    return Err(io::Error::other("A file may also be linked outside this worktree. Programs cannot be stopped safely."));
+                }
+            }
+        }
+        check(deadline)?;
         let objects = entries.iter().map(|row| row.object).collect();
         Ok(Inventory { entries, objects })
     }
@@ -340,12 +361,6 @@ impl Scope {
                 }
                 self.walk(&child, &relative, depth + 1, rows, names, deadline)?;
             } else {
-                // The same inode can be named by an unrelated checkout. An
-                // object-only census cannot tell which hard-link spelling an
-                // FD was opened through, so ambiguity must refuse this offer.
-                if metadata.st_nlink != 1 {
-                    return Err(invalid());
-                }
                 // Symlink objects themselves cannot match a followed native
                 // cwd/FD target. We never walk out through them.
                 if object(&metadata).device != self.identity.device {
@@ -430,6 +445,23 @@ mod tests {
         assert!(scope.current(deadline()).is_err());
         assert!(first.current(&scope, deadline()).is_err());
     }
+    #[test]
+    fn all_hard_links_must_be_accounted_for_inside_the_checkout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = temporary.path().canonicalize().unwrap();
+        let root = parent.join("work");
+        std::fs::create_dir_all(root.join("target/deps")).unwrap();
+        let artifact = root.join("target/deps/app");
+        std::fs::write(&artifact, b"build output").unwrap();
+        std::fs::hard_link(&artifact, root.join("target/app")).unwrap();
+        let scope = Scope::open(&root, deadline()).unwrap();
+        let first = scope.inventory(deadline()).unwrap();
+        first.current(&scope, deadline()).unwrap();
+        std::fs::hard_link(&artifact, parent.join("outside")).unwrap();
+        assert!(first.current(&scope, deadline()).is_err());
+        assert!(scope.inventory(deadline()).is_err());
+    }
+
     #[test]
     fn a_hard_link_from_another_folder_cannot_turn_its_programs_into_targets() {
         let temporary = tempfile::tempdir().unwrap();

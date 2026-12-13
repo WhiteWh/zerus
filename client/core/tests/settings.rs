@@ -361,6 +361,25 @@ fn oversized_preferences_cannot_make_the_existing_store_unreadable() {
 }
 
 #[test]
+fn new_task_preferences_survive_restart_until_switched_off() {
+    let scratch = Scratch::new("new-task-review");
+    let path = scratch.0.join("settings.json");
+    let keys = ["tasks/reviewBeforeClosing", "tasks/assignToActivity"];
+    for (before, after) in [(false, true), (true, false)] {
+        let settings = Settings::open(path.clone(), None);
+        for key in keys {
+            assert_eq!(settings.flag(key), before);
+            assert_eq!(settings.set(key, json!(after)).unwrap(), json!(after));
+        }
+        assert!(settings.flush_within(FLUSH));
+    }
+    let reopened = Settings::open(path, None);
+    for key in keys {
+        assert!(!reopened.flag(key));
+    }
+}
+
+#[test]
 fn inspector_preferences_are_device_local_and_explicit_false_wins() {
     use zerus_client_core::settings::{default_value, effective, find};
     let open = find("workspace/inspectorOpen").unwrap();

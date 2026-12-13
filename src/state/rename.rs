@@ -304,13 +304,19 @@ pub(super) fn dispatch_with_terminal(
                 .join(format!("{}.json", uuid::Uuid::new_v4()));
             if let Some(scope)=scope {scope.changing();}
             atomic(&path, &format!("{transaction}\n"))?;
-            if let Some(id) = id {
-                if let Err(error) = backend::current().rename(&id, new) {
+            if let Some(id) = &id {
+                if let Err(error) = backend::current().rename(id, new) {
                     if expected_terminal.is_none() { remove(&path)?; }
                     return Err(error);
                 }
             }
-            commit(&transaction)?;
+            // A matched live pane and its current supervisor share this writer
+            // lock with archive publication. Only recovery, legacy supervisors
+            // and saved bindings can have an archive to reconcile here.
+            let live_run = id.is_some()
+                && transaction["record"]["run_identity_version"] == 1
+                && transaction["record"]["legacy_shadow"].is_null();
+            commit(&transaction, !live_run)?;
             remove(&path)?;
             if creation && in_place {
                 session_id::select(new, string(&transaction["record"], "session_id"));
@@ -394,18 +400,34 @@ fn commit_in_place(transaction: &Value, old: &str, new: &str) -> Result<()> {
         write(&mut current)?;
     }
     labels::remove(old, &id)?;
+    Ok(())
+}
+
+fn commit(transaction: &Value, reconcile_archive: bool) -> Result<()> {
+    commit_binding(transaction)?;
+    let record = &transaction["record"];
+    if !reconcile_archive || !record.is_object() {
+        return Ok(());
+    }
+    let old = string(transaction, "old");
+    let new = string(transaction, "new");
+    // A legacy supervisor can finish between a process crash and recovery.
     for path in json_files(&root().join("archives"))? {
         let mut archived = load(&path)?;
-        if archived["run_id"] == current["run_id"] && string(&archived, "name") == old {
+        if archived["run_id"] == record["run_id"] && string(&archived, "name") == old {
             anchor(&mut archived);
             archived["name"] = json!(new);
+            if transaction["layout"] != "id" {
+                archived.as_object_mut().unwrap().remove("rename_shadow");
+                archived.as_object_mut().unwrap().remove("rename_target");
+            }
             atomic_record(&path, &mut archived)?;
         }
     }
     Ok(())
 }
 
-fn commit(transaction: &Value) -> Result<()> {
+fn commit_binding(transaction: &Value) -> Result<()> {
     let old = string(transaction, "old");
     let new = string(transaction, "new");
     validate(old, new)?;
@@ -462,18 +484,6 @@ fn commit(transaction: &Value) -> Result<()> {
     } else {
         remove(&source)?;
     }
-    // A legacy supervisor can finish between the process crash and recovery.
-    // Preserve its archive under the requested final label as well.
-    for path in json_files(&root().join("archives"))? {
-        let mut archived = load(&path)?;
-        if archived["run_id"] == record["run_id"] && string(&archived, "name") == old {
-            anchor(&mut archived);
-            archived["name"] = json!(new);
-            archived.as_object_mut().unwrap().remove("rename_shadow");
-            archived.as_object_mut().unwrap().remove("rename_target");
-            atomic_record(&path, &mut archived)?;
-        }
-    }
     Ok(())
 }
 
@@ -511,7 +521,7 @@ pub(super) fn recover_locked() -> Result<()> {
                 }
             }
         }
-        commit(&transaction)?;
+        commit(&transaction, true)?;
         remove(&path)?;
     }
     Ok(())

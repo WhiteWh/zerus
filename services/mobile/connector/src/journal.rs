@@ -486,6 +486,25 @@ impl Journal {
             .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))?)
     }
 
+    /// Only after dropping the sole owner of a private test directory.
+    /// A concurrent fork can retain a copy of the lock until exec. Wait
+    /// only for that lock and never retry a journal operation or DB error.
+    #[cfg(test)]
+    pub(crate) fn reopen_fixture(directory: &Path, binding: &str, now: f64) -> Result<Self> {
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match Self::open(directory, binding, now) {
+                Err(JournalError::Refused(error))
+                    if error.message() == crate::error::IN_USE
+                        && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub fn close(self) {
         drop(self);
     }
@@ -505,6 +524,30 @@ pub fn columns(db: &Connection) -> rusqlite::Result<HashSet<String>> {
 mod lock_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_copied_descriptor_holds_the_journal_until_the_last_copy_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let journal = Journal::open(&state, "fixture", 1.0).unwrap();
+        let inherited = journal._lock.try_clone().unwrap();
+        drop(journal);
+        assert!(matches!(
+            Journal::open(&state, "fixture", 2.0),
+            Err(JournalError::Refused(e)) if e.message() == crate::error::IN_USE
+        ));
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(inherited);
+        });
+        let reopened = Journal::reopen_fixture(&state, "fixture", 2.0).unwrap();
+        child.join().unwrap();
+        assert!(matches!(
+            Journal::open(&state, "fixture", 2.0),
+            Err(JournalError::Refused(e)) if e.message() == crate::error::IN_USE
+        ));
+        drop(reopened);
+    }
 
     /// Whether a second process can take an exclusive POSIX lock on the file;
     /// a live SQLite connection holds a shared lock that must survive the

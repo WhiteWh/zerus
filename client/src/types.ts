@@ -62,6 +62,8 @@ export interface ViewRow {
    * where it keys the drafts.
    */
   session_id?: string;
+  favorite?: boolean;
+  favorite_revision?: number;
   native_readiness?: NativeReadiness;
   title?: string;
   agent?: string;
@@ -83,6 +85,8 @@ export interface ViewRow {
   /** The host's Keep cache warm state (`hgs keep-warm`), when it reports one. */
   keep_warm?: KeepWarmState | null;
   advisor_binding_id?: string;
+  advisor_session_id?: string;
+  advisor_conversation?: string;
   /** The host's per-child question route switch (zerus-sa9qn.32). */
   question_routing?: { send_to_parent: boolean; revision: number } | null;
   /** `created`, in whole seconds (it keys a conversation-less attention mark). */
@@ -448,6 +452,8 @@ export interface ActivityEvent {
   claude_queued_outbox?: boolean;
   codex_terminal?: boolean;
   codex_terminal_request_id?: string;
+  codex_activity_turn?: string;
+  codex_client_id?: string;
   dsh_outbox?: boolean;
   dsh_request_id?: string;
   dsh_message_id?: string;
@@ -465,6 +471,7 @@ export interface ActivityEvent {
   turn_origin?: string;
   report?: string;
   sender?: string;
+  sender_reference?: string;
   activity_key?: string;
   message_id?: string;
   /** Host-authored policy refusal observed in a verified local child. */
@@ -482,6 +489,7 @@ export interface ActivityEvent {
     requester_name: string;
     requester_reference: string;
     advisor_name: string;
+    advisor_reference?: string;
     advisor_agent: string;
     advisor_account: string;
     checkpoint: string;
@@ -490,6 +498,7 @@ export interface ActivityEvent {
   advisor_assignment?: {
     change: "assigned" | "changed" | "removed";
     advisor_name: string;
+    advisor_reference?: string;
   };
   /** OpenCode's inbox: a waiting message is `queued`, and after Stop it stays `not_delivered` until it is sent or removed. */
   delivery_state?: string;
@@ -644,6 +653,7 @@ export type Screen = "overview" | "projects" | "machines" | "accounts";
 export interface ProjectedWindow { id: string; label: string; used: number; minutes: number | null; resets_at: number | null }
 export interface Identity { email: string; name: string; plan: string; organization: string; account_id: string; auth_method: string }
 export interface Usage {
+  plan_keys?: { id: string; label: string; opencode: boolean }[];
   /** The account profile id, when the source reports one. */
   id?: string;
   status: string;
@@ -677,7 +687,7 @@ export interface ModelUsage { model: string; requests: number; cache_hit: number
 export interface DayUsage { day: string; models: ModelUsage[] }
 /** `partial`: the totals are incomplete. `reading`: logs wait for a later refresh. `unreadable`: logs set aside, not counted. */
 export interface LocalUsage { today: string; partial: boolean; reading: boolean; unreadable: number; days: DayUsage[] }
-export interface SessionUsageRef { host: ComputerId; name: string; run_id: string }
+export interface SessionUsageRef { host: ComputerId; name: string; run_id: string; plan_key?: string }
 export const emptyUsage = (provider = ""): Usage => ({
   status: "loading", provider, label: "", auth_status: "", checked_at: null, seeded: false,
   identity: { email: "", name: "", plan: "", organization: "", account_id: "", auth_method: "" },
@@ -716,6 +726,15 @@ export interface Account {
 }
 export interface AccountHost { computer: ComputerId; name: string; label: string; online: boolean }
 export interface BindingEvidence { host: ComputerId; provider: string; id: string; home: string; group: string }
+export type SubscriptionState = "no-key" | "checking" | "offline" | "ready" | "rate-limited" | "unavailable";
+/** A usage-plan key of one computer, with the plan's limits; `key_saved` tells whether the key is there. */
+export interface Subscription {
+  /** The computer id, U+001F and the plan's source id: what a usage-key dialog opens with. */
+  key: string; host: ComputerId; machine: string; online: boolean;
+  id: string; name: string; label: string; key_saved: boolean;
+  key_id?: string; key_count?: number | null; key_hint?: string; opencode?: boolean;
+  state: SubscriptionState; detail: Text | null; usage: Usage;
+}
 export interface AccountsView {
   /** Current and removed profiles; evidence only, not extra account choices. */
   binding_evidence?: BindingEvidence[];
@@ -727,6 +746,8 @@ export interface AccountsView {
   pending: number; loaded_machines: number; busy: boolean; notices: string[]; no_hosts: string | null;
   /** Accounts left out by the per-view bound. */
   truncated: number;
+  /** Usage-plan keys of every computer; an older snapshot has none. */
+  subscriptions?: Subscription[];
 }
 /** A local WSL connection's explicit fields (MachinesPage.cpp:232-238). */
 export interface WslProfile { distribution: string; user: string; hgs_path: string }
@@ -946,6 +967,9 @@ export interface CreationCard {
   updated?: number;
   /** The destination project's id. */
   group: string;
+  /** Display fields from the operation. Older hosts supply only the plain log. */
+  project?: string; destination?: string; branch?: string;
+  previous_steps?: { at: number; caption: string }[];
   /** "" for this computer, else the alias. */
   host: string;
   /** The computer's identity: its machine card's host, else the alias. */
@@ -1056,6 +1080,7 @@ export interface ClearControl {
 /** One local message row (core `local_messages::LocalMessage`). */
 export interface LocalMessage {
   claude_native_input?: ClaudeNativeInput;
+  codex_task_queue_id?: string;
   id: string; text: string; status: "sending" | "sent" | "error"; attachments: Record<string, unknown>[]; run_id: string; conversation_id: string;
   submitted_at: number; error: string; uncertain: boolean; message_id: string | null; submitted_text: string | null; source: string | null; voice: Record<string, unknown> | null;
 }
@@ -1081,7 +1106,10 @@ export interface WaitingMessage {
   queued_at?: number;
   preview: string;
   text?: string;
-  /** Metadata only. Waiting file bytes never leave the native outbox. */
+  /** Whitespace-preserving source for the inline editor when display text differs. */
+  original_text?: string;
+  previews?: Pick<AttachmentView, "excerpt" | "image_size">[];
+  /** Metadata only. Images use a scoped zerus-file request. */
   attachments?: Pick<AttachmentView, "name" | "mime" | "reference" | "bytes">[];
   state: "waiting" | "reserved" | "unknown" | "failed";
   target_changed?: boolean;
@@ -1089,8 +1117,8 @@ export interface WaitingMessage {
   can_check_delivery?: boolean;
   delivery_in_composer?: boolean;
 }
-/** Native snapshot for explicit Skip only; never a retry or offer permit. */
-export interface SkipWaiting {
+/** Native confirmation snapshot, never a retry or offer permit. */
+export interface QueueBinding {
   handle: number;
   key: string;
   target: Target;
@@ -1099,6 +1127,7 @@ export interface SkipWaiting {
   queue_revision: number;
   queue: [string, WaitingMessage["state"]][];
 }
+export type SkipWaiting = QueueBinding;
 export interface ClearedWaiting {
   handle: number;
   key: string;
@@ -1117,8 +1146,10 @@ export interface ClearedWaiting {
     successor?: string;
   };
 }
+export type QueueAction = { kind: "edit"; text: string } | { kind: "earlier" | "later" | "remove" };
 export type WaitingRemovalIntent =
-  | { kind: "skip_unknown"; binding: SkipWaiting; restore?: boolean }
+  | { kind: "change"; binding: QueueBinding; action: QueueAction; restore?: never }
+  | { kind: "skip_unknown"; binding: QueueBinding; restore?: boolean }
   | { kind: "cleared"; binding: ClearedWaiting; restore: boolean };
 export type DeliveryObservation = "accepted" | "no_input" | "unresolved";
 export interface TerminalOutboxReceipt {
@@ -1149,7 +1180,9 @@ export interface ComposerView {
   offers_native_queue?: boolean;
   ordinary_send_block?: string;
   waiting_in_zerus?: WaitingMessage[];
-  skip_waiting?: SkipWaiting;
+  queue_revision?: number;
+  queue_binding?: QueueBinding;
+  skip_waiting?: QueueBinding;
   cleared_waiting?: ClearedWaiting;
   terminal_only_outbox?: TerminalOutboxReceipt[];
   attachments_available: boolean; attachments_reason: string; session_status: string; session_status_error: boolean; session_blocks_input: boolean;

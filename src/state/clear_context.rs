@@ -240,12 +240,25 @@ fn codex_reset_panel_below(screen: &str, cwd: &str, home: &Path) -> bool {
     if !input::codex_prompt(input).map(str::trim_end).is_some_and(placeholder) { return false; }
     let mut rows: Vec<_> = lines[..composer].iter().map(|line| line.trim())
         .filter(|line| !line.is_empty() && !codex_usage_notice(line)).collect();
+    // Since 0.174 a composer without its shaded background opens with a
+    // full-width rule: the composer's own border, not history or output.
+    if let Some(border) = composer.checked_sub(1).map(|i| lines[i]) {
+        if border.len() >= 12 * '─'.len_utf8() && border.chars().all(|c| c == '─')
+            && lines.get(composer + 1) == Some(&border) {
+            rows.pop();
+        }
+    }
     // The released idle screen can include its settled decorative logo. Match
-    // the complete known pose; arbitrary braille, prose and partial frames do
-    // not confirm a reset. A replay remains unconfirmed until it settles.
-    let logo: Vec<_> = include_str!("data/codex-empty-state-60x21.txt").lines()
+    // the complete known pose of each reviewed release: 0.160.1 to 0.162.1,
+    // and the new artwork of 0.174.0. Arbitrary braille, prose and partial
+    // frames do not confirm a reset. A replay remains unconfirmed until it settles.
+    let settled_0160: Vec<_> = include_str!("data/codex-empty-state-60x21.txt").lines()
         .filter(|line| !line.starts_with('#')).collect();
-    if rows.ends_with(&logo) { rows.truncate(rows.len() - logo.len()); }
+    let settled_0174: Vec<_> = include_str!("data/codex-empty-state-settled-0174.txt").lines()
+        .filter(|line| !line.starts_with('#')).collect();
+    if let Some(logo) = [&settled_0160, &settled_0174].into_iter().find(|logo| rows.ends_with(logo)) {
+        rows.truncate(rows.len() - logo.len());
+    }
     if !(2..=6).contains(&rows.len()) || !rows[0].starts_with(">_ OpenAI Codex (v")
         || !rows[0].ends_with(')') { return false; }
     let short = if windows { home.to_str().and_then(|home| shown_path::home_alias(cwd, home)) } else {
@@ -1225,6 +1238,53 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
                 assert!(!codex_reset_panel(&screen,"fixture"),"relative working directory");
             }
         }
+    }
+    #[test] fn a_bordered_windows_reset_needs_the_entire_composer() {
+        let cwd = r"D:\fixture\project";
+        let border = "─".repeat(80);
+        for marker in ["›","»"] {
+            let frame = format!("  >_ OpenAI Codex (v0.177.4)\n     {cwd}\n  permissions: YOLO mode\n\n{border}\n{marker} Ask Codex to do anything\n{border}\n");
+            assert!(codex_reset_panel(&frame,cwd));
+            for invalid in [frame.replacen(&border, "────", 1),
+                frame.replace("Ask Codex to do anything","a real draft"),
+                frame.replacen(&border,&format!("Previous reply\n{border}"),1),
+                frame.replace(&format!("\n{border}\n{marker}"), &format!("\n{marker} Previous request\n{border}\n{marker}"))] {
+                assert!(!codex_reset_panel(&invalid,cwd));
+            }
+        }
+    }
+    #[test] fn reset_panel_accepts_each_reviewed_settled_logo() {
+        // Codex 0.174.0 after /clear at 110x35: the official package's settled
+        // empty-state pose (new artwork; 0.172.0 still draws the earlier pose)
+        // over its rule-closed composer, and the same surface without the logo
+        // in reduced motion.
+        // A rooted path without a drive is not absolute on Windows. Replay
+        // both forms on Unix and always exercise a mismatched absolute path.
+        #[cfg(unix)]
+        check_settled_logo("/fixture/hgs-input-synthetic", "/fixture/another");
+        check_settled_logo(r"C:\fixture\hgs-input-synthetic", r"C:\fixture\another");
+    }
+    fn check_settled_logo(cwd: &str, other: &str) {
+        let captured = "/fixture/hgs-input-synthetic";
+        let animated = include_str!("../../tests/fixtures/codex-clear-surface-0174.txt").replace(captured, cwd);
+        let reduced = include_str!("../../tests/fixtures/codex-clear-surface-reduced-0174.txt").replace(captured, cwd);
+        assert_eq!(animated.lines().count(), 35);
+        assert!(codex_reset_panel(&animated, cwd), "the settled 0.174.0 logo confirms the reset");
+        assert!(codex_reset_panel(&reduced, cwd));
+        let logo: Vec<&str> = include_str!("data/codex-empty-state-settled-0174.txt").lines()
+            .filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(logo.len(), 17);
+        for changed in [
+            animated.replace(logo[0], "⣀⣀⣀⣀"),
+            animated.replace(logo[1], &"⣿".repeat(logo[1].chars().count())),
+            animated.replace(&format!("{}\n", logo[16]), ""),
+            animated.replace("› Ask Codex to do anything", "› my draft"),
+            animated.replace("permissions: YOLO mode", "Do you trust the contents of this directory?"),
+            format!("Previous conversation\n{animated}"),
+        ] {
+            assert!(!codex_reset_panel(&changed, cwd), "{changed}");
+        }
+        assert!(!codex_reset_panel(&animated, other));
     }
     #[test] fn fresh_starts_continue_the_activity_timeline_like_a_clear() {
         let previous=json!({"run_id":"old-run","conversation_id":"second","cleared_conversations":["first"],"journal_name":"anchor","permission_override":"native:{\"mode\":\"acceptEdits\"}",

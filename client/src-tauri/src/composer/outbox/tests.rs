@@ -1847,7 +1847,9 @@ fn enqueue_time_is_saved_with_the_request_and_survives_queue_edits_and_reopen() 
     assert_eq!(third.queued_at, Some(ENQUEUED - 3.0));
 
     let (tx, rx) = oneshot::channel();
-    c.remove_waiting(view.handle, &second.request_id, tx);
+    let binding = c.current().unwrap().queue_binding.unwrap();
+    c.remove_waiting_intent(view.handle, &second.request_id,
+        Some(WaitingRemovalIntent::Change { binding, action: QueueAction::Remove }), tx);
     let shortened = rx.blocking_recv().unwrap().unwrap();
     assert_eq!(shortened.waiting_in_zerus, vec![first, third]);
     c.flush();
@@ -2564,4 +2566,167 @@ fn cold_start_idle_fifo(native: bool) {
     let saved = read_draft(store.root(), &view.key);
     assert_eq!(saved.draft.draft.text, "independent");
     assert!(saved.draft.outbox.is_empty());
+}
+
+fn change(
+    c: &Composers,
+    before: &ComposerView,
+    index: usize,
+    action: QueueAction,
+) -> Result<ComposerView, String> {
+    let (tx, rx) = oneshot::channel();
+    c.remove_waiting_intent(
+        before.handle,
+        &before.waiting_in_zerus[index].request_id,
+        Some(WaitingRemovalIntent::Change {
+            binding: before.queue_binding.clone().unwrap(),
+            action,
+        }),
+        tx,
+    );
+    rx.blocking_recv().unwrap()
+}
+
+#[test]
+fn waiting_changes_preserve_files_draft_and_fifo_across_restart() {
+    use crate::composer::files::waiting_file;
+    let root = dir("outbox-modify");
+    let store = drafts(&root);
+    let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    let target = target_session("codex");
+    let view = present(&c, &fake, &target, "codex");
+    let path = root.join("original.txt");
+    std::fs::write(&path, b"original file").unwrap();
+    c.attach_paths(view.handle, vec![path], Default::default());
+    let file = until(&c, |v| v.attachments.len() == 1);
+    let text = format!("  first {}\n", file.attachments[0].reference);
+    let first = enqueue(&c, &text);
+    let original = &first.waiting_in_zerus[0];
+    assert_eq!(original.original_text.as_ref(), Some(&text));
+    assert_eq!(original.previews[0].excerpt.as_deref(), Some("original file"));
+    let preview = format!("{}/{}/0", first.handle, original.request_id);
+    assert_eq!(waiting_file(&c, &preview).unwrap().as_ref(), b"original file");
+    assert!(waiting_file(&c, &format!("{preview}/1")).is_none());
+    enqueue(&c, "second");
+    enqueue(&c, "third");
+    let draft = root.join("draft.txt");
+    std::fs::write(&draft, b"keep me").unwrap();
+    c.attach_paths(view.handle, vec![draft], Default::default());
+    let draft = until(&c, |v| v.attachments.len() == 1);
+    c.edit(draft.handle, draft.rev + 1, draft.text_epoch, "continue here".into(), 5, 2);
+    store.flush();
+    let before = c.current().unwrap();
+    assert!(change(&c, &first, 0, QueueAction::Remove).is_err());
+    assert!(change(&c, &before, 0, QueueAction::Earlier).is_err());
+    assert!(change(&c, &before, 1, QueueAction::Edit { text: " ".into() }).is_err());
+    assert!(change(&c, &before, 1, QueueAction::Edit { text: "x".repeat(MAX_TEXT_BYTES + 1) }).is_err());
+    let moved = change(&c, &before, 0, QueueAction::Later).unwrap();
+    assert_eq!(moved.waiting_in_zerus[1], *original);
+    assert!(change(&c, &before, 0, QueueAction::Remove).is_err());
+    let edited = change(&c, &moved, 1, QueueAction::Edit { text: "revised [File #1]".into() }).unwrap();
+    let replacement = &edited.waiting_in_zerus[1];
+    assert_ne!(replacement.request_id, original.request_id);
+    assert_eq!(replacement.queued_at, original.queued_at);
+    assert_eq!(replacement.attachments, original.attachments);
+    assert!(waiting_file(&c, &preview).is_none());
+    let removed = change(&c, &edited, 2, QueueAction::Remove).unwrap();
+    assert_eq!(removed.text, before.text);
+    assert_eq!((removed.anchor, removed.position), (before.anchor, before.position));
+    assert_eq!(removed.attachments, before.attachments);
+    assert!(lock(&fake.calls).is_empty());
+    c.flush();
+    drop(c);
+
+    let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    let reopened = present(&c, &fake, &target, "codex");
+    assert_eq!(reopened.waiting_in_zerus, removed.waiting_in_zerus);
+    assert_eq!(reopened.text, "continue here");
+    assert_eq!(reopened.attachments[0].name, "draft.txt");
+    let name = target.name.clone();
+    *lock(&fake.outcome) = Box::new(move |_, id| Outcome::Done {
+        receipt: json!({"status":"submitted","request_id":id,"name":name,"run_id":"run-1","conversation_id":"conv-1"}),
+        cleanup: None,
+    });
+    lock(&fake.row).phase = Some("idle".into());
+    for _ in 0..2 {
+        settle_next(&c, &fake, &store, details(&target, "codex", false, Some(false)));
+        store.flush();
+    }
+    let calls = lock(&fake.calls);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].2, before.waiting_in_zerus[1].request_id);
+    assert_eq!(calls[1].2, replacement.request_id);
+    assert!(matches!(&calls[1].1, Action::SendWhenIdle { text, attachments }
+        if text == "revised [File #1]" && attachments[0].bytes.as_ref() == b"original file"));
+}
+
+#[test]
+fn inspection_and_durable_reservation_fence_a_competing_edit_in_both_orders() {
+    use crate::composer::send::tests::{held_spawn, next_job};
+    let root = dir("outbox-edit-race");
+    let store = drafts(&root);
+    let (spawn, jobs) = held_spawn();
+    let (c, fake) = send_hub_with(&store, spawn);
+    let session = target_session("codex");
+    present(&c, &fake, &session, "codex");
+    let before = enqueue(&c, "entered");
+    lock(&fake.row).phase = Some("idle".into());
+    *lock(&fake.inspected) = Some(details(&session, "codex", false, Some(false)));
+    let name = session.name.clone();
+    *lock(&fake.outcome) = Box::new(move |_, id| Outcome::Done {
+        receipt: json!({"status":"waiting_for_idle","proof":"native_input_lock","request_id":id,
+            "name":name,"run_id":"run-1","conversation_id":"conv-1"}),
+        cleanup: None,
+    });
+    c.tick_outbox(1_793_000_100.0);
+    let probe = next_job(&jobs);
+    let edited = change(&c, &before, 0, QueueAction::Edit { text: "edited".into() }).unwrap();
+    probe();
+    store.flush();
+    assert!(lock(&jobs).is_empty());
+    assert!(lock(&fake.calls).is_empty());
+
+    c.tick_outbox(1_793_000_110.0);
+    next_job(&jobs)();
+    store.flush();
+    let reserved = c.current().unwrap();
+    assert!(reserved.queue_binding.is_none());
+    assert_eq!(reserved.waiting_in_zerus[0].state, State::Reserved);
+    assert!(change(&c, &edited, 0, QueueAction::Edit { text: "late".into() }).is_err());
+    assert!(change(&c, &edited, 0, QueueAction::Remove).is_err());
+    next_job(&jobs)();
+    store.flush();
+    let returned = c.current().unwrap();
+    assert_eq!(returned.waiting_in_zerus, edited.waiting_in_zerus);
+    assert!(change(&c, &edited, 0, QueueAction::Remove).is_err(), "ABA through Reserved");
+    let after = change(&c, &returned, 0, QueueAction::Edit { text: "after busy".into() }).unwrap();
+    assert_ne!(after.waiting_in_zerus[0].request_id, lock(&fake.calls)[0].2);
+    assert_eq!(lock(&fake.calls).len(), 1);
+    let mut stale = after.clone();
+    stale.queue_binding.as_mut().unwrap().target.run_id = "another".into();
+    assert!(change(&c, &stale, 0, QueueAction::Remove).is_err());
+    lock(&fake.row).conversation_id = Some("successor".into());
+    assert!(change(&c, &after, 0, QueueAction::Remove).is_err());
+}
+
+#[test]
+fn waiting_actions_cannot_rewrite_or_cross_delivery_barriers() {
+    let root = dir("outbox-barriers");
+    let store = drafts(&root);
+    let (c, fake) = send_hub_on(&store);
+    let target = target_session("claude");
+    present(&c, &fake, &target, "claude");
+    enqueue(&c, "one");
+    let before = enqueue(&c, "two");
+    assert!(change(&c, &before, 0, QueueAction::Edit { text: "/clear".into() }).is_err());
+    for state in [State::Unknown, State::Failed] {
+        let mut entries = c.lock().composers[&before.key].outbox.clone();
+        entries[0].state = state;
+        assert!(change_waiting(&mut entries, 0, QueueAction::Edit { text: "late".into() }).is_err());
+        assert!(change_waiting(&mut entries, 0, QueueAction::Later).is_err());
+        assert!(change_waiting(&mut entries, 1, QueueAction::Earlier).is_err());
+    }
+    let (tx, rx) = oneshot::channel();
+    c.remove_waiting_intent(before.handle, &before.waiting_in_zerus[0].request_id, None, tx);
+    assert!(rx.blocking_recv().unwrap().is_err());
 }

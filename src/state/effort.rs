@@ -2164,8 +2164,10 @@ fn claude_model_panel(screen: &str) -> Option<Vec<&str>> {
         return None;
     }
     let below = &lines[title + 1..];
+    // Claude Code 2.1.346 lowercases the key names in this legend.
     picker_legend(below)?
-        .contains("Esc to cancel")
+        .split('·')
+        .any(|hint| hint.trim().eq_ignore_ascii_case("esc to cancel"))
         .then(|| below.to_vec())
 }
 
@@ -2175,9 +2177,10 @@ fn claude_picker(screen: &str) -> Option<ClaudePicker> {
     let below = claude_model_panel(screen)?;
     let legend = picker_legend(&below)?;
     let rows = picker_list::List::read(below.iter().copied(), picker_list::Layout::Claude)?;
-    let section = if legend.contains("Enter to expand") {
+    let offers = |action: &str| legend.split('·').any(|hint| hint.trim().eq_ignore_ascii_case(action));
+    let section = if offers("enter to expand") {
         Some(ClaudeSection::Collapsed)
-    } else if legend.contains("Enter to collapse") {
+    } else if offers("enter to collapse") {
         Some(ClaudeSection::Expanded)
     } else {
         None
@@ -3989,6 +3992,11 @@ mod tests {
         assert!(!claude_row_is(picker.row(), "More models"));
         let expanded = section.replace('▸', "▾").replace("Enter to expand", "Enter to collapse");
         assert_eq!(claude_picker(&expanded).unwrap().section, Some(ClaudeSection::Expanded));
+        for screen in [&section, &expanded] {
+            let lower = screen.replace("Enter to", "enter to").replace("Esc to", "esc to");
+            assert_eq!(claude_picker(&lower).unwrap().section, claude_picker(screen).unwrap().section);
+            assert!(claude_picker(&lower.replace("esc to cancel", "esc to close")).is_none());
+        }
         assert!(claude_model_panel(&section).is_some());
         assert!(claude_model_panel(&expanded).is_some());
         // A section and a model cannot both be selected, and an unadvertised
@@ -4216,6 +4224,21 @@ mod tests {
             claude_picker(&ultracode).unwrap().effort.as_deref(),
             Some("xhigh")
         );
+    }
+
+    #[test]
+    fn claude_346_legend_keeps_session_only_and_cancel_guards() {
+        let picker = CLAUDE_PICKER.replace(
+            "Enter to set as default · s to use this session only · Esc to cancel",
+            "↑/↓ to navigate · s to use this session only · enter to save · esc to cancel",
+        );
+        let selected = claude_picker(&picker).unwrap();
+        assert!(selected.session_only);
+        assert_eq!(selected.effort.as_deref(), Some("medium"));
+        let save_only = picker.replace(" · s to use this session only", "");
+        assert!(!claude_picker(&save_only).unwrap().session_only);
+        assert!(claude_picker(&picker.replace("Select model", "Select effort")).is_none());
+        assert!(claude_picker(&picker.replace("esc to cancel", "no esc to cancel")).is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ import java.util.UUID
 data class SessionAction(val requestId: String, val target: Target, val operation: String, val arguments: String,
     val status: String = "sending", val createdAt: Long = System.currentTimeMillis(), val error: String = "",
     val resultTarget: Target? = null, val pendingId: String = "", val applyAttemptId:String = "", val resultPath:String = "",
-    val confirmedNotificationPreference: String = "") {
+    val confirmedNotificationPreference: String = "", val confirmedFavoriteRevision: Long? = null) {
     val blocksSending get() = status in listOf("sending", "uncertain")
     val needsProjectReview get() = operation=="launch" && status=="completed" && error.isNotBlank() && resultTarget!=null
     fun recover() = if (status == "sending") copy(status = "uncertain", error = "The action was interrupted. Check its original receipt; it has not been retried.") else this
@@ -172,6 +172,7 @@ object SessionActionPolicies {
         if(action.operation==RepositoryAcquisition.clone) return RepositoryAcquisition.result(action,receipt)
         if(action.operation==SessionProjectProtocol.assign) return SessionProjectProtocol.result(action,receipt)
         if(receipt.string("state") == "failed") return action.copy(status="failed",error=receipt.string("error").ifBlank { "The computer rejected this action." })
+        if(action.operation == SessionFavorites.operation) return SessionFavorites.result(action,receipt)
         if(action.operation == SessionNotificationPreferences.operation) return SessionNotificationPreferences.result(action,receipt)
         if(action.operation == SessionQuestionRouting.operation) return SessionQuestionRouting.result(action,receipt)
         if(action.operation == SessionQuestionRouting.personOperation) return SessionQuestionRouting.personResult(action,receipt)

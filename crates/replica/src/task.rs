@@ -1300,10 +1300,7 @@ impl TaskDoc {
         self.writable()?;
         let actor = Actor::Agent(writer.clone());
         let entry = self.log("advisor_consultation", &actor, now, message, None)?;
-        entry.insert(
-            "advisor_consultation",
-            serde_json::to_string(consultation)?,
-        )?;
+        entry.insert("advisor_consultation", serde_json::to_string(consultation)?)?;
         self.commit()
     }
 
@@ -1349,16 +1346,50 @@ impl TaskDoc {
             })
     }
 
+    /// Only call immediately after applying a successful agent report, before
+    /// saving the task. An unreadable policy must never become implicit consent.
+    pub fn finish_agent_report(&mut self, actor: &Actor, now: i64) -> Result<bool> {
+        if !matches!(actor, Actor::Agent(_)) || self.fields().get(QUEUED_REVIEW).is_some() {
+            return Ok(false);
+        }
+        let view = self.view()?;
+        if view.review_assignment.is_some()
+            || !view.review_report().is_some_and(|i| {
+                let report = &view.log[i];
+                &report.actor == actor
+                    && report
+                        .considered
+                        .is_none_or(|rev| rev == self.requirement())
+            })
+        {
+            return Ok(false);
+        }
+        self.set_stage(Stage::Done, actor, now)?;
+        Ok(true)
+    }
+
     pub fn set_review_assignment(
         &mut self,
         assignment: Option<&ReviewAssignment>,
         actor: &Actor,
         now: i64,
     ) -> Result<()> {
-        self.require(
-            &[Stage::Backlog, Stage::Todo],
-            "the review assignment can be changed only in Backlog or To do",
-        )?;
+        if matches!(actor, Actor::Person) {
+            self.require(
+                &[Stage::Backlog, Stage::Todo, Stage::Active],
+                "choose a reviewer before the report",
+            )?;
+        } else {
+            self.require(
+                &[Stage::Backlog, Stage::Todo],
+                "the review assignment can be changed only in Backlog or To do",
+            )?;
+            if self.fields().get(QUEUED_REVIEW).is_some()
+                && self.review_assignment().as_ref() != assignment
+            {
+                return Err(Error::new("only the person can change a required review"));
+            }
+        }
         #[cfg(not(feature = "test-without-team"))]
         if self.team()?.is_some() || self.team_invalid() {
             return Err(Error::new("use the team's review policy for a team task"));
@@ -3643,6 +3674,45 @@ mod tests {
                 (Origin::Start, 40, "", Some(40))
             );
             assert_eq!(current.executor, Some(two));
+        }
+
+        #[test]
+        fn completion_respects_review_requirements_and_the_current_executor() {
+            let agent = Actor::Agent(worker());
+            for (review, considered, closes) in [
+                (None, None, true),
+                (None, Some(1), true),
+                (None, Some(2), false),
+                (Some(crate::ReviewOwner::Person), None, false),
+                (Some(crate::ReviewOwner::Technical), None, false),
+            ] {
+                let mut task = task(Stage::Todo);
+                task.record_send(&worker(), "request-1", &Actor::Person, 10)
+                    .unwrap();
+                task.record_attempt_for_test(&attempt(A1, 1), &[delivered(2, A1), began(1, A1)]);
+                if let Some(owner) = review {
+                    let policy = crate::ReviewAssignment::new(owner, "Check proof".into()).unwrap();
+                    task.set_review_assignment(Some(&policy), &Actor::Person, 11)
+                        .unwrap();
+                    assert!(task.set_review_assignment(None, &agent, 12).is_err());
+                }
+                let decision = task
+                    .report_attempt(A1, "Verified", ReportKind::Ready, considered, &agent, 20)
+                    .unwrap();
+                assert!(decision.moves);
+                assert!(!task.finish_agent_report(&Actor::Person, 21).unwrap());
+                assert_eq!(task.finish_agent_report(&agent, 22).unwrap(), closes);
+                let current = task.view().unwrap();
+                assert_eq!(
+                    current.stage,
+                    if closes { Stage::Done } else { Stage::Review }
+                );
+                assert_eq!(current.summary, "Verified");
+                assert_eq!(
+                    current.execution.unwrap().current.unwrap().phase,
+                    Phase::Ready
+                );
+            }
         }
 
         #[test]

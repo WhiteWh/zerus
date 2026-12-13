@@ -8,21 +8,6 @@ const RESTART: &str = "state::input::task_refusal::windows_tests::retained_refus
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
-/// A folder just released may still be open briefly in another program (a
-/// virus scanner, the indexer): Windows refuses its rename with a sharing
-/// violation then. Only that refusal is retried, for a few seconds.
-fn rename_released(from: &std::path::Path, to: &std::path::Path) {
-    let end = Instant::now() + Duration::from_secs(5);
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return,
-            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) && Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(error) => panic!("rename {} -> {}: {error}", from.display(), to.display()),
-        }
-    }
-}
 fn scope() -> Scope {
     Scope::new(
         "codex/example/worker",
@@ -171,6 +156,22 @@ fn existing_pending_submitted_and_damaged_targets_are_never_repaired() {
     }
 }
 
+// Use only after the writer is dropped. Windows may briefly retain a
+// sharing handle on the private directory. The pinned probe must fail
+// immediately, and access errors or a persistently held root still fail.
+fn rename_released_fixture(from: &std::path::Path, to: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return,
+            Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => panic!("released fixture rename failed: {error}"),
+        }
+    }
+}
+
 #[test]
 fn the_original_input_writer_excludes_publication_and_the_root_stays_pinned() {
     let f = Fixture::new();
@@ -179,8 +180,8 @@ fn the_original_input_writer_excludes_publication_and_the_root_stays_pinned() {
     assert!(fs::rename(&original, &moved).is_err());
     f.writer.verify().unwrap();
     drop(f.writer);
-    rename_released(&original, &moved);
-    rename_released(&moved, &original);
+    rename_released_fixture(&original, &moved);
+    rename_released_fixture(&moved, &original);
     let input = storage::lock(Some(&original.join(".lock"))).unwrap();
     let error = writer::test_open(&original, Instant::now() + Duration::from_secs(1))
         .err()

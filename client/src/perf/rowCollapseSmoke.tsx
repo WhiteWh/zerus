@@ -3,15 +3,18 @@
 // while the live service keeps upserting rows. The collapsing card is painted
 // magenta and the other cards cyan, so menu-smoke.py --paint-column can check
 // every presented frame; each frame's layout is also checked here.
-// Served by Vite, outside the app entry; IPC is refused. Run:
+// Served by Vite, outside the app entry; only the event subscription is stubbed. Run:
 //   npx vite --port <free port> --strictPort, then
 //   python3 scripts/menu-smoke.py --title "Zerus row collapse regression" --paint-column 26 \
 //     --url http://127.0.0.1:<port>/scripts/row-collapse-smoke.html
 // in its own private Xvfb by default, or with --real-display under
 // flock -w 1800 /tmp/zerus-arch-display.lock (the owner's vblank-paced
 // WebKitGTK at 144 Hz showed the stale frame; stock WebKitGTK did not).
-const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
-native.__TAURI_INTERNALS__ = { invoke: (command) => Promise.reject(new Error(`synthetic smoke refuses ${command}`)) };
+const native = window as unknown as { __TAURI_INTERNALS__?: { transformCallback: () => number; invoke: (command: string) => Promise<unknown> } };
+native.__TAURI_INTERNALS__ = { transformCallback: () => 1, invoke: async (command) => {
+  if (command.startsWith("plugin:event|")) return 1;
+  throw new Error(`synthetic smoke refuses ${command}`);
+} };
 
 import { render } from "solid-js/web";
 import { SessionList } from "../ui/sessions/SessionList";

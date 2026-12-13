@@ -91,7 +91,7 @@ class BusyProvider(responses.Provider):
             # actual file marker proves this native tool ran, not a simulated
             # Working screen or a fabricated hook.
             assert 'exec_command' in tools or 'exec' in tools, tools
-            item = dict(type='function_call', id='fc_busy', call_id='call_busy', name='exec_command',
+            item = dict(type='function_call', id='fc_busy', call_id='call_busy', namespace='functions', name='exec_command',
                         arguments=json.dumps(args), status='completed')
         else:
             item = dict(type='message', id='msg_busy', role='assistant', status='completed',
@@ -119,6 +119,11 @@ class NativeBusyCodex(codex.NativeCodexInput):
     test_literal_at_mentions_reach_the_model_once_without_file_completion = None
 
     def setUp(self):
+        # Inherited ordinary cases install per-test handlers, keep raw
+        # requests and coordinate their own server.release. Never replace
+        # methods on the shared BusyProvider class for those cases.
+        if getattr(codex.NativeCodexInput, self._testMethodName, None) is not None:
+            return super().setUp()
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), BusyProvider)
         self.server.raw_requests = []
         self.server.requests, self.server.called = [], False
@@ -380,7 +385,15 @@ class NativeBusyClaude(claude.NativeClaudeInput):
             self.assertEqual(self.send(payload), receipt)
             release.touch()
             self.wait_for(lambda: LAST in self.queued_messages())
-            self.assertEqual(self.queued_messages(), [*reports, LAST])
+            queued = self.queued_messages()
+            self.assertEqual(len(queued), len(reports) + 1)
+            for received, expected in zip(queued[:-1], reports, strict=True):
+                # 2.1.346 can wrap each long queued paste in a matching
+                # pair. Require the exact full report, in order, either way.
+                if received != expected:
+                    self.assertRegex(received, r'\A<pasted_content id="([a-zA-Z0-9_-]{1,64})">\n'
+                                     + re.escape(expected) + r'\n</pasted_content id="\1">\Z')
+            self.assertEqual(queued[-1], LAST)
             self.assertEqual(self.accepted('must not be typed'), 0)
         finally:
             release.touch()
@@ -544,8 +557,9 @@ class NativeHookedImagesClaude(NativeBusyClaude):
     def native_settings(self, work):
         settings = super().native_settings(work)
         hook = shlex.quote(str(claude.fixtures.HGS)) + ' __state hook'
-        settings.setdefault('hooks', {})['UserPromptSubmit'] = [
-            {'hooks': [{'type': 'command', 'command': hook, 'timeout': 60}]}]
+        # Retain the parent's independent native prompt identity recorder.
+        settings.setdefault('hooks', {}).setdefault('UserPromptSubmit', []).append(
+            {'hooks': [{'type': 'command', 'command': hook, 'timeout': 60}]})
         if '_after_turn' in self._testMethodName:
             settings['hooks']['Stop'] = [{'hooks': [{'type': 'command', 'command': hook, 'timeout': 60}]}]
         return settings
@@ -612,7 +626,9 @@ class NativeHookedImagesClaude(NativeBusyClaude):
         rows = self.carrying(self.rows())
         self.assertEqual(len(rows), 1)
         self.assertEqual(sum(b.get('type') == 'image' for b in rows[0]['message']['content']), 2)
-        self.assertEqual(len(self.native_requests) - calls, 1, self.native_requests[calls:])
+        turns = self.wait_for(lambda: self.turn_requests_since(calls))
+        self.assertEqual(len(turns), 1, self.native_requests[calls:])
+        self.assertEqual(turns[0]['model'], 'claude-fable-5-2')
         current = json.loads(path.read_bytes())
         self.assertEqual(current['input_pending_request'], receipt['request_id'])
         self.assertGreater(current['input_seen_at'], current['input_pending_at'])
@@ -745,7 +761,7 @@ class NativeHookedImagesClaude(NativeBusyClaude):
         self.wait_for(lambda: len(self.carrying(self.rows())) == 1)
         rows = self.carrying(self.rows())
         self.assertEqual(sum(b.get('type') == 'image' for b in rows[0]['message']['content']), 2)
-        self.assertEqual(len(self.native_requests), calls + 1)
+        self.assertEqual(len(self.turn_requests_since(calls)), 1)
         self.assertEqual(json.loads(receipt_path.read_bytes()), receipt)
 
     def test_pasted_images_settle_before_the_one_enter_when_idle(self):

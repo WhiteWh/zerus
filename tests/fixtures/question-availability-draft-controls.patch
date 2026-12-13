@@ -1,0 +1,129 @@
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+index 8a4096901753..93770ff699cd 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/MainActivity.kt
+@@ -1711,80 +1711,6 @@ private data class ReadViewport(val ids:Set<String>,val first:Pair<String,Int>?,
+         beforeClear = { model.edit(captured, editor.text.toString()) }) }
+ }
+ 
+-@Composable private fun DraftsScreen(model: ZerusViewModel, onReview: (Draft) -> Unit, onReviewOutgoing: (OutgoingMessage) -> Unit, onDiscard: (Draft) -> Unit) {
+-    val unsent = model.drafts.filter { (it.text.isNotBlank() || it.attachments.isNotEmpty() || it.answers.isNotBlank()) && it.status !in listOf("submitted", "recorded") }
+-    val unresolved = model.outgoing.filter { it.status in listOf("sending", "uncertain", "failed") }
+-    val contextOperations = model.contextOperations.filter { it.status in listOf("sending", "submitted", "uncertain", "failed") }
+-    val sessionActions = model.sessionActions.filter { it.status in listOf("sending","uncertain","failed") || it.needsProjectReview }
+-    var reviewContext by remember { mutableStateOf<ContextOperation?>(null) }
+-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+-        item { Text("Saved drafts", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold) }
+-        item { Text("Private to this phone. Kept for the exact machine, session, run, and conversation.", color = Muted) }
+-        if (model.speech.draft != null || model.speech.outgoing.any { it.needsDraftReview }) item { VoiceSavedMessages(model) }
+-        if(model.actionResultNotice.isNotBlank()) item { Text(model.actionResultNotice,color = Amber,style = MaterialTheme.typography.bodySmall) }
+-        items(unsent.sortedByDescending { it.updatedAt }, key = { it.key }) { draft ->
+-            Card(colors = CardDefaults.cardColors(containerColor = Surface)) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+-                Text(draft.target.session, fontWeight = FontWeight.SemiBold)
+-                Tag(if (draft.questionId.isBlank()) { if (draft.status == "editing") "Draft" else deliveryLabel(draft.status) }
+-                    else "Answer " + if (draft.status == "editing") "draft" else deliveryLabel(draft.status).lowercase(), if (draft.status == "editing") Mint else Amber)
+-                if (draft.text.isNotBlank() || draft.answers.isNotBlank()) SelectionContainer { Text(draft.text.ifBlank { "Saved question answer" }, maxLines = 8, overflow = TextOverflow.Ellipsis) }
+-                AttachmentRows(draft.attachments.map(Attachment::displayed), draft.target, model)
+-                Text("Run ${draft.target.run.take(12)}", color = Muted, style = MaterialTheme.typography.labelSmall)
+-                model.confirmedDraftAction(draft)?.let { action ->
+-                    TextButton(onClick = { model.restoreDraftToConfirmedResult(draft,action) }) { Text("Restore draft to confirmed session") }
+-                }
+-                Row {
+-                    val session = model.sessions.find { it.target == draft.target }
+-                        ?: model.sessions.find { ContextPolicies.sameSessionRun(it.target, draft.target) }
+-                    if (session != null) TextButton(onClick = { model.open(session) }) { Text(if (session.target == draft.target) "Open conversation" else "Open current conversation") }
+-                    if (draft.detachedId.isNotBlank()) TextButton(onClick = { model.restoreDetached(draft) }) { Text("Restore") }
+-                    if (draft.status != "editing") TextButton(onClick = { onReview(draft) }, enabled = draft.status != "submitting" && draft.key !in model.receiptFlights) { Text("Review") }
+-                    TextButton(onClick = { onDiscard(draft) }, enabled = draft.status != "submitting" && draft.key !in model.receiptFlights) { Text("Discard") }
+-                }
+-            } }
+-        }
+-        if (model.pickerDraft != null) item { PendingAttachmentSelection(model) }
+-        if (unresolved.isNotEmpty()) item { Text("Outgoing messages", style = MaterialTheme.typography.titleMedium) }
+-        items(unresolved.sortedByDescending { it.createdAt }, key = { "outgoing:${it.requestId}" }) { message ->
+-            Card(colors = CardDefaults.cardColors(containerColor = Surface)) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+-                Text(message.target.session, fontWeight = FontWeight.SemiBold)
+-                Tag(deliveryLabel(message.status), if (message.status in listOf("sending", "uncertain", "failed")) Amber else Mint)
+-                if (message.text.isNotBlank()) SelectionContainer { Text(message.text, maxLines = 8, overflow = TextOverflow.Ellipsis) }
+-                AttachmentRows(message.attachments.map(Attachment::displayed), message.target, model)
+-                if (!message.deliveryDismissed && message.error.isNotBlank()) Text(message.error, color = Amber, style = MaterialTheme.typography.bodySmall)
+-                Row {
+-                    model.sessions.find { message.belongsTo(it.target) }?.let { session -> TextButton(onClick = { model.open(session) }) { Text("Open") } }
+-                    if (message.status == "uncertain") TextButton(onClick = { model.checkOutgoing(message) }, enabled = "outgoing:${message.requestId}" !in model.receiptFlights) { Text("Check delivery") }
+-                    if (!message.deliveryDismissed && message.status in listOf("failed", "uncertain")) TextButton(onClick = { onReviewOutgoing(message) }, enabled = "dismiss:${message.requestId}" !in model.receiptFlights) { Text("Review") }
+-                }
+-            } }
+-        }
+-        if (contextOperations.isNotEmpty()) item { Text("Context commands", style = MaterialTheme.typography.titleMedium) }
+-        items(contextOperations.sortedByDescending { it.createdAt }, key = { "context:${it.requestId}" }) { operation ->
+-            Card(colors = CardDefaults.cardColors(containerColor = Surface)) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+-                Text(operation.target.session, fontWeight = FontWeight.SemiBold)
+-                Text(contextOperationLabel(operation.operation, operation.status), color = Amber, style = MaterialTheme.typography.labelMedium)
+-                if (operation.error.isNotBlank()) Text(operation.error, color = Amber, style = MaterialTheme.typography.bodySmall)
+-                Text("The original command identity is saved. It is never repeated automatically.", color = Muted, style = MaterialTheme.typography.bodySmall)
+-                Row {
+-                    model.sessions.find { ContextPolicies.sameSessionRun(it.target, operation.target) }?.let { current ->
+-                        TextButton(onClick = { model.open(current) }) { Text("Open") }
+-                    }
+-                    if (operation.status in listOf("submitted", "uncertain")) TextButton(onClick = { model.checkContextOperation(operation) },
+-                        enabled = model.connections.any { it.id == operation.target.connectionId } && "context:${operation.requestId}" !in model.receiptFlights) { Text("Check result") }
+-                    if (operation.status in listOf("failed", "uncertain")) TextButton(onClick = { reviewContext = operation },
+-                        enabled = "context:${operation.requestId}" !in model.receiptFlights) { Text("Review") }
+-                }
+-            } }
+-        }
+-        if(sessionActions.isNotEmpty()) item { Text("Native actions",style = MaterialTheme.typography.titleMedium) }
+-        items(sessionActions.sortedByDescending { it.createdAt },key = { "action:" + it.requestId }) { action -> SessionActionRecoveryCard(model,action) }
+-        if (unsent.isEmpty() && unresolved.isEmpty() && contextOperations.isEmpty() && sessionActions.isEmpty()) item { Text("Your unsent messages will appear here.", color = Muted, modifier = Modifier.padding(vertical = 32.dp)) }
+-    }
+-    reviewContext?.let { operation -> ContextOperationReview(model, operation, onDismiss = { reviewContext = null }) }
+-}
+-
+-
+ private fun deliveryLabel(status: String) = MessageDeliveryPresentation.label(status)
+ @Composable private fun AttachmentRows(attachments: List<DisplayedAttachment>, target: Target?, model: ZerusViewModel) =
+     AttachmentList(attachments, target, model.attachments)
+diff --git a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+index f2a7524578cb..c16d823cbdde 100644
+--- a/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
++++ b/mobile/android/app/src/main/java/app/zerus/mobile/ZerusViewModel.kt
+@@ -3831,7 +3831,7 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+     private suspend fun performCheck(message: OutgoingMessage, automatic: Boolean) {
+         val connection = connections.find { it.id == message.target.connectionId } ?: return
+         val flight = "outgoing:${message.requestId}"
+-        if (flight in receiptFlights || message.status == "sending") return
++        if (flight in receiptFlights || "dismiss:${message.requestId}" in receiptFlights || message.status == "sending") return
+         receiptFlights += flight
+         try {
+             val supported=SendReceiptRecovery.supported(relayOperations[message.target.connectionId],machineOperations[MachineKey(message.target.connectionId,message.target.computerId)])
+@@ -3862,6 +3862,30 @@ class ZerusViewModel(application: Application) : AndroidViewModel(application) {
+         catch (_: Exception) { error = "Could not save the dismissal. Your message and current composition are preserved." }
+         finally { receiptFlights -= flight; retainOutbox() }
+     }
++    fun canRemoveOutgoing(message: OutgoingMessage): Boolean = storageReady && message.inDrafts &&
++        message.status != "sending" && message.requestId.isNotBlank() && message.requestId !in deliveryFlights &&
++        "outgoing:${message.requestId}" !in receiptFlights && "dismiss:${message.requestId}" !in receiptFlights
++
++    fun removeOutgoing(message: OutgoingMessage) = viewModelScope.launch {
++        if (!canRemoveOutgoing(message) || outgoing.singleOrNull { it.requestId == message.requestId } != message) {
++            error = "Delivery changed. Check the message again."
++            return@launch
++        }
++        val flight = "dismiss:${message.requestId}"
++        receiptFlights += flight
++        try {
++            val written = durable({ state -> MessageChanges.removeOutgoing(state, message, recoverInterruptedSending = true) })
++            if (written.outgoing.any { it.requestId == message.requestId && it.inDrafts }) {
++                error = "Delivery changed. Check the message again."
++            } else if (message.status == "failed" && written.outgoing.none { it.requestId == message.requestId }) {
++                val protected = protectedAttachmentIds()
++                message.attachments.forEach { attachmentStore.remove(it.id, protected) }
++            }
++        } catch (e: CancellationException) { throw e }
++        catch (_: Exception) { error = "Could not finish removing the local message. Check Drafts again." }
++        finally { receiptFlights -= flight; retainOutbox() }
++    }
++
+     fun prepareOutgoing(message: OutgoingMessage) {
+         if (message.status != "failed" || "outgoing:${message.requestId}" in receiptFlights) return
+         val restored = Draft(message.target, message.text, attachments = message.attachments)

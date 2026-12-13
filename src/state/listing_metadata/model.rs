@@ -393,7 +393,18 @@ impl Seed {
             public.as_object_mut().unwrap().remove(FIELD);
             public["_listing"].as_object_mut().unwrap().remove("process_pin_checked");
         }
-        let encoded = encode(&public)?;
+        let mut encoded = encode(&public)?;
+        if encoded.len() > SEED_BYTES && public["subagents"].is_object() {
+            // A valid roster can exceed the aggregate seed budget even when
+            // each child fits. Preserve the binding and read the complete
+            // roster from its verified source when projecting this row.
+            public.as_object_mut().unwrap().remove("subagents");
+            let classification = &mut public["_listing"];
+            classification["subagents_deferred"] = json!(true);
+            classification["requires_canonical"] = json!(true);
+            classification["live_public"] = json!(false);
+            encoded = encode(&public)?;
+        }
         anyhow::ensure!(
             encoded.len() <= SEED_BYTES,
             "Display seed exceeds its bound"

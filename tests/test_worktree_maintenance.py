@@ -129,6 +129,36 @@ class Maintenance(Repository, unittest.TestCase):
                          '--automatic','--periodic','--fingerprint','automatic','--json',ok=False)
         self.assertIn('earlier automatic attempt',reason);self.assertTrue(tree.exists())
 
+    def test_external_removal_retires_only_the_stale_queue_entry(self):
+        tree=self.managed()
+        self.git('-C',str(self.repo),'worktree','remove',str(tree))
+        # A later worktree can reuse the administrative directory name.
+        other=self.root/'elsewhere'/tree.name
+        other.parent.mkdir()
+        self.git('-C',str(self.repo),'worktree','add','-qb','other',str(other))
+        self.assertEqual(self.call('sweep','--json')['status'],'waiting')
+        self.assertTrue(other.is_dir())
+        self.assertTrue(self.git('-C',str(self.repo),'show-ref','refs/heads/session-work'))
+        self.assertEqual(self.call('sweep','--json')['status'],'waiting')
+
+    def test_manual_removal_also_dequeues(self):
+        tree=self.managed()
+        review=self.call('review','--path',str(self.repo),'--worktree',str(tree),'--json')
+        row=review['worktrees'][0]
+        result=self.call('remove','--path',str(tree),'--common-dir',review['common_dir'],
+                         '--fingerprint',row['fingerprint'],'--json')
+        self.assertEqual(result['status'],'removed')
+        with sqlite3.connect(self.root/'state/worktree-maintenance/queue.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM checkouts').fetchone()[0],0)
+
+    def test_stale_path_cannot_authorize_removing_a_replacement(self):
+        tree=self.managed()
+        self.git('-C',str(self.repo),'worktree','remove',str(tree))
+        tree.mkdir()
+        (tree/'draft').write_text('keep')
+        self.assertEqual(self.call('sweep','--json')['status'],'kept')
+        self.assertEqual((tree/'draft').read_text(),'keep')
+
     def test_unmanaged_worktree_is_never_swept(self):
         tree=self.linked();self.call('sweep','--json');self.assertTrue(tree.exists())
 

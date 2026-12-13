@@ -603,7 +603,8 @@ mod tests {
             .encrypted_reserve("id", "changed", "header", READ_SECONDS + 10.0)
             .is_err());
         drop(journal);
-        let reopened = Journal::open(&state, "protected", MUTATION_SECONDS + 20.0).unwrap();
+        let reopened =
+            Journal::reopen_fixture(&state, "protected", MUTATION_SECONDS + 20.0).unwrap();
         reopened.encrypted_init(MUTATION_SECONDS + 20.0).unwrap();
         assert!(!reopened
             .encrypted_reserve("id", "signed-digest", "header", MUTATION_SECONDS + 20.0)

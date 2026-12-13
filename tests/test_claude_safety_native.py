@@ -68,7 +68,8 @@ class NativeClaudeSafety(unittest.TestCase):
             first = self.screen()
             time.sleep(.15)
             second = self.screen()
-            return first == second and 'Esc to cancel · Tab to amend' in second and 'Dangerous rm operation' in second
+            # Claude Code 2.1.341 prints the two bindings lowercase and in the other order.
+            return first == second and 'esc to cancel' in second.lower() and 'tab to amend' in second.lower() and 'Dangerous rm operation' in second
         self.wait_for(settled)
 
     def hold_answer_lock(self):

@@ -1226,12 +1226,14 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                         // threads, never on an async worker.
                         dispatch: {
                             let actions = app.state::<actions::Actions>().inner().clone();
+                            let composer_app = app.handle().clone();
                             std::sync::Arc::new(
                                 move |target: zerus_client_core::Target,
                                       action: zerus_client_core::Action,
                                       id: String| {
-                                    tauri::async_runtime::block_on(actions::dispatch_as(
+                                    tauri::async_runtime::block_on(actions::dispatch_composer_as(
                                         &actions, target, action, id,
+                                        composer_app.state::<commands::AppState>().desktop_service(),
                                     ))
                                 },
                             )
@@ -1271,9 +1273,11 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                     ));
                 }
                 let actions = app.state::<actions::Actions>().inner().clone();
+                let outbox_app = app.handle().clone();
                 composers.set_outbox_dispatch(std::sync::Arc::new(move |target, action, id, admission| {
                     tauri::async_runtime::block_on(actions::dispatch_outbox_as(
                         &actions, target, action, id, admission,
+                        outbox_app.state::<commands::AppState>().desktop_service(),
                     ))
                 }));
                 composers.set_outbox_status(std::sync::Arc::new(actions::check_outbox_receipt));
@@ -1305,9 +1309,11 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
                                 Ok(hold) => std::sync::Arc::new(hold),
                                 Err(detail) => return zerus_client_core::Outcome::Failed { detail },
                             };
-                            desktop_service::termination_outcome::verified_send(
-                                sending.state::<commands::AppState>().desktop_service(),
-                                target, session, checkpoint, stdin, hold)
+                            let service = sending.state::<commands::AppState>().desktop_service();
+                            if target.clear.is_none() {
+                                desktop_service::deferred_send::composer_input(service.clone(), &bound, &checkpoint.request_id, stdin);
+                            }
+                            desktop_service::termination_outcome::verified_send(service, target, session, checkpoint, stdin, hold)
                         }),
                     });
                 }
@@ -1930,6 +1936,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         sandbox_folder_grant,
         commands::fleet_refresh,
         commands::next_batch,
+        commands::session_list_preview,
         commands::git_rows,
         commands::follow,
         commands::activity_older,
@@ -2065,6 +2072,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         action_delay::action_delay_wait,
         action_delay::action_delay_cancel,
         actions::set_notifications,
+        actions::set_session_favorite,
         actions::set_keep_warm,
         actions::set_question_routing,
         actions::set_parent,
@@ -2154,6 +2162,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         task_editor::task_editor_release,
         task_forms::task_form_open,
         task_forms::task_form_edit,
+        task_forms::task_form_files,
         task_forms::task_form_submit,
         task_forms::task_form_cancel,
         task_details::task_attachment_open,
@@ -2166,6 +2175,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         actions::advisor_binding,
         actions::advisor_consulting,
         actions::select_advisor,
+        actions::replace_advisor,
         actions::clear_advisor,
         actions::wait_cancel,
         actions::copy_command,
@@ -2248,6 +2258,9 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         screens::account_edits::setup::account_setup_close,
         screens::account_edits::setup::account_bind_existing,
         screens::account_edits::setup::account_ollama_models,
+        screens::account_edits::usage_keys::account_usage_key_open,
+        screens::account_edits::usage_keys::account_usage_key_apply,
+        screens::account_edits::usage_keys::account_usage_key_close,
         screens::account_edits::distribution::account_distribution_open,
         screens::account_edits::distribution::account_distribution_apply,
         screens::account_edits::distribution::account_distribution_close,

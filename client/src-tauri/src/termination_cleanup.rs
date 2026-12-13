@@ -353,11 +353,41 @@ pub fn termination_program_force_cancel(
     }
 }
 #[derive(Serialize)]
+struct LocalFiles {
+    changed: u64,
+    untracked: u64,
+    ignored: u64,
+}
+
+// Presentation only. Opening a file decision performs an ordinary fresh
+// review. Only that review can enable a confirmed, revision-bound removal.
+fn local_files(entry: &Entry) -> Option<LocalFiles> {
+    let row = &entry.row;
+    if !entry.verified
+        || !entry.exit_cleanup
+        || entry.expected_owner_id.is_empty()
+        || row["ownership_id"].as_str() != Some(entry.expected_owner_id.as_str())
+        || row["archive_restore_ready"] != true
+        || !entry.eligible()
+    {
+        return None;
+    }
+    let files = LocalFiles {
+        changed: row["changes"].as_u64()?,
+        untracked: row["untracked"].as_u64()?,
+        ignored: row["ignored_count"].as_u64()?,
+    };
+    (files.changed > 0 || files.untracked > 0 || files.ignored > 0).then_some(files)
+}
+
+#[derive(Serialize)]
 pub struct Row {
     id: String,
     folder_key: String,
     can_dismiss: bool,
     can_remove_anyway: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_files: Option<LocalFiles>,
     sessions: Vec<String>,
     processes: Vec<ProgramView>,
     label: String,
@@ -524,7 +554,7 @@ impl Model {
         let id = uuid::Uuid::new_v4().to_string();
         self.jobs.push_back(Job {
             id: id.clone(),
-            cleanup: Cleanup::retained(vec![entry]),
+            cleanup: Cleanup::archived(entry),
             busy: false,
             phase: "checking",
             manual_review: false,
@@ -610,6 +640,7 @@ impl Model {
                     folder_key: presentation::folder_key(entry),
                     can_dismiss: self.can_dismiss(job),
                     can_remove_anyway: self.manual_entry(&job.id).is_ok(),
+                    local_files: local_files(entry),
                     sessions: entry.row["sessions"]
                         .as_array()
                         .into_iter()
@@ -3242,6 +3273,26 @@ fn check_blocking<A: Send + 'static>(
             }
         }
     }
+    #[test]
+    fn file_decisions_require_an_exact_archive_and_a_separate_live_review() {
+        for owner in ["owner-1", "another"] {
+            let mut model = Model::default();
+            let mut outcome = report("kept");
+            outcome.review = Some(json!({
+                "path":outcome.path, "kind":"linked", "ownership_id":owner,
+                "archive_restore_ready":true, "fingerprint":"reviewed", "verdict":"blocked",
+                "changes":2, "untracked":1, "ignored_count":3, "discardable":true,
+                "discard_fingerprint":"changes","ignored_fingerprint":"ignored"
+            }));
+            model.retain(&source(), MACHINE, &outcome, true).unwrap();
+            let view = model.view();
+            let row = &view.rows[0];
+            assert!(row.can_check && !row.ready);
+            assert_eq!(row.local_files.is_some(), owner == "owner-1");
+            assert!(!view.busy && !view.required.discard_changes);
+        }
+    }
+
     #[test]
     fn observed_archive_is_passive_exact_and_has_only_counted_notice_text() {
         let mut model = Model::default();

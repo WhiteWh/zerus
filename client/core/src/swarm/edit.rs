@@ -17,7 +17,7 @@ pub const NAME_CHARS: usize = 80;
 pub const NEW_COLOR: &str = "#64b5f6";
 pub const GONE: &str = "This project is no longer listed. Open the menu again.";
 pub const NAME_NEEDED: &str = "Enter a project name.";
-pub const TOO_MANY: &str = "A catalog holds at most 500 projects.";
+pub const TOO_MANY: &str = "A catalog holds at most 5000 projects.";
 pub const NOTHING: &str = "Choose the sessions to move.";
 
 /// One edit. Members are `"<host>\n<session name>"` keys ([`super::member`]).

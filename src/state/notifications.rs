@@ -68,6 +68,9 @@ impl Preference {
 pub(super) struct Store {
     version: u8,
     sessions: BTreeMap<String, BTreeMap<String, Preference>>,
+    // One independent snapshot per listing. Never serialize stars into the mute store.
+    #[serde(skip)]
+    favorites: Option<favorites::Store>,
 }
 
 impl Default for Store {
@@ -75,6 +78,7 @@ impl Default for Store {
         Self {
             version: 1,
             sessions: BTreeMap::new(),
+            favorites: None,
         }
     }
 }
@@ -211,7 +215,9 @@ fn preference_fits(preference: &Preference) -> bool {
 
 pub(super) fn load() -> Option<Store> {
     // Corruption is unknown, never a fabricated unmuted default.
-    read_store(&path()).ok()
+    let mut store = read_store(&path()).ok()?;
+    store.favorites = favorites::load().ok();
+    Some(store)
 }
 
 fn preference(store: &Store, owner: &str, conversation: &str) -> Preference {
@@ -242,6 +248,7 @@ pub(super) fn enrich(session: &mut Value, store: Option<&Store>, owner: &str) {
         })
         .unwrap_or(Value::Null);
     session["notification_preferences"] = value;
+    favorites::enrich(session, store.and_then(|s| s.favorites.as_ref()));
 }
 
 /// U43: the team store identity, its active revision, and the non-lead member
@@ -535,6 +542,26 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         return Ok(1);
     }
     let _preference_guard = lock(Some(&root().join("notifications.lock")))?;
+    with_binding(name, |record| {
+        if !identity(string(&record, "run_id")) || !identity(string(&record, "conversation_id")) {
+            return Err("invalid notification identity".into());
+        }
+        let owner = journal::journal_name(&record);
+        if !owner_identity(owner) {
+            return Err("invalid notification owner".into());
+        }
+        let mut store = read_store(&path())?;
+        let (code, output, changed) = update(&mut store, owner, &record, &request, || capture(&record));
+        if changed {
+            persist(&path(), &store)?;
+        }
+        println!("{output}");
+        Ok(code)
+    })
+}
+
+/// Recheck the selected session under its writers' locks for a host preference change.
+pub(super) fn with_binding(name: &str, change: impl FnOnce(Value) -> Result<i32>) -> Result<i32> {
     // Same lock files as their writers, without the default lock's rename
     // recovery. An interrupted rename is refused, never completed here.
     let _native_guard = if name.starts_with("opencode/") {
@@ -557,27 +584,14 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         })
     {
         return Err(
-            "Session rename recovery is pending; refresh before changing notifications".into(),
+            "Session rename recovery is pending; refresh before changing preferences".into(),
         );
     }
     let Some(record) = current(name)? else {
         println!("{}", json!({"ok":false,"error":"not_found"}));
         return Ok(1);
     };
-    if !identity(string(&record, "run_id")) || !identity(string(&record, "conversation_id")) {
-        return Err("invalid notification identity".into());
-    }
-    let owner = journal::journal_name(&record);
-    if !owner_identity(owner) {
-        return Err("invalid notification owner".into());
-    }
-    let mut store = read_store(&path())?;
-    let (code, output, changed) = update(&mut store, owner, &record, &request, || capture(&record));
-    if changed {
-        persist(&path(), &store)?;
-    }
-    println!("{output}");
-    Ok(code)
+    change(record)
 }
 
 #[cfg(test)]

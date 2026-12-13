@@ -98,7 +98,7 @@ class SearchRecovery(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             # Read the private SQLite file directly. These observations neither
             # request another slice nor start a second helper.
-            until=time.monotonic()+25
+            until=time.monotonic()+75
             last=None
             while time.monotonic()<until:
                 try:

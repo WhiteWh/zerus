@@ -13,6 +13,7 @@ inferencing services are used.
 """
 import base64
 import hashlib
+import helper_custody
 import http.server
 import json
 import os
@@ -289,7 +290,9 @@ class OpenCodeNative(unittest.TestCase):
     def setUpClass(cls):
         if not NATIVE or not Path(NATIVE).is_file() or not HGS.is_file():
             raise RuntimeError('The opted-in OpenCode suite requires OpenCode 2 and a built hgs')
-        cls.temp = tempfile.TemporaryDirectory(prefix='zerus-opencode-native-')
+        # Keep the private desktop socket below macOS's sockaddr_un limit
+        # even when the runner's default temporary path is deeply nested.
+        cls.temp = tempfile.TemporaryDirectory(prefix='zoc-', dir='/tmp' if sys.platform == 'darwin' else None)
         cls.root = Path(cls.temp.name)
         cls.model = None
         try:
@@ -435,6 +438,7 @@ class OpenCodeNative(unittest.TestCase):
         self.model.release.clear()
         self.model.requests.clear()
         self.addCleanup(self.stop_and_check)
+        self.run_listing = helper_custody.fixture_runner(self, HGS)
         self.addCleanup(self.model.release.set)
 
     def stop_and_check(self):
@@ -444,7 +448,8 @@ class OpenCodeNative(unittest.TestCase):
         self.assertEqual(self.reap(), [], 'processes outlived this test')
 
     def hgs(self, args, payload=None, success=True):
-        run = subprocess.run([str(HGS), *args], env=self.env, cwd=self.workspace, text=True, capture_output=True,
+        invoke = self.run_listing if args[:1] == ['ls'] else subprocess.run
+        run = invoke([str(HGS), *args], env=self.env, cwd=self.workspace, text=True, capture_output=True,
                              input=None if payload is None else json.dumps(payload), timeout=60)
         if success:
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -594,18 +599,37 @@ class OpenCodeNative(unittest.TestCase):
         """Start the private service explicitly and wait until its catalog is ready."""
         self.stop_service()
         self.hgs(['account', 'start', 'native-opencode'])
-        until = time.monotonic() + 30
-        account = self.account()
-        while account['catalog_state'] == 'loading' and time.monotonic() < until:
-            time.sleep(.5)
-            account = self.account()
+        account = self.await_providers(self.account)
         self.assertEqual(account['catalog_state'], 'ready', account)
         return account
+
+    def await_providers(self, read, location=None):
+        # 2.5.1 warms each directory separately. The service can return
+        # auto-discovered providers before loading the private configuration.
+        expected = {'fixture', 'opencode'}
+        if location == self.project:
+            expected.add('folderonly')
+        until = time.monotonic() + 30
+        while True:
+            result = read()
+            state = result['catalog_state']
+            if state not in ('loading', 'ready'):
+                return result
+            configured = {provider['id'] for provider in result['providers']}
+            models = {model['provider'] for model in result.get('models', result['model_options'])}
+            if state == 'ready' and expected <= configured & models:
+                return result
+            if time.monotonic() >= until:
+                self.fail(f'Private catalog did not finish loading ({state}, missing {expected - (configured & models)})')
+            time.sleep(.25)
 
     def catalog(self, location=None, success=True):
         """`hgs account models` for the home folder, or for `location`."""
         where = [] if location is None else ['--location', str(location)]
-        return self.hgs(['account', 'models', 'native-opencode', *where, '--json'], success=success)
+        command = ['account', 'models', 'native-opencode', *where, '--json']
+        if not success:
+            return self.hgs(command, success=False)
+        return self.await_providers(lambda: self.hgs(command), location)
 
     def favorite(self, model, on, request=None, success=True):
         return self.hgs(['account', 'favorite', 'native-opencode', '--model', model, '--favorite', 'on' if on else 'off',
@@ -1351,6 +1375,11 @@ class OpenCodeNative(unittest.TestCase):
         self.assertEqual((rows[current['name']]['state'], rows[current['name']]['phase']), ('running', 'idle'))
         self.assertIn('rename', rows[current['name']]['allowed_actions'])
         self.assertEqual((rows[migrated['name']]['state'], rows[migrated['name']]['phase']), ('running', 'idle'))
+        # A display-only Linux listing can project a migrated row but cannot
+        # rewrite the original binding. A direct inspection owns adoption.
+        if sys.platform == 'linux':
+            self.assertNotIn('service', json.loads(self.binding_path(migrated['name']).read_text()))
+        self.assertEqual(self.hgs(['inspect', migrated['name']])['conversation_id'], migrated_id)
         adopted = json.loads(self.binding_path(migrated['name']).read_text())
         self.assertEqual(adopted['service'], 'opencode2')
         self.assertNotIn('paused', adopted)
@@ -1438,11 +1467,7 @@ class OpenCodeNative(unittest.TestCase):
         started = self.hgs(['account', 'start', 'native-opencode'])
         self.assertTrue(self.native_processes())
         self.assertEqual(self.registration()['url'].rstrip('/'), f'http://127.0.0.1:{self.port}')
-        until = time.monotonic() + 30
-        account = self.account()
-        while account['catalog_state'] == 'loading' and time.monotonic() < until:
-            time.sleep(.5)
-            account = self.account()
+        account = self.await_providers(self.account)
         self.assertEqual(account['catalog_state'], 'ready', account)
         self.assertEqual(account['settings_model'], 'fixture/local')
         options = {row['value']: row for row in account['model_options']}

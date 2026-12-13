@@ -125,6 +125,7 @@ pub const OPERATIONS: &[&str] = &[
     "interrupt",
     "launch",
     "mark_read",
+    "session_favorite",
     "session_notifications",
     "session_question_routing",
     "session_question_route_person",
@@ -270,6 +271,36 @@ pub fn session_project(payload: &Value, request_id: &str, mutation: bool) -> Res
         bounded("project_id", 128, false)?;
     } else if payload.get("cursor").is_some() {
         bounded("cursor", 512, false)?;
+    }
+    Ok(())
+}
+
+/// Shared by the relay and connector. The optional CLI selector never
+/// substitutes for the immutable identity in the request and its journal.
+pub fn session_favorite(payload: &Value) -> Result<()> {
+    fields(
+        payload,
+        &[
+            "run_id",
+            "conversation_id",
+            "session_id",
+            "favorite",
+            "expected_revision",
+        ],
+        &[],
+    )?;
+    uuid(&payload["session_id"], true)?;
+    for (key, maximum) in [("run_id", 128), ("conversation_id", 256)] {
+        if text(&payload[key], maximum, false)?.len() > maximum {
+            return Err(Error::BAD);
+        }
+    }
+    if !payload["favorite"].is_boolean()
+        || !payload["expected_revision"]
+            .as_i64()
+            .is_some_and(|r| r >= 0)
+    {
+        return Err(Error::BAD);
     }
     Ok(())
 }
@@ -615,6 +646,8 @@ pub fn request(v: &Value) -> Result<()> {
         if p.get("archive_id").is_some() {
             uuid(&p["archive_id"], false)?;
         }
+    } else if op == "session_favorite" {
+        session_favorite(p)?;
     } else if op == "session_notifications" {
         fields(
             p,

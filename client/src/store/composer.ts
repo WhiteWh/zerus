@@ -37,6 +37,7 @@ export const MAX_TEXT_BYTES = 64 * 1024;
 /** Qt refuses a pasted image above this many pixels (MessageComposer.cpp:394; core `MAX_IMAGE_PIXELS`). */
 export const MAX_PIXELS = 32_000_000;
 export const TOO_LONG = trNoop("Message exceeds 64 KiB.");
+export const CHECKING_SESSION = trNoop("Checking the session…");
 /**
  * The draft store's refused-save error, `drafts::NOT_RECORDED` in client
  * core: the one core status text shown translated, since it tells the user
@@ -46,15 +47,19 @@ export const DRAFTS_NOT_RECORDED = trNoop("Drafts are not being saved: their ear
 const QUEUE_SAVE_REFUSED = trNoop("The draft could not be queued. Its text is still in the editor.");
 const QUEUE_FULL = trNoop("The local message queue is full. The draft is still in the editor.");
 const RESTORE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. Restore was refused and the original is still queued.");
+const QUEUE_EDIT_FAILED = trNoop("The latest draft edit could not be saved. The queue was left unchanged.");
 const COMPOSER_STATUS_SOURCES: readonly string[] = [
   DRAFTS_NOT_RECORDED,
   trNoop("The compaction result is still unknown. Check Terminal."),
   QUEUE_SAVE_REFUSED,
   QUEUE_FULL,
-  trNoop("Checking the session…"),
+  CHECKING_SESSION,
   trNoop("This session cannot queue messages in Zerus. Wait for the agent to become ready."),
   trNoop("The original session changed. The draft is still in the editor."),
   trNoop("Queued in Codex"),
+  trNoop("The queue changed. Review the current messages before trying again."),
+  trNoop("The local message queue is full."),
+  TOO_LONG,
   trNoop("Submitted to OpenCode"),
   trNoop("Update hgs on this computer to queue messages. The draft stays in the editor."),
 ];
@@ -265,9 +270,12 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   };
   const directSendEnabled = () => canSubmitDraft() && !ordinaryInputHeld() && waitingMessages().length === 0;
   /** Send chooses between immediate submission and the durable local queue in Rust. */
-  const sendEnabled = () => !view()?.ordinary_send_block && (view()?.offers_outbox
-    ? canSubmitDraft() && waitingMessages()[0]?.state !== "reserved"
-    : directSendEnabled());
+  const sendAvailability = createMemo(() => {
+    const offersOutbox = view()?.offers_outbox;
+    if (view()?.ordinary_send_block || !(offersOutbox ? canSubmitDraft() : directSendEnabled())) return "unavailable";
+    return offersOutbox && waitingMessages()[0]?.state === "reserved" ? "outbox-reserved" : "ready";
+  });
+  const sendEnabled = () => sendAvailability() === "ready";
   /** Qt adds the push action to this message field only (MessageComposer.cpp:841-853). */
   const pushEnabled = () => !retiredSession() && !closing() && opening() === 0 && !!view() && !view()?.subagent && view()?.input_visible !== false;
   /** The old session's queue must not remain actionable while its successor opens. */
@@ -308,6 +316,10 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
         return;
       }
       const previous = view();
+      // Both a command response and a batch can carry the queue. A late
+      // response must never undo a reservation, even when it has no binding.
+      if (previous?.handle === next.handle && previous.key === next.key
+        && (previous.queue_revision ?? 0) > (next.queue_revision ?? 0)) return;
       if (next.handle !== previous?.handle) {
         epoch = 0;
         rev = next.rev;
@@ -484,19 +496,24 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   };
 
   async function removeWaiting(h: number, requestId: string, intent?: import("../types").WaitingRemovalIntent) {
-    if (h !== handle() || operationLocked()) return;
+    if (!intent || h !== handle() || operationLocked()) return;
     const key = view()?.key;
+    const matches = () => h === handle() && !opening() && key === view()?.key
+      && (intent.kind !== "change" || JSON.stringify(intent.binding) === JSON.stringify(view()?.queue_binding));
+    if (!matches()) return;
     calling.add(h);
     try {
-      if (intent?.restore) {
-        const refuse = () => notices("error", tr(RESTORE_EDIT_FAILED), true);
+      // Rust locks the composer during a queue write. Drain the editor's
+      // debounce first so it cannot be refused while the queue is saving.
+      if (intent.restore || dirty || edits.size || editFailures.has(h)) {
+        const refuse = () => notices("error", tr(intent.restore ? RESTORE_EDIT_FAILED : QUEUE_EDIT_FAILED), true);
         if (editFailures.has(h)) { refuse(); return; }
         if (!await flush()) { refuse(); return; }
         const pending = await Promise.allSettled([...edits]);
         if (pending.some((edit) => edit.status === "rejected") || editFailures.has(h)) { refuse(); return; }
-        if (h !== handle() || opening() > 0 || key !== view()?.key) return;
+        if (!matches()) return;
       }
-      const next = intent ? await port.removeWaiting(h, requestId, intent) : await port.removeWaiting(h, requestId);
+      const next = await port.removeWaiting(h, requestId, intent);
       if (h === handle() && opening() === 0 && key === next.key && h === next.handle) batch(() => {
         if (!next.waiting_in_zerus?.some(row => row.request_id === requestId)) {
           const prior = removedWaiting();
@@ -557,7 +574,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
   }
 
   return {
-    view, text, selection, dialog, locked, operationLocked, ordinaryInputHeld, sendEnabled, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
+    view, text, selection, dialog, locked, operationLocked, ordinaryInputHeld, sendEnabled, sendAvailability, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
     waitingMessages, removeWaiting, skipWaitingBinding, clearedWaitingBinding, removedWaiting, opening: () => opening() > 0,
     queuedAnnouncement: () => queuedAnnouncement() !== undefined && queuedAnnouncement() === handle(),
     /** Cancel on a held row: Rust disables it until hgs answers. */

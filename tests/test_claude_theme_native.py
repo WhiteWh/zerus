@@ -214,11 +214,14 @@ class NativeClaudeTheme(Base):
     def launch(self, theme, width, height, hold=False):
         # A legitimate preference chooses the native default; onboarding and
         # every trust/login/permission field remain absent.
-        profile={'theme':theme}
+        profile={**getattr(self,'profile_extra',{}),'theme':theme}
         assert not any(key in profile for key in ('hasCompletedOnboarding','hasTrustDialogAccepted','bypassPermissionsModeAccepted'))
         configuration=Path(self.env['CLAUDE_CONFIG_DIR'])
         configuration.mkdir(parents=True,exist_ok=True)
         (configuration/'.claude.json').write_text(json.dumps(profile)+'\n')
+        # 2.1.346 drops the legacy dark default while migrating to Auto.
+        # Set the same explicit preference in the current settings too.
+        (configuration/'settings.json').write_text(json.dumps({'theme':theme})+'\n')
         if hold:(self.root/'hold-first-theme').touch()
         # Start a private empty server with its genuine default-size setting.
         # The product still creates and launches the actual agent session.
@@ -259,8 +262,9 @@ class NativeClaudeTheme(Base):
             time.sleep(.25)
         self.assertFalse(self.binding(self.name).get('conversation_id'))
         cards=json.loads(self.hgs('inspect',self.name))['pending_questions']
-        self.assertTrue(cards)
-        self.assertTrue(all(not card.get('can_answer') for card in cards))
+        # The login chooser is an answerable universal card now: nothing reached it, and it is still on screen.
+        self.assertTrue(cards,cards)
+        self.assertTrue(all(card.get('can_answer') for card in cards),cards)
 
     def manual(self,theme,label,width,height):
         _,first=self.launch(theme,width,height)

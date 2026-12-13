@@ -1314,7 +1314,7 @@ class ListingIndex(unittest.TestCase):
         # Directly seeded bindings skip normal state initialization. Create
         # the first listing's root entries before the worker certifies them.
         (self.state / '.lock').touch(mode=0o600)
-        for directory in ('metadata-cache', 'telemetry'):
+        for directory in ('metadata-cache', 'scan-cache', 'telemetry'):
             (self.state / directory).mkdir(mode=0o700)
         self.ready(timeout=60)
 
@@ -1504,6 +1504,11 @@ class ListingIndex(unittest.TestCase):
         from contextlib import closing
 
         records = [self.saved(number) for number in range(3)]
+        # Mirror prepare_listing_paths before certification. First-page
+        # scaffolding must not race the prompt-only replacement under test.
+        (self.state / '.lock').touch(mode=0o600)
+        for folder in ('metadata-cache', 'scan-cache', 'telemetry'):
+            (self.state / folder).mkdir(mode=0o700)
         directory = self.state / 'listing-metadata'
         index = directory / 'certified/index.sqlite3'
         ls = ('ls', '--json', '--local', '--no-archives')

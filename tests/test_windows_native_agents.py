@@ -564,7 +564,9 @@ class NativeAgent:
                        expected_conversation_id=row["conversation_id"])
         receipt = self.json("clear-context", name, "--json", input=json.dumps(request))
         self.assertEqual((receipt["run_id"], receipt["conversation_id"]), (row["run_id"], row["conversation_id"]))
-        self.assertIn(receipt["status"], (status,) if status else ("confirmed", "submitted"), receipt)
+        if status and receipt["status"] != status:
+            self.fail(f"Expected {status}, got {receipt}\n{self.capture(name)}")
+        self.assertIn(receipt["status"], ("confirmed", "submitted"), receipt)
         return row, record, receipt
 
     def check_after_clear(self, name, row, record):
@@ -934,7 +936,7 @@ class NativeWindowsClaude(NativeAgent, host.HostCase):
         details = json.loads(self.hgs("__host", "call", json.dumps(
             {"op": "pane_info", "target": {"name": name}})).stdout)["ok"]
         self.assertEqual(details["width"], 80)
-        self.assertGreater(details["height"], 24)
+        self.assertGreater(details["height"], 24, self.capture(name))
         payload, receipt = self.answer(name, card, [dict(question_id="q_0",
                                                          selected_option_ids=["opt_0_0", "opt_0_2"], text="")])
         expected = {"Which release should we prepare?": "API-ключи, Свои адреса"}

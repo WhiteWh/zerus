@@ -98,7 +98,17 @@ class HostCase(unittest.TestCase):
 
     def cleanup_temp(self):
         codex_refusal_artifacts.preserve(self.root, self.id(), REPO / "artifacts/test-results/python")
-        self.temp.cleanup()
+        # A staged image can still have an open handle after host exit.
+        # Retry only Win32 sharing violations on this private profile.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                self.temp.cleanup()
+                return
+            except PermissionError as error:
+                if getattr(error, "winerror", None) != 32 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
     # The host and its tools.
 

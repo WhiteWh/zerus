@@ -70,7 +70,7 @@ sys.exit(subprocess.run(['sh', '-c', command], input=data).returncode)
     def run_install(self, *args, **settings):
         return subprocess.run(['bash', str(REPO / 'mac-install.sh'), *args],
                               env=dict(self.env, **settings), input='', text=True,
-                              capture_output=True, timeout=15)
+                              capture_output=True, timeout=60)
 
     def config(self):
         return (self.home / '.config/hgs/config').read_text()

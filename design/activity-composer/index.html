@@ -1,0 +1,1197 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zerus Activity composer | Action bar prototype</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page: #101316;
+    --surface: #181d21;
+    --bar: #1c2227;
+    --field: #12171b;
+    --hover: #252d32;
+    --line: #303b40;
+    --faint-line: #252e34;
+    --ink: #edf2f2;
+    --muted: #a7b3b8;
+    --quiet: #89979e;
+    --accent: #9be0c3;
+    --accent-strong: #a8e7cb;
+    --accent-ink: #10251c;
+    --accent-bg: #1f3530;
+    --accent-line: #36534a;
+    --amber: #f0c27b;
+    --red: #f1a4a1;
+    --shadow: 0 25px 85px #0005;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --page: #edf0ef; --surface: #fbfcfb; --bar: #f3f6f5; --field: #fff;
+    --hover: #e6ece9; --line: #c9d4d0; --faint-line: #dce5e1;
+    --ink: #17241f; --muted: #4a6057; --quiet: #566a63;
+    --accent: #125a43; --accent-strong: #246f55; --accent-ink: #fff;
+    --accent-bg: #e2f2ea; --accent-line: #accfc0;
+    --amber: #895815; --red: #a22d36; --shadow: 0 20px 70px #19362b16;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.5 Inter, system-ui, sans-serif; }
+  main { width: min(1120px, 100% - 64px); margin-inline: auto; padding: 38px 0 30px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(26px, 4vw, 36px); font-weight: 650; letter-spacing: -.038em; line-height: 1.15; }
+  h2 { font-size: 15px; font-weight: 650; }
+  button, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .43; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  .icon { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+  .hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; color: var(--accent); font-size: 13px; font-weight: 650; letter-spacing: .03em; }
+  .brand svg { width: 19px; height: 19px; }
+  .hero p { margin-top: 9px; color: var(--muted); text-wrap: pretty; }
+  .controls { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 19px 0 10px; }
+  .scenario { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+  select { border: 1px solid var(--line); background: var(--surface); border-radius: 7px; padding: 5px 8px; color: var(--ink); }
+  .viewport { display: flex; align-items: center; gap: 6px; }
+  .icon-button, .plain-button, .action {
+    display: inline-flex; align-items: center; justify-content: center; flex: none; gap: 6px;
+    min-height: 33px; border: 1px solid transparent; border-radius: 8px; padding: 0 9px;
+    color: var(--muted); background: transparent; white-space: nowrap;
+  }
+  .icon-button { padding: 0; width: 33px; }
+  .icon-button:hover:not(:disabled), .plain-button:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+  .icon-button[aria-pressed="true"], .plain-button[aria-pressed="true"] { color: var(--accent); background: var(--accent-bg); border-color: var(--accent-line); }
+  .example {
+    container: composer / inline-size;
+    width: 100%; max-width: 100%; margin-inline: auto; min-width: 0; overflow: hidden;
+    border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow);
+  }
+  .example.narrow { width: min(438px, 100%); }
+  .session-head { display: flex; align-items: center; gap: 11px; padding: 12px 19px; border-bottom: 1px solid var(--faint-line); background: var(--bar); }
+  .session-icon { display: grid; place-items: center; width: 33px; height: 33px; border-radius: 9px; background: var(--accent-bg); color: var(--accent); }
+  .session-head h2 { white-space: nowrap; }
+  .session-head p { color: var(--quiet); font-size: 11px; }
+  .session-head .provider { margin-left: auto; max-width: 35%; text-align: right; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .surface { height: 444px; display: flex; flex-direction: column; min-height: 0; }
+  .timeline { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .messages { min-height: 100%; display: flex; flex-direction: column; justify-content: flex-end; gap: 16px; width: min(100% - 26px, 790px); margin-inline: auto; padding: 16px 3px 18px; }
+  .message { align-self: flex-start; max-width: min(100%, 66ch); font-size: 13px; }
+  .message.user { align-self: flex-end; max-width: 86%; }
+  .message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .message.user p { padding: 8px 11px; border: 1px solid var(--accent-line); border-radius: 11px 11px 3px 11px; background: var(--accent-bg); }
+  .message-meta { display: flex; gap: 7px; align-items: center; margin-bottom: 4px; color: var(--quiet); font-size: 11px; }
+  .user .message-meta { margin: 3px 0 0; justify-content: flex-end; }
+  .receipt-button { padding: 0; border: 0; background: none; font-size: inherit; }
+  .receipt-button:hover { color: var(--ink); text-decoration: underline; }
+  .message-meta b { color: var(--muted); font-weight: 600; }
+  .message mark { background: var(--accent-bg); color: var(--accent); }
+  .message.revealed p { outline: 1px solid var(--accent-line); outline-offset: 4px; }
+  code { padding: 2px 4px; border-radius: 4px; background: var(--field); color: var(--muted); font: 11px ui-monospace, monospace; overflow-wrap: anywhere; }
+  .details-row { padding: 6px 9px; border: 1px solid var(--faint-line); border-radius: 7px; color: var(--muted); font-size: 12px; }
+  .details-row summary { cursor: pointer; }
+  .details-row p { padding-top: 5px; }
+  .dock { position: relative; flex: none; border-top: 1px solid var(--line); background: var(--bar); }
+  .column { width: min(100% - 34px, 790px); margin-inline: auto; }
+  .context { margin-bottom: 8px; }
+  .context-box + .context-box { margin-top: 6px; }
+  .context-box {
+    display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center;
+    padding: 8px 10px; border-radius: 9px; background: var(--bar); border: 1px solid var(--line);
+    font-size: 12px;
+  }
+  .context-box.warn { border-color: color-mix(in srgb, var(--amber) 38%, var(--line)); }
+  .context-box strong { font-weight: 650; }
+  .context-box .reason { color: var(--muted); }
+  .context-box .inline-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+  .context-box .line { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; }
+  .context-box .queue-excerpt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .context-box fieldset { display: flex; align-items: center; flex-wrap: wrap; border: 0; padding: 0; margin: 0; gap: 4px 12px; }
+  .context-box fieldset label { display: flex; align-items: center; gap: 3px; }
+  .context-box legend { margin-bottom: 3px; }
+  .context-box input[type=radio] { accent-color: var(--accent-strong); }
+  .compose {
+    display: grid; gap: 5px 8px; padding-block: 3px 9px; align-items: center;
+    grid-template-columns: minmax(0, 1fr) max-content 112px;
+    grid-template-areas: "status status status" "editor editor editor" "tools stop send";
+  }
+  .status {
+    grid-area: status; display: grid; grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: center; min-width: 0; gap: 6px; min-height: 23px; font-size: 12px;
+  }
+  .run-state { display: flex; align-items: center; min-width: 0; gap: 7px; padding-inline-start: 10px; }
+  .status strong { flex: 0 1 auto; min-width: 0; font-weight: 635; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status .message-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); min-width: 0; }
+  .status time {
+    flex: none; min-width: 8ch; margin-inline-start: 5px; color: var(--muted); font: 12px ui-monospace, monospace;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .usage-controls { display: flex; align-items: center; justify-self: end; gap: 3px; }
+  .usage-controls .plain-button {
+    gap: 4px; min-height: 23px; padding: 0 7px; border-radius: 99px;
+    color: var(--accent); font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .usage-controls .plain-button:hover { color: var(--ink); }
+  .usage-controls .cache-time { background: var(--accent-bg); }
+  .usage-controls .cache-time.cold { color: var(--red); background: color-mix(in srgb, var(--red) 12%, var(--bar)); }
+  .usage-controls .icon { width: 13px; height: 13px; }
+  .signal { flex: none; display: grid; place-items: center; height: 14px; width: 14px; color: var(--quiet); }
+  .signal::before { content: ""; display: block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .status.active .signal { color: var(--accent); }
+  .status.active .signal::before { animation: pulse 2s infinite; }
+  .status.attention .signal, .status.attention strong { color: var(--amber); }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 2px transparent; } 45% { box-shadow: 0 0 0 5px var(--accent-bg); } }
+  .editor-box { grid-area: editor; min-width: 0; }
+  textarea {
+    display: block; width: 100%; height: var(--editor-height, 84px); min-height: 62px; max-height: 140px;
+    resize: none; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--field);
+    color: var(--ink); line-height: 1.55; outline: none; font-size: 13px;
+  }
+  textarea:focus { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-bg); }
+  textarea::placeholder { color: var(--quiet); }
+  textarea[readonly] { color: var(--muted); }
+  .resize {
+    position: absolute; z-index: 1; left: 50%; top: -10px; transform: translateX(-50%);
+    display: grid; place-items: center; width: 52px; height: 16px; border-radius: 5px;
+    user-select: none; cursor: ns-resize; touch-action: none;
+  }
+  .resize::after { content: ""; width: 40px; height: 4px; border-radius: 9px; background: var(--quiet); opacity: .63; }
+  .resize:hover::after, .resize:focus-visible::after, .resize:active::after { background: var(--accent); opacity: 1; }
+  .action { min-height: 38px; padding-inline: 12px; font-weight: 650; font-size: 12px; border-color: var(--line); color: var(--ink); background: var(--surface); }
+  .action:hover:not(:disabled) { background: var(--hover); }
+  .action.primary { color: var(--accent-ink); background: var(--accent-strong); border-color: transparent; }
+  .action.primary:hover:not(:disabled) { filter: brightness(1.09); }
+  .action.small { min-height: 30px; padding-inline: 8px; }
+  #stop { grid-area: stop; width: 86px; padding-inline: 8px; }
+  #send { grid-area: send; width: 100%; padding-inline: 8px; }
+  #send .icon { width: 18px; height: 18px; stroke-width: 2.4; }
+  .tools { grid-area: tools; display: flex; gap: 2px; align-items: center; min-width: 0; }
+  .tools .plain-button { font-size: 11px; }
+  .tools .icon { height: 15px; width: 15px; }
+  .tools .separator { margin: 0 4px; height: 16px; width: 1px; background: var(--line); flex: none; }
+  .tools .spacer { flex: 1 1 2px; min-width: 0; }
+  .tools .model { min-width: 0; flex: 0 1 auto; }
+  .tools .model span { overflow: hidden; text-overflow: ellipsis; }
+  .tools .model .effort { flex: none; color: var(--muted); font-weight: 600; }
+  .tools .model .icon { width: 12px; }
+  .tools .media { min-width: 69px; }
+  .tools .media.recording { color: var(--red); }
+  .attachments-count { background: var(--accent-bg); color: var(--accent); padding-inline: 8px; border-radius: 99px; }
+  .demand { color: var(--amber); }
+  .ring { flex: none; width: 11px; height: 11px; border-radius: 50%; background: conic-gradient(var(--accent) 65%, var(--line) 0); mask: radial-gradient(transparent 46%, black 49%); }
+  .attachments-popover {
+    position: fixed; inset: auto; width: min(348px, calc(100vw - 20px)); margin: 0; padding: 8px;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow);
+  }
+  .attachments-head { display: flex; justify-content: space-between; align-items: center; gap: 7px; padding: 1px 5px 5px; font-size: 12px; }
+  .attachments-head span { color: var(--quiet); font-size: 10px; }
+  .draft-files {
+    display: grid; max-height: min(258px, max(45px, calc(var(--popover-space, 420px) - 74px)));
+    overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent;
+  }
+  .draft-files .file-card { width: 100%; min-height: 40px; border-color: transparent; background: transparent; }
+  .draft-files .file-thumb { width: 34px; height: 29px; }
+  .draft-files .file-remove { margin-right: 1px; }
+  .attachments-undo { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 4px 5px 0; color: var(--muted); font-size: 11px; }
+  .attachments-undo span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-card {
+    flex: none; display: flex; align-items: center; width: min(186px, 85%); min-height: 43px;
+    border: 1px solid var(--line); background: var(--surface); border-radius: 7px; font-size: 11px;
+  }
+  .file-open {
+    display: flex; flex: 1; align-items: center; gap: 7px; min-width: 0; padding: 4px;
+    border: 0; border-radius: 6px; background: none; text-align: left;
+  }
+  .file-open:hover { background: var(--hover); }
+  .file-thumb {
+    display: grid; place-items: center; flex: none; width: 42px; height: 33px; overflow: hidden;
+    border: 1px solid var(--faint-line); border-radius: 4px; background: var(--field); color: var(--accent);
+  }
+  .file-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .file-thumb .icon { width: 15px; height: 15px; }
+  .file-meta { min-width: 0; line-height: 1.3; }
+  .file-name { display: flex; white-space: nowrap; font-weight: 580; }
+  .file-stem { overflow: hidden; text-overflow: ellipsis; }
+  .file-ext { flex: none; }
+  .file-size { display: block; margin-top: 2px; color: var(--quiet); font-size: 10px; white-space: nowrap; }
+  .file-remove { width: 23px; min-height: 24px; margin-right: 2px; }
+  .file-remove .icon { width: 13px; height: 13px; }
+  .sent-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 4px; }
+  .sent-files .file-card { max-width: 100%; }
+  .draft-note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 11px; }
+  footer { margin-top: 13px; display: flex; justify-content: space-between; gap: 10px; color: var(--quiet); font-size: 12px; }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+  dialog { padding: 0; width: min(398px, 100% - 28px); border: 1px solid var(--line); border-radius: 13px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
+  dialog::backdrop { background: #0a10139c; }
+  .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  .dialog-body { padding: 12px 14px 14px; display: grid; gap: 10px; color: var(--muted); }
+  .dialog-body .plain-button { justify-content: flex-start; white-space: normal; color: var(--ink); }
+  .dialog-body label { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .dialog-body .action { justify-self: start; }
+  .file-preview { width: min(610px, 100% - 28px); }
+  .preview-image, .preview-media { display: block; max-width: 100%; max-height: 56vh; margin-inline: auto; border-radius: 7px; }
+  .preview-excerpt {
+    max-height: 50vh; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+    border: 1px solid var(--line); border-radius: 7px; background: var(--field); color: var(--ink);
+    font: 12px/1.5 ui-monospace, monospace;
+  }
+  .sr-only { height: 1px; width: 1px; padding: 0; position: absolute; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  @container composer (max-width: 690px) {
+    .tools { gap: 1px; }
+    .tools .separator, .tools .model-name, .tools .media span, .attachments-count .attached-word, #reference { display: none; }
+    .tools .icon-button, .tools .media { width: 23px; min-width: 23px; min-height: 28px; padding: 0; }
+    .tools .model, .tools .attachments-count { gap: 3px; padding: 0 4px; min-height: 28px; }
+  }
+  @container composer (max-width: 560px) {
+    #stop { width: 36px; padding: 0; }
+    #stop span { display: none; }
+  }
+  @container composer (max-width: 480px) {
+    .column { width: calc(100% - 22px); }
+    .session-head { padding-inline: 11px; }
+    .compose { column-gap: 6px; }
+    .run-state .message-detail { display: none; }
+    .usage-controls .plain-button { padding-inline: 4px; }
+  }
+  @container composer (max-width: 425px) {
+    .compose { grid-template-areas: "status status status" "editor editor editor" "tools tools tools" ". stop send"; }
+  }
+  @container composer (max-width: 365px) {
+    .usage-controls { gap: 1px; }
+    .usage-controls .icon { display: none; }
+    .run-state { gap: 4px; }
+    .status time { min-width: 0; margin-inline-start: 2px; font-size: 11px; }
+    .signal { width: 8px; }
+  }
+  @container composer (max-width: 330px) {
+    .status { min-height: 33px; }
+    .run-state { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 4px; }
+    .status time { grid-column: 2; margin-inline-start: 0; }
+  }
+  @media (max-width: 670px) {
+    main { width: calc(100% - 24px); padding-top: 23px; }
+    .scenario select { max-width: 175px; }
+    .surface { height: 500px; }
+    footer { flex-wrap: wrap; }
+  }
+  @media (max-width: 400px) {
+    .controls { align-items: flex-end; }
+    .scenario { display: grid; gap: 4px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .signal::before { animation: none !important; } }
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" style="position:absolute">
+  <symbol id="i-mark" viewBox="0 0 24 24"><path d="M3 9 12 4l9 5-9 5-9-5Z"/><path d="m3 13 9 5 9-5M3 17l9 5 9-5"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"/><path d="M13 3v7h7M8 14h8m-8 3h6"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+  <symbol id="i-wide" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14"/></symbol>
+  <symbol id="i-narrow" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2"/></symbol>
+  <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21 10-9.5 9.5a5 5 0 0 1-7-7L14 3a3 3 0 0 1 4.2 4.2l-9.6 9.6a1 1 0 0 1-1.4-1.4L16 6.6"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="6" width="12" height="12" rx="2"/><path d="m15 10 6-3v10l-6-3"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 11 6-6 6 6m-6-6v14"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 13 6 6 6-6m-6 6V5"/></symbol>
+  <symbol id="i-latest" viewBox="0 0 24 24"><path d="m6 6 6 6 6-6m-12 7 6 6 6-6"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10 6.2C16 4.8 20 9 22 12c-.8 1.2-1.7 2.2-2.6 3M6.3 7.6C4.4 9 2.9 10.7 2 12c2 3 6 6 10 6 1.7 0 3.2-.4 4.6-1.1M3 3l18 18"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-timer" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M9 2h6m-3 0v4m0 4v4"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="i-checks" viewBox="0 0 24 24"><path d="m3 12 4 4 8-8m-3 8 8-8"/></symbol>
+</svg>
+<main>
+  <header class="hero">
+    <div>
+      <p class="brand"><svg class="icon"><use href="#i-mark"/></svg>Zerus</p>
+      <h1>Activity composer</h1>
+      <p>Action bar</p>
+    </div>
+    <button id="theme" type="button" class="icon-button" aria-label="Light theme" title="Light theme" aria-pressed="false"><svg class="icon"><use href="#i-theme"/></svg></button>
+  </header>
+
+  <div class="controls">
+    <label class="scenario" for="scene">Preview state
+      <select id="scene">
+        <optgroup label="Session">
+          <option value="ready">Ready</option>
+          <option value="writing" selected>Writing</option>
+          <option value="attachments">Draft with attachments</option>
+          <option value="unread">Unread reply</option>
+          <option value="waiting">Waiting for result</option>
+          <option value="background">Background jobs</option>
+          <option value="archived">Archived</option>
+        </optgroup>
+        <optgroup label="Delivery">
+          <option value="queued">Queued follow-up</option>
+          <option value="compacting">Compacting</option>
+          <option value="sending">Sending</option>
+          <option value="uncertain">Delivery uncertain</option>
+          <option value="offline">Offline</option>
+        </optgroup>
+        <optgroup label="Attention">
+          <option value="question">Needs an answer</option>
+          <option value="approval">Needs approval</option>
+        </optgroup>
+      </select>
+    </label>
+    <div class="viewport" aria-label="Preview width">
+      <button type="button" class="icon-button" data-width="wide" aria-label="Wide Activity pane" title="Wide Activity pane" aria-pressed="true"><svg class="icon"><use href="#i-wide"/></svg></button>
+      <button type="button" class="icon-button" data-width="narrow" aria-label="Narrow Activity pane" title="Narrow Activity pane" aria-pressed="false"><svg class="icon"><use href="#i-narrow"/></svg></button>
+    </div>
+  </div>
+
+  <section class="example" id="preview" aria-label="Action bar preview">
+    <header class="session-head">
+      <span class="session-icon"><svg class="icon"><use href="#i-doc"/></svg></span>
+      <div><h2>Saved cards API</h2><p>Activity</p></div>
+      <p class="provider">Codex <span aria-hidden="true">/</span> Wallet</p>
+      <button class="icon-button" id="mark-read" type="button" data-action="mark-read" aria-label="Mark as read" title="Mark as read" hidden><svg class="icon"><use href="#i-checks"/></svg></button>
+    </header>
+    <div class="surface">
+      <div class="timeline" id="timeline" tabindex="0" aria-label="Session messages">
+        <div class="messages" id="messages">
+          <article class="message user" tabindex="-1">
+            <p>Write the docs page for the saved cards API.</p>
+            <div class="message-meta"><time>14:42</time><button type="button" class="receipt-button" data-action="delivery-history" title="Delivery history">Sent</button></div>
+          </article>
+          <article class="message">
+            <div class="message-meta"><b>Codex</b><time>14:43</time></div>
+            <p>I found the pagination fields in the API spec. I’ll include an example showing how to request the next page.</p>
+          </article>
+          <section id="details-output" hidden aria-label="Detailed output">
+            <details class="details-row"><summary>Thinking</summary><p>Check whether the example should include the cursor from the first response.</p></details>
+            <details class="details-row"><summary>Write <code>docs/api/saved-cards.md</code></summary><p>The draft covers pagination, the response shape and the empty state.</p></details>
+          </section>
+        </div>
+      </div>
+      <div class="context column" id="requests" hidden></div>
+      <div class="dock">
+        <div class="resize" id="resize-editor" tabindex="0" role="separator" aria-controls="draft" aria-orientation="horizontal"
+          aria-valuemin="62" aria-valuemax="140" aria-valuenow="84" aria-valuetext="84 pixels" aria-label="Message field height"
+          title="Drag to resize the message field. Up and Down also work."></div>
+        <div class="compose column">
+          <div class="status active" id="status">
+            <div class="run-state">
+              <span class="signal" aria-hidden="true"></span>
+              <strong id="status-label" role="status">Writing</strong>
+              <time id="elapsed" aria-label="Elapsed time" datetime="PT1044S">17m 24s</time>
+              <span id="status-detail" class="message-detail" hidden></span>
+            </div>
+            <div class="usage-controls">
+              <button type="button" class="plain-button cache-time" id="cache" data-action="cache" aria-haspopup="dialog">
+                <svg class="icon" aria-hidden="true"><use href="#i-timer"/></svg><span id="cache-label">Cache ~46m</span>
+              </button>
+              <button type="button" class="plain-button context-used" id="context" data-action="usage" aria-haspopup="dialog" title="Context and usage">
+                <span class="ring" aria-hidden="true"></span><span>65% (165.2k/256k)</span>
+              </button>
+            </div>
+          </div>
+          <div class="editor-box">
+            <textarea id="draft" aria-label="Message to selected agent" placeholder="Message this agent…" spellcheck="false">Please include a second page example with the cursor.</textarea>
+          </div>
+          <div class="tools" aria-label="Composer tools">
+            <button type="button" class="plain-button attachments-count" id="attachments-count" data-action="attachments" hidden
+              aria-controls="draft-files" aria-haspopup="dialog" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#i-paperclip"/></svg><span><span id="attached-number">0</span><span class="attached-word"> attached</span></span>
+            </button>
+            <button type="button" class="icon-button" id="attach" data-action="attach" aria-label="Attach files" title="Attach files"><svg class="icon"><use href="#i-paperclip"/></svg></button>
+            <button type="button" class="icon-button" id="reference" data-action="reference" aria-label="Reference a file" title="Reference a file"><svg class="icon"><use href="#i-doc"/></svg></button>
+            <button type="button" class="plain-button media" id="media" data-action="record" aria-label="Record voice" title="Record voice"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg><span>Voice</span></button>
+            <button type="button" class="icon-button" id="media-mode" data-action="media-mode" aria-label="Switch to video recording" title="Switch to video recording"><svg class="icon" aria-hidden="true"><use href="#i-video"/></svg></button>
+            <button type="button" class="icon-button" id="details" aria-label="Detailed output" title="Detailed output" aria-pressed="false"><svg class="icon"><use href="#i-eye-off"/></svg></button>
+            <span class="separator" aria-hidden="true"></span>
+            <button type="button" class="icon-button" id="previous" aria-label="Previous message from you" title="Previous message from you"><svg class="icon"><use href="#i-up"/></svg></button>
+            <button type="button" class="icon-button" id="next" aria-label="Next message from you" title="Next message from you" disabled><svg class="icon"><use href="#i-down"/></svg></button>
+            <button type="button" class="icon-button" id="latest" aria-label="Latest activity" title="Latest activity"><svg class="icon"><use href="#i-latest"/></svg></button>
+            <span class="spacer"></span>
+            <button type="button" class="plain-button model" id="model-settings" data-action="model" aria-haspopup="dialog">
+              <span class="model-name" id="model-label">GPT-6.2 Sol</span><span class="effort" id="effort-label">High</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </button>
+          </div>
+          <button type="button" class="action" id="stop" aria-label="Stop current turn" title="Stop current turn"><svg class="icon"><use href="#i-stop"/></svg><span>Stop</span></button>
+          <button type="button" class="action primary" id="send" title="Send (Ctrl+Enter)"><span>Send</span><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg></button>
+          <p class="draft-note" id="draft-note" role="status" hidden></p>
+        </div>
+      </div>
+    </div>
+  </section>
+  <footer>
+    <span>Interactive prototype with sample data</span>
+    <span><kbd>Ctrl</kbd> <kbd>Enter</kbd> to send</span>
+  </footer>
+</main>
+
+<section class="attachments-popover" id="draft-files" popover role="dialog" aria-labelledby="attachments-title">
+  <header class="attachments-head"><strong id="attachments-title">Attachments</strong><span id="attachments-capacity"></span></header>
+  <div class="draft-files" id="draft-file-list"></div>
+  <div id="attachments-undo" class="attachments-undo" hidden>
+    <span id="removed-file-name"></span><button type="button" class="plain-button" data-action="undo-attachment">Undo</button>
+  </div>
+</section>
+
+<dialog id="panel" aria-labelledby="dialog-title">
+  <div class="dialog-head">
+    <h2 id="dialog-title"></h2>
+    <form method="dialog"><button class="icon-button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></form>
+  </div>
+  <div class="dialog-body" id="dialog-body"></div>
+</dialog>
+<script>
+  const byId = id => document.getElementById(id);
+  const preview = byId("preview");
+  const scenario = byId("scene");
+  const editor = byId("draft");
+  const messages = byId("messages");
+  const requests = byId("requests");
+  const statusBar = byId("status");
+  const picker = byId("panel");
+  const dialogBody = byId("dialog-body");
+  const send = byId("send");
+  const stop = byId("stop");
+  const files = byId("draft-files");
+  const fileList = byId("draft-file-list");
+  const attached = byId("attachments-count");
+  const cacheDeadline = new Date(Date.now() + 46 * 60_000);
+  const maxAttachmentBytes = 10 * 1024 * 1024;
+  const sampleJson = JSON.stringify({
+    data: [{ id: "card_039", brand: "Visa", last4: "4242" }],
+    pagination: { has_more: true, next_cursor: "cards_page_2" },
+  }, null, 2);
+
+  function icon(name) {
+    return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  }
+
+  function escapeText(text) {
+    const node = document.createElement("span");
+    node.textContent = text;
+    return node.innerHTML;
+  }
+
+  const writing = { label: "Writing", detail: "docs/api/saved-cards.md", seconds: 1044, active: true, stop: true, queue: true };
+  const states = {
+    ready: { label: "Ready" },
+    unread: { label: "Ready", unread: true },
+    writing,
+    attachments: writing,
+    waiting: { label: "Waiting for result", detail: "Independent review requested", seconds: 37, active: true },
+    background: { label: "Background", detail: "2 local jobs", seconds: 129, active: true },
+    queued: { label: "Working", detail: "Validating the API examples", seconds: 1071, active: true, stop: true, queue: true },
+    compacting: { label: "Compacting context", detail: "Saving context for the next turn", seconds: 18, active: true, blocked: "Preparing context" },
+    sending: { label: "Sending", seconds: 1, active: true, blocked: "Delivery in progress" },
+    stopping: { label: "Stopping", active: true, blocked: "Stopping the current turn" },
+    uncertain: { label: "Delivery uncertain", warn: true, blocked: "Check delivery before retrying" },
+    offline: { label: "Offline", warn: true, saveDraft: true },
+    archived: { label: "Archived", blocked: "Read-only conversation" },
+    question: { label: "Needs your answer", warn: true, blocked: "Answer above to continue" },
+    approval: { label: "Needs approval", warn: true, blocked: "Review the request above" },
+  };
+
+  let current = "writing";
+  let elapsed = states.writing.seconds;
+  let entered = performance.now();
+  let sceneTimer;
+  let detailed = false;
+  let attachments = [];
+  let removedAttachment;
+  let queue = [];
+  let recording;
+  let mediaMode = "Voice";
+  let ownPivot = null;
+  const draftTextForCompaction = "Add a note about expired cursors.";
+  let model = "GPT-6.2 Sol";
+  let effort = "High";
+  let draftNotice = "";
+
+  document.querySelectorAll("[data-width]").forEach(button => button.addEventListener("click", () => {
+    preview.classList.toggle("narrow", button.dataset.width === "narrow");
+    document.querySelectorAll("[data-width]").forEach(candidate => candidate.setAttribute("aria-pressed", String(candidate === button)));
+  }));
+
+  byId("theme").addEventListener("click", event => {
+    const light = document.documentElement.dataset.theme !== "light";
+    document.documentElement.dataset.theme = light ? "light" : "dark";
+    event.currentTarget.setAttribute("aria-pressed", String(light));
+  });
+
+  function clock() {
+    const state = states[current];
+    return elapsed == null ? null : elapsed + (state.active ? Math.floor((performance.now() - entered) / 1000) : 0);
+  }
+
+  function updateClock() {
+    const value = clock();
+    const time = byId("elapsed");
+    time.hidden = value == null;
+    if (value != null) {
+      time.textContent = `${Math.floor(value / 60)}m ${String(value % 60).padStart(2, "0")}s`;
+      time.dateTime = `PT${value}S`;
+    }
+  }
+
+  function updateCache() {
+    const minutes = Math.ceil((cacheDeadline - Date.now()) / 60_000);
+    const label = minutes > 0 ? `Cache ~${minutes}m` : "Cold cache";
+    if (byId("cache-label").textContent !== label) byId("cache-label").textContent = label;
+    byId("cache").classList.toggle("cold", minutes <= 0);
+    byId("cache").title = label;
+  }
+
+  function setScene(next, time = states[next].seconds) {
+    clearTimeout(sceneTimer);
+    current = next;
+    if (next !== "stopping") scenario.value = next;
+    elapsed = time;
+    entered = performance.now();
+    const state = states[current];
+    statusBar.classList.toggle("active", !!state.active);
+    statusBar.classList.toggle("attention", !!state.warn);
+    byId("status-label").textContent = state.label;
+    byId("status-label").title = state.label;
+    byId("mark-read").hidden = !state.unread;
+    editor.readOnly = !!state.blocked;
+    editor.placeholder = state.blocked || "Message this agent…";
+    stop.disabled = !state.stop;
+    stop.querySelector("span").textContent = next === "stopping" ? "Stopping" : "Stop";
+    document.querySelectorAll('[data-action="attach"], [data-action="reference"]').forEach(button => {
+      button.disabled = !!state.blocked;
+    });
+    byId("model-settings").disabled = next === "archived" || next === "offline";
+    updateClock();
+    renderDetails();
+    renderMedia();
+    renderRequests();
+    renderAttachments();
+    renderDraft();
+    showLatest();
+  }
+
+  function renderDetails() {
+    const button = byId("details");
+    button.setAttribute("aria-pressed", String(detailed));
+    button.querySelector("use").setAttribute("href", detailed ? "#i-eye" : "#i-eye-off");
+    const detail = byId("status-detail");
+    detail.textContent = states[current].detail ?? "";
+    detail.hidden = !detailed || !detail.textContent;
+    detail.title = detail.textContent;
+    byId("details-output").hidden = !detailed;
+    if (!detailed) byId("details-output").querySelectorAll("details").forEach(row => row.open = false);
+  }
+
+  byId("details").addEventListener("click", () => {
+    detailed = !detailed;
+    renderDetails();
+  });
+
+  function contextCard(html, warning = false) {
+    return `<div class="context-box${warning ? " warn" : ""}">${html}</div>`;
+  }
+
+  const action = (label, name, primary = false) => `<button type="button" class="action small${primary ? " primary" : ""}" data-action="${name}">${label}</button>`;
+
+  function renderRequests() {
+    let html = "";
+    if (current === "question") html = contextCard(`
+      <fieldset><legend><strong>Which example should the page include?</strong></legend>
+      <label><input type="radio" name="example" value="Cursor pagination" checked> Cursor pagination</label>
+      <label><input type="radio" name="example" value="The empty response"> The empty response</label></fieldset>
+      ${action("Answer", "answer", true)}`, true);
+    if (current === "approval") html = contextCard(`
+      <strong>Allow writing to <code>docs/api/saved-cards.md</code>?</strong>
+      <div class="inline-actions">${action("Deny", "deny")}${action("Allow once", "allow", true)}</div>`, true);
+    if ((current === "queued" || current === "ready") && queue.length) html = contextCard(`
+      <div class="line"><strong>Queued in agent (${queue.length})</strong><div class="inline-actions">
+      ${action("Review queue", "queue")}${action("Send now", "queue-send")}</div></div>
+      <span class="queue-excerpt">${escapeText(queue[0].text || queue[0].attachments.map(file => file.name).join(", "))}</span>`);
+    if (current === "compacting") html = contextCard(`
+      ${icon("clock")} <strong>Sends after compaction</strong><span class="queue-excerpt">${escapeText(draftTextForCompaction)}</span>
+      ${action("Simulate completion", "compact-finish")}`);
+    if (current === "sending") html = contextCard(`
+      ${icon("clock")} <strong>Submitting to the agent</strong>${action("Cancel send", "cancel-send")}`);
+    if (current === "uncertain") html = contextCard(`
+      <strong>Delivery wasn’t confirmed</strong><span class="reason">Draft saved. Check Terminal before retrying.</span>
+      ${action("Review delivery", "delivery")}`, true);
+    if (current === "offline") html = contextCard(`
+      <strong>Connection lost</strong><span class="reason">You can keep editing the draft.</span>${action("Reconnect", "reconnect")}`, true);
+    if (current === "archived") html = contextCard(`<strong>Read-only conversation</strong><span class="reason">Messages and Activity navigation are available.</span>`);
+    if (recording) {
+      const label = recording.type;
+      html += contextCard(recording.active
+        ? `<strong>Recording ${label.toLowerCase()} (sample)</strong>${action("Stop and preview", "record-stop")}${action("Discard", "record-discard")}`
+        : `<strong>${label} preview</strong><span class="reason">0:08 sample recording</span>${action("Attach to draft", "record-attach", true)}${action("Discard", "record-discard")}`);
+    }
+    requests.innerHTML = html;
+    requests.hidden = !html;
+  }
+
+  function renderDraft() {
+    const state = states[current];
+    send.disabled = !!state.blocked || !!state.saveDraft || !(editor.value.trim() || attachments.length);
+    send.title = state.queue ? "Queue a follow-up (Ctrl+Enter)"
+      : state.blocked || (state.saveDraft ? "Connect to send" : "Send (Ctrl+Enter)");
+    send.querySelector("span").textContent = current === "sending" ? "Sending" : "Send";
+    const note = byId("draft-note");
+    note.textContent = draftNotice;
+    note.hidden = !draftNotice;
+  }
+
+  function showLatest() {
+    const timeline = byId("timeline");
+    timeline.scrollTop = timeline.scrollHeight;
+  }
+
+  function fileSize(bytes) {
+    return `${Math.max(1, Math.ceil(bytes / 1024))} KiB`;
+  }
+
+  function attachmentCard(item, draft = false) {
+    const card = document.createElement("div");
+    card.className = "file-card";
+    card.innerHTML = '<button type="button" class="file-open" aria-haspopup="dialog"><span class="file-thumb"></span><span class="file-meta"><span class="file-name"><span class="file-stem"></span><span class="file-ext"></span></span><span class="file-size"></span></span></button>';
+    const button = card.querySelector(".file-open");
+    button.setAttribute("aria-label", `Preview ${item.name}`);
+    button.title = `Preview ${item.name}`;
+    button.addEventListener("click", () => previewAttachment(item));
+    const thumb = card.querySelector(".file-thumb");
+    if (item.kind === "image") {
+      const image = new Image();
+      image.alt = "";
+      image.src = item.src;
+      thumb.append(image);
+    } else {
+      thumb.innerHTML = icon(item.kind === "audio" ? "mic" : item.kind === "video" ? "video" : "doc");
+    }
+    const extension = item.name.match(/\.[a-z0-9]{1,8}$/i)?.[0] ?? "";
+    card.querySelector(".file-stem").textContent = extension ? item.name.slice(0, -extension.length) || item.name : item.name;
+    card.querySelector(".file-ext").textContent = extension.length < item.name.length ? extension : "";
+    card.querySelector(".file-size").textContent = item.bytes != null ? fileSize(item.bytes) : "Sample recording";
+    if (draft) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-button file-remove";
+      remove.innerHTML = icon("x");
+      remove.disabled = editor.readOnly;
+      remove.setAttribute("aria-label", `Remove ${item.name}`);
+      remove.title = `Remove ${item.name}`;
+      remove.addEventListener("click", () => removeAttachment(item));
+      card.append(remove);
+    }
+    return card;
+  }
+
+  function renderAttachments() {
+    fileList.replaceChildren(...attachments.map(item => attachmentCard(item, true)));
+    byId("attachments-capacity").textContent = `${attachments.length} of 8, up to 10 MiB each`;
+    byId("attachments-undo").hidden = !removedAttachment;
+    byId("removed-file-name").textContent = removedAttachment ? `Removed ${removedAttachment.item.name}` : "";
+    byId("attachments-undo").querySelector("button").disabled = editor.readOnly || attachments.length >= 8;
+    if (!attachments.length && !removedAttachment && files.matches(":popover-open")) files.hidePopover();
+    updateAttachmentTrigger();
+    if (files.matches(":popover-open")) positionAttachments();
+  }
+
+  function attachmentsChanged() {
+    renderAttachments();
+    renderDraft();
+  }
+
+  function updateAttachmentTrigger() {
+    const open = files.matches(":popover-open");
+    attached.hidden = !attachments.length && !open;
+    attached.setAttribute("aria-expanded", String(open));
+    attached.setAttribute("aria-label", `${attachments.length} attached`);
+    byId("attached-number").textContent = attachments.length;
+  }
+
+  function positionAttachments() {
+    const anchor = attached.getBoundingClientRect();
+    const width = Math.min(348, innerWidth - 20);
+    files.style.left = `${Math.max(10, Math.min(anchor.left, innerWidth - width - 10))}px`;
+    files.style.bottom = `${innerHeight - anchor.top + 6}px`;
+    files.style.setProperty("--popover-space", `${Math.max(0, anchor.top - 10)}px`);
+  }
+
+  function showAttachments(focus = false) {
+    positionAttachments();
+    files.showPopover({ source: attached });
+    updateAttachmentTrigger();
+    if (focus) fileList.querySelector(".file-open")?.focus({ preventScroll: true });
+  }
+
+  files.addEventListener("toggle", updateAttachmentTrigger);
+  files.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      files.hidePopover();
+      updateAttachmentTrigger();
+      (attached.hidden ? byId("attach") : attached).focus({ preventScroll: true });
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const buttons = [...fileList.querySelectorAll(".file-open")];
+      if (!buttons.length) return;
+      const index = buttons.indexOf(document.activeElement);
+      const next = index === -1 ? 0 : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+      event.preventDefault();
+      buttons[next].focus();
+    }
+  });
+  function reanchorAttachments() { if (files.matches(":popover-open")) positionAttachments(); }
+  window.addEventListener("resize", reanchorAttachments);
+  window.addEventListener("scroll", reanchorAttachments);
+
+  function appendMessage(text, sent = [], receipt = "Sent") {
+    const item = document.createElement("article");
+    item.className = "message user";
+    item.tabIndex = -1;
+    item.innerHTML = '<p></p><div class="message-meta"><time>Now</time><span></span></div>';
+    item.querySelector("p").textContent = text;
+    item.querySelector("p").hidden = !text;
+    item.querySelector(".message-meta span").textContent = receipt;
+    if (sent.length) {
+      const row = document.createElement("div");
+      row.className = "sent-files";
+      row.append(...sent.map(file => attachmentCard(file)));
+      item.insertBefore(row, item.querySelector(".message-meta"));
+    }
+    messages.insertBefore(item, byId("details-output"));
+    ownPivot = null;
+    byId("next").disabled = true;
+    byId("previous").disabled = false;
+  }
+
+  function post() {
+    if (send.disabled) return;
+    const item = { text: editor.value.trim(), attachments: [...attachments] };
+    const previous = current;
+    if (states[current].queue) {
+      queue.push(item);
+      editor.value = "";
+      attachments = [];
+      forgetRemovedAttachment();
+      draftNotice = "";
+      setScene("queued", clock());
+      return;
+    }
+    setScene("sending");
+    draftNotice = "";
+    sceneTimer = setTimeout(() => {
+      editor.value = "";
+      attachments = [];
+      forgetRemovedAttachment();
+      appendMessage(item.text, item.attachments);
+      setScene("writing", 0);
+      editor.focus();
+    }, 1400);
+    if (previous === "background" || previous === "waiting") {
+      draftNotice = "Submitting a new turn.";
+      renderDraft();
+    }
+  }
+
+  function openPanel(title, html, filePreview = false) {
+    if (files.matches(":popover-open")) files.hidePopover();
+    picker.classList.toggle("file-preview", filePreview);
+    byId("dialog-title").textContent = title;
+    dialogBody.innerHTML = html;
+    if (!picker.open) picker.showModal();
+  }
+
+  function insertReference(path) {
+    const start = editor.selectionStart;
+    editor.setRangeText(`Reference ${path}`, start, editor.selectionEnd, "end");
+    picker.close();
+    draftNotice = "";
+    renderDraft();
+    editor.focus();
+  }
+
+  function sampleImage() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 520;
+    canvas.height = 286;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#141d23";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#1c2a32";
+    ctx.fillRect(28, 22, 464, 242);
+    ctx.fillStyle = "#edf2f2";
+    ctx.font = "600 26px system-ui";
+    ctx.fillText("Saved cards", 54, 68);
+    ctx.font = "16px system-ui";
+    ctx.fillStyle = "#a7b3b8";
+    ctx.fillText("Payment methods", 54, 97);
+    ctx.fillStyle = "#2c424a";
+    ctx.fillRect(54, 120, 412, 57);
+    ctx.fillRect(54, 187, 412, 46);
+    ctx.fillStyle = "#a8e7cb";
+    ctx.fillRect(67, 133, 54, 30);
+    ctx.fillStyle = "#edf2f2";
+    ctx.fillText("Visa ending in 4242", 140, 155);
+    ctx.fillStyle = "#a7b3b8";
+    ctx.fillText("Mastercard ending in 5454", 140, 216);
+    const src = canvas.toDataURL("image/png");
+    return { name: "saved-cards.png", kind: "image", src, bytes: Math.floor((src.length - src.indexOf(",") - 1) * 3 / 4) };
+  }
+
+  function jsonAttachment() {
+    return { name: "api-example.json", kind: "text", excerpt: sampleJson, bytes: new Blob([sampleJson]).size };
+  }
+
+  function addAttachment(item) {
+    if (editor.readOnly) return;
+    if (attachments.length >= 8) draftNotice = "Up to 8 attachments per message.";
+    else {
+      attachments.push(item);
+      draftNotice = "";
+    }
+    attachmentsChanged();
+  }
+
+  function addLocalFiles(selected) {
+    if (editor.readOnly) return;
+    draftNotice = "";
+    for (const file of selected) {
+      if (file.size > maxAttachmentBytes || attachments.length >= 8) {
+        draftNotice = file.size > maxAttachmentBytes ? `${file.name} exceeds 10 MiB.` : "Up to 8 attachments per message.";
+        continue;
+      }
+      const mime = file.type.split("/")[0];
+      const kind = ["image", "audio", "video"].includes(mime) ? mime
+        : mime === "text" || /\.(json|yaml|yml|md|txt|csv|log)$/i.test(file.name) ? "text" : "file";
+      const src = ["image", "audio", "video"].includes(kind) ? URL.createObjectURL(file) : undefined;
+      attachments.push({ name: file.name, kind, src, file, bytes: file.size });
+    }
+    attachmentsChanged();
+  }
+
+  function forgetRemovedAttachment() {
+    if (removedAttachment?.item.src?.startsWith("blob:")) URL.revokeObjectURL(removedAttachment.item.src);
+    removedAttachment = undefined;
+  }
+
+  function removeAttachment(item) {
+    if (editor.readOnly) return;
+    const index = attachments.indexOf(item);
+    if (index < 0) return;
+    forgetRemovedAttachment();
+    removedAttachment = { item, index };
+    attachments.splice(index, 1);
+    attachmentsChanged();
+    (fileList.querySelectorAll(".file-open")[Math.min(index, attachments.length - 1)] ?? byId("attachments-undo").querySelector("button")).focus();
+  }
+
+  function previewAttachment(item) {
+    const reopen = files.matches(":popover-open");
+    openPanel(item.name, "", true);
+    if (reopen) picker.addEventListener("close", () => {
+      if (!attachments.includes(item)) return;
+      showAttachments();
+      fileList.querySelectorAll(".file-open")[attachments.indexOf(item)]?.focus({ preventScroll: true });
+    }, { once: true });
+    const caption = document.createElement("p");
+    caption.textContent = item.bytes != null ? fileSize(item.bytes) : "Sample recording";
+    dialogBody.append(caption);
+    if (item.kind === "image") {
+      const image = new Image();
+      image.className = "preview-image";
+      image.src = item.src;
+      image.alt = item.name;
+      dialogBody.append(image);
+    } else if (item.src && (item.kind === "video" || item.kind === "audio")) {
+      const media = document.createElement(item.kind);
+      media.className = "preview-media";
+      media.controls = true;
+      media.preload = "metadata";
+      media.src = item.src;
+      dialogBody.append(media);
+    } else if (item.kind === "text") {
+      const excerpt = document.createElement("pre");
+      excerpt.className = "preview-excerpt";
+      excerpt.textContent = item.excerpt ?? "";
+      dialogBody.append(excerpt);
+      if (item.file) void item.file.slice(0, 8192).text().then(text => {
+        excerpt.textContent = text + (item.file.size > 8192 ? "\n…" : "");
+      }, () => { excerpt.textContent = "The file preview could not be read."; });
+    } else {
+      const info = document.createElement("p");
+      info.textContent = "No inline preview is available.";
+      dialogBody.append(info);
+    }
+  }
+
+  const panelOption = (label, name, disabled = false) => `<button type="button" class="plain-button" data-action="${name}"${disabled ? " disabled" : ""}>${label}</button>`;
+
+  function renderMedia() {
+    const control = byId("media");
+    const active = recording?.active === true;
+    control.querySelector("span").textContent = active ? "Stop" : mediaMode;
+    control.querySelector("use").setAttribute("href", active ? "#i-stop" : mediaMode === "Video" ? "#i-video" : "#i-mic");
+    control.title = active ? "Stop and preview recording" : `Record ${mediaMode.toLowerCase()}`;
+    control.setAttribute("aria-label", control.title);
+    control.classList.toggle("recording", active);
+    control.disabled = editor.readOnly || (!!recording && !active);
+    const mode = byId("media-mode");
+    const next = mediaMode === "Video" ? "voice" : "video";
+    mode.querySelector("use").setAttribute("href", next === "voice" ? "#i-mic" : "#i-video");
+    mode.title = `Switch to ${next} recording`;
+    mode.setAttribute("aria-label", mode.title);
+    mode.disabled = editor.readOnly || !!recording;
+  }
+
+  function renderModel() {
+    byId("model-label").textContent = model;
+    byId("effort-label").textContent = effort;
+    const control = byId("model-settings");
+    control.title = `${model}, ${effort.toLowerCase()} reasoning effort`;
+    control.setAttribute("aria-label", control.title);
+  }
+
+  const actions = {
+    attachments(event) {
+      if (files.matches(":popover-open")) {
+        files.hidePopover();
+        updateAttachmentTrigger();
+      } else {
+        showAttachments(event.detail === 0);
+      }
+    },
+    attach() {
+      if (editor.readOnly) return;
+      openPanel("Attach files", `
+        ${panelOption(`${icon("doc")} Attach saved-cards.png`, "attach-image")}
+        ${panelOption(`${icon("doc")} Attach api-example.json`, "attach-sample")}
+        <label>Choose local files <input type="file" id="file-input" multiple></label>
+        ${panelOption("Reference a file", "reference")}
+        ${removedAttachment ? panelOption("Undo attachment removal", "undo-attachment", attachments.length >= 8) : ""}`);
+    },
+    "attach-sample"() { addAttachment(jsonAttachment()); picker.close(); editor.focus(); },
+    "attach-image"() { addAttachment(sampleImage()); picker.close(); editor.focus(); },
+    "undo-attachment"() {
+      if (!removedAttachment || editor.readOnly || attachments.length >= 8) return;
+      const { item, index } = removedAttachment;
+      removedAttachment = undefined;
+      attachments.splice(index, 0, item);
+      if (picker.open) picker.close();
+      attachmentsChanged();
+      if (files.matches(":popover-open")) fileList.querySelectorAll(".file-open")[index]?.focus();
+      else attached.focus();
+    },
+    reference() {
+      if (editor.readOnly) return;
+      openPanel("Reference a file", `
+        ${panelOption("docs/api/saved-cards.md", "insert-doc")}
+        ${panelOption("openapi/cards.yaml", "insert-spec")}`);
+    },
+    "insert-doc"() { insertReference("docs/api/saved-cards.md"); },
+    "insert-spec"() { insertReference("openapi/cards.yaml"); },
+    model() {
+      openPanel("Model and effort", `
+        <label>Model <select id="model-choice"><option>GPT-6.2 Sol</option><option>GPT-6.2 Astra</option></select></label>
+        <label>Reasoning effort <select id="effort-choice"><option>Medium</option><option>High</option><option>Max</option></select></label>
+        ${action("Apply", "model-save", true)}`);
+      byId("model-choice").value = model;
+      byId("effort-choice").value = effort;
+    },
+    "model-save"() {
+      model = byId("model-choice").value;
+      effort = byId("effort-choice").value;
+      renderModel();
+      picker.close();
+    },
+    cache() {
+      const expiry = cacheDeadline.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      openPanel("Prompt cache", `
+        <p><strong>${escapeText(byId("cache-label").textContent)}</strong></p>
+        <p>Estimated expiry from the provider’s cache lifetime is ${escapeText(expiry)}.</p>
+        ${action("Usage details", "usage")}`);
+    },
+    usage() {
+      openPanel("Context and usage", `
+        <p><strong>Context used</strong> 165,200 of 256,000 tokens (65%)</p>
+        <p><strong>Prompt cache</strong> ${escapeText(byId("cache-label").textContent)}</p>
+        <p><strong>Account quota</strong> 31% used</p>
+        <p><strong>Reasoning</strong> ${escapeText(effort)}</p>`);
+    },
+    "mark-read"() { setScene("ready"); },
+    "media-mode"() { mediaMode = mediaMode === "Voice" ? "Video" : "Voice"; renderMedia(); },
+    record() {
+      if (editor.readOnly) return;
+      if (recording?.active) recording.active = false;
+      else if (!recording) recording = { type: mediaMode, active: true };
+      renderMedia();
+      renderRequests();
+    },
+    "record-stop"() { recording.active = false; renderMedia(); renderRequests(); },
+    "record-discard"() { recording = undefined; renderMedia(); renderRequests(); },
+    "record-attach"() {
+      const video = recording.type === "Video";
+      addAttachment({ name: video ? "recording.webm" : "recording.ogg", kind: video ? "video" : "audio" });
+      recording = undefined;
+      renderMedia();
+      renderRequests();
+      editor.focus();
+    },
+    answer() {
+      const selection = requests.querySelector('input[name="example"]:checked');
+      if (!selection) return;
+      appendMessage(selection.value, [], "Answer sent");
+      setScene("writing", 0);
+    },
+    allow() { setScene("writing", 0); },
+    deny() { setScene("ready"); },
+    queue() {
+      openPanel("Queued in agent", queue.map((item, index) => `
+        <p>${escapeText(item.text || item.attachments.map(file => file.name).join(", "))}</p>
+        <button type="button" class="plain-button" data-queue-remove="${index}">Remove this queued message</button>
+      `).join(""));
+    },
+    "queue-send"() {
+      for (const item of queue) appendMessage(item.text, item.attachments);
+      queue = [];
+      setScene("writing", 0);
+    },
+    "compact-finish"() {
+      appendMessage(draftTextForCompaction);
+      setScene("writing", 0);
+    },
+    "cancel-send"() { setScene("ready"); draftNotice = "Send cancelled. Draft kept."; renderDraft(); editor.focus(); },
+    delivery() {
+      openPanel("Review delivery", `
+        <p>Check whether the agent received the previous message before allowing another submission.</p>
+        ${action("I checked Terminal. Allow retry", "allow-retry")}`);
+    },
+    "allow-retry"() { picker.close(); setScene("ready"); editor.focus(); },
+    "delivery-history"() {
+      openPanel("Delivery history", `
+        <p><strong>14:42</strong> Write the docs page for the saved cards API.</p>
+        <p>Submitted to the agent.</p>`);
+    },
+    reconnect() { setScene("ready"); editor.focus(); },
+    latest() { if (picker.open) picker.close(); clearOwnPivot(); showLatest(); }
+  };
+
+  document.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    if (button.dataset.action) actions[button.dataset.action]?.(event);
+    if (button.dataset.queueRemove != null) {
+      queue.splice(Number(button.dataset.queueRemove), 1);
+      picker.close();
+      if (queue.length) actions.queue();
+      else setScene(current === "queued" ? "writing" : "ready", clock());
+      renderRequests();
+    }
+  });
+
+  dialogBody.addEventListener("change", event => {
+    if (event.target.id !== "file-input") return;
+    addLocalFiles(event.target.files);
+    picker.close();
+    editor.focus();
+  });
+
+  editor.addEventListener("paste", event => {
+    if (editor.readOnly || !event.clipboardData?.files.length) return;
+    event.preventDefault();
+    addLocalFiles(event.clipboardData.files);
+  });
+  editor.addEventListener("dragover", event => {
+    if (!editor.readOnly && event.dataTransfer?.types.includes("Files")) event.preventDefault();
+  });
+  editor.addEventListener("drop", event => {
+    if (editor.readOnly || !event.dataTransfer?.files.length) return;
+    event.preventDefault();
+    addLocalFiles(event.dataTransfer.files);
+  });
+
+  function clearOwnPivot() {
+    ownPivot?.classList.remove("revealed");
+    ownPivot = null;
+    byId("next").disabled = true;
+    byId("previous").disabled = false;
+  }
+
+  function navigateOwn(delta) {
+    const own = [...messages.querySelectorAll(".message.user")];
+    const index = (ownPivot ? own.indexOf(ownPivot) : own.length) + delta;
+    const next = own[index];
+    if (!next) return;
+    ownPivot?.classList.remove("revealed");
+    ownPivot = next;
+    ownPivot.classList.add("revealed");
+    ownPivot.scrollIntoView({ block: "nearest" });
+    byId("previous").disabled = index === 0;
+    byId("next").disabled = index === own.length - 1;
+  }
+
+  byId("previous").addEventListener("click", () => navigateOwn(-1));
+  byId("next").addEventListener("click", () => navigateOwn(1));
+  byId("latest").addEventListener("click", actions.latest);
+
+  scenario.addEventListener("change", () => {
+    recording = undefined;
+    draftNotice = "";
+    const next = scenario.value;
+    if (next === "queued" && !queue.length) queue.push({ text: "Mention the default page size and its upper limit.", attachments: [] });
+    setScene(next);
+    if (next === "attachments") {
+      if (!attachments.some(item => item.name === "saved-cards.png")) addAttachment(sampleImage());
+      if (!attachments.some(item => item.name === "api-example.json")) addAttachment(jsonAttachment());
+    }
+  });
+
+  editor.addEventListener("input", () => { draftNotice = ""; renderDraft(); });
+  editor.addEventListener("keydown", event => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+      event.preventDefault();
+      post();
+    }
+  });
+  send.addEventListener("click", post);
+  stop.addEventListener("click", () => {
+    setScene("stopping", clock());
+    sceneTimer = setTimeout(() => setScene("ready"), 650);
+  });
+
+  const resize = byId("resize-editor");
+  let drag;
+  function setEditorHeight(height) {
+    const pixels = Math.round(Math.min(140, Math.max(62, height)));
+    editor.style.setProperty("--editor-height", `${pixels}px`);
+    resize.setAttribute("aria-valuenow", pixels);
+    resize.setAttribute("aria-valuetext", `${pixels} pixels`);
+  }
+  resize.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    resize.focus({ preventScroll: true });
+    drag = { pointer: event.pointerId, top: event.clientY, height: editor.offsetHeight };
+    resize.setPointerCapture(event.pointerId);
+  });
+  window.addEventListener("pointermove", event => {
+    if (event.pointerId === drag?.pointer) setEditorHeight(drag.height + drag.top - event.clientY);
+  });
+  for (const event of ["pointerup", "pointercancel"]) {
+    window.addEventListener(event, end => { if (end.pointerId === drag?.pointer) drag = undefined; });
+  }
+  window.addEventListener("blur", () => { drag = undefined; });
+  resize.addEventListener("dblclick", () => setEditorHeight(84));
+  resize.addEventListener("keydown", event => {
+    if (!["ArrowUp", "ArrowDown", "Home"].includes(event.key)) return;
+    event.preventDefault();
+    setEditorHeight(event.key === "Home" ? 84 : editor.offsetHeight + (event.key === "ArrowUp" ? 12 : -12));
+  });
+
+  renderModel();
+  setScene(current);
+  updateCache();
+  setInterval(() => { updateClock(); updateCache(); }, 1000);
+</script>
+</body>
+</html>

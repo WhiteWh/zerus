@@ -177,10 +177,10 @@ impl Entry {
             && (removable(&self.row) || self.discardable() || process_reviewable(&self.row))
     }
 
-    /// The native original Done+Remove scope may exclude only classified reads.
-    /// A retained row or an ordinary review cannot reconstruct that origin.
-    fn ignores_permission_denials(&self, confirmed_remove: bool) -> bool {
-        confirmed_remove
+    /// Only the exact launch-owned archive or the original Done+Remove
+    /// scope can use classified permission denials. Missing evidence blocks.
+    fn ignores_permission_denials(&self, owned_exit: bool) -> bool {
+        owned_exit
             && self.verified
             && self.exit_cleanup
             && !self.expected_owner_id.is_empty()
@@ -252,6 +252,7 @@ pub enum Step {
 pub struct Cleanup {
     pub entries: Vec<Entry>,
     background: bool,
+    archived: bool,
     review_index: usize,
     index: usize,
     running: bool,
@@ -282,10 +283,19 @@ impl Cleanup {
         cleanup
     }
 
+    /// Ordinary Archive has no program-stop permit. A fresh manual file
+    /// review still uses the host's complete permission-denial proof.
+    pub fn archived(entry: Entry) -> Cleanup {
+        let mut cleanup = Self::retained(vec![entry]);
+        cleanup.archived = true;
+        cleanup
+    }
+
     fn new(entries: Vec<Entry>, background: bool) -> Cleanup {
         Cleanup {
             entries,
             background,
+            archived: false,
             review_index: 0,
             index: 0,
             running: false,
@@ -428,7 +438,8 @@ impl Cleanup {
         for entry in self.entries.iter().filter(|entry| entry.eligible()) {
             required.local_files |= local_data(&entry.row);
             required.discard_changes |= entry.discardable();
-            required.unchecked_processes |= !entry.ignores_permission_denials(self.background)
+            required.unchecked_processes |= !entry
+                .ignores_permission_denials(self.background || self.archived)
                 && (process_reviewable(&entry.row) || discardable_with_processes(&entry.row));
         }
         required
@@ -495,7 +506,8 @@ impl Cleanup {
                 } else {
                     String::new()
                 },
-                process_fingerprint: if entry.ignores_permission_denials(self.background)
+                process_fingerprint: if entry
+                    .ignores_permission_denials(self.background || self.archived)
                     && !text("process_fingerprint").is_empty()
                 {
                     format!(
@@ -584,10 +596,10 @@ impl Cleanup {
         }
     }
 
-    /// Only this in-memory original Done+Remove operation hides excluded reads.
-    /// Retained/imported/manual rows cannot acquire that origin from status.
+    /// An exact archive or original Done+Remove may hide classified denials.
+    /// Generic manual reviews never infer that scope from a row status.
     pub fn presentation_row<'a>(&self, entry: &'a Entry) -> std::borrow::Cow<'a, Value> {
-        if entry.ignores_permission_denials(self.background) {
+        if entry.ignores_permission_denials(self.background || self.archived) {
             std::borrow::Cow::Owned(crate::worktree_review::without_permission_denials(
                 &entry.row,
             ))
@@ -709,6 +721,36 @@ mod tests {
         let visible = cleanup.presentation_row(&cleanup.entries[0]);
         assert_eq!(visible["unreadable_processes"], json!([]));
         assert!(visible["reasons"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_archive_does_not_repeat_the_hidden_process_question_or_auto_remove() {
+        let mut entry = terminated("owner-1");
+        entry.status = Some(Status::Kept);
+        let mut cleanup = Cleanup::archived(entry);
+        cleanup.review_remaining();
+        assert!(matches!(cleanup.step(), Step::Review { .. }));
+        let mut row = denied_row();
+        row["ignored_count"] = json!(1);
+        row["ignored_fingerprint"] = json!("local");
+        assert_eq!(
+            cleanup.reviewed("studio", "/home/example/repo/.git", Ok(&review_of(row))),
+            Step::Idle
+        );
+        assert!(cleanup.required().local_files);
+        assert!(!cleanup.required().unchecked_processes);
+        assert_eq!(cleanup.remove(Consents::default()), Step::Idle);
+        let Step::Remove { removal, .. } = cleanup.remove(Consents {
+            local_files: true,
+            ..Consents::default()
+        }) else {
+            panic!("expected an explicitly confirmed removal");
+        };
+        assert_eq!(removal.ignored_fingerprint, "local");
+        assert!(!removal.delete_branch && removal.preserve_archive_restore);
+        assert!(removal
+            .process_fingerprint
+            .starts_with(crate::worktree_review::PERMISSION_DENIALS_PREFIX));
     }
 
     #[test]

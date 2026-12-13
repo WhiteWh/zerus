@@ -128,6 +128,23 @@ has an advisor. Activity in an established conversation shows assignment,
 replacement and removal as Zerus notices. Retries reuse the same version and
 notice. Activity also retries a projection held up by a busy journal.
 
+Hover over the Advisor icon to see the advisor's session name. Click the
+icon to open that session and highlight its row, expanding collapsed groups.
+The session picker shows the agent, title, full name and status. Search by
+name, title or ID. Exact matches come first. Use the arrow keys to select
+a row and **Next** or **Previous** to browse 32 sessions at a time.
+
+Open **Details → Advisor** in the advisor session itself to see how many
+sessions use it. Choose **Replace…**, pick another saved session on the
+same computer and select **Review changes**. Check both names and the count,
+then select **Replace advisor**. The count includes saved sessions, even
+when paused or stopped. Archived or forgotten sessions keep their old
+settings and stay outside the count. All reviewed assignments change together.
+If the group changed since the review, a lookup fails or the new advisor
+would advise itself, all assignments stay as they were. Close and
+reopen the picker to review a changed group. Requests already sent stay
+with their original recipient. New consultations use the new advisor.
+
 The requester can read its assignment with `hgs task advisor-binding --json`
 and `{"op":"status"}` on stdin. The start acknowledgement for a managed task
 supplies conditional Advisor instructions when the requester has a binding.
@@ -155,8 +172,11 @@ Run `hgs guide advisor` for both sides of the exchange. Its read-only `prepare`
 operation resolves the selected conversation's current run and checks whether it
 is available. A failed preflight sends nothing and the requester continues.
 The binding ID pins the selection the requester prepared. An ordinary composer
-consultation uses `advisor session-turn`. Zerus verifies the active native turn
-against the marked composer message before reserving it. OpenCode uses the
+consultation uses `advisor session-turn` when `prepare` also returns
+`session_turn_ready: true`. Zerus checks the active native turn against the
+marked composer message at preparation and again at reservation. For Codex,
+local Desktop Send records the original request, and native queue sends also
+require Codex's client ID for the consumed input. OpenCode uses the
 `zerus_advisor` tool for scoped prepare, wait and guarded send operations in both
 roles. Only one reservation is allowed for each turn. The wait journal records
 the two-minute window and guarded delivery receipts. Settlement appears in Activity.

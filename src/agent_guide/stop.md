@@ -1,7 +1,8 @@
 Interrupt or stop a session (hgs guide stop)
 
 Stop, kill or archive a session you did not start for this task only when
-the person asks you. Check every exit code.
+the person asks you. Check every exit code. A task or Advisor refusal says
+nothing about archive or terminate. Check each requested action separately.
 
   hgs [@h] interrupt SESSION --json
       End the current turn and keep the session. JSON stdin: request_id,

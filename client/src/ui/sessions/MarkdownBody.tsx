@@ -1,4 +1,6 @@
 import { For, Show, createContext, createMemo, useContext, type JSX } from "solid-js";
+import { ActivityLink, referenceText } from "./ActivityLink";
+import { parseActivityReference } from "./activity-reference";
 import { Dynamic } from "solid-js/web";
 import { tr } from "../../i18n";
 import { markdownReady, markdownTree, type Inline, type MarkdownBlock } from "./markdown";
@@ -14,17 +16,24 @@ export const ActivitySession = createContext<() => Session | undefined>();
 export { HighlightQuery };
 const marked = (text: string, query: string): JSX.Element => (query ? <SearchHighlight text={text} query={query} /> : text);
 
-function inlines(parts: Inline[], session?: () => Session | undefined, query = ""): JSX.Element[] {
+function inlines(parts: Inline[], session?: () => Session | undefined, query = "", nested = false): JSX.Element[] {
+  const text = (value: string) => nested ? marked(value, query) : referenceText(value, s => marked(s, query));
   return parts.map((part): JSX.Element => {
     switch (part.kind) {
-      case "text": return marked(part.text, query);
-      case "code": return <code>{marked(part.text, query)}</code>;
+      case "text": return text(part.text);
+      case "code": return <code>{text(part.text)}</code>;
       case "br": return <br />;
-      case "bold": return <b>{inlines(part.children, session, query)}</b>;
-      case "em": return <em>{inlines(part.children, session, query)}</em>;
-      case "del": return <del>{inlines(part.children, session, query)}</del>;
+      case "bold": return <b>{inlines(part.children, session, query, nested)}</b>;
+      case "em": return <em>{inlines(part.children, session, query, nested)}</em>;
+      case "del": return <del>{inlines(part.children, session, query, nested)}</del>;
       default: {
         const link = part;
+        if (link.kind === "session") {
+          const ref = parseActivityReference(link.href);
+          return ref && !nested
+            ? <ActivityLink target={{ name: ref.name, reference: link.href }}>{inlines(link.children, session, query, true)}</ActivityLink>
+            : marked(link.href, query);
+        }
         return <a href={link.href} title={link.href} draggable={false} onAuxClick={(event) => event.preventDefault()} onDragStart={(event) => event.preventDefault()} onClick={(event) => {
           event.preventDefault();
           if (link.kind === "external") openExternal(link.href, session?.()?.computer ?? "");
@@ -32,7 +41,7 @@ function inlines(parts: Inline[], session?: () => Session | undefined, query = "
             const current = session?.();
             if (current) openSessionFile(current, link.href);
           }
-        }}>{inlines(link.children, session, query)}</a>;
+        }}>{inlines(link.children, session, query, true)}</a>;
       }
     }
   });

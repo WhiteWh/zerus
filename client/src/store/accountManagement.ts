@@ -3,7 +3,7 @@ import { accountEditOpen, accountEditApply, accountEditClose, type AccountEditKi
 import { notify } from "./actions";
 import { trText } from "../text";
 
-export interface AccountPrompt extends AccountEditView { origin: HTMLElement }
+export interface AccountPrompt extends AccountEditView { origin: HTMLElement; profileTag?: string }
 interface Port {
   open(account: string, profile: string, kind: AccountEditKind): Promise<AccountEditView>;
   apply(handle: string, values: AccountEditValues): Promise<AccountEditResult>;
@@ -33,7 +33,7 @@ export function createAccountManagement(port: Port) {
   };
   return {
     prompt, busy, close, notice, clearNotice: () => setNotice(""),
-    async open(kind: AccountEditKind, account: string, profile: string, origin: HTMLElement) {
+    async open(kind: AccountEditKind, account: string, profile: string, origin: HTMLElement, profileTag?: string) {
       if (busy()) return;
       setNotice("");
       close(); const current = generation; setBusy(true);
@@ -41,7 +41,7 @@ export function createAccountManagement(port: Port) {
         const view = await port.open(account, profile, kind);
         if (current !== generation) { await port.close(view.handle); return; }
         if (kind === "default") await apply(view);
-        else setPrompt({ ...view, origin });
+        else setPrompt({ ...view, origin, profileTag });
       } catch (error) { if (current === generation) port.notice(true, String(error)); }
       finally { setBusy(false); }
     },
@@ -62,7 +62,6 @@ export function createAccountManagement(port: Port) {
 }
 export const accountManagement = createAccountManagement({
   open: accountEditOpen, apply: accountEditApply, close: accountEditClose,
-  // The mockup keeps successful account edits inside the selected card.
-  // Qt's failures go through the existing sticky notice bus.
+  // The screen toasts success independently of the selection. Failures stay visible.
   notice: (error, text) => { if (error) notify("error", text, true); },
 });

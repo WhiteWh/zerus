@@ -279,27 +279,21 @@ task ownership or permission proof.
 
 `person_request` in the JSON reply shows whether the person's own message lets
 this session act for the person now (zerus-46l1q): `request_id`, `origin`
-(`desktop`), `age_seconds` and `expires_in_seconds`, or `null`. A desktop
-composer message the window admits through its deferred send writes a person
-mark in the desktop store, in the same transaction as its original row, naming
-the exact session, run, conversation and `hgs send` stdin digest. Question
-routes, `hgs send`, launches, team hand-outs, task dispatch, timers, recovery
-and keep-warm never write one; a first message to a conversation not yet known,
-a full ledger (4096 marks) and macOS, which refuses every deferred send
-original, write none. The Claude, Codex or Kimi prompt hook that reports exactly
-that receipt's text, after it was sent and outside any running tool call, starts
-the person turn; one message starts at most one, within twelve hours of its
-admission. Any later prompt of the main agent, any input receipt, any answer
-delivered into the session, a run or conversation change, or twelve hours end
-it. The hook records the native identity of the input it reports (Claude's
-`prompt_id`, Codex's `turn_id`, Kimi's user `turn_id`). The turn grants nothing
-until the send itself witnessed exactly that input: Claude's send writer records
-the typed user row that proved its submission in its receipt (`native_input`,
-the row's `promptId` and `uuid`), and the hook's `prompt_id` must be that
-`promptId`. A queue entry witnesses nothing, and neither do Codex and Kimi
-sends, whose senders record no native input: they send as before and grant
-nothing. Only Linux writes marks; on macOS and Windows the person's own message
-lets no agent act yet.
+(`desktop`), `age_seconds` and `expires_in_seconds`, or `null`. The desktop service records the exact
+session, run, conversation, request ID and stdin digest at deferred-send
+admission or with a native Composer permit before a direct or outbox send.
+The latter requires a local Claude or Codex session on Linux or macOS with
+service ownership. An unknown conversation, a full ledger (4096 marks), or an
+unavailable service leaves the send without a mark. A CLI send on its own,
+a question route, task dispatch, launch, timer or recovery cannot create one.
+
+The main prompt hook must report the submitted text after admission outside a
+running tool call. Claude requires the same prompt ID on the witnessed typed
+transcript row. Codex requires the same new turn ID observed at Enter. A queue
+entry alone, a busy append or an uncertain result grants nothing. A message
+can bind once within twelve hours of admission. A subsequent main prompt,
+input receipt, answer, change of run or conversation, or twelve hours from
+binding ends the turn. See [person requests](person-requests.md).
 Each command proves it again from the live record, the mark and the receipt;
 the mark is read only from the store of its own configuration, so a copied or
 redirected state folder carries none. Nothing is exported to an environment
@@ -343,12 +337,14 @@ archives remain available for reading their saved Activity and identifiers.
 Zerus leaves existing account files and running programs in place, and retained
 session and archive records still protect their working folders.
 
-A Claude or Codex session that exited before its first message reported a
-conversation ID but wrote no transcript. Its archive therefore does not offer
-Restore, and gives the reason "This session ended before its first message"
-(zerus-wyrqg). The archive summary checks this with one metadata read of the
-saved transcript (Claude's transcript, Codex's rollout): it must be a
-non-empty regular file. The restore's own check stays the authority.
+If you quit Codex with Ctrl+C at an empty prompt before the first message,
+look in **Archive**. Codex can save a conversation as it exits. When Zerus
+can verify that conversation, **Restore** lets you send the first message
+there. A quicker exit can leave only the session name and launch details.
+For Claude and Codex, Restore requires a conversation ID and a non-empty
+regular transcript file. If either is missing the archive explains that the
+session ended before its first message (zerus-wyrqg). The archive summary
+checks the file with one metadata read. Restore checks again.
 
 The session list context menu offers **Clear session…** for a live session
 where a stopped one offers **Start fresh…**. For a session that is not open, it
@@ -788,8 +784,8 @@ account environment setup. A custom `run_kimi.sh` keeps its own argument
 contract and is never invoked a second time for help; `--bare` selects the
 native Kimi launch behavior described here.
 
-A launch interrupted before conversation confirmation is not a Saved session.
-Repeat the same command without `--fresh`; the diagnostic attempt is preserved in
+A failed launch before conversation confirmation is not a Saved session.
+Repeat the same command without `--fresh`. The diagnostic attempt is preserved in
 `attempts/`, and native history is retained. Old untracked sessions cannot be safely
 paused: launch the intended conversation with its explicit native ID to bind it.
 
@@ -1402,11 +1398,22 @@ also keep the necessary ancestor rows visible. These context rows start collapse
 but their own toggle can explicitly open their branch without opening the higher
 ancestor or its other branches. Favorites
 never override state, search, machine, project, account or folder filters or
-change status and filter counts. The local `sessions/favorites` preference uses
-canonical machine UUID plus durable session ID, surviving rename and restart
-without transferring to a reused name or row key. It keeps at most 2048 identities,
-oldest first; a row without those IDs cannot be favorited. Native internal
-subagents have no independent favorite preference in this version.
+change status and filter counts.
+
+A star follows the canonical machine UUID and durable session ID through a rename
+or restart. Reusing the name or row key cannot transfer it. Computers advertising
+`session-favorite-v1` include `favorite` and `favorite_revision` in session reports.
+The host command `hgs [@host] favorite <session> --session-id ID --json` takes
+`session_id`, `run_id`, `conversation_id`, boolean `favorite` and integer
+`expected_revision` on standard input. It checks the binding under lock and
+compares revisions before saving. A no-op keeps its revision. An explicit removal
+retains its new revision. The host stores up to 65,536 changed identities and
+refuses new entries at capacity. Stars are independent of read and mute settings.
+
+The desktop keeps the bounded 2,048-entry `sessions/favorites` preference for
+older computers. On an upgraded computer, the desktop can import a local star
+only at revision zero. A later shared value wins. Independent stars require
+durable identity, so internal provider subagents have no star control.
 
 The desktop session list nests a child under its parent when both are shown in
 the same project group, 26 px per level up to three levels, with a connector
@@ -1785,7 +1792,12 @@ else the label's default palette color. See
 
 **Rename…** changes the label after the project name without replacing the process
 or working folder. Tracking and journal history follow the new name; attached
-terminals receive updated titles. Archive renaming targets only the selected ID.
+terminals receive updated titles. For a tracked session the desktop shows the
+edited title immediately and keeps the row in its project and position. Commands
+continue to use the verified binding. If the change fails or is unconfirmed,
+the list shows the catalog title again. Activity follows the run through the
+rename and catches up from its last cursor when the new label arrives. Archive
+renaming targets only the selected ID.
 
 ```sh
 hgs rename codex/project-docs/review codex/project-docs/database-review
@@ -1799,10 +1811,18 @@ whitespace. `--dry-run` validates without mutation; `HGS_TAB=0` disables title u
 
 **Saved sessions** are unfinished conversations paused explicitly or left after
 process interruption, tmux loss or reboot. **Archive** contains completed
-conversations. For automatic archiving, a tracked run needs both native main
+sessions. Automatic archiving of a conversation needs both native main
 conversation completion and a successful process exit without evidence of pause
 or an external signal. `SessionEnd`, an SSH disconnect or a completed reply alone
 is insufficient. Older ambiguous records are not reclassified automatically.
+
+Codex may delay `SessionStart` until the first prompt. On a fresh launch,
+Zerus can also identify the conversation from the main process's `SessionEnd`
+when the process still holds the matching native rollout open. If a direct
+interactive Codex launch exits successfully before any hook or input, Zerus
+archives the launch without a conversation ID and keeps its working folder.
+An unconfirmed project launcher exit, a failed startup or a pending resume
+does not qualify.
 
 ```sh
 hgs archive codex/my-project/review                 # stopped sessions only
@@ -2682,6 +2702,13 @@ run out in the second half of the remaining time or 90% is used, and red when it
 would run out sooner or is exhausted. The first 8% of a window, and windows
 without a reported length or reset time, keep the fixed 70%/90% thresholds. The
 tooltip adds the time until reset and the pace forecast.
+
+When switching between Codex or Kimi sessions on the same computer, the status
+bar can keep showing the profile's latest meter for up to five minutes from
+the reading. This requires the same provider, recorded profile ID and profile
+home. The new session still gets its own usage check. Recovery and limit
+warnings use only that session's result.
+
 **Settings → Appearance → Keep Zerus above other windows** keeps the Zerus window
 over other applications on X11, macOS and KDE Plasma 6 on Wayland. On KDE Wayland,
 Zerus uses temporary KWin scripts scoped to its own window and confirms the
@@ -5247,6 +5274,15 @@ it is for.
 
 ## Activity, messages and native controls
 
+Activity uses green for your messages, blue for agent replies and violet for
+other sessions. Underlined session names and complete Zerus references open in
+the desktop client. References follow the conversation through renames and
+verify the computer when opened. Older name-only notices look for one current
+match on the same computer. Missing or ambiguous targets show a warning.
+Amber marks a decision or uncertain delivery, red a failure or refusal. The
+timestamp stays beside the author when the copy button appears on hover or
+keyboard focus.
+
 Activity shows recorded public messages and tool events rather than a full copy
 of native history. User messages preserve literal text, Markdown markers and
 line breaks; agent replies render Markdown. New main-session prompt hooks retain
@@ -5771,8 +5807,26 @@ Messages can leave the queue while another session is selected or the editor is 
 20 MiB of files per session. The queue saves its messages and files separately
 from the editable draft so an older desktop can edit that draft during rollback.
 
-The native queue shown in Activity has its own **Send now** action. It
-operates only on the native queue already shown there. A refused or unknown
+The clock button beside the Activity composer always shows the pending
+count. Open **Queue** with this button to see each message, its
+files and its delivery state without leaving your reading position. The
+count includes unresolved Zerus entries and current provider queue entries.
+An acceptance receipt alone cannot establish current membership. When both
+views identify one original, it counts once. Plan & agents still links to
+the original waiting messages. Delivered messages and their files remain
+in Activity.
+
+For **Queued in Zerus**, use **Edit** to change the text in place, the arrows
+to swap adjacent waiting entries, or the trash button to review a removal.
+Editing keeps the files, enqueue time and position, assigns the changed text
+a fresh request ID and leaves the composer draft untouched. Zerus checks the
+original session, queue revision, order and delivery states before saving a
+change. A delivery reservation locks the queue. An unconfirmed entry keeps
+its review actions and cannot be edited or moved.
+
+Provider controls depend on the current native snapshot. OpenCode can offer
+**Remove** for a message marked **Not delivered**. A supported terminal
+queue has its own **Send now** action for the displayed snapshot. A refused or unknown
 delivery pauses the Zerus queue at that message. When delivery of the first
 message is unconfirmed, later waiting rows in Activity identify that message,
 even when the agent is ready. For OpenCode, Zerus can check
@@ -5800,6 +5854,16 @@ proven native request binding, **Submitted to terminal** confirms terminal
 submission, not native acceptance or a model read. Activity joins native
 history to the original only when it can verify the binding. An independently
 recorded prompt with the same text is not used to infer that binding.
+
+When a Codex prompt identifies the exact outgoing request before its file
+metadata arrives, Activity keeps the text you typed and reserves the image
+frames. The file receipt supplies the openable references. For a busy
+terminal send, hover over **Sent** to see the time of a matching Codex input.
+An ordinary send routed to a Codex task queue can also have an independent
+input with no request ID. If the next row is a unique, complete text match
+in the same run and conversation within ten seconds, expand **Codex input**
+to inspect it. The original keeps its own queue status. Ambiguous repeats
+remain separate.
 
 Diagnostic screen samples keep only the latest private
 `input_diagnostics/codex.json` or `claude.json` under the session state directory.
@@ -6374,6 +6438,9 @@ folder exactly.
 Codex 0.167 can offer **Back to Agent Command Center** instead of **Quit**.
 Back cancels opening the folder without saving trust and keeps Codex running;
 Quit exits the original Codex process. Both require an explicit user choice.
+Activity recognizes the Back choice even when Codex also lists **Ctrl+C** as
+a separate quit shortcut. Zerus never sends that shortcut to answer this card.
+When a question card is visible, the card itself shows how to respond.
 Trust persistence belongs to the native agent.
 For a new Claude run on Linux or macOS, the original `hgs` supervisor confirms
 the complete first-run text-style panel automatically when both the native focus
@@ -6388,10 +6455,35 @@ Already-running Claude and Kimi sessions can retain the exact Bitwarden launcher
 notices above the complete workspace-trust panel; Claude also accepts its
 Keychain notice. These notices do not change the request identity or appear in
 its disclosure.
-Any other chooser before a conversation exists, such as a renamed option, an
-unreviewed update command, a panel for another folder or unrelated output above
-it, appears read-only with its visible text and **Open Terminal**. Zerus never
-answers it, and messages wait until it is answered in Terminal.
+Claude's workspace-trust panel is recognized with or without its blank rows.
+The workspace-trust, usage-limit and resume panels read their key hint in any
+letter case; Claude Code 2.1.341 prints it lowercase. The same trust text shown
+in a roomy and in a compact terminal is one request.
+Before the first conversation, a prompt Claude Code prints at the bottom of
+Terminal that no reviewed parser reads is one universal card (source
+`native_prompt`) with the agent's own title, text and options, read by layout.
+A reworded or re-wrapped prompt is still recognized, and so is one that begins
+with a rule, such as the workspace-trust panel, with artwork or unrelated output
+above it. One that begins with its own header at the top of the screen, such as
+the security notice or the login chooser, yields no card while anything is
+printed above it. The only text Zerus adds is the **Continue** label of a
+notice. The card is answerable when the panel is complete, the session waits for
+its first message, the agent owns its Terminal and one Enter confirms the
+choice: a `Press Enter to continue` notice, or a list that is not divided by a
+rule, not a multi-select and not offered with an edit key, with a key hint or
+without. Answering sends only the arrows that move Claude's own highlight and
+one Enter, after the pane is read again and shows the same words. A divided
+list, the `/model` picker and a panel of a session that is not waiting for its
+first message appear read-only with **Open Terminal**; messages wait until they
+are answered in Terminal. A prompt taller than its pane and a panel that is no
+prompt yield no card. Claude Code 2.1.346 shows the theme chooser first. Without
+an API key it then offers the login chooser; with an API key the profile has not
+approved it asks about that key first; then come the security notice and last
+the workspace-trust panel, which keeps its reviewed card. The custom-key prompt,
+the security notice and the login chooser are universal cards. Codex and Kimi
+keep the read-only fallback for a chooser no reviewed parser reads, such as a
+renamed option or an unreviewed update command: it appears with its visible text
+and **Open Terminal**, and Zerus never answers it.
 
 Before the first turn, Claude's auto-mode prompt accepts absolute workspace paths
 and native `~/…` abbreviations that match the verified launch directory, also
@@ -7074,6 +7166,13 @@ order and Android lists projects by ID. Empty-project visibility, collapse state
 session order within a project and default project are local.
 **All swarm projects** explicitly shows the full shared catalog.
 
+On **Projects**, search by project name, ID, folder, path or computer. Enter
+opens the first accessible result. A match by folder opens that folder in the
+project. Clear the search before reordering projects. Use the arrow keys to
+select folders and **More folder actions** to copy a path or move or copy an
+entry to another project. **Unlink folder** asks you to review the project,
+computer and path. It leaves the directory and its contents in place.
+
 A newly discovered session appears in the local default project until a shared
 assignment arrives. Discovery alone does not publish that fallback as a project
 assignment, so another desktop can launch the session into its chosen project
@@ -7660,8 +7759,11 @@ the captured choices before any clone, worktree or agent starts. The initial
 **Saving request…** stage is visible even while storage or the selected computer
 is slow. A save failure keeps the card and dispatches no next step.
 
-Select the card to see its current stage, elapsed time, bounded diagnostics and
-retained checkout/branch. Stages distinguish folder and repository checks,
+Select the card to see its current stage, elapsed time, computer, agent,
+project and checkout. Up to five recent stages show above the current one.
+Consecutive repeats are combined in this summary. Expand **Full log** for
+the copyable diagnostic text, including the original timestamps, repeated
+checks and retained checkout and branch. Stages distinguish folder and repository checks,
 cloning, worktree creation, checkout verification, agent startup and confirmation
 of the real session. After 30 seconds without a stage update, the detail view
 explains that preparation is taking longer than usual. It never invents a
@@ -8231,22 +8333,29 @@ fingerprint and runs `git worktree remove`, one worktree at a time. It uses
 `origin/HEAD`; other branches are kept. A failure is reported for that worktree
 and never retried automatically.
 
-After **Terminate**, explicit **Move to archive**, or a confirmed clean native
-exit, the owning CLI automatically removes only verified Zerus-created
-checkouts that are clean, have no local ignored data, have no remaining session
-or process, and are proven integrated by ancestry, identical tree or equivalent
-patches. It never fetches or deletes the branch. Ownership requires both a
-private creation receipt and the matching nonce in Git's per-worktree metadata;
-older or externally created worktrees remain manual. Folder/branch naming is
-not ownership evidence. Automatic cleanup has bounded checks and never changes
-a successful archive into a failed termination. A lost removal acknowledgement
-is reported as unconfirmed, with no automatic replay.
+After **Move to archive**, **Terminate** or a confirmed clean native exit,
+the owning CLI can release the last session's clean Zerus worktree. The
+original archive must still match the launch checkout. The named branch must
+retain its exact head, even when it has commits that have not merged. Restore
+recreates the folder from that branch. Cleanup never fetches or deletes it.
+Ownership requires both a private creation receipt and the matching nonce in
+Git's per-worktree metadata. Older or externally created worktrees remain
+manual. A name or age alone never establishes ownership.
+
+The archive rule may remove verified generated caches, as described below.
+Modified, staged and untracked files or other ignored data keep the folder.
+For a single interactive archive with these files, the desktop offers **Keep
+folder** by default, file and commit inspection, and **Remove folder**.
+A fresh check and separate matching consents for local data and changes are
+required before removal. Batch actions and recovered notifications use the
+existing folder review. A failed cleanup never changes a successful archive
+into a failed termination.
 
 **Settings > Worktrees** controls cleanup on the selected computer across all
 its projects. Each computer keeps its own policy. The master switch and the
 three independent rules default to on:
 
-- Clean an integrated managed worktree after its last session is archived or
+- Clean a managed worktree after its last session is archived or
   terminated.
 - Periodically clean unused integrated managed worktrees after **24 hours** of
   Git inactivity by default (configurable from 1 to 8760 hours). This also covers
@@ -8257,8 +8366,14 @@ three independent rules default to on:
 Periodic maintenance runs with the existing host recovery service, independently
 of whether automatic provider-error recovery is enabled or the GUI is open. It
 imports at most 64 old ownership receipts and checks at most one queued worktree
-per 30-second round. An indexed private queue schedules retained worktrees for a
-later hourly check; it does not rescan project disks or journals. Archive metadata
+per 30-second round. A verified refusal before removal due only to processes
+schedules a fresh archive check after one minute. This requires the original
+archive, owner, branch head and enabled archive rule. It never stops a program.
+Other retained checkouts use the ordinary hourly periodic rule. Each round can
+also retire up to 32 stale queue entries in two seconds after verifying the
+folder and Git registration are both absent. This drops only queue metadata.
+Reservations, unresolved journals and new owners are protected. A late check
+cannot replace a newer reservation or reschedule a replacement checkout. Archive metadata
 checks verify compact reference metadata against the complete native archive-file
 roster and exact file versions, at most 5000 entries and 32 MiB within their
 deadline. Ordinary archive catalog migration/reconciliation builds this metadata;
@@ -8285,10 +8400,13 @@ ordinary catalog reconciliation absorbs them. Missing or corrupt updates never
 substitute for a stale base row.
 
 All automatic rules use fresh native checks under the repository/session locks.
-They preserve branches, changed/untracked files and **all ignored local data**,
-including build caches. Running executables inside the checkout protect it even
-when their current directory is elsewhere. An incomplete or inaccessible process
-inventory also keeps the checkout. These checks cover the owning user's processes;
+The independent periodic rule still requires integration by ancestry, identical
+tree or equivalent patches and preserves **all ignored local data**. Known
+programs using the checkout protect it even when their working directory is
+elsewhere. For the exact managed archive only, a complete inventory may omit
+paths that the OS denies with EACCES or EPERM. This grants no authority to
+signal anything. An incomplete inventory keeps the folder. Periodic sweeps
+outside that archive rule also retain folders on permission denials. These checks cover the owning user's processes;
 Windows currently retains automatic candidates because process folders cannot be
 verified there. Cleanup reserves its removal intent
 durably before invoking Git. An interrupted or unconfirmed attempt stays for
@@ -8312,7 +8430,7 @@ incomplete or invalid policies keep folders instead of enabling defaults.
 step and respects the same policy and protections. Reads never start a sweep;
 creation, removal, sweep and policy writes reject `--dry-run`.
 
-The desktop reports successful automatic cleanup, or keeps **Folder kept:
+The desktop quietly completes automatic archive cleanup or keeps **Folder kept:
 <folder>** after Terminate/Archive (**Cleanup unconfirmed:** when the outcome is
 unconfirmed). This global reminder names the retained checkout; its tooltip and
 accessible description identify the source session, computer, full folder and
@@ -8324,7 +8442,7 @@ recreate an automatically removed checkout on explicit **Restore**; a changed
 branch or occupied destination is refused. Browsing and dry runs never recreate
 a folder. Plain Pause never cleans up.
 
-Desktop **Terminate** also offers **Remove the unused worktree after stopping**,
+Desktop **Terminate** separately offers **Stop programs using the folder and remove it** when other programs are present,
 including for a selection of sessions. The choice is remembered on this desktop.
 The choice is bound to the checkout ownership recorded at that session's launch.
 A replacement checkout at the same path or branch is kept for manual review;
@@ -8352,7 +8470,7 @@ It refuses an incomplete or changing census, changed ownership, ambiguous hard
 links, nested mounts, or a custodian using the checkout. The discovery budget is
 five seconds, 64 programs, 65,536 filesystem objects and 8 MiB of retained relative
 names; the wire reply is capped at 64 KiB and expires after five minutes. Actual
-permission denials are omitted only from this explicit-Remove discovery; a
+permission denials are omitted from this explicit-Remove discovery; a
 readable cwd or open file still establishes membership. The existing generic
 worktree review and background cleanup keep their conservative process policy.
 
@@ -8409,7 +8527,7 @@ offers and unfinished program stops cannot be cleared or dismissed. Closing the
 review only closes it; it never clears results or releases an action.
 
 The original folder is checked on its owning computer. A verified Zerus-created,
-clean, integrated checkout can be removed with tool-declared generated caches
+clean checkout with a retained branch head can be removed with tool-declared generated caches
 without another confirmation. Supported cache proofs include Cargo's cache-directory
 tag, source-backed Python bytecode, package-manager metadata, Gradle build metadata
 and a CMake build bound to this checkout. A directory name alone does not establish
@@ -8418,8 +8536,8 @@ process use keep the folder for explicit review. The branch and conversation are
 retained, and managed archive restoration records the exact retained head before
 removal. An already completed native cleanup is reported directly; an uncertain
 native cleanup is never restarted by the desktop. Cancellation, failed termination
-and unconfirmed removal never trigger a retry. Background maintenance keeps its
-existing policy and preserves all ignored data.
+and unconfirmed removal never trigger a retry. Independent periodic
+maintenance preserves all ignored data.
 
 The cleanup review always shows integration evidence, even when local files
 remain. Git integration uses local refs, not a fresh remote check. The selected
@@ -8510,8 +8628,8 @@ hgs task handoff orchard/T-a1b2c3 --session codex/worker [--host ALIAS]
 hgs task start orchard/T-a1b2c3
 hgs task begin-attempt orchard/T-a1b2c3 --attempt ORIGINAL_UUID [--json]
 hgs task control plan|execute|status --json
-hgs task report orchard/T-a1b2c3 [--progress|--ready] [--considered REV] < summary.txt
-hgs task report-attempt orchard/T-a1b2c3 --attempt 00000000-0000-4000-8000-000000000001 [--progress|--ready] [--considered REV] < summary.txt
+hgs task report orchard/T-a1b2c3 [--progress|--ready|--blocked] [--considered REV] < summary.txt
+hgs task report-attempt orchard/T-a1b2c3 --attempt 00000000-0000-4000-8000-000000000001 [--progress|--ready|--blocked] [--considered REV] < summary.txt
 hgs task cancel orchard/T-a1b2c3 [--reason "Wrong approach"]
 hgs task stage orchard/T-a1b2c3 backlog|todo|done
 hgs task move orchard/T-a1b2c3 --top|--before REF|--after REF
@@ -8811,7 +8929,7 @@ Send pastes the task prompt into its session through the same input path as
 `hgs send`; the task becomes In progress, and Zerus does not
 check that the agent received it. A managed dispatch pins its exact
 `hgs task report-attempt REF --attempt UUID` command before the native request
-is hashed. Its result can move that execution to In review; an explicitly
+is hashed. The final report can close that execution. An explicitly
 legacy execution uses ordinary `hgs task report`. Cancel moves a task In
 progress to In review and pastes the cancel message without stopping the turn;
 its reason is kept as a comment and never pasted. A task this computer already
@@ -8820,6 +8938,11 @@ shows In progress is not sent again.
 At assignment, `hgs task review-owner REF person|technical` records who is
 expected to review an ordinary project task. Put a one-line acceptance criterion
 on stdin. Set it in Backlog or To do, alongside the executor assignment.
+The person may also change this before the active executor reports.
+Use `hgs task add-reviewed` with the usual ordinary creation arguments to
+require personal review from the outset. The desktop checkbox **Review
+before closing** uses this writer and can also change the policy on
+a queued or running task against its displayed revision.
 `person` is for a concrete decision or personal verification.
 `technical` is for the coordinator or reviewer. `review-owner REF unspecified`
 clears the assignment. The task details show the reviewer and criterion.
@@ -8840,9 +8963,8 @@ agent's session. For a named card, reuse the same optional `--request-id`
 with the same title, request and criterion to check a lost reply. This takes
 the normal technical review route after the agent's report.
 
-The shared **In review** stage still includes all reports. The desktop board
-opens **Your decision**, **Technical review** and **Coordinator triage**
-directly. Counts cover the whole selected project, or the current session and
+The shared **In review** stage contains results awaiting a decision.
+Choose **In review** on the desktop board to filter by outcome or reviewer. Counts cover the whole selected project, or the current session and
 search when those filters are on. Use **In review** for the combined queue.
 Team-routed tasks follow the team's own review policy. Older entries without
 an assignment and cancelled, conflicting or unconfirmed results remain in
@@ -8899,7 +9021,8 @@ report, stale revision, or non-ready disposition refuses. Replies echo `op`,
 
 ### Verified technical completion
 
-Automatic completion is opt-in for one project on its owning computer. An
+Automatic verification of explicitly assigned technical reviews is opt-in
+for one project on its owning computer. An
 enrolled local Codex reviewer must be independent of the exact reporter.
 A bare report, a technical review label or the ordinary Ready outcome grants
 no automatic acceptance. Person and Team reviews, historical or ambiguous
@@ -8966,15 +9089,20 @@ Both report commands add the report to history. For a managed execution an
 agent uses `hgs task report-attempt REF --attempt UUID`, with the UUID supplied
 by its original dispatch or start acknowledgement. The named immutable attempt
 must be current, its generation and verified executor must match, and the
-existing conflict, phase and unknown-delivery guards still apply. A result
-(default or `--ready`) can then move In progress to In review; `--progress`
-records progress without moving the task. The report retains its declared
+existing conflict, phase and unknown-delivery guards still apply. A successful
+agent report (default or `--ready`) closes an ordinary task in the same save
+as the report. The report stays available under Done. Required personal and
+technical reviews, an explicit `--blocked` result, and a mismatched declared
+requirement revision leave the result In review. Team tasks retain their own
+policy. Existing results are never closed by refresh or migration.
+Use `--progress` for ongoing work. The JSON fields `moved_to_done` and
+`moved_to_review` identify the final destination. The report retains its declared
 origin as optional `reported_attempt` log metadata. A stale origin records
 `stale: "other_attempt"` and creates no Ready/Progress fact for the current
 attempt. A different executor, a conflicting execution and unconfirmed delivery
 retain their existing guards. Explicit human reports retain their existing
-rules. `--considered REV` still only records the positive requirement revision;
-this change does not gate actionable-clarification acknowledgement.
+rules. `--considered REV` records the positive requirement revision and
+does not acknowledge an actionable clarification.
 
 A plain report by a managed agent has no origin proof. It succeeds as a history
 write (exit 0) with `history_saved: true`, `outcome: "not_applied"` and
@@ -9099,8 +9227,9 @@ use a uniquely retained rename alias; an unresolved identity cannot receive inpu
 An agent recording a direct request it is already doing uses `add --start`, or
 `start REF` for a queued task. This records In progress without sending the same
 instruction into its conversation again. For a dispatched active task, its exact current agent can acknowledge `start` once without a resend or a new attempt. Plain `add` remains a queue operation.
-A report by the exact pinned agent also moves its unsent queued task to In review;
-a report from another session remains a history note. `handoff` is explicit: only
+A final report by the exact pinned agent also completes its unsent ordinary
+queued task under the same review rules. A report from another session remains
+a history note. `handoff` is explicit: only
 the current agent owner (or the person) can transfer an active task, and both its
 pinned target and working session change only after confirmed native submission.
 Failed or uncertain delivery never authorizes an automatic retry.
@@ -9114,7 +9243,7 @@ durable drafts keyed by project and task UUID. Lifecycle controls are separate
 from message submission. The compact executor field distinguishes planned,
 current and last execution. Clicking planned assignment changes only that field.
 Its choices are the main session, a subagent, a new session, searchable existing
-sessions and Any session. Choosing
+sessions and Unassigned. Choosing
 an executor plan stores intent without starting anything. **Start task** for a
 new session opens the standard session dialog; after its explicit launch, delivery
 requires that exact new launch ID, computer, project, and unchanged parent
@@ -9173,10 +9302,35 @@ on stdin. Omit `attachments` to keep description files while editing, or pass an
 empty array to remove them. Listings contain file metadata and omit history;
 `get` includes the retained bytes.
 
-The desktop right-hand Tasks board has a New task (+) button. Enter a title and
-confirm it to create a shared To do card (Backlog in that list), then fill its
-description in the central Task View. Subsequent input adds comments; Edit
-description explicitly returns the same composer to the description draft.
+Choose **New task** on the desktop Tasks board. Enter a title and optional
+description, attach or paste files and choose To do or Backlog. New tasks
+default to **Unassigned**. Choose the session marked **Activity** or another
+tracked, non-archived project session with a verified identity. Longer lists
+support search by title, session name or computer and show 32 sessions per
+page in addition to the current session.
+
+Choosing a session sets the executor for this task. Subsequent new tasks
+suggest the session open in Activity. Choose **Unassigned** to keep new tasks
+unassigned until you select a session again. This computer remembers the
+preference across Cancel and restart without saving a specific session as
+the default. An unassigned task belongs to the project. You can assign it
+later. If you press **Start task** while it is still unassigned, the selected
+session receives it. Creating a task sends nothing.
+Use **Create task** or Ctrl+Enter. Enter on
+the title also creates the card. The local draft keeps the title, description,
+review choice and attachments together. **Cancel** clears the current project's
+unsent new task draft and resets its routing choices. **Review before closing**
+stays on or off for subsequent new tasks on this computer, including after
+Cancel or restart. Existing drafts and tasks retain their own choice. When
+enabled, a successful report moves the task to In review for your approval.
+Otherwise a successful report closes it automatically. Escape hides the form and
+keeps the draft. If creation was interrupted, **Close** keeps the original
+request available for recovery. The paperclip opens the file picker
+when empty. With files attached, it shows the count and opens previews,
+with controls to open, add or remove files. Pasting an image in the
+description keeps the caret after its reference. Choosing a team uses its own title
+and routing form. Edit description in Task View adds details to a queued card.
+Subsequent input adds comments.
 Rename changes only the title. Creation and discussion never start an executor.
 Task View retains separate drafts from Activity, supports description and comment
 attachments, and offers voice recording with preview and transcription into the
@@ -9599,15 +9753,15 @@ There is no MCP server; sessions without bypassed permissions are not covered
 (Claude Code asks first, Codex's sandbox blocks the task store and SSH).
 
 In the desktop, the right **Tasks** inspector is the project board. There is no
-Task Board tab beside Activity. The first filter, **Active**, combines In review
-and In progress without changing either workflow stage. Individual stage tiles
-(In review, In progress, To do, Backlog, Done) remain available; the funnel keeps
-this session's tasks and Any
-session tasks it can take, and the gear opens project settings. Narrow filters
-keep icons and counts; wider filters include captions. The plus replaces the
-count label with a title field in the same header: Enter creates the named card
-and opens its description for editing. Escape closes the field and keeps its
-local draft. Adding a card does not move the filters or list viewport. The chosen
+Task Board tab beside Activity. The first filter, **Active**, lists In review before
+In progress, keeping the order within each stage in project, session and
+search results. Individual stage tiles are available for In review, In progress,
+To do, Backlog and Done. The funnel keeps
+this session's tasks and unassigned tasks it can take. The gear opens
+project settings. The stage filters keep labels and counts at narrow widths.
+Cards show a title, one status, reference, attachment count and executor.
+The full report opens in Task View. Escape closes the creation form and
+keeps the draft. The chosen
 side-panel width is local and survives hiding, resizing and application restart.
 Double-click its divider to reset to 400 logical pixels, subject to available
 space and the panel header minimum.
@@ -9618,8 +9772,13 @@ or choose Rename in the card menu. Enter or leaving the heading saves; Escape
 cancels. A refused rename retains the edit. Description is a document followed by
 the discussion; editing it is an explicit Save/Cancel operation available in To
 do and Backlog. The assignment control changes the executor plan separately.
-Workflow commands remain separate from unsaved description edits. Result and
-History open through the task menu. Reports are not proof of a merge or install.
+Workflow commands remain separate from unsaved description edits. Task,
+Result and History are visible tabs. Reports do not prove a merge or install.
+
+Activity shows active tasks from the project's loaded window that match
+the exact computer and executor identity. Dispatch messages also link to
+the task named in their Zerus header. Opening that link resolves the short
+reference in the current project, including outside the loaded window.
 
 The Task View uses Activity's Markdown renderer, content width and rich input,
 including attachment previews, voice drafts and per-task local recovery. The
@@ -10401,6 +10560,28 @@ PEM CA bundle. If the variable is absent or empty, curl keeps its default
 trust behavior. An invalid bundle or failed certificate verification refuses
 the request; there is no fallback to an unverified connection.
 
+**Accounts**, **Projects**, **Machines** and **Settings** share the session
+list width on this desktop. Drag the divider to resize them together. In
+narrow windows the list moves above the details. Settings centers each
+section within the space to the right of the list.
+
+To change an account circle, project or machine label color, choose one of
+24 presets, enter a six-digit hex code, or set the hue and drag in the
+color field. The horizontal axis controls saturation and the vertical axis
+controls brightness. The arrow keys adjust them in small steps. Hold Shift
+for larger steps. **Automatic** restores the default account or machine color.
+
+On **Machines**, search by name, SSH host or user. The footer shows how
+many computers are connected. **Refresh machines** keeps the selection
+and unsaved edits. You can continue typing while the list loads. The
+original connection revision still applies when saving. The local computer has
+no SSH form. Use **Add machine** to create a connection, then save it to
+test it, open a terminal or set up HGS. Changing machines with unsaved edits
+asks whether to discard the draft. **Reset SSH overrides** is available for
+local overrides of a shared connection and requires confirmation.
+**Label color** includes the automatic palette and the local label style.
+The reconnect schedule applies to all machines on this computer.
+
 Multiple machine filters narrow both sessions and content search. Label color,
 Bright/Soft mode and appearance previews are local. Color pickers cancel on an
 outside click or Escape; only explicit confirmation saves a color. Project
@@ -10597,12 +10778,46 @@ limits. The private cache keeps at most 256 account snapshots, four known Claude
 windows each and no tokens or request history. Active cooldowns are never evicted
 to admit another account. Only expired entries can be replaced at capacity.
 
+A Claude account whose own `settings.json` sets `env.ANTHROPIC_BASE_URL` to a
+URL whose authority is `api.z.ai` (letter case aside; no port, userinfo or
+other host), with `env.ANTHROPIC_AUTH_TOKEN` or else `env.ANTHROPIC_API_KEY`
+holding a usable token, shows the GLM Coding Plan's 5-hour and weekly windows.
+A usable token is non-empty, at most 4096 bytes and free of whitespace and
+control characters. Only the account's own `settings.json` is read, so a
+project-level override of either setting is not detected. Zerus sends the
+token only to `https://api.z.ai/api/monitor/usage/quota/limit`, in the
+`Authorization` header of a curl request configured on stdin: it appears in
+no child argument, cache file, listing or command output. The endpoint is
+undocumented and may change. `status` describes the plan usage and
+`auth_status` Claude's own sign-in, which alone decides whether the account
+counts as signed in, in Accounts and in the Teams launch writer.
+
+The usage is one entry of `account-status/zai-usage.json`, with its lock file
+`zai-usage.lock` beside the Claude usage cache in the `hgs` configuration
+directory: private files, at most 256 entries, one per key and host, named by
+digests and holding no key, shared by every Claude account on this computer
+that carries the same key. A good reply is fresh for five minutes, so a key is
+requested once in that time. After HTTP 429 the next request waits for the
+later of `Retry-After` (seconds or an HTTP date; five minutes when absent or
+unreadable) and 60 seconds; after the service refuses the key (body `code`
+500 or 1001), 60 seconds; after an unknown outcome, the 300 seconds reserved
+before each request. The request runs under the lock, so accounts that
+refresh together make one request. When a read fails, the last windows stay
+with `status` `rate_limited` or `unavailable`; a key without a plan shows
+`unavailable` with the service's reason in `detail`; `auth_status` still says
+what Claude reports. `usage_binding` names the key by the start of its
+SHA-256 fingerprint, and the session footer drops its values when the marker
+changes or disappears.
+
 **Account marks.** Desktop session cards mark the session's recorded account
 with a colored circle holding the first letter or digit of the account's label:
 on collapsed rows before the title, and on expanded cards with the label in the
-footer. **Color and mark…**, beside **Rename…** in the account's details, chooses
-a color and an optional emoji. They are kept with the account on each of its
-computers (zerus-sa9qn.6), so every desktop and phone shows the same mark:
+footer. Open **Color and mark…** beside **Rename…** in the account details.
+Choose **Colored circle** for an initial on a colored background, or **Emoji**
+for a standalone symbol. Applying a circle clears the emoji. Applying an emoji
+keeps the previous color for desktops that display initials. Accounts previews
+the selected style regardless of the session card preference. Each computer
+stores both values with the account (zerus-sa9qn.6).
 `hgs [@host] account mark ID [--color #RRGGBB|none] [--emoji EMOJI|none]
 [--if-unset] [--revision REV]` saves them in `account-marks.json` beside
 `accounts.json` (64 KiB at most, private; a change that would exceed that
@@ -10708,6 +10923,84 @@ Codex prints in a browser on this computer. The connection has its own SSH
 session, never a shared master, so the forward ends with the sign-in. If port 1455
 is already in use here, for example by another Codex sign-in, SSH only warns, and
 the browser cannot finish until that sign-in ends.
+
+Zerus keeps up to 16 Z.ai GLM Coding Plan keys per computer in the private
+file `keys/usage/zai.v2.json` under the `hgs` configuration directory. The whole
+file is limited to 8 KiB. It stays outside profile homes and account exports.
+The old `keys/usage/zai.json` singleton is read as key `legacy`. The first
+successful edit publishes the new file before removing the old one. Even an
+empty new file takes precedence over a later downgrade's singleton. Edits made
+with an older binary after migration are separate and do not overwrite or
+repopulate the collection. Inspect a damaged file before deliberately clearing
+it with `hgs account usage-key rm zai`. Adding a key never clears it.
+
+### Plan key commands
+
+Use `hgs @host account` in place of `hgs account` to operate on another computer.
+All reads and writes of a profile's key happen on that computer.
+
+| Command | Result |
+|---|---|
+| `hgs account usage-key accounts zai --json` | List eligible visible Claude profiles, including native, with `id`, `label` and `saved`. |
+| `hgs account usage-key set zai --key new --from-account PROFILE [--label NAME]` | Save an independent copy from a Claude profile. The label defaults to the profile name. Hidden profiles require their exact ID. |
+| `hgs account usage-key set zai --key new --json` | Add a key from private JSON stdin. |
+| `hgs account usage-key set zai --key ID --json [--expect MARKER]` | Replace one key and label in place. |
+| `hgs account usage-key use zai --key ID [--expect MARKER] --revision R` | Choose which limits OpenCode sessions display by default on this computer. |
+| `hgs account usage-key rm zai --key ID [--expect MARKER] --revision R` | Remove that copy. |
+| `hgs account inspect --usage-key zai [--key ID] [--refresh]` | Read one saved key's plan limits. |
+| `hgs account inspect --session NAME --plan-key ID --refresh` | Request that key's limits for a matching OpenCode session without changing its credentials. |
+
+For a paste, supply `{"api_key":"…","label":"…"}` through a private pipe.
+Only these fields are accepted. The key must be nonempty, at most 4096 bytes
+and free of whitespace and control characters. The label is optional and may
+be empty. Otherwise it must contain visible text, at most 160 characters and
+no control characters. An import reads the profile's own Claude settings for
+the Z.ai route. No key is printed. The shared cache verifies a plan before a
+write. An unreachable or rate-limited service leaves existing keys intact.
+A duplicate is refused. Replacing a key preserves its ID and insertion order.
+
+The original `set zai --json` replaces the default or adds and selects one if
+none is chosen. An unqualified removal targets the default. A single key is
+automatically the default. Removing the default while two or more remain
+leaves it unset. Unqualified inspection then requires an explicit ID.
+A supplied `--revision R` guards the catalog. The catalog revision does not
+move on a key edit. Use `--expect MARKER` with the row's `usage_binding.credential`
+to reject an intervening replacement under the writer lock.
+
+`hgs account ls` reports `subscriptions` in saved order. Each row has `id`,
+`name`, `host`, `key_count` and `key_saved`. Saved rows include `key_id`, `label`,
+`opencode`, `usage_binding` and cached `usage` or null. A source without keys
+has one unsaved row. Listing never polls the service. Filtering by provider
+returns an empty subscriptions array. The inspection reply includes
+`kind` (`subscription`), `id`, `name`, `source`, the requested key ID when
+specified and the public usage fields. Refresh respects the cache cooldowns.
+
+### Subscriptions in Accounts
+
+The list shows only saved keys. **Add key** offers the plans reported by
+online computers with available capacity in the current filter. The first
+available plan and computer are selected initially. If several are available,
+use **Plan** to change the destination. Changing it clears the form and loads
+the eligible accounts on that computer. Z.ai GLM Coding Plan is currently
+the only plan supported by the CLI for separate usage keys.
+
+Paste a key or choose a profile under **From an account**.
+Already saved profiles are disabled. The new row is selected after saving.
+Each row shows the label or plan name, computer, tier and available meters.
+An unnamed key among several includes four characters from its public marker.
+**Replace…** opens an empty password field. **Remove…** confirms deletion of
+the saved copy. Offline computers are read-only. Older peers support the
+original single-key paste workflow.
+
+OpenCode sessions whose verified current model uses `zai-coding-plan` can
+display the computer default or another saved key selected in the session
+footer. The desktop remembers up to 512 choices on this device by computer
+and conversation, using the run when no conversation ID is available.
+A missing selection never displays a different key's limits. To follow
+changes to the default, choose the default entry again. These controls only
+choose which quota Zerus displays. Zerus neither reads nor changes OpenCode's
+credentials. If the running service cannot confirm the provider, the lookup
+is unavailable. Inspecting usage never starts that service.
 
 `accounts.json` stores metadata and selected permission modes; authorization stays
 in the profile's own directory. Managed profiles clear inherited API tokens;
@@ -11971,6 +12264,9 @@ Monthly quota, billing and sign-in failures still require manual action.
 **Session usage limit** is separate from a temporary rate limit. Its default mode,
 **Wait for reset**, schedules a continuation at the provider's reset time, using
 the failure's date and reported timezone. The toolbar shows that reset time.
+Claude Code's Z.AI Coding Plan HTTP 429 error with code `1308` uses its full
+reset date and time in UTC+08:00, regardless of the computer's timezone. The
+worker waits through the displayed second because Z.AI's error omits milliseconds.
 If the deadline is unknown, ambiguous or was already reached when the turn failed, recovery needs attention
 instead of starting short retries. **Retry on a schedule** uses the same delay
 syntax as other classes: `300, 0` retries about every five minutes until stopped,
@@ -14295,14 +14591,23 @@ an `AgentMessage` between tools or Claude's `AgentThinking`, the same object
 `inspect` lists in `provider_messages`, with the same privacy filters. Its `id`
 is the message's `message_id`, or `{type}@{at}#{hash}` (16 hex digits of the
 SHA-256 of its `detail`) when that is empty. A changed message with the same
-`id` comes again with a higher `rev`; frames arrive in order. A client adds it
-to the `provider_messages` of the latest `state`: it replaces the entry with the
-same non-empty `message_id` and `type`, is dropped as a repeat of one with the
-same `type` and `detail` within 3 s of its `at`, and is otherwise inserted in
-`at` order, keeping the newest 100. The next `state` replaces the list and
-includes these messages, so a client that ignores `event` still sees them,
-summaries being re-read every 2 s while the agent is busy. A replaced or
-shortened transcript, or a new conversation, is followed again from its end.
+`id` comes again with a higher `rev`. A client merges each frame into the latest
+`state` by type and native identity, falling back to matching text within 3 s
+when an ID is missing. Distinct message IDs survive identical text. Replies
+and user body candidates have independent windows of up to 100 messages.
+
+The private `activity-offsets-v1` cache stores positions and fingerprints
+of eligible native lines. It contains no message text or image data. Inspection
+checks the source and reads one missing page of up to 8 MiB, with up to 1 MiB
+of overlap for a split line. Oversized lines are skipped through the next LF.
+Watch fills remaining gaps in the background while subscribed. The optional
+`provider_window` reports `partial` and the last byte boundary still awaiting
+coverage (`unscanned_through`). A partial summary can retain previously received
+rows whose `transcript_end` falls at or before that boundary, only for the same
+agent, run, conversation and opaque `generation`. A fresh copy takes precedence.
+An explicit `stream_truncated` list can similarly retain omitted rows. A complete
+summary replaces the window. Clear and source changes reset it. Replacement,
+truncation or changed indexed lines invalidate the cached positions.
 Kimi, DeepSeek and OpenCode messages arrive only through `state`.
 
 A session that leaves the catalog ends its subscription with the error
@@ -14550,12 +14855,16 @@ notification preferences, waits, launches, renames, name routes, the archive
 folder and the DeepSeek and OpenCode bindings, and holds a read-only connection
 to the Activity journal. A changed binding, or new journal rows of its session,
 derives only that session's row again, through the steps and under the lock of
-the listing; every row's parent state is then read again from all listed rows,
-so a derived child never reads its listed parent as missing and a parent's
+the listing. Where parent links exist, their states are checked against the
+whole roster so a derived child never reads its listed parent as missing and a parent's
 change reaches its children at once (zerus-sa9qn.16). Any other change lists
-all rows again. Both wait 150 ms after a
-change and start at most every 500 ms and at most once per four durations of
-the previous one. Every 5 s the stream probes what no file shows: tmux sessions
+all rows again. Watch debounces changes for 150 ms and leaves at least
+500 ms between starts of the same kind. Normally the interval is at least
+four times the previous duration. After an indexed walk of at least one
+second, an invalidated roster or publication race can use one early full
+retry. The next early retry requires a start after two normal intervals.
+Periodic checks and partial refreshes keep their regular spacing.
+Every 5 s the stream probes what no file shows: tmux sessions
 that start, end, are renamed, attached or detached, exited agent processes,
 ended background work, sessions that have not reported a hook event yet and the
 DeepSeek and OpenCode hosts. A changed binding derives its session's row
@@ -14651,6 +14960,24 @@ or was silent for 25 s is listed as before, at most every 3 s and on every wake,
 while its stream starts again after 1 s, doubling to at most 60 s. The streams
 end with the worker; a worker that dies closes their stdin, which ends the watch
 on the peer too.
+
+While the first local catalog is loading, the unfiltered desktop Sessions
+view can show up to eight local names as noninteractive placeholders.
+The window asks once after 250 ms, skips replay and inactive sources, and
+discards the preview when rows arrive or loading ends. A private read
+samples at most 128 directory entries and 16 private binding files of at
+most 512 KiB each with a 150 ms work budget and a one-second child timeout.
+The names do not establish status, identity, counts, selection or absence.
+They may differ from the final ordering.
+
+The desktop stores up to one million raw rows and 1 GiB of charged catalog
+data across sources, including staging and obsolete generations. SQLite has
+a separate 2 GiB physical page budget shared with service metadata and the
+ledger. Neither budget preallocates space. A `catalog_capacity` failure keeps
+the previous visible data stale. Free space or reduce the catalog before
+using Reconnect. A new source can also start a fresh snapshot. The desktop
+can read two computers concurrently with one cursor owner per computer.
+The Projects screen shows up to 5,000 projects in pages of 200.
 
 The stream also checks every 5 s whether an update put another file at the path
 of the `hgs` it runs. That file must differ in device, inode, modification time

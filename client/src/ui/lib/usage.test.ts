@@ -103,6 +103,16 @@ describe("usage windows (inventory 8.4, gaps 1-4 and 7)", () => {
       .toBe("DeepSeek account is signed out. API-key connections are configured separately in the native settings.");
   });
 
+  it("an_opencode_session_whose_limits_could_not_be_read_says_so", () => {
+    const u = usageOf({ status: "unavailable", provider: "opencode" });
+    const sentence = "The limits of this OpenCode session could not be read.";
+    expect(stateText(u)).toBe(sentence);
+    expect(summaryText(u)).toBe("limits n/a");
+    const tooltip = accountTooltip(u, NOW);
+    expect(tooltip).toContain(sentence);
+    expect(tooltip).not.toContain("native account page");
+  });
+
   it("a DeepSeek API-key balance shows its Total as a symbol amount, named in full on hover", () => {
     const balances = [
       { kind: "Total", balance: "6.20", currency: "USD" }, { kind: "Topped up", balance: "6.20", currency: "USD" }, { kind: "Granted", balance: "0.00", currency: "USD" },

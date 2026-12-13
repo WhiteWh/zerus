@@ -10,6 +10,7 @@ vi.mock("../../store/creations", () => ({ selectedCard: () => state.read(), card
   creationDetailsText: async () => state.details ?? state.read().error, editChoices: calls.edit, runCreationAction: calls.action,
   recoverCreation: calls.recover, hideCreation: calls.hide, returnToFilters: calls.back }));
 vi.mock("../../store/ui", () => ({ now: () => 1000, toast: calls.toast }));
+vi.mock("../../store/catalog", () => ({ agentKind: (cmd: string) => cmd }));
 vi.mock("../../store/machines", () => ({ machineCards: { mac: { platform: "macos" }, linux: { platform: "linux" } } }));
 vi.mock("../../bridge", () => ({ copyText: calls.copy }));
 vi.mock("../../i18n", () => ({ tr: (text: string, value?: string) => value ? text.replace("%1", value) : text, trNoop: (text: string) => text }));
@@ -129,4 +130,42 @@ it("shows stopped but historically unknown setup with separate Recreate and dism
   buttons.find((b) => b.textContent === "Hide status")!.click();
   expect(calls.hide).toHaveBeenCalledExactlyOnceWith("original");
   expect(calls.action).not.toHaveBeenCalled();
+});
+
+it("shows one folder, real stages and a stable expandable log while the operation advances", async () => {
+  const running: CreationCard = { ...failed(), project: "Example", destination: "/fixture/work", target: "/fixture/work",
+    branch: "work", state: "launching", caption: "Starting agent…", created: 950, updated: 998, error: "",
+    previous_steps: [{ caption: "Queued", at: 950 }, { caption: "Verifying checkout…", at: 998 }], can_edit: false };
+  state.details = "Full native diagnostics";
+  state.write(running);
+  const host = mount(); await flush();
+  expect(host.querySelector(".cr-timer")?.textContent).toBe("0:50");
+  expect(host.querySelector(".cr-location")?.textContent?.split("/fixture/work")).toHaveLength(2);
+  expect(host.querySelector(".cr-steps")?.children).toHaveLength(3);
+  expect(host.querySelector("[aria-current=step]")?.textContent).toContain("Starting agent…");
+  expect(host.querySelector(".cr-spin")).not.toBeNull();
+  const log = host.querySelector("details")!;
+  expect(log.open).toBe(false);
+  log.open = true;
+  state.write({ ...running, state: "confirming", caption: "Confirming session…", updated: 966 });
+  await flush();
+  expect(log.open).toBe(true);
+  expect(host.querySelector("textarea")?.value).toBe("Full native diagnostics");
+  expect(host.textContent).toContain("taking longer than usual");
+  state.write({ ...failed(), id: "another" });
+  await flush();
+  expect(log.open).toBe(false);
+  expect(host.querySelector(".cr-spin")).toBeNull();
+  expect(host.querySelector(".cr-note")?.textContent).toContain("already has an account");
+});
+
+it("keeps an unknown launch visibly unconfirmed even without native history", async () => {
+  state.write({ ...failed(), state: "unknown", caption: "Creation result unknown", error: "Review this request." });
+  const host = mount(); await flush();
+  expect(host.querySelector(".cr-progress")?.getAttribute("data-tone")).toBe("review");
+  expect(host.querySelector(".cr-spin")).toBeNull();
+  expect(host.querySelector(".cr-steps")?.children).toHaveLength(1);
+  const check = [...host.querySelectorAll("button")].find(b => b.textContent === "Check result")!;
+  check.click();
+  expect(calls.action).toHaveBeenCalledExactlyOnceWith("original", "check");
 });

@@ -190,7 +190,7 @@ describe("the queue", () => {
     });
   });
 
-  it("resumes, archives and keeps the worktree notices of each item", async () => {
+  it("archives quietly and reports only folders that still need review", async () => {
     await createRoot(async (dispose) => {
       const a = setup([rowOut("a", { state: "paused" }), rowOut("b", { state: "stopped" })]);
       mocked.runAction
@@ -200,7 +200,6 @@ describe("the queue", () => {
       expect(mocked.runAction.mock.calls.map((c) => c[1])).toEqual([{ kind: "archive" }, { kind: "archive" }]);
       expect(a.texts()).toEqual([
         "Working folder kept for review.",
-        "Worktree removed automatically. The branch and archived conversation are kept.",
         "Move to archive: 2 of 2 completed.",
       ]);
       mocked.runAction.mockReset();

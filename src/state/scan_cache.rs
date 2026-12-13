@@ -21,6 +21,15 @@ fn dir() -> Option<PathBuf> {
     Some(root().join("scan-cache"))
 }
 
+/// A first child scan may populate this cache during the binding census.
+/// Create its directory before taking the state root's membership stamp.
+/// Failure is advisory, just as when populating an individual entry.
+pub(super) fn prepare_for_census() {
+    if let Some(path) = dir().filter(|path| !path.exists()) {
+        let _ = private_dir(&path);
+    }
+}
+
 /// The cached result of `scan` over `path` for `key`, or a fresh scan stored for later.
 pub(super) fn cached(kind: &str, path: &Path, key: &str, scan: impl FnOnce() -> Option<Value>) -> Option<Value> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

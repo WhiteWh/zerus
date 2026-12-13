@@ -85,8 +85,10 @@ never receive them. The workflow has no cache access.
 
 `scripts/ci/ios-public-beta.py` uses Apple's exact app, external group and
 processed build identities. Every HTTP request gets a fresh two-minute JWT
-scoped to its actual method and canonical path/query. A GET-scoped token must
-never be reused for PATCH or POST. What to Test uses
+scoped to its actual method and canonical path/query. The monitor verifies the
+build belonging to the beta detail through Apple's
+[build ID endpoint](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-buildbetadetails-_id_-relationships-build).
+A GET-scoped token must never be reused for PATCH or POST. What to Test uses
 [`POST /v1/betaBuildLocalizations`](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-betabuildlocalizations)
 or [`PATCH /v1/betaBuildLocalizations/{id}`](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-betabuildlocalizations-_id_);
 the build's localization relationship route is read-only. Group membership uses

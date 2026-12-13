@@ -70,6 +70,10 @@
   .service-status-details { position: fixed; right: 12px; bottom: 36px; z-index: 70; max-width: min(600px, calc(100vw - 24px)); padding: 10px 12px; white-space: pre-line; border: 1px solid var(--z-color-border); border-radius: var(--z-radius-sm); background: var(--z-color-raised); color: var(--z-color-text); box-shadow: var(--z-shadow-popover); font-size: var(--fs-xs); }
   .desktop-service-status .state-dot { display: inline-block; margin-right: 6px; }
   .desktop-service-status .btn { flex: none; height: 22px; padding: 0 6px; }
+  .tb-status .machines-retry { flex: none; margin-inline-start: -10px; }
+  .session-usage-strip .dropdown-trigger.usage-plan-key {
+    max-width: 160px; height: 22px; padding: 0 6px; gap: 4px; font: inherit;
+  }
   /* Limit meters (AccountUsage::Button): 11 px text in the pace colour; see UsageMeter.tsx. */
   .usage-meters { display: inline-flex; align-items: center; height: 22px; font-size: 11px; color: var(--z-list-muted); white-space: nowrap; }
   .um-window { display: inline-flex; align-items: center; height: 22px; }

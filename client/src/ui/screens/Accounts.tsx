@@ -1,36 +1,43 @@
+import { CatalogHeader, CatalogSidebar } from "../components/CatalogSidebar";
+import { CatalogSearch } from "../components/CatalogSearch";
 import { Dropdown } from "../lib/Dropdown";
 import { TextInput } from "../lib/TextField";
-import { For, Index, Show, Switch, Match, createEffect, createMemo, createSignal, lazy, Suspense, onCleanup } from "solid-js";
+import { For, Index, Show, Switch, Match, createEffect, createMemo, createSignal, lazy, Suspense, on, onCleanup } from "solid-js";
+import { accountCards, keepAccountList } from "./account-list";
 import { Icon } from "../lib/icons";
 import { MachineTile } from "../components/MachineTile";
 import { MachineLabel } from "../components/MachineLabel";
 import { Actions, Spinner, Status } from "../components/Status";
-import { AccountMarkCircle, AgentBadge, AgentTile, ProviderGlyph } from "../sessions/SessionCard";
+import { AccountGlyph, AgentBadge, AgentTile, ProviderGlyph } from "../sessions/SessionCard";
 import { accountAppearance, accountMark } from "../../store/accountMarks";
 import { settings } from "../../store/settings";
-import { ResizeHandle } from "../sessions/SessionList";
-import type { Account, AccountHost, LocalUsage, ModelUsage, Spend } from "../../types";
+import type { Account, AccountHost, LocalUsage, ModelUsage, Spend, Subscription, SubscriptionState } from "../../types";
+import type { UsageKeyAction } from "../../bridge";
 import { agentKind, catalog } from "../../store/catalog";
 import { machineCards } from "../../store/machines";
 import { accountMachine, accountsPage, activeAccounts, loadAccounts, requestedProfile, setAccountMachine, setRequestedProfile } from "../../store/accounts";
 import { connectionOf, osOf } from "../../store/overview";
 import { useNow } from "../../store/latest";
-import { sessionsWidth, setPage } from "../../store/ui";
+import { setPage } from "../../store/ui";
 import { balanceCompact, balanceKind, balanceLow, balanceTitle, clock, providerName, rateLimitNotice, stateText, windowsAt } from "../lib/usage";
 import { UsageMeters } from "../components/UsageMeter";
 import { compactCount, exactCount, localUsageGroups, localUsageNotes, spendNotes, spendRows } from "../lib/deepseek-usage";
 import { accountManagement } from "../../store/accountManagement";
 import { accountSetup } from "../../store/accountSetup";
+import { accountUsageKeys } from "../../store/accountUsageKeys";
 import {accountDistribution} from "../../store/accountDistribution";
 import { creditsText, loginLabel, memberStateLabel, memberStateText, memberOf, panelWindow, profileTags, summaryLine, tone, visibleAccounts, visibleMembers, accountSignState, noAccountsMatch, signState, signedCounts, type SignFilter, identityFields, type AccountSort } from "./accounts-ui";
 import { useLocalSpeed } from "../lib/localSpeed";
 import { tr } from "../../i18n";
 import { trText } from "../../text";
+import { toast } from "../../store/notices";
 
 // Agent accounts (AccountsPage.cpp), ported from design/webui/src/screens/Accounts.tsx:
 // profiles grouped by provider identity across machines; choosing a machine
 // tag selects that machine's profile. Catalog edits use native snapshots;
 // setup and distribution share that writer and the existing terminal backend.
+// After the accounts, the Subscriptions list shows the usage-plan keys of the
+// same machines, each with its plan's limits.
 
 const AccountDistributionDialog=lazy(()=>import("./AccountDistributionDialog"));
 const AccountMarkDialog=lazy(()=>import("./AccountMarkDialog"));
@@ -38,10 +45,11 @@ const AccountSetupDialog = lazy(() => import("./AccountSetupDialog"));
 const OpenCodeBindDialog = lazy(() => import("./OpenCodeBindDialog"));
 const [bindPrompt, setBindPrompt] = createSignal<{ host: string; machine: string; home: string } | null>(null);
 const [bindNotice, setBindNotice] = createSignal("");
-const managementBusy=()=>accountManagement.busy()||accountSetup.busy()||accountDistribution.busy();
-const closeManagement=()=>{accountManagement.close();accountSetup.close();accountDistribution.close();};
-const clearManagementNotice=()=>{accountManagement.clearNotice();accountSetup.clearNotice();accountDistribution.clearNotice();};
-const openCatalog=(...args:Parameters<typeof accountManagement.open>)=>{accountSetup.close();accountDistribution.close();accountSetup.clearNotice();accountDistribution.clearNotice();return accountManagement.open(...args);};
+const AccountUsageKeyDialog = lazy(() => import("./AccountUsageKeyDialog"));
+const managementBusy=()=>accountManagement.busy()||accountSetup.busy()||accountDistribution.busy()||accountUsageKeys.busy();
+const closeManagement=()=>{accountManagement.close();accountSetup.close();accountDistribution.close();accountUsageKeys.close();};
+const clearManagementNotice=()=>{accountManagement.clearNotice();accountSetup.clearNotice();accountDistribution.clearNotice();accountUsageKeys.clearNotice();};
+const openCatalog=(...args:Parameters<typeof accountManagement.open>)=>{accountSetup.close();accountDistribution.close();accountUsageKeys.close();accountSetup.clearNotice();accountDistribution.clearNotice();accountUsageKeys.clearNotice();return accountManagement.open(...args);};
 const AccountDefaultsDialog = lazy(() => import("./AccountDefaultsDialog"));
 const AccountPermissionsDialog = lazy(() => import("./AccountPermissionsDialog"));
 const AccountCatalogDialog = lazy(() => import("./AccountCatalogDialog"));
@@ -61,6 +69,15 @@ function SignPill(props: { state: "in" | "out" | "expired" }) {
     </Show>
   );
 }
+/** The picked subscription's key; while one is set, the main pane shows it, not an account. */
+const [selectedSubscription, setSelectedSubscription] = createSignal<string | undefined>();
+
+// The session-card preference applies only there. Accounts always shows the
+// chosen emoji, including on desktops that use initials on session cards.
+function accountBadge(a: Account) {
+  const mark = accountMark(a, settings);
+  return mark.emoji && !mark.isEmoji ? { ...mark, isEmoji: true, glyph: mark.emoji } : mark;
+}
 
 /** The id tag that tells apart two profiles of one account on the same machine. */
 function ProfileTag(props: { tag?: string; id: string }) {
@@ -74,6 +91,7 @@ function AccountRow(props: { a: Account; now: number; selected: boolean }) {
   const local = useLocalSpeed(() => props.a.members);
   const pick = () => {
     closeManagement();clearManagementNotice();
+    setSelectedSubscription(undefined);
     setSelectedAccount(props.a.key);
     setSelectedProfile(memberOf(props.a, undefined, accountMachine())?.key);
   };
@@ -82,7 +100,7 @@ function AccountRow(props: { a: Account; now: number; selected: boolean }) {
       {/* Keep the same large agent tile and small account mark as session cards. */}
       <span class="acct-av"><AgentTile agent={agentKind(props.a.provider)} /></span>
       <span class="acct-l1">
-        <AccountMarkCircle mark={accountMark(props.a, settings)} />
+        <AccountGlyph mark={accountBadge(props.a)} />
         <b class="ell grow">{props.a.label}</b>
         <SignPill state={sign()} />
         <AgentBadge agent={agentKind(props.a.provider)} />
@@ -111,23 +129,30 @@ function AccountRow(props: { a: Account; now: number; selected: boolean }) {
   );
 }
 
-function UsagePanel(props: { a: Account }) {
+/** An account's limits, or a subscription's: those are the plan's, so the panel is titled for the plan and keeps a single status line of its own. */
+function UsagePanel(props: { a: Account } | { s: Subscription }) {
   // Resets and pace re-render every 15 s while shown; nothing else runs on a timer.
   const now = useNow(15_000);
-  const u = () => props.a.usage;
+  const subscription = () => ("s" in props ? props.s : undefined);
+  const u = () => ("a" in props ? props.a : props.s).usage;
   return (
     <section class="acct-usage box">
       <div class="row">
-        <h3>{tr("Account usage")}</h3>
+        <h3>{subscription() ? tr("Plan usage") : tr("Account usage")}</h3>
         <span class="grow" />
         <Show when={u().checked_at !== null}><span class="dim">{u().seeded ? tr("Checked %1", clock(u().checked_at!)) : tr("Updated %1", clock(u().checked_at!))}</span></Show>
       </div>
-      <p class="muted">{tr("Shared by sessions using this account.")}</p>
-      <Show when={u().offline}><Status>{tr("Machine is offline. Showing the last available account data.")}</Status></Show>
-      <Show when={u().refreshing}><Status kind="busy">{tr("Updating… Previous values remain visible.")}</Status></Show>
-      <Show when={!u().refreshing && u().refresh_error}><Status kind="warn">{tr("Update failed. Showing the last available values.")}</Status></Show>
-      <Show when={rateLimitNotice(u(), now())}><Status kind="warn">{rateLimitNotice(u(), now())}</Status></Show>
-      <Show when={!u().windows.length && !u().balances.length && !u().offline}><p>{stateText(u())}</p></Show>
+      <p class="muted">{subscription() ? tr("One quota is shared by every tool and computer that uses this plan.") : tr("Shared by sessions using this account.")}</p>
+      <Show when={subscription()} fallback={<>
+        <Show when={u().offline}><Status>{tr("Machine is offline. Showing the last available account data.")}</Status></Show>
+        <Show when={u().refreshing}><Status kind="busy">{tr("Updating… Previous values remain visible.")}</Status></Show>
+        <Show when={!u().refreshing && u().refresh_error}><Status kind="warn">{tr("Update failed. Showing the last available values.")}</Status></Show>
+        <Show when={rateLimitNotice(u(), now())}><Status kind="warn">{rateLimitNotice(u(), now())}</Status></Show>
+        <Show when={!u().windows.length && !u().balances.length && !u().offline}><p>{stateText(u())}</p></Show>
+      </>}>
+        {/* A subscription's own state is the line beside its actions; the account's sign-in texts do not apply to it. */}
+        <Show when={u().refreshing}><Status kind="busy">{tr("Updating… Previous values remain visible.")}</Status></Show>
+      </Show>
       <For each={u().windows}>{(p) => {
         const w = () => panelWindow(p, now());
         return (
@@ -238,6 +263,18 @@ function Detail(props: { a: Account }) {
   const [moreQuery, setMoreQuery] = createSignal("");
   let moreButton: HTMLButtonElement | undefined, moreInput: HTMLInputElement | undefined;
   const closeMore = () => { setMoreOpen(false); if (moreButton?.isConnected) moreButton.focus(); };
+  createEffect(() => {
+    if (!moreOpen()) return;
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Node && !moreButton?.parentElement?.contains(event.target)) setMoreOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("focusin", dismiss, true);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("focusin", dismiss, true);
+    });
+  });
   const toggleMore = () => {
     if (moreOpen()) { closeMore(); return; }
     setMoreQuery(""); setMoreOpen(true);
@@ -251,11 +288,14 @@ function Detail(props: { a: Account }) {
   // zerus-f0uz8: one permission mode for the account unless it keeps one per computer.
   const perComputer = () => !!props.a.permissions_per_computer;
   const defaultable = () => props.a.provider !== "dsh" && !nativeConfig();
-  const matches = () => props.a.members.filter((x) => x.machine.toLowerCase().includes(moreQuery().trim().toLowerCase()));
   const tags = createMemo(() => profileTags(props.a));
   const [markEditor, setMarkEditor] = createSignal<{ origin: HTMLElement }>();
   // The selected machine, with its profile tag when another profile shares it.
-  const where = () => (tags().has(m().key) ? `${m().machine} (${tags().get(m().key)})` : m().machine);
+  const where = (profile = m()) => [profile.machine, tags().get(profile.key)].filter(Boolean).join(" ");
+  const matches = createMemo(() => {
+    const query = moreQuery().trim().toLowerCase();
+    return query ? props.a.members.filter(x => [where(x), x.id].some(value => value.toLowerCase().includes(query))) : props.a.members;
+  });
   const choose = (key: string) => { setSelectedProfile(key); closeManagement(); clearManagementNotice(); };
   const stepProfile = (event: KeyboardEvent & { currentTarget: HTMLDivElement }) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -275,14 +315,14 @@ function Detail(props: { a: Account }) {
     <div class="acct-detail">
       <div class="acct-title">
         <div class="acct-title-main">
-          <AccountMarkCircle mark={accountMark(props.a, settings)} size={22} />
+          <AccountGlyph mark={accountBadge(props.a)} size={32} />
           <h2 class="ell" title={props.a.label} aria-label={props.a.label}>{props.a.label}</h2>
           <AgentBadge agent={agentKind(props.a.provider)} />
           <SignPill state={signState(m())} />
           <span class="dim am-hidden" classList={{ shown: accountAppearance(settings, props.a.members).hidden }} title={tr("Hidden on session cards")} aria-label={tr("Hidden on session cards")} aria-hidden={!accountAppearance(settings, props.a.members).hidden}>{tr("Hidden on session cards")}</span>
         </div>
         <div class="acct-title-actions">
-          <button class="btn" onClick={event=>setMarkEditor({ origin: event.currentTarget })}><Icon name="palette" size={13} />{tr("Color and mark…")}</button>
+          <button class="btn" disabled={managementBusy()} onClick={event=>setMarkEditor({ origin: event.currentTarget })}><Icon name="palette" size={13} />{tr("Color and mark…")}</button>
           <button class="btn" disabled={managementBusy()} onClick={event=>void openCatalog("rename",props.a.key,m().key,event.currentTarget)}><Icon name="pencil" size={13} />{tr("Rename…")}</button>
         </div>
       </div>
@@ -294,31 +334,40 @@ function Detail(props: { a: Account }) {
       </div>
 
       <section class="acct-card box">
-        <h3>{tr("Machines")}</h3>
+        <div class="acct-section-head">
+          <h3>{tr("Machines")}</h3>
+          <button class="btn small acct-add" disabled={managementBusy()} onClick={event=>{accountManagement.close();accountSetup.close();accountManagement.clearNotice();accountSetup.clearNotice();void accountDistribution.open(props.a.key,m().key,event.currentTarget);}}><Icon name="plus" size={12} />{tr("Add to machine…")}</button>
+        </div>
         {/* One row per profile: the row chooses it; the default is a badge or a separate button beside it. */}
         <div class="acct-mrows" classList={{ defaults: defaultable() }} role="radiogroup" aria-label={tr("Machine profile")} onKeyDown={stepProfile}>
-          <For each={shown()}>{(x) => (
-            <div class="acct-mrow" classList={{ on: x.key === m().key, off: signState(x) !== "in" }}>
-              <button class="acct-mrow-pick" role="radio" aria-checked={x.key === m().key} tabIndex={x.key === m().key ? 0 : -1} onClick={() => choose(x.key)}>
-                <MachineTile os={osOf(machineCards[x.host]?.platform)} state={x.online ? connectionOf(catalog.computers[x.host]?.status).tile : "offline"} size={22} />
-                <MachineLabel alias={x.machine} dimmed={!x.online} />
-                <ProfileTag tag={tags().get(x.key)} id={x.id} />
+          <For each={shown().map(profile => profile.key)}>{key => {
+            const profile = () => props.a.members.find(member => member.key === key)!;
+            return <div class="acct-mrow" classList={{ on: key === m().key, off: signState(profile()) !== "in" }}>
+              <button class="acct-mrow-pick" role="radio" aria-checked={key === m().key} tabIndex={key === m().key ? 0 : -1} onClick={() => choose(key)}>
+                <MachineTile os={osOf(machineCards[profile().host]?.platform)} state={profile().online ? connectionOf(catalog.computers[profile().host]?.status).tile : "offline"} size={22} />
+                <MachineLabel alias={profile().machine} dimmed={!profile().online} />
+                <ProfileTag tag={tags().get(key)} id={profile().id} />
                 <span class="grow" />
-                <span class="acct-mstate" data-tone={tone(x.state)}>{memberStateLabel(x.state)}</span>
+                <span class="acct-mstate" data-tone={tone(profile().state)}>{memberStateLabel(profile().state)}</span>
               </button>
               <span class="acct-mrow-default">
-                <Show when={x.is_default} fallback={
-                  <Show when={x.online && x.state === "ready" && defaultable()}>
-                    <button class="btn small" disabled={managementBusy()} title={tr("Use this account for new %1 sessions on %2 when no account is specified. Existing sessions keep their account.", providerName(props.a.provider), x.machine)} onClick={event=>void openCatalog("default",props.a.key,x.key,event.currentTarget)}>{tr("Make default")}</button>
+                <Show when={profile().is_default} fallback={
+                  <Show when={defaultable()}>
+                    <button class="btn small" disabled={!profile().online || managementBusy()} title={tr("Use this account for new %1 sessions on %2 when no account is specified. Existing sessions keep their account.", providerName(props.a.provider), profile().machine)} onClick={event=>void openCatalog("default",props.a.key,key,event.currentTarget)}>{tr("Make default")}</button>
                   </Show>
                 }>
-                  <span class="acct-default" title={tr("Default for new %1 sessions on %2 when no account is chosen", providerName(props.a.provider), x.machine)}>{tr("Default")}</span>
+                  <span class="acct-default" title={tr("Default for new %1 sessions on %2 when no account is chosen", providerName(props.a.provider), profile().machine)}>{tr("Default")}</span>
                 </Show>
               </span>
-            </div>
-          )}</For>
+              <button type="button" class="icon-btn acct-remove" disabled={!profile().online || managementBusy()}
+                aria-label={tr("Remove %1 from %2", props.a.label, where(profile()))}
+                title={tr("Remove from %1…", where(profile()))}
+                onClick={event => void openCatalog("remove", props.a.key, key, event.currentTarget, tags().get(key))}>
+                <Icon name="trash" size={15} />
+              </button>
+            </div>;
+          }}</For>
         </div>
-        <div class="row acct-mfoot">
           <Show when={props.a.members.length > shown().length}>
             <span class="acct-more-anchor">
               <button class="btn small" ref={moreButton} aria-haspopup="dialog" aria-expanded={moreOpen()} onClick={toggleMore}>
@@ -347,8 +396,6 @@ function Detail(props: { a: Account }) {
               </Show>
             </span>
           </Show>
-          <button class="btn small acct-add" disabled={managementBusy()} onClick={event=>{accountManagement.close();accountSetup.close();accountManagement.clearNotice();accountSetup.clearNotice();void accountDistribution.open(props.a.key,m().key,event.currentTarget);}}><Icon name="plus" size={12} />{tr("Add to machine…")}</button>
-        </div>
         <div class="acct-status">
           <Status kind={tone(m().state)}>{trText(m().detail)}</Status>
           <Actions>
@@ -377,17 +424,22 @@ function Detail(props: { a: Account }) {
             </Show>
           </>
         )}</Show>
+      </section>
+      <section class="acct-card acct-settings box">
+        <div class="acct-section-head">
+          <h3>{tr("Session defaults")}</h3>
+          <Show when={props.a.members.length > 1}><span class="muted ell" title={where()}>{tr("Profile on %1", where())}</span></Show>
+        </div>
         <div class="acct-setting">
           <span title={trText(m().permission_hint)}>
             {perComputer() ? tr("Permissions on %1:", m().machine) : tr("Permissions:")} <b classList={{ danger: m().permission === "bypass" }}>{trText(m().permission_label)}</b>
-            <span class="dim acct-src">{m().permission_default ? tr("Zerus default") : (m().permission_source ? m().permission_source === "zerus" : m().permission_mode === "bypass") ? tr("set in Zerus") : tr("from provider settings")}</span>
+            <span class="muted acct-src">{m().permission_default ? tr("Zerus default") : (m().permission_source ? m().permission_source === "zerus" : m().permission_mode === "bypass") ? tr("set in Zerus") : tr("from provider settings")}</span>
           </span>
           <span class="acct-actions">
             <Show when={!perComputer() && props.a.permission_differs && !nativeConfig()}>
               <span class="acct-differs">{tr("Differs between computers")}</span>
-              <button class="btn small" disabled={!m().online || managementBusy()} title={tr("Save the permission mode of %1 on every computer with this account", m().machine)} onClick={event=>void openCatalog("permissions",props.a.key,m().key,event.currentTarget)}>{tr("Use everywhere")}</button>
             </Show>
-            <button class="btn small" disabled={!m().online || nativeConfig() || managementBusy()} title={perComputer() ? tr("Change permission defaults on %1", m().machine) : tr("Change permission defaults on every computer with this account")} onClick={event=>void openCatalog("permissions",props.a.key,m().key,event.currentTarget)}>{tr("Change…")}</button>
+            <Show when={!nativeConfig()}><button class="btn small" aria-label={tr("Change permissions")} disabled={!m().online || managementBusy()} title={perComputer() ? tr("Change permission defaults on %1", m().machine) : tr("Change permission defaults on every computer with this account")} onClick={event=>void openCatalog("permissions",props.a.key,m().key,event.currentTarget)}>{tr("Change…")}</button></Show>
           </span>
         </div>
         <Show when={!nativeConfig()}>
@@ -405,21 +457,87 @@ function Detail(props: { a: Account }) {
             <span class="acct-actions">
               <Show when={props.a.model_differs}>
                 <span class="acct-differs">{tr("Differs between computers")}</span>
-                <button class="btn small" disabled={!m().online || managementBusy()} title={tr("Save the model and effort of %1 on every computer with this account", m().machine)} onClick={event=>void openCatalog("model",props.a.key,m().key,event.currentTarget)}>{tr("Use everywhere")}</button>
               </Show>
               <button class="btn small" disabled={!m().online || managementBusy()} onClick={event=>void openCatalog("model",props.a.key,m().key,event.currentTarget)}>{tr("Model and effort…")}</button>
             </span>
           </div>
         </Show>
-        <Actions>
-          <Show when={defaultable()}>
-            <button class="btn" disabled={m().is_default || !m().online || managementBusy()} title={tr("Use this account for new %1 sessions on %2 when no account is specified. Existing sessions keep their account.", providerName(props.a.provider), m().machine)} onClick={event=>void openCatalog("default",props.a.key,m().key,event.currentTarget)}>{m().is_default ? tr("Default on %1", where()) : tr("Make default on %1", where())}</button>
-          </Show>
-          <button class="btn danger" disabled={!m().online || managementBusy()} title={tr("Remove this profile from the selected machine's Zerus catalog. You will confirm the machine and consequences before anything changes.")} onClick={event=>void openCatalog("remove",props.a.key,m().key,event.currentTarget)}><Icon name="trash" size={13} />{props.a.members.length > 1 ? tr("Remove from %1…", where()) : tr("Remove…")}</button>
-        </Actions>
-        <Show when={accountManagement.notice()||accountSetup.notice()||accountDistribution.notice()}>{text=><Status kind="ok">{text()}</Status>}</Show>
       </section>
       <UsagePanel a={props.a} />
+    </div>
+  );
+}
+
+/** What names a subscription: the person's label for its key, else the plan's name. */
+const subscriptionName = (s: Subscription) => s.label || (s.key_hint ? `${s.name} (${s.key_hint})` : s.name);
+
+/** The status line's tone for a subscription's own state, like a member's (`tone`). */
+const subscriptionTone = (state: SubscriptionState): "ok" | "busy" | "muted" | "warn" =>
+  state === "ready" ? "ok" : state === "checking" ? "busy" : state === "offline" ? "muted" : "warn";
+
+/** One usage-plan key of one computer: its key tile, what names it, the plan's tier, the machine and its limits. */
+function SubscriptionRow(props: { s: Subscription; now: number; selected: boolean }) {
+  const on = () => props.selected;
+  const tier = () => props.s.usage.identity.plan;
+  const pick = () => {
+    closeManagement();clearManagementNotice();
+    setSelectedSubscription(props.s.key);
+  };
+  return (
+    <button class="acct-row acct-sub-row" classList={{ on: on() }} aria-current={on()} onClick={pick}>
+      <span class="acct-av"><Icon name="key-round" size={18} /></span>
+      <span class="acct-l1"><b class="ell grow" title={subscriptionName(props.s)}>{subscriptionName(props.s)}</b></span>
+      <Show when={tier()}><span class="acct-sub-tier ell">{tier()}</span></Show>
+      <span class="row acct-row-tags">
+        <span class="row acct-machines"><span class="acct-mchip"><MachineLabel alias={props.s.machine} dimmed={!props.s.online} /></span></span>
+      </span>
+      {/* The plan's limits in the Overview card's compact meters; the reset shows from 90%. */}
+      <Show when={props.s.usage.windows.length}>
+        <span class="acct-row-usage"><UsageMeters windows={windowsAt(props.s.usage.windows, props.now)} compact resetFrom={90} /></span>
+      </Show>
+    </button>
+  );
+}
+
+/** The picked usage-plan key: which plan it is, how its limits stand, and the actions on the key. */
+function SubscriptionDetail(props: { s: Subscription }) {
+  const s = () => props.s;
+  // The reported tier, else the plan's name when the title alone does not name the plan.
+  const plan = () => s().usage.identity.plan || s().name;
+  const edit = (action: UsageKeyAction, origin: HTMLButtonElement) => {
+    closeManagement();clearManagementNotice();
+    void accountUsageKeys.open(s().key, action, origin);
+  };
+  // The key is edited through its computer's `hgs`, which must be reachable.
+  const editable = () => s().online && !managementBusy();
+  return (
+    <div class="acct-detail">
+      <div class="acct-title">
+        <div class="acct-title-main">
+          <Icon name="key-round" size={16} class="dim" />
+          <h2 class="ell" title={subscriptionName(s())} aria-label={subscriptionName(s())}>{subscriptionName(s())}</h2>
+        </div>
+      </div>
+      <Show when={plan() !== subscriptionName(s())}><p class="muted">{tr("Plan: %1", plan())}</p></Show>
+      <Show when={(s().key_count ?? 0) > 1 && s().opencode}>
+        <p class="muted">{tr("OpenCode sessions show these limits by default. Choose a different key in the session footer.")}</p>
+      </Show>
+      <div class="acct-status">
+        <Show when={s().detail}>{(line) => <Status kind={subscriptionTone(s().state)}>{trText(line())}</Status>}</Show>
+        <Actions class="acct-sub-actions">
+          <Show when={(s().key_count ?? 0) > 1 && !s().opencode}>
+            <button type="button" class="btn" disabled={!editable()} onClick={event => {
+              // This button goes away on success, possibly after the reply.
+              // Move keyboard focus before the asynchronous changes and leave later navigation alone.
+              event.currentTarget.closest(".acct-page")?.querySelector<HTMLElement>(".acct-sub-row[aria-current='true']")?.focus({ preventScroll: true });
+              edit("use", event.currentTarget);
+            }}>{tr("Set as default for OpenCode limits")}</button>
+          </Show>
+          <button class="btn" disabled={!editable()} onClick={(event) => edit("replace", event.currentTarget)}><Icon name="key-round" size={13} />{tr("Replace…")}</button>
+          <button class="btn danger" disabled={!editable()} onClick={(event) => edit("remove", event.currentTarget)}><Icon name="trash" size={13} />{tr("Remove…")}</button>
+        </Actions>
+      </div>
+      <UsagePanel s={s()} />
     </div>
   );
 }
@@ -461,7 +579,16 @@ function AccountConnection(props: { offline: readonly AccountHost[]; allOffline:
 }
 
 export function AccountsScreen() {
-  onCleanup(closeManagement);
+  onCleanup(() => { closeManagement(); clearManagementNotice(); });
+  // An edit can remove the selected row or change its identity. Never render
+  // its result inside the next account or let it alter the list geometry.
+  for (const store of [accountManagement, accountSetup, accountDistribution]) {
+    createEffect(on(store.notice, text => {
+      if (!text) return;
+      toast(tr("Agent accounts"), text);
+      store.clearNotice();
+    }));
+  }
   const view = accountsPage;
   const [query, setQuery] = createSignal("");
   const [provider, setProvider] = createSignal("*");
@@ -473,11 +600,31 @@ export function AccountsScreen() {
     return [...values].sort((a, b) => providerName(a).localeCompare(providerName(b)));
   });
   const filtered = () => !!query().trim() || provider() !== "*" || accountMachine() !== "*" || signFilter() !== "all";
-  const changed = () => { closeManagement(); clearManagementNotice(); };
+  const changed = () => { closeManagement(); clearManagementNotice(); setSelectedSubscription(undefined); };
   /** "Clear filters": every machine, agent and sign-in state again, and no search (AccountsPage.cpp:315-318). */
   const clearFilters = () => { changed(); setQuery(""); setProvider("*"); setSignFilter("all"); setAccountMachine("*"); };
   const visible = createMemo(() => visibleAccounts(view(), accountMachine(), { query: query(), provider: provider(), sort: sort(), sign: signFilter() }));
   const counts = createMemo(() => signedCounts(view(), accountMachine()));
+  const cards = accountCards(visible);
+  // The view also exposes keyless sources as targets for the header's Add key action.
+  const planSources = createMemo(() => (view().subscriptions ?? [])
+    .filter(s => accountMachine() === "*" || s.host === accountMachine()));
+  // Every saved key of the same plan on a computer offers the same Add action.
+  const addTargets = createMemo(() => {
+    const targets = new Map<string, Subscription>();
+    for (const s of planSources()) {
+      if (s.key_count == null ? s.key_saved : s.key_count >= 16) continue;
+      const key = s.key_count == null ? s.key : [s.host, s.id, "new"].join("\u001f");
+      if (!targets.has(key)) targets.set(key, s);
+    }
+    return [...targets].map(([key, s]) => ({ key, online: s.online, machine: s.machine, name: s.name || s.id }));
+  });
+  const addTarget = createMemo(() => addTargets().find(s => s.online) ?? addTargets()[0]);
+  const plans = createMemo(() => new Map(planSources().filter(s => s.key_saved).map(s => [s.key, s])));
+  const pickedSubscription = () => {
+    const key = selectedSubscription();
+    return key === undefined ? undefined : plans().get(key);
+  };
   const offline = createMemo(() => view().hosts.filter((host) => !host.online));
   const allOffline = () => !!offline().length && offline().length === view().hosts.length;
   const connectionIssue = () => offline().length > 0 || view().notices.length > 0;
@@ -506,6 +653,16 @@ export function AccountsScreen() {
   const sortLabel = () => sortOptions().find((option) => option.value === sort())?.textValue;
   // The rows' reset times re-render every 15 s; one timer serves every row.
   const now = useNow(15_000);
+  let pane: HTMLElement | undefined;
+  let list: HTMLDivElement | undefined;
+  const layout = keepAccountList(() => list, view, now);
+  const reveal = () => {
+    layout.cancel();
+    list?.querySelector<HTMLElement>(".acct-row.on")?.scrollIntoView({ block: "nearest" });
+  };
+  // Only deliberate navigation reveals the selection. A catalog or usage
+  // update can change even the selected account's key without a gesture.
+  createEffect(on([query, provider, accountMachine, sort], reveal));
   // An Overview card asks for a profile: select its account once it is listed.
   createEffect(() => {
     const key = requestedProfile();
@@ -513,51 +670,108 @@ export function AccountsScreen() {
     if (!account) return;
     // Explicit account navigation must not be hidden by this pane's text/agent filters.
     setQuery(""); setProvider("*");
-    closeManagement();accountManagement.clearNotice();
+    closeManagement();accountManagement.clearNotice();accountUsageKeys.clearNotice();
+    setSelectedSubscription(undefined);
     setSelectedAccount(account.key);
     setSelectedProfile(key);
     setRequestedProfile(undefined);
+    queueMicrotask(reveal);
   });
-  const current = () => visible().find((a) => a.key === selectedAccount()) ?? visible()[0];
-  const filterName = () => view().hosts.find((h) => h.computer === accountMachine())?.name ?? cachedMachineName() ?? tr("Unavailable");
-  // Selection stays in view as the list scrolls or the filter changes; arrow keys move it.
-  let list: HTMLDivElement | undefined;
+  // An Add can finish before the updated view reaches the webview.
+  const [awaitingSaved, setAwaitingSaved] = createSignal<string>();
+  const [focusAfterEdit, setFocusAfterEdit] = createSignal<{ subscription: string; action: "add" | "remove" }>();
+  createEffect(on(accountUsageKeys.prompt, (prompt) => {
+    if (prompt) setFocusAfterEdit(undefined);
+  }, { defer: true }));
+  createEffect(on(accountUsageKeys.applied, (applied) => {
+    const prompt = accountUsageKeys.prompt();
+    if (!applied || !prompt || (prompt.action !== "add" && prompt.action !== "remove")) return;
+    const subscription = accountUsageKeys.savedRow() ?? prompt.subscription;
+    setFocusAfterEdit({ subscription, action: prompt.action });
+    if (prompt.action === "add") {
+      setQuery("");
+      setAwaitingSaved(subscription);
+      setSelectedSubscription(subscription);
+    }
+  }, { defer: true }));
+  // Clear a pick that is no longer listed, except while its successful Add is arriving.
   createEffect(() => {
-    const key = current()?.key;
-    if (!key || !list) return;
-    queueMicrotask(() => list?.querySelector<HTMLElement>(".acct-row.on")?.scrollIntoView({ block: "nearest" }));
+    const key = selectedSubscription();
+    if (key !== undefined && !pickedSubscription()) {
+      if (key === awaitingSaved() && planSources().some(s => s.key === key || key.startsWith(`${s.host}\u001f${s.id}\u001f`))) return;
+      setSelectedSubscription(undefined);
+    }
+    setAwaitingSaved(undefined);
   });
+  // The dialog may close before the view adds its focus target or removes its origin.
+  createEffect(() => {
+    const edit = focusAfterEdit();
+    if (!edit) return;
+    const adding = edit.action === "add";
+    const source = planSources().find(s => s.key === edit.subscription);
+    if (!!source?.key_saved !== adding) return;
+    queueMicrotask(() => {
+      if (focusAfterEdit() !== edit || !pane?.isConnected) return;
+      setFocusAfterEdit(undefined);
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected && !active.matches("[data-usage-key-add]")) return;
+      if (adding && selectedSubscription() !== edit.subscription) return;
+      const selector = adding ? ".acct-sub-row[aria-current='true']" : "[data-usage-key-add]";
+      pane.querySelector<HTMLElement>(selector)?.focus();
+    });
+  });
+  const current = createMemo(() => pickedSubscription() ? undefined
+    : visible().find((a) => a.key === selectedAccount())
+      ?? visible().find((a) => a.members.some(m => m.key === selectedProfile()))
+      ?? visible()[0]);
+  const filterName = () => view().hosts.find((h) => h.computer === accountMachine())?.name ?? cachedMachineName() ?? tr("Unavailable");
+  let details: HTMLDivElement | undefined;
+  createEffect(on(() => pickedSubscription()?.key ?? current()?.key, () => {
+    if (details) details.scrollTop = 0;
+  }));
   const step = (e: KeyboardEvent) => {
     const rows = [...(list?.querySelectorAll<HTMLButtonElement>(".acct-row") ?? [])];
     const at = rows.findIndex((r) => r === document.activeElement);
     const next = e.key === "ArrowDown" ? at + 1 : e.key === "ArrowUp" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? rows.length - 1 : undefined;
     if (next === undefined || !rows.length) return;
     e.preventDefault();
+    layout.cancel();
     const row = rows[Math.max(0, Math.min(rows.length - 1, next))];
     row.focus();
     row.click();
   };
   return (
-    <div class="acct-page">
-      <section class="acct-pane" style={{ "--pane-w": `${sessionsWidth()}px` }} aria-label={tr("Agent accounts")}>
+    <div class="catalog-layout acct-page">
+      <CatalogSidebar ref={element => { pane = element; }} class="acct-pane" label={tr("Agent accounts")}>
         <div class="acct-panel">
           <div class="acct-toolbar">
-            <header class="acct-head">
-              <h1 class="ell grow">{tr("Agent accounts")}</h1>
+            <CatalogHeader class="acct-head" title={tr("Agent accounts")}>
               <button type="button" class="icon-btn acct-refresh" aria-label={tr("Refresh accounts")} aria-busy={view().busy} disabled={view().busy || managementBusy()}
                 title={view().busy ? tr("Updating accounts… %1 remaining", view().pending) : tr("Refresh accounts")} onClick={() => void loadAccounts(true)}>
                 <Show when={!view().busy} fallback={<Spinner />}><Icon name="refresh-cw" size={16} /></Show>
               </button>
+              <span class="grow" />
               <button type="button" class="btn primary acct-header-add" aria-label={tr("Add account")} title={view().no_hosts ?? (allOffline() ? tr("All machines are offline") : tr("Add account"))}
-                disabled={controlsDisabled() || allOffline() || managementBusy()} onClick={event=>{accountManagement.close();accountManagement.clearNotice();void accountSetup.open("add",event.currentTarget,"","",accountMachine());}}>
+                disabled={controlsDisabled() || allOffline() || managementBusy()} onClick={event=>{accountManagement.close();accountUsageKeys.close();accountManagement.clearNotice();accountUsageKeys.clearNotice();void accountSetup.open("add",event.currentTarget,"","",accountMachine());}}>
                 <Icon name="add" size={16} /><span>{tr("Add account")}</span>
               </button>
-            </header>
-            <div class="acct-search">
-              <Icon name="search" size={16} />
-              <TextInput class="field" type="search" aria-label={tr("Search accounts")} placeholder={tr("Search accounts")} value={query()} disabled={controlsDisabled()}
-                onInput={(event) => { changed(); setQuery(event.currentTarget.value); }} />
-            </div>
+              <Show when={addTarget()}>{target =>
+                <button type="button" class="btn acct-header-add-key" data-usage-key-add aria-label={tr("Add key")}
+                  title={target().online ? tr("Add key") : tr("%1 is offline.", target().machine)}
+                  disabled={!target().online || managementBusy()} onClick={event => {
+                    closeManagement(); clearManagementNotice();
+                    void accountUsageKeys.open(target().key, "add", event.currentTarget);
+                  }}>
+                  <Icon name="key-round" size={16} />
+                </button>
+              }</Show>
+            </CatalogHeader>
+            <CatalogSearch label={tr("Search accounts")} value={query()} disabled={controlsDisabled()}
+              onChange={value => { changed(); setQuery(value); }}
+              openFirst={() => {
+                const row = list?.querySelector<HTMLButtonElement>(".acct-row");
+                if (row) { layout.cancel(); row.focus(); row.click(); }
+              }} />
             <div class="acct-filters">
               <Dropdown class="acct-filter" aria-label={tr("Machine")} value={accountMachine()} disabled={controlsDisabled()}
                 onChange={(value) => { changed(); setAccountMachine(value); }} options={machineOptions()} />
@@ -585,44 +799,81 @@ export function AccountsScreen() {
               <Show when={filtered() && !controlsDisabled()}><button type="button" class="icon-btn small" aria-label={tr("Clear filters")} title={tr("Clear filters")} onClick={clearFilters}><Icon name="x" size={14} /></button></Show>
             </div>
           </div>
-          <div class="acct-scroll" ref={list} role="list" aria-label={tr("Agent accounts")} onKeyDown={step}>
+          <Show when={accountUsageKeys.notice()}>{(text) => <Status kind="ok">{trText(text())}</Status>}</Show>
+          <div class="acct-scroll" ref={list} onKeyDown={step} onScroll={layout.onScroll}>
             <Show when={!view().no_hosts}>
-              <Show when={view().snapshot || unavailable()} fallback={<div class="acct-loading muted" role="status">{tr("Loading accounts…")}</div>}>
-                <Show when={visible().length} fallback={<Show when={!missingAccounts()}>
-                  <div class="acct-none">
-                    <p class="muted">{filtered() && noAccountsMatch(view()) ? tr("No accounts match these filters.") : accountMachine() === "*" ? tr("No accounts.") : tr("No accounts on %1.", filterName())}</p>
-                    <Show when={filtered() && noAccountsMatch(view())}><button type="button" class="btn small" onClick={clearFilters}>{tr("Clear filters")}</button></Show>
-                  </div>
-                </Show>}>
-                  <Index each={visible()}>{(a) => <div role="listitem"><AccountRow a={a()} now={now()} selected={current()?.key === a().key} /></div>}</Index>
+              {/* Two lists of their own: the accounts, then the subscriptions under their caption. */}
+              <div role="list" aria-label={tr("Agent accounts")}>
+                <Show when={view().snapshot || unavailable()} fallback={<div class="acct-loading muted" role="status">{tr("Loading accounts…")}</div>}>
+                  <Show when={visible().length} fallback={<Show when={!missingAccounts()}>
+                    <div class="acct-none">
+                      <p class="muted">{filtered() && noAccountsMatch(view()) ? tr("No accounts match these filters.") : accountMachine() === "*" ? tr("No accounts.") : tr("No accounts on %1.", filterName())}</p>
+                      <Show when={filtered() && noAccountsMatch(view())}><button type="button" class="btn small" onClick={clearFilters}>{tr("Clear filters")}</button></Show>
+                    </div>
+                  </Show>}>
+                    <For each={[...cards().keys()]}>{key => {
+                      const account = () => cards().get(key)!;
+                      return <div role="listitem"><AccountRow a={account()} now={now()} selected={current()?.key === account().key} /></div>;
+                    }}</For>
+                  </Show>
+                  <Show when={view().truncated > 0}><p class="dim acct-none">{tr("%1 more accounts are not shown.", view().truncated)}</p></Show>
                 </Show>
-                <Show when={view().truncated > 0}><p class="dim acct-none">{tr("%1 more accounts are not shown.", view().truncated)}</p></Show>
+              </div>
+              {/* The Subscriptions list is its own: it follows the machine filter, and a search names accounts only. */}
+              <Show when={plans().size && !query().trim()}>
+                <p class="acct-sub-head">{tr("Subscriptions")}</p>
+                <div role="list" aria-label={tr("Subscriptions")}>
+                  <For each={[...plans().keys()]}>{key =>
+                    <div role="listitem"><SubscriptionRow s={plans().get(key)!} now={now()} selected={selectedSubscription() === key} /></div>
+                  }</For>
+                </div>
               </Show>
             </Show>
           </div>
         </div>
-        <ResizeHandle />
-      </section>
+      </CatalogSidebar>
       <main class="acct-main">
-        <div class="acct-main-scroll">
+        <div class="acct-main-scroll" ref={details}>
           <Show when={!view().no_hosts} fallback={
             <div class="empty acct-empty"><Icon name="user-round-cog" size={28} /><h3>{tr("No machine keeps agent accounts")}</h3>
               <p>{view().no_hosts}</p>
               <button class="btn" onClick={() => setPage("machines")}>{tr("Open Machines")}</button></div>
           }>
-            <Show when={view().snapshot && current()} fallback={<Show when={missingAccounts()}>
-              <div class="empty acct-empty"><Icon name={allOffline() ? "wifi-off" : "triangle-alert"} size={28} />
-                <h3>{allOffline() ? tr("All machines are offline") : tr("Account updates failed")}</h3>
-                <button type="button" class="btn" onClick={() => setPage("machines")}>{tr("Open Machines")}</button>
-              </div>
-            </Show>}>
-              {(a) => <Show when={a().key} keyed><Detail a={a()} /></Show>}
+            <Show when={view().snapshot && pickedSubscription()} fallback={
+              <Show when={view().snapshot && current()} fallback={<Show when={missingAccounts()} fallback={
+                <Show when={view().snapshot}>
+                  <div class="empty acct-empty">
+                    <Icon name={filtered() ? "search" : "user-round-cog"} size={28} />
+                    <h3>{filtered() ? tr("No accounts match these filters.") : tr("Add your first account")}</h3>
+                    <Show when={filtered()} fallback={<button class="btn primary" disabled={managementBusy() || allOffline()}
+                      onClick={event => void accountSetup.open("add", event.currentTarget, "", "", accountMachine())}>
+                      <Icon name="add" size={16} />{tr("Add account")}</button>}>
+                      <button class="btn" onClick={clearFilters}>{tr("Clear filters")}</button>
+                    </Show>
+                  </div>
+                </Show>
+              }>
+                <div class="empty acct-empty"><Icon name={allOffline() ? "wifi-off" : "triangle-alert"} size={28} />
+                  <h3>{allOffline() ? tr("All machines are offline") : tr("Account updates failed")}</h3>
+                  <button type="button" class="btn" onClick={() => setPage("machines")}>{tr("Open Machines")}</button>
+                </div>
+              </Show>}>
+                {(a) => <Show when={a().key} keyed><Detail a={a()} /></Show>}
+              </Show>
+            }>
+              {(s) => <SubscriptionDetail s={s()} />}
             </Show>
           </Show>
         </div>
       </main>
       <Show when={accountDistribution.prompt()}>{prompt=><Suspense><AccountDistributionDialog prompt={prompt()}/></Suspense>}</Show>
       <Show when={accountSetup.prompt()}>{prompt=><Suspense><AccountSetupDialog prompt={prompt()} busy={accountSetup.busy()} close={accountSetup.close} confirm={(values,handle)=>void accountSetup.confirm(values,handle)}/></Suspense>}</Show><Show when={bindNotice()}>{text=><Status kind="ok">{text()}</Status>}</Show>
+      <Show when={accountUsageKeys.prompt()}>{prompt => <Suspense>
+        <AccountUsageKeyDialog prompt={prompt()} busy={accountUsageKeys.busy()} applied={accountUsageKeys.applied}
+          targets={addTargets().filter(t => t.online)}
+          changeTarget={(key, handle) => accountUsageKeys.open(key, "add", prompt().origin, handle)}
+          close={accountUsageKeys.close} confirm={(values,handle)=>void accountUsageKeys.confirm(values,handle)}/>
+      </Suspense>}</Show>
       <Show when={bindPrompt()}>{p=><Suspense><OpenCodeBindDialog host={p().host} machine={p().machine} agentHome={p().home} close={()=>setBindPrompt(null)} bound={(name)=>{setBindPrompt(null);setBindNotice(tr("Existing OpenCode conversation is bound as %1. Native history was preserved.",name));void loadAccounts();}}/></Suspense>}</Show>
       <Show when={accountManagement.prompt()}>{prompt=><Suspense><Switch><Match when={prompt().kind==="permissions" && prompt().permissions}>{editor=><AccountPermissionsDialog prompt={prompt()} editor={editor()} close={accountManagement.close} confirm={(values,handle)=>void accountManagement.confirm(values,handle)}/>}</Match><Match when={prompt().kind==="permissions" || prompt().kind==="model" || prompt().kind==="scope" || prompt().kind==="cache_expiry"}><AccountDefaultsDialog prompt={prompt()} close={accountManagement.close} confirm={(values,handle)=>void accountManagement.confirm(values,handle)}/></Match><Match when={true}><AccountCatalogDialog prompt={prompt()} close={accountManagement.close} confirm={(label,handle)=>void accountManagement.confirm(label,handle)}/></Match></Switch></Suspense>}</Show>
     </div>

@@ -174,6 +174,57 @@ class ConversationCacheTest {
         engine().read(target)
         assertEquals(0, root.listFiles()!!.size)
     }
+    @Test fun repeatedCatalogChecksSkipAlreadyDurableFilesEvenAfterColdDiscovery() {
+        var opens = 0
+        val reopened = EncryptedConversationFiles(root, { opens++; Thread.sleep(10); key }, { clock })
+        val catalog = (1..20).map { index ->
+            val row = target.copy(sessionId = "durable-$index")
+            cache.write(row, raw(row).put("session_id", row.sessionId))
+            Session(row, row.session, "fixture", "idle", "", "", 0, JSONObject())
+        }
+        fun checkTime(): Long {
+            val started = System.nanoTime()
+            assertEquals(0, reopened.migrate(catalog))
+            return (System.nanoTime() - started) / 1_000_000
+        }
+        val cold = checkTime()
+        assertEquals(20, opens)
+        val repeated = checkTime()
+        println("Synthetic cache migration, 20 files at 10 ms per key access. Cold ${cold}ms, repeated ${repeated}ms")
+        assertEquals(20, opens)
+    }
+
+    @Test fun warmReadDoesNotWaitBehindUnrelatedColdDiskMigration() {
+        val first = target.copy(sessionId = "first")
+        val second = target.copy(sessionId = "second")
+        cache.write(first, raw(first).put("session_id", "first"), clock-100)
+        cache.write(second, raw(second).put("session_id", "second"))
+        val disk = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        var block = false
+        val reopened = EncryptedConversationFiles(root, {
+            if (block) {
+                disk.countDown()
+                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            key
+        }, { clock })
+        assertEquals(clock-100, reopened.readEntry(first)!!.observedAt)
+        block = true
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val migration = pool.submit<Int> { reopened.migrate(emptyList()) }
+            assertTrue(disk.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            val warm = pool.submit<Long> { reopened.readEntry(first)!!.observedAt }
+            assertEquals(clock-100, warm.get(2, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            assertEquals(0, migration.get(2, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun legacyLabelKeyedHistoryMigratesToTheDurableSessionId() {
         val old = Target("computer", "old-name", "run", "conversation", "workspace")
         val history = JSONObject().put("name", "old-name").put("run_id", "run").put("conversation_id", "conversation")

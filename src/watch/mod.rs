@@ -1694,6 +1694,9 @@ impl<'a> Watch<'a> {
                     if let Some(name) = row["name"].as_str().filter(|name| *name != sub.name) {
                         sub.name = name.to_owned();
                         sub.dirty = true;
+                        // A journal notification may have been consumed while
+                        // the old label no longer resolved. Keep the cursor.
+                        sub.more = !sub.native;
                     }
                     if sub.row != Some(self.digests[*index]) {
                         sub.row = Some(self.digests[*index]);
@@ -1908,7 +1911,9 @@ impl<'a> Watch<'a> {
 
     fn activity(&mut self, now: Instant) {
         let mut refused = Vec::new();
+        let mut available = !self.subs.iter().any(|s| s.backfill.as_ref().is_some_and(activity::Backfill::running));
         for index in 0..self.subs.len() {
+            activity::Backfill::poll(&mut self.subs[index], &mut available);
             if let Some((after, at, wait)) = self.subs[index].start {
                 if now >= at {
                     match self.start(index, after, false) {
@@ -2094,7 +2099,9 @@ impl<'a> Watch<'a> {
                 return;
             }
         };
-        if inspection["run_id"].as_str().zip(sub.run_id.as_deref()).is_some_and(|(seen, wanted)| seen != wanted) {
+        // The binding moves before the listing finishes. An untracked result
+        // for the old label is never a state of the pinned run.
+        if sub.run_id.as_deref().is_some_and(|wanted| inspection["run_id"].as_str() != Some(wanted)) {
             return;
         }
         if !sub.native {
@@ -2978,6 +2985,7 @@ fn send_window(out: &Out, sub: &mut Subscription, events: Vec<Value>, cursor: i6
 /// `state` when the summary changed apart from observation times.
 fn send_state(out: &Out, sub: &mut Subscription, inspection: &Value) {
     let mut value = activity::state_value(inspection);
+    activity::Backfill::schedule(sub, &value);
     sub.busy = activity::busy(&value);
     let digest = activity::state_digest(&value);
     if sub.state == Some(digest) {

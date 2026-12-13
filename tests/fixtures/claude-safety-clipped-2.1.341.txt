@@ -1,0 +1,45 @@
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ :
+ │ T=$PWD; test . -ef /work/example && rm -f $T/*.jsonl $T/*.port && printf approved >
+ │  approved.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ │ Dangerous rm operation on possibly-empty variable path: $T/*.jsonl in `rm -f $T/*.jsonl $T/*.port` (rewrite it as
+ │ "${T:?}"/*.jsonl or use a literal path)
+ ⚠ Claude Code will automatically block this request in 1:59, to avoid holding up an unattended session
+
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ ↑ 64 more lines
+ tab to amend · esc to cancel

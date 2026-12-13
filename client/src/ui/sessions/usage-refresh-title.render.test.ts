@@ -8,7 +8,7 @@ import {render} from "solid-js/web";
 const fixture=vi.hoisted(()=>({tick:(_:number)=>{}}));
 vi.hoisted(()=>{const storage=new Map<string,string>();vi.stubGlobal("location",new URL("http://localhost/"));vi.stubGlobal("localStorage",{getItem:(k:string)=>storage.get(k)??null,setItem:(k:string,v:string)=>storage.set(k,v),removeItem:(k:string)=>storage.delete(k)});});
 vi.mock("../../store/latest",async original=>{const {createSignal}=await import("solid-js");const [now,setNow]=createSignal(10000);fixture.tick=setNow;return{...await original<object>(),useNow:()=>now};});
-vi.mock("../../store/sessionUsage",async original=>{const {usageOf}=await import("../../store/testing");return{...await original<object>(),sessionUsage:()=>usageOf({status:"rate_limited",checked_at:9880,retry_at:10120}),followSessionUsage(){},startSessionUsage(){},stopSessionUsage(){},refreshSessionUsage:async()=>{}};});
+vi.mock("../../store/sessionUsage",async original=>{const {usageOf}=await import("../../store/testing");return{...await original<object>(),footerUsage:()=>usageOf({status:"rate_limited",checked_at:9880,retry_at:10120}),followSessionUsage(){},startSessionUsage(){},stopSessionUsage(){},refreshSessionUsage:async()=>{}};});
 vi.mock("../../store/catalog",async original=>({...await original<object>(),computerOffline:()=>false}));
 import {AccountUsageChip} from "./UsageChips";
 let dispose:(()=>void)|undefined;

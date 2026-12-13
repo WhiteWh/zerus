@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
+mod index;
+pub(super) use index::backfill;
+
 // A transcript line longer than this is never a public message.
 const LINE_BYTES: usize = 1024 * 1024;
 
@@ -175,10 +178,16 @@ fn repeated(recent: &[Value], message: &Value) -> bool {
     }
     // A typed Claude row has its own UUID even when two prompts are equal.
     if message.get("claude_prompt_id").is_some() {
-        return recent.iter().rev().take(4).any(|row| row == message);
+        return recent.iter().rev().take(4).any(|row| {
+            row["claude_prompt_id"] == message["claude_prompt_id"]
+                && row["message_id"] == message["message_id"]
+                && row["detail"] == message["detail"]
+        });
     }
     message["type"] != "AgentThinking" && recent.iter().rev().take(4).any(|m| {
         m["type"] == message["type"]
+            && (string(m, "message_id").is_empty() || string(message, "message_id").is_empty()
+                || m["message_id"] == message["message_id"])
             && m["detail"] == message["detail"]
             && (m["at"].as_f64().unwrap_or(0.0) - message["at"].as_f64().unwrap_or(0.0)).abs() < 3.0
     })
@@ -210,10 +219,10 @@ pub(super) fn read(record: &Value) -> Result<Vec<Value>> {
 }
 
 fn read_activity(record: &Value) -> Result<Vec<Value>> {
-    recent(record).map(|(rows, _, _)| rows)
+    recent(record, &mut Value::Null).map(|(rows, _, _)| rows)
 }
 
-pub(super) fn recent(record: &Value) -> Result<(Vec<Value>, bool, bool)> {
+pub(super) fn recent(record: &Value, output: &mut Value) -> Result<(Vec<Value>, bool, bool)> {
     // WhiteWh fork (P2.3): Watch's incremental index answers for a transcript
     // it follows, unless the conversation inherits a Codex fork's history,
     // which only the full read below joins.
@@ -225,7 +234,7 @@ pub(super) fn recent(record: &Value) -> Result<(Vec<Value>, bool, bool)> {
     if string(record, "agent") == "kimi" {
         return kimi_messages::read(record).map(|rows| (rows, false, false));
     }
-    read_snapshot(record,None)
+    read_snapshot(record, None, output)
 }
 
 fn projection_now() -> Value {
@@ -237,8 +246,6 @@ fn projection_now() -> Value {
 #[cfg(test)]
 thread_local! { pub(super) static PROJECTION_NOW: std::cell::RefCell<Option<Value>> = const {std::cell::RefCell::new(None)}; }
 
-/// Full scan of a read-only prefix for replay qualification. None preserves
-/// the command-line reader's existing tail behaviour.
 /// Whether a Codex conversation joins rows of the conversation it forked
 /// from (or cannot tell): Watch's index of its own transcript lacks them.
 fn inherits_history(record: &Value) -> bool {
@@ -258,31 +265,26 @@ fn inherits_history(record: &Value) -> bool {
     chain.unavailable || chain.paginated || !chain.sources.is_empty()
 }
 
-pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<(Vec<Value>, bool, bool)> {
-    let Some((agent, id, path)) = transcript(record) else {
-        return Ok((vec![], false, false));
-    };
-    let mut file = File::open(&path).map_err(|e| e.to_string())?;
-    let first = first_line(&mut file, agent, id)?;
-    let length = file
-        .metadata()
-        .map_err(|e| e.to_string())?
-        .len();
-    let length = boundary.map_or(length,|boundary|boundary.min(length));
+/// The transcript's last 8 MiB (or the prefix up to `boundary`) read line by
+/// line into `messages`. `lines` adds every line's messages; Claude's
+/// `api-request-blob` replies are added either way.
+/// Owner, 2026-11-09: Claude Code 2.1.3xx writes the replies between tool
+/// calls only as content-addressed `api-request-blob` lines (no timestamp);
+/// the `api-request` that sends them next carries the time.
+fn tail_scan(
+    file: &mut File,
+    (agent, id): (&str, &str),
+    since: f64,
+    boundary: Option<u64>,
+    lines: bool,
+    messages: &mut Vec<Value>,
+) -> Result<()> {
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let length = boundary.map_or(length, |boundary| boundary.min(length));
     let offset = length.saturating_sub(8 * 1024 * 1024);
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    file.take(boundary.map_or(8 * 1024 * 1024,|_|length-offset))
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let mut messages: Vec<Value> = Vec::new();
-    let chain = codex_fork_history::chain(record, &path, &first);
-    let fork_history = chain.unavailable || !chain.sources.is_empty();
-    let since = if chain.paginated { 0.0 } else { own_since(record) };
-    // Owner, 2026-11-09: Claude Code 2.1.3xx writes the replies between tool
-    // calls only as content-addressed `api-request-blob` lines (no timestamp);
-    // the `api-request` that sends them next carries the time.
+    file.take(length - offset).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let mut pending: Vec<Value> = Vec::new();
     for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         if (offset > 0 && index == 0) || line.len() > LINE_BYTES || !line.ends_with(b"\n") {
@@ -298,23 +300,57 @@ pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>) -> Result<(Ve
                 "api-request" => {
                     let at = event["timestamp"].clone();
                     for blob in pending.drain(..) {
-                        push_blob(&mut messages, agent, id, blob, &at, since);
+                        push_blob(messages, agent, id, blob, &at, since);
                     }
                 }
                 _ => {}
             }
             continue;
         }
+        if !lines {
+            continue;
+        }
         for message in line_messages(agent, id, line) {
-            if own(&message, since) && !repeated(&messages, &message) {
+            if own(&message, since) && !repeated(messages, &message) {
                 messages.push(message);
             }
         }
     }
     let now = projection_now();
     for blob in pending.drain(..) {
-        push_blob(&mut messages, agent, id, blob, &now, since);
+        push_blob(messages, agent, id, blob, &now, since);
     }
+    Ok(())
+}
+
+/// Full scan of a read-only prefix (`boundary`) for replay qualification.
+/// None reads the indexed Activity window (upstream's offset index), and for
+/// Claude adds the `api-request-blob` replies of the last 8 MiB.
+pub(super) fn read_snapshot(record: &Value, boundary: Option<u64>, output: &mut Value) -> Result<(Vec<Value>, bool, bool)> {
+    let Some((agent, id, path)) = transcript(record) else {
+        return Ok((vec![], false, false));
+    };
+    let mut file = File::open(&path).map_err(|e| e.to_string())?;
+    let first = first_line(&mut file, agent, id)?;
+    let chain = codex_fork_history::chain(record, &path, &first);
+    let fork_history = chain.unavailable || !chain.sources.is_empty();
+    let since = if chain.paginated { 0.0 } else { own_since(record) };
+    let mut messages = if boundary.is_some() {
+        let mut messages = Vec::new();
+        tail_scan(&mut file, (agent, id), since, boundary, true, &mut messages)?;
+        messages
+    } else {
+        let cache = output.is_object().then(index::directory).flatten();
+        let page = index::page(record, &mut file, &first, since, cache.as_deref(), None)?;
+        if output.is_object() {
+            output["provider_window"] = page.window;
+        }
+        let mut messages = page.messages;
+        if agent == "claude" {
+            tail_scan(&mut file, (agent, id), since, None, false, &mut messages)?;
+        }
+        messages
+    };
     let mut unavailable = chain.unavailable;
     let mut budget = 8 * 1024 * 1024;
     for mut source in chain.sources {
@@ -499,7 +535,8 @@ impl Tail {
                 self.partial.as_slice()
             };
             if line.len() <= LINE_BYTES {
-                for message in line_messages(&self.agent, &self.conversation, line) {
+                for mut message in line_messages(&self.agent, &self.conversation, line) {
+                    message["transcript_end"] = json!(self.offset - rest.len() as u64);
                     if own(&message, self.since) && !repeated(&self.recent, &message) {
                         self.recent.push(message.clone());
                         messages.push(message);

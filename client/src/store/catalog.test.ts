@@ -39,6 +39,24 @@ it("preserves real watch-row empty conversation DATA for Terminal while other co
   }
 });
 
+it("resolves Activity links across renames and drops ambiguous, removed and replaced identities", () => {
+  const { applyBatch, activityTarget } = createCatalog();
+  const first = row("run:x", "a", { conversation_id: "c" });
+  applyBatch(batchOf({ upserts: [first] }));
+  expect(activityTarget("", "a")?.catalogKey).toBe("run:x");
+  applyBatch(batchOf({ upserts: [row("run:x", "b", { conversation_id: "c" })] }));
+  expect(activityTarget("", "a")).toBeUndefined();
+  expect(activityTarget("", "a", "c")?.name).toBe("b");
+  applyBatch(batchOf({ upserts: [row("run:y", "b", { conversation_id: "c" }, "peer")] }));
+  expect(activityTarget("", "b", "c", "", true)).toBeUndefined();
+  expect(activityTarget("", "b", "c")?.computer).toBe("");
+  applyBatch(batchOf({ removes: [{ key: "run:x", computer: "", reason: "archived" }] }));
+  expect(activityTarget("", "b", "c")).toBeUndefined();
+  expect(activityTarget("", "a", "c", "", true)?.computer).toBe("peer");
+  applyBatch(batchOf({ upserts: [row("run:y", "b", { conversation_id: "other" }, "peer")] }));
+  expect(activityTarget("", "b", "c", "", true)).toBeUndefined();
+});
+
 describe("applyBatch", () => {
   it("Task 235: marks a computer's cached rows stale until its live listing replaces them", () => {
     createRoot((dispose) => {

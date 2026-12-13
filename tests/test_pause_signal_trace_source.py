@@ -249,9 +249,14 @@ class SignalTraceSource(unittest.TestCase):
                 self.assertEqual(syncs, [('sync', 17), ('sync', 23), ('close', 23)])
 
 
-# Exact expectation-only #2162 / zerus-wyrqg update in a1860304e. Require it
-# in its own archive regression, then recover the unchanged historical class pin.
-ARCHIVE_RESTORE_EXPECTATION_UPDATE = """        # #2162 / zerus-wyrqg: a missing saved conversation also removes the
+# Reverse only the contiguous missing-history expectations from d0289961e
+# (provider window) and a1860304e (restore) in their own archive regression.
+# The historical class pin remains unchanged.
+ARCHIVE_RESTORE_EXPECTATION_UPDATE = """        window = expected.pop("provider_window")
+        self.assertTrue(window["generation"])
+        self.assertEqual(window, dict(generation=window["generation"], partial=False, pending=False, unscanned_through=None))
+        self.assertNotIn("provider_window", without_history)
+        # #2162 / zerus-wyrqg: a missing saved conversation also removes the
         # Restore offer. Failed actions still leave the archive unchanged.
         self.assertIn("restore", expected["allowed_actions"])
         expected["allowed_actions"].remove("restore")
@@ -369,6 +374,7 @@ class MacPauseObserverSource(unittest.TestCase):
         original = mac_protected_source("Archive", text)
         self.assertEqual(hashlib.sha256(original.encode()).hexdigest(), MAC_PROTECTED["Archive"])
         for kind, replacement in (("missing", ""), ("changed", update.replace('"restore"', '"other"', 1)),
+                                  ("window", update.replace("partial=False", "partial=True", 1)),
                                   ("duplicated", update + update)):
             with self.subTest(kind=kind):
                 with self.assertRaises(AssertionError):

@@ -19,7 +19,7 @@ from aiohttp import web
 
 from .attachments import LIMITS as ATTACHMENT_LIMITS, MAX_REQUEST_BYTES, MAX_QUEUE_BYTES, validate_read, validate_send
 from . import send_outcome
-from . import analytics, archives, speech, speech_config, voice, session_notifications
+from . import analytics, archives, speech, speech_config, voice, session_favorite, session_notifications
 from .recovery import validate_recovery
 from .history import validate_history, validate_history_projection
 from .context import CLEAR_CONTEXT_DISMISS_FEATURE, validate_clear_context
@@ -323,6 +323,9 @@ def validate_request(value):
             archive_id = text(payload["archive_id"], 36)
             if str(uuid.UUID(archive_id)) != archive_id:
                 raise web.HTTPBadRequest()
+        return
+    if op == "session_favorite":
+        session_favorite.validate(payload)
         return
     if op == "session_notifications":
         session_notifications.validate(payload)

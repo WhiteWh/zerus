@@ -400,8 +400,11 @@ pub struct ComposerView {
     pub earlier_input_held: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waiting_in_zerus: Vec<outbox::EntryView>,
+    pub queue_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skip_waiting: Option<outbox::SkipWaiting>,
+    pub queue_binding: Option<outbox::QueueBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_waiting: Option<outbox::QueueBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cleared_waiting: Option<outbox::ClearedWaiting>,
     /// Exact transport acknowledgements without an identifiable native message.
@@ -2237,6 +2240,8 @@ impl Composers {
             previous_message_pending: session.previous_message_pending,
             earlier_input_held: session.earlier_input_held,
             waiting_in_zerus: outbox::view(&composer.outbox, key, context.as_ref()),
+            queue_revision: composer.outbox_revision,
+            queue_binding: context.as_ref().and_then(|ctx| self.queue_binding(hub, ctx)),
             skip_waiting: (hub.open_key.as_deref() == Some(key))
                 .then(|| self.skip_waiting_binding(hub)).flatten(),
             cleared_waiting: (hub.open_key.as_deref() == Some(key))

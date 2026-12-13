@@ -42,6 +42,8 @@ export async function machinesSmoke(allowed: boolean) {
     await until(() => !machineEditor.busy() && machineEditor.notice()?.text === "Connection saved for fixture-peer.", "save did not settle");
     require(machinesPage().machines.find((m) => m.alias === "fixture-peer")?.enabled === false, "polling choice lost");
     click("Reset SSH overrides");
+    await until(() => !!document.querySelector("dialog[open]"), "reset confirmation missing");
+    click("Reset overrides");
     await until(() => !machineEditor.busy() && machineEditor.notice()?.text.includes("were reset") === true, "reset did not settle");
     click("Add machine");
     await until(() => machineEditor.isNew(), "new draft missing");

@@ -179,7 +179,13 @@ done
 resolve() {
   local p=$1 rest="" d
   while [[ ! -e "$p" && ! -L "$p" ]]; do rest="/$(basename -- "$p")$rest"; p=$(dirname -- "$p"); done
-  d=$(realpath -e -- "$p" 2>/dev/null) || return 1
+  # BSD realpath has no GNU -e. Resolve existing components strictly,
+  # including dangling symlinks, with the fixture's own interpreter.
+  if [[ "$OSTYPE" == darwin* ]]; then
+    d=$(@PYTHON@ -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "$p" 2>/dev/null) || return 1
+  else
+    d=$(realpath -e -- "$p" 2>/dev/null) || return 1
+  fi
   printf '%s%s\n' "$d" "$rest"
 }
 inside() { local p; p=$(resolve "$1") || return 1; [[ "$p" == "$ROOT"/* ]]; }
@@ -631,6 +637,7 @@ class TeamFixture:
         for name, text in (('tmux', TMUX_WRAPPER), ('ssh', REFUSE), ('scp', REFUSE), ('systemd-run', REFUSE), ('hgs', REFUSE)):
             path = r / 'bin' / name
             path.write_text(text.replace('@ROOT@', shlex.quote(str(r))).replace('@REAL@', shlex.quote(REAL_TMUX))
+                            .replace('@PYTHON@', shlex.quote(sys.executable))
                             .replace('@LOGS@', shlex.quote(str(self.evidence.folder))))
             path.chmod(0o755)
         if self.agent == 'kimi':

@@ -25,6 +25,8 @@ import urllib.request
 import http.cookiejar
 import importlib.util
 
+import helper_custody
+
 REPO = Path(__file__).resolve().parents[1]
 DSH = shutil.which('dsh')
 HGS = Path(os.environ.get('HGS_TEST_BIN', REPO / 'target/debug/hgs'))
@@ -134,11 +136,22 @@ class NativeHarness(unittest.TestCase):
         Path(cls.env['HOME']).mkdir()
         cls.log = (cls.root / 'host.log').open('w')
         start_private_host(cls)
+        cls.listing_helpers = helper_custody.HelperCustody()
 
     @classmethod
     def tearDownClass(cls):
         stop_private_host(cls)
-        cls.log.close(); cls.temp.cleanup()
+        cls.log.close()
+        # A local listing can start a resident indexer. Keep the fixture
+        # until both admitted workers and children still starting have exited.
+        try:
+            if (cls.state / 'listing-metadata').is_dir():
+                subprocess.run([str(HGS), 'listing-index', 'disable'], env=cls.env,
+                               capture_output=True, check=True, timeout=15)
+            cls.listing_helpers.wait_until(time.monotonic() + 30)
+        finally:
+            cls.listing_helpers.close()
+        cls.temp.cleanup()
 
     @classmethod
     def rpc(cls, method, params=None):
@@ -295,7 +308,9 @@ class NativeHarness(unittest.TestCase):
         # from the bridge's bounded listJobs summary, without an inspection.
         self.assertIs(self.rpc('ping').get('listJobs'),True)
         def listed():
-            return next(r for r in json.loads(subprocess.check_output([str(HGS),'ls','--local','--json'],env=self.env,text=True))['sessions'] if r['name']==b['name'])
+            result = self.hgs('ls', '--local', '--json')
+            result.check_returncode()
+            return next(r for r in json.loads(result.stdout)['sessions'] if r['name']==b['name'])
         row=listed()
         self.assertEqual((row['activity'],row['phase'],row['process_work']['count']),('idle','idle',1),row)
         light=subprocess.run([str(HGS),'inspect',b['name'],'--skip-processes'],env=self.env,text=True,capture_output=True,timeout=15)
@@ -522,14 +537,19 @@ class NativeHarness(unittest.TestCase):
         self.assertIn('at capacity', failure['activity_detail'])
         self.assertTrue(any(e['type'] == 'StopFailure' and 'at capacity' in e['detail'] for e in failure['events']))
         def listed():
-            rows = json.loads(subprocess.check_output([str(HGS),'ls','--local','--json'],env=self.env,text=True))['sessions']
+            result = self.hgs('ls', '--local', '--json')
+            result.check_returncode()
+            rows = json.loads(result.stdout)['sessions']
             return next(r for r in rows if r['name']==b['name'])
-        self.assertEqual(listed()['attention_id'], failure['attention_id'])
+        # The compact listing reads a background projection. Check its first
+        # published attention and a second independent read for stable identity.
+        attention = self.wait(lambda: listed().get('attention_id'))
+        self.assertEqual(attention, failure['attention_id'])
         self.assertEqual(listed()['attention_id'], failure['attention_id'])
         self.cli('send', b, self.payload(b, text='Recover with a successful reply', attachments=[]))
         self.wait(lambda: any(e['type']=='AgentMessage' and 'successful reply' in e['detail'] for e in self.cli('inspect',b)['events']))
-        self.assertNotEqual(listed()['phase'], 'error')
-        self.assertNotIn('provider_error', listed())
+        recovered = self.wait(lambda: row if (row := listed())['phase'] != 'error' else None)
+        self.assertNotIn('provider_error', recovered)
 
     def test_automatic_recovery_retries_native_step_without_another_user_message(self):
         directory = self.state / 'recovery'; directory.mkdir(exist_ok=True)
@@ -1938,8 +1958,9 @@ class NativeHarness(unittest.TestCase):
         self.assertEqual(mark(replied), {'reply_id': True, 'attention_signature': False})
 
     def hgs(self, *args, request=None):
-        return subprocess.run([str(HGS), *args], input=json.dumps(request) if request is not None else None,
-                              env=self.env, cwd=REPO, text=True, capture_output=True, timeout=35)
+        run = self.listing_helpers.run if args[:1] == ('ls',) else subprocess.run
+        return run([str(HGS), *args], input=json.dumps(request) if request is not None else None,
+                   env=self.env, cwd=REPO, text=True, capture_output=True, timeout=35)
 
     def bindings(self):
         return {b['name']: b for b in (json.loads(p.read_text()) for p in (self.state / 'dsh/bindings').glob('*.json'))}

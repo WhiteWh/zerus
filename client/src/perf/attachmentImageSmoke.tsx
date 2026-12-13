@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
+import { DraftImage } from "../ui/sessions/ImageFrame";
 import { OutgoingMessage } from "../ui/sessions/Activity";
 import type { ActivityItem } from "../ui/sessions/types";
 import "../ui/styles/base.css";
@@ -79,7 +80,39 @@ async function decoded(expected = path) {
   throw new Error(`PNG did not decode through the Activity row at ${stage}: ${root.querySelector(".att-card")?.outerHTML}`);
 }
 
+function geometry(pending: boolean) {
+  const box = root.querySelector<HTMLElement>(".att-thumb")!;
+  const bounds = box.getBoundingClientRect();
+  if (bounds.width !== 96 || bounds.height !== 64 || !!box.querySelector('[role="status"]') !== pending
+    || box.getAttribute("aria-busy") !== String(pending)) throw new Error(`Invalid image placeholder at ${stage}: ${box.outerHTML}`);
+  const image = box.querySelector("img");
+  if (image && !pending) {
+    const frame = image.getBoundingClientRect();
+    if (frame.width !== bounds.width || frame.height !== bounds.height || getComputedStyle(image).objectFit !== "scale-down")
+      throw new Error(`Image left the fixed slot at ${stage}`);
+  }
+  return JSON.stringify([".act-body", ".att-card", ".att-thumb", ".att-caption"].map(selector => {
+    const { x, y, width, height } = root.querySelector(selector)!.getBoundingClientRect();
+    return [x, y, width, height];
+  }));
+}
+
+async function checkDraft() {
+  const dispose = render(() => <div class="att-pop"><div class="att-preview">
+    <DraftImage url={internals.convertFileSrc(path, "zerus-file")} />
+  </div></div>, root);
+  const slot = root.querySelector<HTMLElement>(".att-preview .att-thumb")!;
+  const before = slot.getBoundingClientRect();
+  if (!slot.querySelector('[role="status"]') || before.height !== 240) throw new Error("Missing draft image placeholder");
+  await decoded();
+  const after = slot.getBoundingClientRect();
+  if (slot.querySelector('[role="status"]') || before.height !== after.height || before.width !== after.width)
+    throw new Error("Draft preview moved on decode");
+  dispose();
+}
+
 async function run() {
+  await checkDraft();
   const dispose = render(() => <OutgoingMessage item={item()} scope={scope} />, root);
   await decoded();
   const sentCard = root.querySelector(".att-card")!;
@@ -107,9 +140,19 @@ async function run() {
   if (root.querySelector(".att-card") !== sentCard || root.querySelector(".att-thumb img") !== sentImage) throw new Error("native echo replaced the working attachment DOM");
   dispose();
   root.replaceChildren();
-  stage = "reopen";
+  stage = "reopen without image dimensions";
+  setItem({ ...item(), attachments: [{ ...file, image_size: undefined }] });
+  holdFetch = true;
   const disposeReopened = render(() => <OutgoingMessage item={item()} scope={scope} />, root);
+  const placeholder = geometry(true);
+  takeHeldFetch()();
   await decoded(recordedPath);
+  if (geometry(false) !== placeholder) throw new Error("Activity geometry changed on preview decode");
+  stage = "failed thumbnail";
+  failFetch = true;
+  setItem({ ...item(), attachments: [{ ...file, request_id: "missing" }] });
+  await sleep(30);
+  if (geometry(false) !== placeholder || !root.querySelector(".att-thumb svg")) throw new Error("Failed preview changed the slot");
   stage = "same-mount replacement";
   const reusedCard = root.querySelector(".att-card")!;
   setItem({ ...item(), attachments: [{ ...file, name: "second-image.png", caption: "[Image #1] second-image.png", request_id: "synthetic-image-request-b" }] });

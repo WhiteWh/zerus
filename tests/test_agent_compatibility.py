@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
@@ -573,6 +574,26 @@ class AgentCompatibility(unittest.TestCase):
         for agent in ('codex', 'claude'):
             for target in ('linux-x64', 'darwin-arm64', 'win32-x64'):
                 self.assertEqual(compat.agent_target(agent, target), target)
+
+    def test_claude_runs_its_first_run_notice_scenario_with_the_latest_release(self):
+        # The first universal card: one Enter answers the security notice.
+        notice = 'test_claude_notice_native.NativeClaudeNotice'
+        self.assertIn(notice, compat.AGENTS['claude']['suites'])
+        # Discovery only: the real fixture and its opt-in guard never run.
+        loader = unittest.TestLoader()
+        with patch.object(sys, 'path', [str(ROOT / 'tests'), *sys.path]):
+            loaded = loader.loadTestsFromName(notice)
+        self.assertEqual(loader.errors, [])
+        # The theme suite's tests are not the notice scenario's.
+        def ids(suite):
+            for item in suite:
+                if isinstance(item, unittest.TestSuite):
+                    yield from ids(item)
+                else:
+                    yield item.id()
+        self.assertEqual(sorted(ids(loaded)), sorted(notice + '.' + name for name in (
+            'test_nothing_is_sent_until_the_person_answers',
+            'test_the_notice_is_answered_with_one_enter_and_trust_follows')))
 
     def test_windows_runs_only_the_session_host_and_portable_parser_suites(self):
         classes = {'claude': 'NativeWindowsClaude', 'codex': 'NativeWindowsCodex'}

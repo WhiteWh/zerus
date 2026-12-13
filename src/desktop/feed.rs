@@ -15,6 +15,12 @@ use std::{
 use zerus_desktop_catalog::{self as catalog, Applied, Source};
 use zerus_watch_protocol::{self as watch, Body};
 
+pub(super) fn capacity_error(error: &anyhow::Error) -> bool {
+    error.is::<catalog::CapacityExceeded>()
+        || matches!(error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::DiskFull)
+}
+
 mod io;
 pub(super) use io::{client, proxy};
 pub const ABI: &str = "desktop-source-feed-v1";

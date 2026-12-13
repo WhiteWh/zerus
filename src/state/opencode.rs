@@ -177,11 +177,78 @@ fn empty_history(native: &dyn Native, record: &Value) -> Result<bool> {
         .ok_or_else(|| "Invalid OpenCode message history".into())
 }
 
+/// The usage plan a session's current model spends: the source whose saved
+/// key covers its provider, none, or unknown because the service that knows
+/// the provider did not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsagePlan {
+    Source(&'static str),
+    None,
+    Unknown,
+}
+
+/// The plan of this binding's session as the service answers it now: `bound`
+/// names the source for the provider of the session's current model. A failed
+/// read, or an answer about another session or directory, leaves it unknown.
+fn usage_plan(
+    native: &dyn Native,
+    record: &Value,
+    bound: impl Fn(&str) -> Option<&'static str>,
+) -> UsagePlan {
+    // The same read the other session readers use.
+    match verify_session(native, record) {
+        Ok(session) => bound(string(&session["model"], "providerID"))
+            .map_or(UsagePlan::None, UsagePlan::Source),
+        Err(_) => UsagePlan::Unknown,
+    }
+}
+
+/// The plan of this binding's session through a connected service: no service
+/// is one that did not answer, which leaves the plan unknown without a read.
+fn service_plan(
+    service: Option<&service::Service>,
+    record: &Value,
+    bound: impl Fn(&str) -> Option<&'static str>,
+) -> UsagePlan {
+    match service {
+        Some(native) => usage_plan(native, record, bound),
+        None => UsagePlan::Unknown,
+    }
+}
+
+/// The plan of this binding's session for the keys saved on this computer. An
+/// OpenCode 1 binding has no session API to ask; with no key saved the reply
+/// is none either way, so the service is not asked.
+fn session_plan(config: &crate::config::Config, record: &Value) -> UsagePlan {
+    if record["service"] != "opencode2" || !crate::accounts::usage_keys::any_saved(config) {
+        return UsagePlan::None;
+    }
+    // The same read the other session readers use; `connect` never starts the service.
+    let service = service::connect().ok();
+    service_plan(service.as_ref(), record, |provider| {
+        crate::accounts::usage_keys::bound_source(config, provider)
+    })
+}
+
+/// What account inspection reads of one binding, with `usage_source`: the
+/// plan's source id, left out for none, null when it is unknown.
+fn context(record: &Value, plan: UsagePlan) -> Value {
+    let mut context = json!({"provider":"opencode","id":"native-opencode","home":record["agent_home"],"run_id":record["run_id"]});
+    match plan {
+        UsagePlan::Source(source) => context["usage_source"] = json!(source),
+        UsagePlan::None => {}
+        UsagePlan::Unknown => context["usage_source"] = Value::Null,
+    }
+    context
+}
 pub(crate) fn account_context(name: &str) -> Result<Value> {
     let record = binding(name)?;
-    Ok(
-        json!({"provider":"opencode","id":"native-opencode","home":record["agent_home"],"run_id":record["run_id"]}),
-    )
+    Ok(context(
+        &record,
+        crate::config::Config::load()
+            .map(|c| session_plan(&c, &record))
+            .unwrap_or(UsagePlan::None),
+    ))
 }
 enum Legacy {
     Current,
@@ -4934,6 +5001,133 @@ mod tests {
     }
     fn session_with(model: Value, title: &str) -> Value {
         json!({"data":{"id":"ses_A","location":{"directory":"/x"},"model":model,"title":title}})
+    }
+    #[test]
+    fn a_session_binds_to_the_plan_of_its_current_model_provider() {
+        let maps = |provider: &str| (provider == "zai-coding-plan").then_some("zai");
+        // `&dyn Fn` is itself an `Fn`, so the reader takes the mapping as it is.
+        // Neither the closure nor the parameter is called `bound`: that is the
+        // record fixture below, which the helper has to keep calling by name.
+        let get = |step: (&str, u16, Value), maps: &dyn Fn(&str) -> Option<&'static str>| {
+            usage_plan(&seen(vec![step]), &bound(), maps)
+        };
+        let plan = session_with(
+            json!({"providerID": "zai-coding-plan", "modelID": "glm-4.6"}),
+            "Refactor",
+        );
+        assert_eq!(
+            get(("GET /api/session/ses_A", 200, plan), &maps),
+            UsagePlan::Source("zai")
+        );
+        // Another provider, then the plan provider with no saved key.
+        assert_eq!(
+            get(
+                (
+                    "GET /api/session/ses_A",
+                    200,
+                    session_with(json!({"providerID": "openai"}), "Other")
+                ),
+                &maps
+            ),
+            UsagePlan::None
+        );
+        assert_eq!(
+            get(
+                (
+                    "GET /api/session/ses_A",
+                    200,
+                    session_with(json!({"providerID": "zai-coding-plan"}), "Unsaved")
+                ),
+                &|_| None
+            ),
+            UsagePlan::None
+        );
+        // An answer without a model binds nothing.
+        assert_eq!(
+            get(
+                (
+                    "GET /api/session/ses_A",
+                    200,
+                    json!({"data":{"id":"ses_A","location":{"directory":"/x"}}})
+                ),
+                &maps
+            ),
+            UsagePlan::None
+        );
+        // Review Focus 3: a failure, or an answer about another session or directory.
+        for step in [
+            ("GET /api/session/ses_A", 500, json!({"error": "busy"})),
+            (
+                "GET /api/session/ses_A",
+                200,
+                json!({"data": {"id": "ses_B", "location": {"directory": "/x"}, "model": {"providerID": "zai-coding-plan"}}}),
+            ),
+            (
+                "GET /api/session/ses_A",
+                200,
+                json!({"data": {"id": "ses_A", "location": {"directory": "/elsewhere"}, "model": {"providerID": "zai-coding-plan"}}}),
+            ),
+        ] {
+            assert_eq!(get(step.clone(), &maps), UsagePlan::Unknown, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn the_session_context_names_the_plan_leaves_it_out_or_says_it_is_unknown() {
+        let record = json!({"agent_home": "/accounts/opencode", "run_id": "run-1"});
+        let context = |plan| context(&record, plan);
+        assert_eq!(context(UsagePlan::Source("zai"))["usage_source"], "zai");
+        assert!(context(UsagePlan::None).get("usage_source").is_none());
+        assert_eq!(
+            context(UsagePlan::Unknown).get("usage_source"),
+            Some(&Value::Null)
+        );
+    }
+    #[test]
+    fn a_service_that_does_not_answer_leaves_the_plan_unknown() {
+        assert_eq!(
+            service_plan(None, &bound(), |_| panic!("no service, no binding asked")),
+            UsagePlan::Unknown
+        );
+    }
+    // Review Focus 3. Neither branch asks the service, so neither needs a stand-in.
+    #[test]
+    fn a_legacy_binding_or_a_computer_without_a_saved_key_is_no_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            home: root.path().to_string_lossy().into(),
+            dir: root.path().join("config"),
+            state: root.path().join("state"),
+            selves: vec!["fixture".into()],
+            peers: vec![],
+            base_peers: vec![],
+            peers_from_environment: false,
+            machines: Default::default(),
+            tab: false,
+            tab_colors: String::new(),
+        };
+        // Each record names a session and its directory: a service asked anyway
+        // answers about another session or directory, so the plan is Unknown
+        // there and never None.
+        let record = |service: &str| json!({"service":service,"agent_home":"/accounts/opencode","run_id":"run-1","conversation_id":"ses_A","cwd":"/x"});
+        // No key saved: only that guard can answer None.
+        assert_eq!(
+            session_plan(&config, &record("opencode2")),
+            UsagePlan::None,
+            "no key saved on this computer: the service is not asked"
+        );
+        crate::accounts::usage_keys::set_for_test(&config, "zai", "synthetic-zai-key", "Fixture")
+            .unwrap();
+        assert!(
+            crate::accounts::usage_keys::any_saved(&config),
+            "the store sees the key this test saved"
+        );
+        // A key saved: only the legacy guard can answer None.
+        assert_eq!(
+            session_plan(&config, &record("opencode")),
+            UsagePlan::None,
+            "an OpenCode 1 binding has no session API to ask"
+        );
     }
     #[test]
     fn settings_validate_effort_against_the_model_variants() {

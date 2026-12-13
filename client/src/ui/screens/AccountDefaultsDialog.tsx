@@ -25,7 +25,7 @@ export default function AccountDefaultsDialog(props:{prompt:AccountPrompt;close(
     const next=selectModel(normalizeModelCatalog(catalog),value,value===catalog.defaults.model?catalog.defaults.effort:effort());
     setEffort(catalog.effort_supported?next.effortId:"");
   };
-  const inherited=()=>catalog ? `${catalog.provider_defaults.model||tr("Provider model")}${catalog.provider_defaults.effort ? `, ${catalog.provider_defaults.effort} effort` : ""}` : "";
+  const inherited = () => catalog ? [catalog.provider_defaults.model || tr("Provider model"), catalog.provider_defaults.effort].filter(Boolean).join(", ") : "";
   const submit=(event:Event)=>{event.preventDefault();if(cache)props.confirm({mode:cacheMode()},view.handle);else if(scope)props.confirm({mode:where()},view.handle);else if(permissions)props.confirm({mode:mode()},view.handle);else if(state()?.canSave)props.confirm({model:model(),effort:state()?.effortEnabled?effort():""},view.handle);};
   return <dialog ref={dialog} class="dlg" style={{width:"480px"}} aria-labelledby={titleId} onCancel={event=>{event.preventDefault();props.close(view.handle);}} onClose={()=>props.close(view.handle)}>
     <form onSubmit={submit}>
@@ -46,7 +46,7 @@ export default function AccountDefaultsDialog(props:{prompt:AccountPrompt;close(
         <Show when={permissions} fallback={<Show when={catalog}>{data=><>
           <div class="form-row"><label for="md-model">{tr("Model")}</label><Dropdown id="md-model" class="field" value={model()} onChange={choose} options={[{value:"",label:tr("Provider settings")},...accountModelChoices(data()).map(option=>({value:option.id,label:option.label}))]} /></div>
           <div class="form-row"><label for="md-effort">{tr("Effort")}</label><Dropdown id="md-effort" class="field" value={effort()} disabled={!state()?.effortEnabled} onChange={setEffort} options={(state()?.efforts??[]).map(option=>({value:option.id,label:option.label}))} /></div>
-          <Show when={data().provider_defaults.model||data().provider_defaults.effort}><p class="muted">Account settings: {inherited()}</p></Show>
+          <Show when={data().provider_defaults.model||data().provider_defaults.effort}><p class="muted">{tr("Provider defaults")}: {inherited()}</p></Show>
           <p class="hint">{state()?.hint}</p><p class="hint">{many ? tr("New conversations with this account on these computers. Existing conversations keep their model and effort. Explicit launch choices take precedence.") : tr("New conversations with this account on this machine. Existing conversations keep their model and effort. Explicit launch choices take precedence.")}</p>
         </>}</Show>}>
           <Dropdown class="field acct-perm-select" aria-label={tr("Permission mode")} value={mode()} onChange={setMode} options={[{value:"bypass",label:tr("Bypass permissions")},{value:"provider",label:tr("Provider settings")}]} />
@@ -55,7 +55,7 @@ export default function AccountDefaultsDialog(props:{prompt:AccountPrompt;close(
         </Show>
         </Show>
       </div>
-      <div class="dlg-foot"><span class="spacer"/><button type="button" class="btn" onClick={()=>props.close(view.handle)}>{tr("Cancel")}</button><button type="submit" class="btn primary" disabled={!cache&&!permissions&&!scope&&!state()?.canSave}>{tr("Save")}</button></div>
+      <div class="dlg-foot"><span class="spacer"/><button type="button" class="btn" onClick={()=>props.close(view.handle)}>{tr("Cancel")}</button><button type="submit" class="btn primary" disabled={!cache&&!permissions&&!scope&&!state()?.canSave}>{many && view.differs && (permissions || view.kind==="model") ? tr("Use everywhere") : tr("Save")}</button></div>
     </form>
   </dialog>;
 }

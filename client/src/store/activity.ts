@@ -142,12 +142,24 @@ export function keepWarmEvent(event: ActivityEvent): boolean {
 }
 
 export function createActivity(port: ActivityPort) {
+  // Keep the original subscription token for pending reads and the composer
+  // barrier. Only the address used by subsequent calls changes on rename.
   const [target, setTarget] = createSignal<FollowTarget | undefined>();
+  const [renamed, setRenamed] = createSignal<FollowTarget | undefined>();
+  const address = (t: FollowTarget) => t === target() ? renamed() ?? t : t;
+  const currentTarget = () => renamed() ?? target();
   const [events, setEvents] = createSignal<readonly ActivityEvent[]>([]);
   const [summary, setSummary] = createSignal<Record<string, unknown> | undefined>();
   // Transient status needs a state from the current follow. The transcript
   // can retain its last summary while a replacement follow starts.
   const [currentSummary, setCurrentSummary] = createSignal<Record<string, unknown> | undefined>();
+  // OpenCode supplies its inbox in the replacement window. Retained Activity
+  // cards across a reconnect cannot prove current membership.
+  const [currentInbox, setCurrentInbox] = createSignal<ReadonlySet<string>>(new Set());
+  function clearCurrent() {
+    setCurrentSummary(undefined);
+    setCurrentInbox(previous => previous.size ? new Set<string>() : previous);
+  }
   const [transcriptSummary, setTranscriptSummary] = createSignal<Record<string, unknown> | undefined>();
   const [displayKey, setDisplayKey] = createSignal<string | undefined>();
   const [inheritedRows, setInheritedRows] = createSignal<readonly InheritedRow[]>([]);
@@ -188,8 +200,8 @@ export function createActivity(port: ActivityPort) {
       // overlapping page per action to keep the request bounded.
       for (let step = 0; step < (newer ? 1 : 2); step++) {
         const after = newer ? inheritedRows().at(-1)?.history_cursor : undefined;
-        const page = newer ? await read(t, undefined, after)
-          : await read(t, inheritedBefore);
+        const page = newer ? await read(address(t), undefined, after)
+          : await read(address(t), inheritedBefore);
         if (!sameTarget()) return;
         if (page.run_id !== t.runId || page.conversation_id !== t.conversationId
             || typeof page.history_epoch !== "string" || !Array.isArray(page.events)
@@ -284,7 +296,7 @@ export function createActivity(port: ActivityPort) {
     setReceiptLoading(true);
     setReceiptError(undefined);
     try {
-      const page = await port.receiptPage(t, cursor);
+      const page = await port.receiptPage(address(t), cursor);
       if (receiptGeneration !== generation) return;
       if (page.run_id !== t.runId || page.conversation_id !== t.conversationId
           || !Array.isArray(page.codex_queued_messages)) throw new Error("Invalid message history page");
@@ -402,7 +414,7 @@ export function createActivity(port: ActivityPort) {
 
   /** The exact session a subscription follows; its key must stay the catalog key. */
   const request = (t: FollowTarget, after?: number): FollowRequest => ({
-    computer: t.computer, key: t.key, name: t.name,
+    computer: t.computer, key: t.key, name: address(t).name,
     run_id: t.runId ?? (t.key.startsWith("run:") ? t.key.slice(4) : undefined),
     conversation_id: t.conversationId, after, tail: TAIL,
   });
@@ -410,11 +422,16 @@ export function createActivity(port: ActivityPort) {
   /** Move routing now; subscribe after the native composer binds this run's key. */
   function follow(next: FollowTarget | undefined, opened?: Promise<void>) {
     const prev = target();
-    if (prev?.id === next?.id) return;
+    if (prev?.id === next?.id) {
+      if (prev && next && currentTarget()?.name !== next.name) {
+        setRenamed(prev.name === next.name ? undefined : { ...prev, name: next.name });
+      }
+      return;
+    }
     resetReceiptPage();
     resetInheritedHistory();
     const conversation = summary()?.conversation_id || prev?.conversationId;
-    const continuing = !!prev && !!next && prev.computer === next.computer && prev.name === next.name
+    const continuing = !!prev && !!next && prev.computer === next.computer && address(prev).name === next.name
       && typeof conversation === "string" && !!conversation && next.conversationId === conversation;
     // A second resume must not promote an unconfirmed intermediate run's
     // incoming page into the retained conversation or its resume cursor.
@@ -425,7 +442,7 @@ export function createActivity(port: ActivityPort) {
     observing = false;
     if (prev) void port.unfollow(prev.computer, prev.key).catch(() => {});
     batch(() => {
-      setCurrentSummary(undefined);
+      clearCurrent();
       if (continuing) {
         if (retained !== byKey) { byKey = new Map(retained); setEvents(ordered(byKey)); }
         resuming = { conversation, previous: new Map(retained), incoming: new Map(), page: false, confirmed: false };
@@ -446,6 +463,7 @@ export function createActivity(port: ActivityPort) {
         reset();
         setDisplayKey(next?.id);
       }
+      setRenamed(undefined);
       setTarget(next);
     });
     const subscribe = () => {
@@ -466,7 +484,7 @@ export function createActivity(port: ActivityPort) {
   function followFailed(reason: unknown) {
     observing = false;
     batch(() => {
-      setCurrentSummary(undefined);
+      clearCurrent();
       setError(String(reason));
       setLoaded(true);
     });
@@ -492,9 +510,9 @@ export function createActivity(port: ActivityPort) {
   }
 
   /** Refresh a checked request's current Activity without dropping its transcript. */
-  function refresh(t: FollowTarget | undefined, run: string, conversation: string): boolean {
-    const state = currentSummary();
-    if (!t || t !== target() || subscribed !== t || !run || !conversation
+  function refresh(selected: FollowTarget | undefined, run: string, conversation: string): boolean {
+    const state = currentSummary(), t = target();
+    if (!t || selected !== currentTarget() || subscribed !== t || !run || !conversation
       || state?.run_id !== run || state.conversation_id !== conversation
       || (t.runId && t.runId !== run) || (t.conversationId && t.conversationId !== conversation)) return false;
     refollow(t, { ...request(t), run_id: run, conversation_id: conversation });
@@ -505,7 +523,7 @@ export function createActivity(port: ActivityPort) {
     const mine = ++attempt;
     const current = () => target() === t && attempt === mine;
     observing = false;
-    setCurrentSummary(undefined);
+    clearCurrent();
     clearTimeout(firstPage);
     setStalled(false);
     const again = () => {
@@ -515,7 +533,7 @@ export function createActivity(port: ActivityPort) {
       subscribed = t;
       observing = true;
       watchFirstPage(t, mine);
-      void port.follow(spec).catch((reason) => {
+      void port.follow({ ...spec, name: address(t).name }).catch((reason) => {
         if (current()) followFailed(reason);
       });
     };
@@ -629,6 +647,17 @@ export function createActivity(port: ActivityPort) {
               const key = eventKey(e);
               incoming.set(key, opencodePromptId(e) ? withOpenCodeProof(incoming.get(key) ?? byKey.get(key), e) : e);
             }
+            if (observing && subscribed === t && t.name.startsWith("opencode/")) {
+              const pending = new Set<string>();
+              for (const row of incoming.values()) {
+                const id = opencodePromptId(row);
+                if (id && !row.inherited_from && (!row.run_id || row.run_id === t.runId)
+                  && (!row.conversation_id || row.conversation_id === t.conversationId)
+                  && (row.delivery_state === "queued" || row.delivery_state === "not_delivered")) pending.add(id);
+                if (pending.size >= 256) break;
+              }
+              setCurrentInbox(pending);
+            }
             if (resuming) {
               resuming.incoming = incoming;
               resuming.page = list.length > 0;
@@ -689,7 +718,7 @@ export function createActivity(port: ActivityPort) {
             // the last transcript visible until its native snapshot arrives.
             stateRev = -1;
             observing = p.ready === true && p.pending !== true;
-            setCurrentSummary(undefined);
+            clearCurrent();
             if (!p.pending) setError(p.ready ? undefined : tr("Activity is unavailable from the desktop service. Retry to reconnect."));
             if (!p.ready && !p.pending) {
               setLoaded(true);
@@ -702,7 +731,7 @@ export function createActivity(port: ActivityPort) {
           }
           case "ended":
             observing = false;
-            setCurrentSummary(undefined);
+            clearCurrent();
             setEnded(true);
             setLoaded(true);
             break;
@@ -719,10 +748,10 @@ export function createActivity(port: ActivityPort) {
     if (!t) return undefined;
     const inspected = summary()?.conversation_id;
     const conversation = typeof inspected === "string" && inspected ? inspected : t.conversationId ?? "";
-    return { computer: t.computer, name: t.name, conversation_id: conversation, archive_id: null };
+    return { computer: t.computer, name: address(t).name, conversation_id: conversation, archive_id: null };
   };
 
-  return { target, displayKey, events, summary, currentSummary, transcriptSummary: displayedTranscript, nextReceiptCursor, loadEarlierReceipts, receiptLoading, receiptError, hasReceiptPage: () => !!receiptPage(), resetReceiptPage, ended, loaded,
+  return { target: currentTarget, displayKey, events, summary, currentSummary, currentInbox, transcriptSummary: displayedTranscript, nextReceiptCursor, loadEarlierReceipts, receiptLoading, receiptError, hasReceiptPage: () => !!receiptPage(), resetReceiptPage, ended, loaded,
     loadingOlder: () => loadingOlder() || inheritedLoading(), olderDone: () => (inheritedDetached() || olderDone()) && !hasEarlierNative(),
     hasEarlierNative, hasNewerNative, loadNewerNative, showLatestNative, inheritedError, error, stalled, retry, refresh, follow, loadOlder, applyActivity, attachmentScope };
 }

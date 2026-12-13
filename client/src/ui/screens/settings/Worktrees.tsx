@@ -69,7 +69,7 @@ export function WorktreesSection() {
         <p class="set-group-hint">{tr("Cleanup runs on the computer that owns each worktree, even when this window is closed. Rules are enabled by default and apply across its projects. Other computers keep their own settings.")}</p>
         <Check label={trNoop("Enable automatic worktree cleanup")} checked={rules().enabled} disabled={!can().enabled} onChange={(on) => edit({ enabled: on })} />
         <For each={[
-          ["after_session", tr("Clean integrated worktrees after the last session is archived or terminated")],
+          ["after_session", tr("Remove clean worktrees after the last session is archived or terminated")],
           ["unused_integrated", tr("Periodically clean unused integrated worktrees")],
           ["missing", tr("Forget verified managed worktrees whose folders no longer exist")],
         ] as const}>
@@ -81,7 +81,7 @@ export function WorktreesSection() {
           <NumberField value={rules().grace_hours} min={1} max={8760} suffix="hours" label={trNoop("Minimum inactivity for periodic cleanup")}
             disabled={!can().grace} onChange={(hours) => edit({ grace_hours: hours })} />
         </Row>
-        <p class="set-group-hint">{tr("Only verified Zerus-created worktrees qualify. Cleanup keeps branches and conversation history. Changed, untracked and ignored local files, sessions, running programs, locked folders and incomplete checks protect a worktree. Build folders and local configuration require review in Projects > Worktrees.")}</p>
+        <p class="set-group-hint">{tr("Zerus keeps branches and conversation history. After archive, a clean working folder can be removed even before merge. Verified build caches can go with it. Changes and other local files need your review. Only folders created by Zerus qualify.")}</p>
         <Show when={status()}>{(text) => <Status kind={kind()}>{text()}</Status>}</Show>
         <Actions><button type="button" class="btn primary" disabled={!can().apply} onClick={() => page.apply()}>{tr("Apply to this computer")}</button></Actions>
       </Group>

@@ -1,10 +1,13 @@
+import { sessionTitle } from "../../store/rename";
+import { statusMotion } from "./row-motion";
+import { advisorBinding, type AdvisorBinding } from "../../bridge";
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from "solid-js";
 import { steadyTitle } from "../lib/steady-title";
 import { FavoriteMark } from "./FavoriteMark";
 import { tr, trNoop } from "../../i18n";
 import { AGENT_LABEL, AgentLogo, Icon } from "../lib/icons";
 import { terminal } from "../../store/terminal";
-import { catalog, computerConnected, computerFresh, computerOffline } from "../../store/catalog";
+import { catalog, computerConnected, computerFresh, computerOffline, sessionRowId } from "../../store/catalog";
 import { quietAttention, visibleUnreadReply } from "../../store/attention";
 import { optionalQuestionCount, optionalQuestionCountText } from "./optional-questions";
 import { now } from "../../store/ui";
@@ -75,10 +78,16 @@ export function statusCaption(s: Session, seconds = true): string {
   // (SessionCardDelegate::statusOf), not the state under it ("Stopped").
   const kind = badgeKind(s);
   if (kind === "unread" || kind === "muted-unread") return tr("New reply");
+  const duration = workingTime(s, seconds);
+  return duration === undefined ? openCodeAvailabilityCaption(s) ?? captionText(s.caption) : `${captionText(s.caption)} (${duration})`;
+}
+
+/** Duration from the host's current work start, also used in the Activity composer. */
+export function workingTime(s: Session, seconds = true): string | undefined {
   const worked = elapsed(s);
-  if (worked === undefined) return openCodeAvailabilityCaption(s) ?? captionText(s.caption);
+  if (worked === undefined) return;
   const h = Math.floor(worked / 3600), m = Math.floor((worked % 3600) / 60), sec = worked % 60;
-  return `${captionText(s.caption)} (${h ? `${h}h ${m}m` : seconds ? `${m}m ${String(sec).padStart(2, "0")}s` : `${m}m`})`;
+  return h ? `${h}h ${m}m` : seconds ? `${m}m ${String(sec).padStart(2, "0")}s` : `${m}m`;
 }
 
 /** Short state for strip tiles: elapsed time while working, otherwise the caption. */
@@ -180,9 +189,11 @@ const BADGE_GLYPH: Partial<Record<BadgeKind, string>> = {
   "muted-unread": `<rect x="2" y="3" width="8" height="6" rx="1" stroke-width="1"/><path d="M2 3L6 6L10 3" stroke-width="1"/>`,
 };
 
-export function StatusBadge(props: { kind: BadgeKind; caption: string; iconOnly?: boolean; heat?: number; title?: string }) {
+export function StatusBadge(props: { kind: BadgeKind; caption: string; iconOnly?: boolean; heat?: number; title?: string; phase?: string }) {
+  let badge!: HTMLSpanElement;
+  statusMotion(() => badge, () => `${props.kind}/${props.phase ?? props.caption}`, !props.iconOnly);
   return (
-    <span class={`sbadge k-${props.kind}`} classList={{ "icon-only": props.iconOnly }} title={props.title || undefined}>
+    <span ref={badge} class={`sbadge k-${props.kind}`} classList={{ "icon-only": props.iconOnly }} title={props.title || undefined}>
       <Show when={props.kind !== "neutral"}>
         <Show when={BADGE_GLYPH[props.kind]} fallback={<i class="sb-mark" aria-hidden="true" />}>
           {(g) => <svg class="sb-glyph" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" innerHTML={g()} />}
@@ -246,10 +257,34 @@ export function SupervisedMark(props: { session: Session }) {
 }
 
 export function AdvisorMark(props: { session: Session; onOpen?: (session: Session) => void }) {
+  // Only resolve on demand, once per mounted badge and binding. Follow a
+  // rename by durable identity and conversation, never by display name.
+  const [resolved, setResolved] = createSignal<AdvisorBinding>();
+  let loading = false;
+  const resolve = async () => {
+    const { computer, sessionId, advisorBindingId } = props.session;
+    if (loading || !sessionId || !advisorBindingId || resolved()?.id === advisorBindingId) return;
+    loading = true;
+    try {
+      const { binding } = await advisorBinding(computer, sessionId);
+      if (binding?.id === advisorBindingId) setResolved(binding);
+    } catch { /* The generic action remains available. */ }
+    finally { loading = false; }
+  };
+  const tooltip = () => {
+    const binding = resolved();
+    if (binding && binding.id === props.session.advisorBindingId) {
+      const advisor = binding.advisor;
+      const key = sessionRowId().get(`${props.session.computer}\n${advisor.session_id}\n${advisor.conversation}`);
+      const row = key && catalog.rows[key];
+      if (row && row.state !== "archived") return tr("Open advisor %1", row.name);
+    }
+    return tr("Open the advisor session");
+  };
   return (
     <Show when={props.session.advisorBindingId}>
       <button type="button" class="sc-advisor accent" aria-label={tr("Open the advisor session")}
-        title={tr("Open the advisor session")} disabled={!props.onOpen}
+        title={tooltip()} disabled={!props.onOpen} onPointerEnter={resolve} onFocus={resolve}
         onPointerDown={(event) => event.stopPropagation()}
         onDblClick={(event) => event.stopPropagation()}
         onDragStart={(event) => { event.preventDefault(); event.stopPropagation(); }}
@@ -363,8 +398,8 @@ export function MachineBadge(props: { alias: string; computer: string; vivid?: b
   );
 }
 
-/** The account's colored circle: its letter, or its emoji with emoji account marks (spec 3.2). */
-export function AccountMarkCircle(props: { mark: AccountMark; size?: number }) {
+/** A standalone emoji or an initial in a colored circle, in the same fixed-size slot. */
+export function AccountGlyph(props: { mark: AccountMark; size?: number }) {
   return (
     <span class="acct-mark" classList={{ emoji: props.mark.isEmoji }} role="img" aria-label={tr("Account: %1", props.mark.label)}
       style={{ "--mark": props.mark.color, "--mark-ink": props.mark.ink, "--mark-size": `${props.size ?? 16}px` }}>
@@ -376,13 +411,13 @@ export function AccountMarkCircle(props: { mark: AccountMark; size?: number }) {
 const markTooltip = (s: Session, mark: AccountMark) =>
   [tr("Account: %1", mark.label), mark.machine ? tr("%1 on %2", AGENT_LABEL[s.agent], mark.machine) : AGENT_LABEL[s.agent]].join("\n");
 
-/** The expanded card's account: the circle and the label. */
+/** The expanded card's account mark and label. */
 export function AccountChip(props: { session: Session }) {
   const mark = () => sessionMark(props.session);
   return (
     <Show when={mark()}>{(m) => (
       <span class="acct-chip" title={markTooltip(props.session, m())}>
-        <AccountMarkCircle mark={m()} />
+        <AccountGlyph mark={m()} />
         <span class="acct-chip-label ell" aria-hidden="true">{m().label}</span>
       </span>
     )}</Show>
@@ -798,11 +833,11 @@ export function SessionCard(props: {
         {/* Task 455 (attempt 3): a member card is narrower by the tree's indent;
             its title gives way first (an ellipsis) so the state badge and the
             machine chip after it keep their whole box. */}
-        <span class="sc-title ell" style={titleReserve(s().title, props.member ? 0 : 72)} title={s().name}>{s().title}</span>
+        <span class="sc-title ell" style={titleReserve(sessionTitle(s()), props.member ? 0 : 72)} title={s().name}>{sessionTitle(s())}</span>
         <FavoriteMark session={s()} />
         <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
         <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
-        <StatusBadge kind={kind()} caption={statusCaption(s())} heat={state().shown.heat} title={state().kind ? state().shown.tooltip : undefined} />
+        <StatusBadge kind={kind()} caption={statusCaption(s())} phase={s().caption} heat={state().shown.heat} title={state().kind ? state().shown.tooltip : undefined} />
         <Show when={visibleUnreadReply(s(), computerConnected(s().computer)) && (s().status === "working" || s().status === "attention" || s().draft)}>
           <span class="sc-extra"><StatusBadge kind={quietAttention(s()) ? "muted-unread" : "unread"} caption="" iconOnly /></span>
         </Show>
@@ -877,7 +912,7 @@ export function ChildCard(props: { parent: Session; child: Subagent; last: boole
       <div class="scard compact child" classList={{ selected: props.selected }} title={props.child.summary || undefined}>
         <span class="cc-tile"><AgentTile agent={props.parent.agent} size={22} /></span>
         {/* A subagent runs on its parent's account (owner, 2026-11-08). */}
-        <Show when={sessionMark(props.parent)}>{(m) => <span class="cc-mark" title={markTooltip(props.parent, m())}><AccountMarkCircle mark={m()} size={14} /></span>}</Show>
+        <Show when={sessionMark(props.parent)}>{(m) => <span class="cc-mark" title={markTooltip(props.parent, m())}><AccountGlyph mark={m()} size={14} /></span>}</Show>
         <span class="sc-title ell" style={titleReserve(props.child.name, 60)}>{props.child.name}</span>
         <StatusBadge kind={status().kind} caption={status().caption} />
         {/* The expand button's slot, empty, so the status lines up with other rows. */}
@@ -973,7 +1008,7 @@ function CompactTeam(props: { team: Team; onToggle?: () => void }) {
  * row draws as an icon only. The session's name follows a title that differs.
  */
 export function compactDescription(s: Session): string {
-  return [s.title, s.name !== s.title ? s.name : "", statusCaption(s, false), refusalCaption(s), AGENT_LABEL[s.agent]].filter(Boolean).join("\n");
+  return [sessionTitle(s), s.name !== sessionTitle(s) ? s.name : "", statusCaption(s, false), refusalCaption(s), AGENT_LABEL[s.agent]].filter(Boolean).join("\n");
 }
 
 /** The ended parent container's tooltip (zerus-sa9qn.17): what it is and what it is not. */
@@ -1020,13 +1055,13 @@ export function CompactCard(props: { session: Session; selected: boolean; onExpa
       aria-description={tr("Collapsed session row. Press Right to expand.")}>
       <div class="cc-line">
       <span class="cc-tile"><AgentTile agent={s().agent} size={22} /></span>
-      <Show when={sessionMark(s())}>{(m) => <span class="cc-mark" title={markTooltip(s(), m())}><AccountMarkCircle mark={m()} size={14} /></span>}</Show>
+      <Show when={sessionMark(s())}>{(m) => <span class="cc-mark" title={markTooltip(s(), m())}><AccountGlyph mark={m()} size={14} /></span>}</Show>
       <Show when={s().parent?.state === "live" && !props.fromParent}><SupervisedMark session={s()} /></Show>
-      <span class="sc-title ell" style={titleReserve(s().title, 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{s().title}</span>
+      <span class="sc-title ell" style={titleReserve(sessionTitle(s()), 60)} title={described.title()} onPointerEnter={described.enter} onPointerLeave={described.leave}>{sessionTitle(s())}</span>
       <FavoriteMark session={s()} />
       <AdvisorMark session={s()} onOpen={props.onOpenAdvisor} />
       <Show when={s().muted}><Icon name="mute" size={14} class="sc-mute" /></Show>
-      <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} />
+      <StatusBadge kind={badgeKind(s())} caption={statusCaption(s())} phase={s().caption} />
       <OptionalQuestionsChip session={s()} />
       <Show when={props.fromParent}>{(parent) => <FromParent parent={parent()} compact live={s().parent?.state === "live" && s().parent?.source !== "launch"} onOpen={props.onOpenParent} />}</Show>
       <RequestRefusal session={s()} onOpenActivity={props.onOpenActivity} />

@@ -8,7 +8,7 @@ export interface RestoreSource { target: Target; machine: string; archive_id: st
 export interface RetainedCapture { id: string | null; restore: RestoreSource | null; notice: string }
 export type ProgramRetirement = "expired" | "source_unavailable" | "holder_unavailable" | "offer_unavailable" | "stop_unconfirmed" | "cleanup_settled" | "cleanup_unconfirmed";
 export type ProgramStopResult = "request_unavailable" | "receipt_missing" | "status_unavailable" | "unconfirmed" | "complete" | "incomplete" | "refused";
-export interface CleanupRow { id: string; folder_key?: string; can_dismiss?: boolean; can_remove_anyway?: boolean; sessions?: string[]; processes?: { pid: number; label: string }[]; label: string; path: string; machine: string; computer: string; branch: string; size: string; status: "removed" | "kept" | "review" | "unknown" | "ready" | "checking" | "removing" | "stopping"; reason: string; details: string; can_check: boolean; can_force?: boolean; force_revision?: number | null; program_retirement?: ProgramRetirement | null; program_stop_check?: { can_check: boolean; has_request: boolean }; ready: boolean; busy?: boolean; activity?: string | null; source?: Target | null; notice?: string | null; restore?: RestoreSource | null }
+export interface CleanupRow { id: string; local_files?: { changed: number; untracked: number; ignored: number }; folder_key?: string; can_dismiss?: boolean; can_remove_anyway?: boolean; sessions?: string[]; processes?: { pid: number; label: string }[]; label: string; path: string; machine: string; computer: string; branch: string; size: string; status: "removed" | "kept" | "review" | "unknown" | "ready" | "checking" | "removing" | "stopping"; reason: string; details: string; can_check: boolean; can_force?: boolean; force_revision?: number | null; program_retirement?: ProgramRetirement | null; program_stop_check?: { can_check: boolean; has_request: boolean }; ready: boolean; busy?: boolean; activity?: string | null; source?: Target | null; notice?: string | null; restore?: RestoreSource | null }
 export interface CleanupView { revision: number; rows: CleanupRow[]; busy: boolean; cleaning?: boolean; can_clear?: boolean; removed: number; kept: number; unknown: number; required: Consents; text: string; title: string }
 export interface Inspection {
   path: string; common_dir: string; files?: { path: string; status: string }[]; files_partial?: boolean;
@@ -19,26 +19,34 @@ export interface Inspection {
 export const emptyConsents = (): Consents => ({ local_files: false, discard_changes: false, unchecked_processes: false, merged_branches: false });
 export const emptyCleanup = (): CleanupView => ({ revision: 0, rows: [], busy: false, removed: 0, kept: 0, unknown: 0, required: emptyConsents(), text: "", title: "" });
 const [cleanup, setCleanup] = createSignal(emptyCleanup());
-const [cleanupDialog, setCleanupDialog] = createSignal<{ origin?: HTMLElement; selected?: string }>();
+const [cleanupDialog, setCleanupDialog] = createSignal<{ origin?: HTMLElement; selected?: string; decision?: { row: CleanupRow; revision: number } }>();
 export { cleanup, cleanupDialog };
 let noticeModule: Promise<typeof import("./cleanupNotices")> | undefined;
 export function applyCleanup(view: CleanupView) { if (view.revision >= cleanup().revision) {
   setCleanup(view);
   if (noticeModule || view.rows.some((r) => r.notice || r.busy && r.source)) void (noticeModule ??= import("./cleanupNotices")).then((m) => m.syncCleanupNotices());
 } }
-let reading = false, again = false;
-export async function refreshCleanup() {
-  if (reading) { again = true; return; }
-  reading = true;
-  try { do { again = false; applyCleanup(await bridge.terminationCleanupView()); } while (again); }
-  catch (error) { toast(tr("Working folders"), String(error), "warn", true); }
-  finally { reading = false; }
+let reading: Promise<void> | undefined;
+let again = false;
+export function refreshCleanup(): Promise<void> {
+  if (reading) { again = true; return reading; }
+  reading = (async () => {
+    try { do { again = false; applyCleanup(await bridge.terminationCleanupView()); } while (again); }
+    catch (error) { toast(tr("Working folders"), String(error), "warn", true); }
+    finally { reading = undefined; }
+  })();
+  return reading;
 }
 if (bridge.inTauri()) {
   void bridge.onTerminationCleanupChanged(() => { void refreshCleanup(); }).then(() => refreshCleanup());
   void bridge.onTerminationFolderRemoved((label) => toast(tr("Folder removed"), label));
 }
-export const openCleanup = (selected?: string) => { setCleanupDialog({ selected, origin: document.activeElement instanceof HTMLElement ? document.activeElement : undefined }); };
+export function openCleanup(selected?: string, decide = false) {
+  const view = cleanup();
+  const row = decide && view.rows.find((row) => row.id === selected);
+  const decision = row && row.local_files ? { row, revision: view.revision } : undefined;
+  setCleanupDialog({ selected, decision, origin: document.activeElement instanceof HTMLElement ? document.activeElement : undefined });
+}
 export const closeCleanup = () => setCleanupDialog(undefined);
 async function update(call: Promise<CleanupView>) { try { applyCleanup(await call); } catch (error) { toast(tr("Working folders"), String(error), "warn", true); } }
 export const checkCleanup = (id: string) => update(bridge.terminationCleanupCheck(id));

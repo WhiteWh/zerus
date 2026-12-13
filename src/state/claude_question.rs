@@ -194,13 +194,17 @@ fn empty_hint(rows: &[Vec<(char, OtherStyle)>]) -> bool {
     } else {
         row.as_slice()
     };
+    hint_styled(row)
+}
+/// Claude's empty editor shows a hint in its secondary style, dim or gray,
+/// with the caret on its first letter at most. Typed text never has that
+/// style, whatever words it spells.
+fn hint_styled(row: &[(char, OtherStyle)]) -> bool {
     // ConPTY moves the cursor over blank cells instead of writing them, so
     // the hint's spaces carry no colour on Windows. Only its letters must.
-    ["Type something", "Type something."]
-        .contains(&row.iter().map(|(ch, _)| ch).collect::<String>().as_str())
-        && row.iter().enumerate().all(|(i, (ch, style))| {
-            ch.is_whitespace() || style.dim || style.color == Some(246) || (i == 0 && style.inverse)
-        })
+    row.iter().enumerate().all(|(i, (ch, style))| {
+        ch.is_whitespace() || style.dim || style.color == Some(246) || (i == 0 && style.inverse)
+    })
 }
 // This checks only text we have just pasted into a proven empty editor. It
 // never authorizes reuse of a native draft: wrapping hides boundary spaces.
@@ -250,14 +254,14 @@ fn panel_rows(screen: &str) -> Option<Vec<String>> {
     let plain = question_terminal::plain(screen).ok()?;
     Some(plain.trim().lines().map(|row| row.trim().to_owned()).collect())
 }
-/// The top of a question panel: Claude's divider directly above its tab row.
-fn panel_top(rows: &[String]) -> bool {
-    rows.windows(2).any(|pair| {
+/// The top of a question panel that shows: Claude's divider directly above
+/// its tab row, and the frame that tab row belongs to.
+fn panel_top(rows: &[String]) -> Option<Layout> {
+    rows.windows(2).find_map(|pair| {
         let tab = &pair[1];
-        divider(&pair[0])
-            && ((tab.starts_with('←') && tab.ends_with('→') && tab.contains("✔ Submit"))
-                || tab.starts_with("☐ ")
-                || tab.starts_with("☒ "))
+        (divider(&pair[0])
+            && (tab_row(tab, None).is_some() || tab.starts_with("☐ ") || tab.starts_with("☒ ")))
+        .then(|| tab_row(tab, None).unwrap_or(Layout::Classic))
     })
 }
 /// Claude 2.1.332 ends a review at these controls without the older Ready
@@ -279,6 +283,128 @@ fn review_controls<T: AsRef<str>>(rows: &[T]) -> Option<(usize, usize)> {
         && submit_selected != cancel_selected)
         .then_some((start, usize::from(cancel_selected)))
 }
+/// The name of a question's tab: its header, or `Q<n>` for the nth question
+/// that has none.
+fn tab_name(item: &Value, index: usize) -> String {
+    let header = string(item, "header");
+    if header.is_empty() {
+        format!("Q{}", index + 1)
+    } else {
+        header.to_owned()
+    }
+}
+/// The review of Claude Code 2.1.341: for each question in order a row
+/// `<tab name>:` with its answer, then the two controls and, at `legend`, the
+/// legend. A long answer keeps its wrapped rows. `Not answered` in the
+/// placeholder style is no answer; the words alone are an answer.
+fn tabs_review(
+    rows: &[&str],
+    styled: &[Vec<(char, OtherStyle)>],
+    items: &[Value],
+    title: usize,
+    legend: usize,
+) -> Result<Panel> {
+    let changed = || "Claude's review does not match this question request".to_owned();
+    let (controls, focused) =
+        review_controls(&rows[..legend]).ok_or("Unrecognized Claude review controls")?;
+    let mut answers = Vec::new();
+    let mut at = title;
+    for (index, item) in items.iter().enumerate() {
+        let name = format!("{}:", tab_name(item, index));
+        let row = rows.get(at).ok_or_else(changed)?;
+        let text = row
+            .strip_prefix(name.as_str())
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .ok_or_else(changed)?;
+        let shown = &styled[at];
+        let column = shown.iter().take_while(|(ch, _)| *ch == ' ').count()
+            + row.chars().count()
+            - text.trim_start().chars().count();
+        let placeholder =
+            text.trim() == "Not answered" && shown.get(column..).is_some_and(hint_styled);
+        let mut lines = vec![text.trim()];
+        // The rows of a wrapped answer run up to the next question's row.
+        let next = items.get(index + 1).map(|item| format!("{}:", tab_name(item, index + 1)));
+        while let Some(row) = rows.get(at + 1).filter(|row| !row.is_empty()) {
+            if next.as_deref().is_some_and(|next| row.starts_with(next)) {
+                break;
+            }
+            lines.push(row.trim());
+            at += 1;
+        }
+        if placeholder && lines.len() == 1 {
+            lines.clear();
+        }
+        answers.push(lines.join("\n"));
+        at += 1;
+    }
+    // The controls do not belong to the last answer: a blank row parts them.
+    if at > controls || rows[at..controls].iter().any(|row| !row.is_empty()) {
+        return Err("Unrecognized Claude review controls".into());
+    }
+    Ok(Panel::Review { answers, focused })
+}
+/// The row under Other, `Next` or `Submit`, and whether it has the focus.
+fn action(row: &str) -> Option<bool> {
+    let focused = row.starts_with('❯');
+    let text = row.strip_prefix('❯').unwrap_or(row).trim();
+    matches!(text, "Next" | "Submit").then_some(focused)
+}
+/// The frame of a question panel. Claude Code 2.1.341 prints a plain tab row
+/// under a rule and ends the panel with a legend of key hints; before that the
+/// tab row was boxed or a checkbox, a rule closed the options and the legend
+/// was one sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Classic,
+    Tabs,
+}
+/// The tab row of a question panel and the frame it belongs to. A single
+/// question shows `☐ <header>` or `☒ <header>` on the classic frame. The tab
+/// names of 2.1.341 may wrap onto the next rows and are not read.
+fn tab_row(row: &str, single_header: Option<&str>) -> Option<Layout> {
+    let row = row.trim();
+    if (row.starts_with('←') && row.ends_with('→') && row.contains("✔ Submit"))
+        || single_header.is_some_and(|header| {
+            [format!("☐ {header}"), format!("☒ {header}")].contains(&row.to_string())
+        })
+    {
+        return Some(Layout::Classic);
+    }
+    // `Ask`, `Ask · Release` or `Ask  Release   Checks   Submit`.
+    (row.starts_with("Ask")
+        && (row.len() == 3 || row.starts_with("Ask · ") || row.starts_with("Ask  ")))
+    .then_some(Layout::Tabs)
+}
+/// The legend of Claude Code 2.1.341: one key hint that binds `esc`, the last
+/// block of rows. Ink wraps it where it does not fit, after Claude drops its
+/// leading bindings. Where the legend starts.
+fn legend<T: AsRef<str>>(rows: &[T]) -> Option<usize> {
+    let text = |range: &[T]| {
+        range
+            .iter()
+            .map(|row| row.as_ref())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let end = rows.iter().rposition(|row| !row.as_ref().is_empty())? + 1;
+    let block = rows[..end]
+        .iter()
+        .rposition(|row| row.as_ref().is_empty())
+        .map_or(0, |i| i + 1);
+    // A numbered row is an option or a control, never part of a key hint.
+    let hint = |first: usize| {
+        !rows[first..end].iter().any(|row| numbered(row.as_ref()).is_some())
+            && key_hint::parse(&text(&rows[first..end]))
+                .is_some_and(|hint| hint.action("esc").is_some())
+    };
+    if hint(block) {
+        return Some(block);
+    }
+    // A folded panel prints its count where the blank row was.
+    (block.max(end.saturating_sub(6))..end).rev().find(|&first| hint(first))
+}
+
 /// The bottom of a question panel: its key hints, which a narrow terminal may
 /// wrap anywhere, or the review's final prompt.
 fn panel_bottom(rows: &[String]) -> bool {
@@ -292,15 +418,41 @@ fn panel_bottom(rows: &[String]) -> bool {
         .all(|hint| hints.contains(hint))
         || rows.iter().any(|row| row == "Ready to submit your answers?")
         || review_controls(rows).is_some()
+        || legend(rows).is_some()
 }
 /// A question panel taller than its pane: Claude keeps no scrollback for it, so
 /// its bottom shows while its top does not.
 pub(super) fn clipped(screen: &str) -> bool {
-    panel_rows(screen).is_some_and(|rows| panel_bottom(&rows) && !panel_top(&rows))
+    panel_rows(screen).is_some_and(|rows| panel_bottom(&rows) && panel_top(&rows).is_none())
 }
-/// A question panel whose top and bottom both show.
+/// A count row under which Claude Code 2.1.346 folds the options of a list
+/// too long for its pane (`↓ 3 more`; `↑ 2 more` once the list scrolled).
+fn fold_row(row: &str) -> bool {
+    row.strip_prefix(['↓', '↑'])
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|rest| rest.strip_suffix(" more"))
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
+/// A question panel with options folded under a count row: every option shows
+/// again once the pane is tall enough.
+pub(super) fn folded(screen: &str) -> bool {
+    panel_rows(screen).is_some_and(|rows| {
+        panel_top(&rows).is_some() && rows.iter().any(|row| fold_row(row))
+    })
+}
+/// A question panel whose rows do not all show, so a pane no client views
+/// grows until the agent redraws it: taller than its pane, or folded.
+pub(super) fn partly_hidden(screen: &str) -> bool {
+    clipped(screen) || folded(screen)
+}
+/// A question panel whose top and bottom both show. A panel of 2.1.341 ends
+/// with its legend: its review controls alone are not its bottom.
 pub(super) fn complete(screen: &str) -> bool {
-    panel_rows(screen).is_some_and(|rows| panel_bottom(&rows) && panel_top(&rows))
+    panel_rows(screen).is_some_and(|rows| {
+        panel_top(&rows).is_some_and(|layout| {
+            panel_bottom(&rows) && (layout == Layout::Classic || legend(&rows).is_some())
+        })
+    })
 }
 pub(super) fn same_panel(first: &str, second: &str, card: &Value) -> bool {
     matches!((parse(first,card),parse(second,card)),(Ok(a),Ok(b)) if a==b)
@@ -318,18 +470,13 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
     if items.is_empty() {
         return Err("Missing Claude questions".into());
     }
-    let single_header = if string(&items[0], "header").is_empty() {
-        "Q1"
-    } else {
-        string(&items[0], "header")
-    };
-    let start = rows
+    let single_header = tab_name(&items[0], 0);
+    let (start, layout) = rows
         .iter()
-        .rposition(|r| {
-            (r.starts_with('←') && r.ends_with('→') && r.contains("✔ Submit"))
-                || (items.len() == 1
-                    && [format!("☐ {single_header}"), format!("☒ {single_header}")]
-                        .contains(&r.to_string()))
+        .enumerate()
+        .rev()
+        .find_map(|(i, row)| {
+            Some((i, tab_row(row, (items.len() == 1).then_some(single_header.as_str()))?))
         })
         .ok_or("Claude's question is not fully visible. Open Terminal to check it.")?;
     if start == 0 || !divider(rows[start - 1]) {
@@ -337,6 +484,16 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
     }
     let rows = &rows[start + 1..];
     let styled = &styled[start + 1..];
+    if rows.iter().any(|row| fold_row(row)) {
+        return Err("Claude's question is not fully visible. Open Terminal to check it.".into());
+    }
+    // The tab names of 2.1.341 may wrap onto the rows under the first of them.
+    let skip = if layout == Layout::Tabs {
+        rows.iter().take_while(|row| !row.is_empty()).count()
+    } else {
+        0
+    };
+    let (rows, styled) = (&rows[skip..], &styled[skip..]);
     let title = rows
         .iter()
         .position(|r| !r.is_empty())
@@ -403,16 +560,35 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
             focused,
         });
     }
+    // 2.1.341 has no review title. A first row that names the first question's
+    // tab begins a review when its two controls stand right before the legend;
+    // any other such page is a question whose text begins like a tab name.
+    let first_tab = format!("{}:", tab_name(&items[0], 0));
+    let review_at = legend(rows)
+        .filter(|_| layout == Layout::Tabs && items.len() > 1)
+        .filter(|_| {
+            rows[title]
+                .strip_prefix(first_tab.as_str())
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .filter(|at| review_controls(&rows[..*at]).is_some());
+    if let Some(at) = review_at {
+        return tabs_review(rows, styled, items, title, at);
+    }
     // Ink wraps the key hints like any other text: they are the last block of
-    // rows, and a narrow terminal can split them anywhere.
+    // rows, and a narrow terminal can split them anywhere. The older frame
+    // prints one sentence; 2.1.341 a legend of key hints.
     let footer = rows
         .iter()
         .rposition(|row| row.is_empty())
         .map_or(rows, |blank| &rows[blank + 1..]);
     let hints: String = footer.concat().split_whitespace().collect();
-    if !["Entertoselect", "Esctocancel", "navigate"]
-        .iter()
-        .all(|hint| hints.contains(hint))
+    let legend_at = legend(rows).filter(|_| layout == Layout::Tabs);
+    if legend_at.is_none()
+        && !(layout == Layout::Classic
+            && ["Entertoselect", "Esctocancel", "navigate"]
+                .iter()
+                .all(|hint| hints.contains(hint)))
     {
         return Err("Claude's question controls are not fully visible. Enlarge Terminal.".into());
     }
@@ -448,17 +624,31 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
         .ok_or("The visible Claude question differs from this request")?;
     let multi = item["multi_select"] == true;
     let options = item["options"].as_array().ok_or("Missing options")?;
-    let end = rows
-        .iter()
-        .enumerate()
-        .skip(first)
-        .find(|(_, r)| divider(r))
-        .map(|(i, _)| i)
-        .ok_or("Claude choices are clipped")?;
+    // The older frame closes its options with a rule. 2.1.341 has no rule:
+    // one blank row parts the options from its legend, and every blank row
+    // above that one is a line of the editor's draft, blank or not.
+    let end = match legend_at {
+        Some(end) => {
+            let end = if end > 0 && rows[end - 1].is_empty() { end - 1 } else { end };
+            if end <= first {
+                return Err("Claude choices are clipped".into());
+            }
+            end
+        }
+        None => rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .find(|(_, r)| divider(r))
+            .map(|(i, _)| i)
+            .ok_or("Claude choices are clipped")?,
+    };
     let mut labels: Vec<Vec<&str>> = Vec::new();
     let mut other_rows = Vec::new();
     let mut in_other = false;
     let mut focused = None;
+    let mut action_focused = None;
+    let mut other_column = 0;
     let mut checked = BTreeSet::new();
     for (row, styled) in rows[first..end].iter().zip(&styled[first..end]) {
         // Only the next number after a completely shown option starts a
@@ -479,7 +669,9 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
                     checked.insert(number);
                     text
                 } else {
+                    // An empty editor shows its checkbox and nothing else.
                     text.strip_prefix("[ ] ")
+                        .or_else(|| (text == "[ ]").then_some(""))
                         .ok_or("Unknown Claude checkbox state")?
                 }
             } else {
@@ -495,11 +687,13 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
                 if text.is_empty() && styled.get(offset).is_some_and(|(ch, _)| *ch == ' ') {
                     offset += 1; // The exact numbered-row separator, not editor text.
                 }
+                other_column = offset;
                 other_rows.push(styled[offset..].to_vec());
             }
             labels.push(vec![text]);
-        } else if ["Next", "Submit", "❯ Next", "❯ Submit"].contains(row) {
+        } else if action(row).is_some() {
             in_other = false;
+            action_focused = action(row);
         } else if !row.is_empty() {
             // Labels and descriptions wrap below their first row. Reject
             // missing/clipped labels rather than applying an option index to
@@ -507,6 +701,13 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
             let last = labels.last_mut().ok_or("Unexpected option description")?;
             last.push(row);
             if in_other {
+                // 2.1.341 has no rule under the options: a row under Other is
+                // the editor's only where it continues under the editor's text.
+                if layout == Layout::Tabs
+                    && styled.iter().take_while(|(ch, _)| *ch == ' ').count() < other_column
+                {
+                    return Err("Unrecognized Claude Other editor".into());
+                }
                 other_rows.push(styled.clone());
             }
         } else if in_other {
@@ -577,6 +778,12 @@ fn parse(screen: &str, card: &Value) -> Result<Panel> {
         .map(|row| row.iter().map(|(ch, _)| ch).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
+    // 2.1.341 moves the focus on to the row under Other. That is no option.
+    let focused = match (focused, action_focused) {
+        (Some(focused), _) => Some(focused),
+        (None, Some(true)) if layout == Layout::Tabs => Some(options.len() + 1),
+        (None, _) => None,
+    };
     Ok(Panel::Question {
         index,
         focused: focused.ok_or("Select an answer option in Terminal first")?,
@@ -603,10 +810,19 @@ fn wait<T: Transport>(
         io.pause();
     }
 }
+/// A page of 2.1.341 with the focus on the row under Other. No option is
+/// focused there and Tab does nothing: no key is sent from it.
+fn under_other(panel: &Panel, items: &[Value]) -> bool {
+    matches!(panel, Panel::Question { index, focused, .. }
+        if items[*index]["options"].as_array().is_some_and(|options| *focused > options.len()))
+}
 fn goto<T: Transport>(io: &mut T, card: &Value, index: usize) -> Result<Panel> {
     let items = card["questions"].as_array().unwrap();
     for _ in 0..=items.len() + 1 {
         let panel = parse(&io.screen()?, card)?;
+        if under_other(&panel, items) {
+            return Err("Select an answer option in Terminal first".into());
+        }
         let current = panel.index(items.len());
         if current == index {
             return Ok(panel);
@@ -814,6 +1030,77 @@ fn clear_other_within<T: Transport>(io: &mut T, card: &Value, index: usize, wind
     }
     Err("Claude Other clearing exceeded its bounded limit; inspect Terminal".into())
 }
+/// The answer of one question as its review shows it: the selected labels
+/// and the Other text.
+fn answer_label(item: &Value, selected: &BTreeSet<usize>, text: &str) -> String {
+    let mut labels: Vec<_> = selected
+        .iter()
+        .map(|index| string(&item["options"][*index], "label").to_owned())
+        .collect();
+    if !text.is_empty() {
+        labels.push(text.into());
+    }
+    norm(&labels.join(", "))
+}
+/// Whether a panel is the one that sends the answer of a single multi-select
+/// question: its review, or its own page of 2.1.341 with the focus on the row
+/// under Other, showing exactly the selected options and the Other text.
+fn page_shows_answer(
+    panel: &Panel,
+    card: &Value,
+    index: usize,
+    selected: &BTreeSet<usize>,
+    text: &str,
+) -> bool {
+    let item = &card["questions"][index];
+    let Some(options) = item["options"].as_array() else {
+        return false;
+    };
+    let mut wanted = selected.clone();
+    if !text.is_empty() {
+        wanted.insert(options.len());
+    }
+    match panel {
+        Panel::Review { answers, .. } => review_shows(answers, &[answer_label(item, selected, text)]),
+        Panel::Question { index: shown, focused, checked, other, empty_other, .. } => {
+            *shown == index
+                && *focused == options.len() + 1
+                && *checked == wanted
+                && if text.is_empty() { *empty_other } else { pasted_projection(other, text) }
+        }
+    }
+}
+/// One multi-select question shows no review on Claude Code 2.1.341: Tab
+/// moves the focus to its `Submit` row and Enter there sends the answers. The
+/// older frame still shows its review. Wait for either, read it once more,
+/// and only then send Enter.
+fn submit_single_multi<T: Transport>(
+    io: &mut T,
+    card: &Value,
+    index: usize,
+    selected: &BTreeSet<usize>,
+    text: &str,
+    wanted: &str,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if page_shows_answer(&parse(&io.screen()?, card)?, card, index, selected, text) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("Claude's final review is missing".into());
+        }
+        io.pause();
+    }
+    let panel = parse(&io.screen()?, card)?;
+    if !page_shows_answer(&panel, card, index, selected, text) {
+        return Err("Claude's final review changed".into());
+    }
+    match panel {
+        Panel::Review { .. } => submit_review(io, card, &[wanted.to_owned()]),
+        Panel::Question { .. } => io.key("Enter"),
+    }
+}
 fn selected_options(item: &Value, answer: &Value) -> BTreeSet<usize> {
     item["options"]
         .as_array()
@@ -835,16 +1122,7 @@ fn drive<T: Transport>(io: &mut T, card: &Value, answers: &Value) -> Result<()> 
     let wanted: Vec<_> = items
         .iter()
         .zip(answers)
-        .map(|(item, answer)| {
-            let mut labels: Vec<_> = selected_options(item, answer)
-                .iter()
-                .map(|index| string(&item["options"][*index], "label").to_owned())
-                .collect();
-            if !string(answer, "text").is_empty() {
-                labels.push(string(answer, "text").into());
-            }
-            norm(&labels.join(", "))
-        })
+        .map(|(item, answer)| answer_label(item, &selected_options(item, answer), string(answer, "text")))
         .collect();
     // Even a review that looks identical can contain a native custom answer
     // equal to a preset label. Explicit Submit always reconciles every editor.
@@ -950,6 +1228,9 @@ fn drive<T: Transport>(io: &mut T, card: &Value, answers: &Value) -> Result<()> 
                     return Err("Claude changed the selected Other answer".into());
                 }
                 io.key("Tab")?;
+                if items.len() == 1 {
+                    return submit_single_multi(io, card, index, &selected, text, &wanted[index]);
+                }
             } else {
                 io.key("Enter")?;
                 if items.len() == 1 {
@@ -963,6 +1244,9 @@ fn drive<T: Transport>(io: &mut T, card: &Value, answers: &Value) -> Result<()> 
                 return Err("Claude changed the selected preset answers".into());
             }
             io.key("Tab")?;
+            if items.len() == 1 {
+                return submit_single_multi(io, card, index, &selected, "", &wanted[index]);
+            }
         } else {
             let panel = parse(&io.screen()?, card)?;
             if matches!(panel,Panel::Question{focused:f,..} if f==count) {
@@ -1024,9 +1308,9 @@ fn submit_review<T: Transport>(io: &mut T, card: &Value, wanted: &[String]) -> R
     io.key("Enter")
 }
 
-/// Grow the pane no client views until this recorded question's clipped panel
-/// shows completely (`question_terminal::fit_unviewed`); the exact match in
-/// `available` still decides. Only a question listing calls it.
+/// Grow the pane no client views until this recorded question's clipped or
+/// folded panel shows every row (`question_terminal::fit_unviewed`); the exact
+/// match in `available` still decides. Only a question listing calls it.
 pub(super) fn fit(record: &Value, card: &Value) {
     if string(card, "source") != "hook"
         || record["pending_questions"]
@@ -1039,7 +1323,7 @@ pub(super) fn fit(record: &Value, card: &Value) {
         return;
     };
     if let Ok(screen) = Native::capture(&current) {
-        question_terminal::fit_unviewed(&current, screen, Native::capture, clipped, complete);
+        question_terminal::fit_unviewed(&current, screen, Native::capture, partly_hidden, complete);
     }
 }
 pub(super) fn available(record: &Value, card: &Value) -> Result<()> {
@@ -1053,7 +1337,10 @@ pub(super) fn available(record: &Value, card: &Value) -> Result<()> {
     }
     // Inspection never edits Terminal. Explicit Submit clears/replaces native
     // Other from the authoritative GUI form after per-write identity checks.
-    parse(&Native::capture(&current)?, card)?;
+    let panel = parse(&Native::capture(&current)?, card)?;
+    if card["questions"].as_array().is_some_and(|items| under_other(&panel, items)) {
+        return Err("Select an answer option in Terminal first".into());
+    }
     Ok(())
 }
 pub(super) fn answer(record: &Value, card: &Value, answers: &Value) -> Result<()> {
@@ -1440,22 +1727,20 @@ mod tests {
         }
         out.join("\n") + "\n"
     }
+    // Long tokens force hard splits; numbered-looking text can begin a row.
+    const LONG: [(&str, &str); 6] = [
+        ("Which release should we prepare?", "Which release should we prepare for the contract in /work/example/projects/a-really-long-directory-name/contracts/template.html after step 1. review?"),
+        ("Use stable build", "Use stable build from the release branch, then step 2. Verify the signed tag"),
+        ("Use preview build", "Use preview build, step 1. Build the package 2. Publish the candidate 0123456789abcdef0123456789abcdef0123456789abcdef"),
+        ("Preview", "Preview build from the nightly channel with verification"),
+        ("Integration checks", "Integration checks across the Linux, Arch, macOS and Windows matrix 1. first 2. second"),
+        ("What else should we know?", "What else should we know before the candidate is verified and published?"),
+    ];
+    fn widen(text: &str) -> String {
+        LONG.iter().fold(text.to_owned(), |text, (short, long)| text.replace(short, long))
+    }
     #[test]
     fn recognizes_panels_wrapped_at_any_terminal_width() {
-        // Long tokens force hard splits; numbered-looking text can begin a row.
-        let long = [
-            ("Which release should we prepare?", "Which release should we prepare for the contract in /work/example/projects/a-really-long-directory-name/contracts/template.html after step 1. review?"),
-            ("Use stable build", "Use stable build from the release branch, then step 2. Verify the signed tag"),
-            ("Use preview build", "Use preview build, step 1. Build the package 2. Publish the candidate 0123456789abcdef0123456789abcdef0123456789abcdef"),
-            ("Preview", "Preview build from the nightly channel with verification"),
-            ("Integration checks", "Integration checks across the Linux, Arch, macOS and Windows matrix 1. first 2. second"),
-            ("What else should we know?", "What else should we know before the candidate is verified and published?"),
-        ];
-        let widen = |text: &str| {
-            long.iter().fold(text.to_owned(), |text, (short, long)| {
-                text.replace(short, long)
-            })
-        };
         let short = card();
         let card = json!({"questions":questions::normalize(&serde_json::from_str::<Value>(&widen(&items().to_string())).unwrap()).unwrap(),"tool_call_id":"toolu_native_fixture"});
         let wanted = [
@@ -1517,6 +1802,64 @@ mod tests {
             &wanted[..1]
         ));
         assert!(!review_shows(&["Unit,UI".into()], &["Unit, UI".into()]));
+    }
+    // Claude wraps the tab row by tab names and drops leading legend bindings
+    // on a narrow row. From 82 columns both keep one row, so only the text rows
+    // are re-wrapped here.
+    fn rewrap_tabs(screen: &str, width: usize) -> String {
+        let mut out = Vec::new();
+        for row in screen.lines() {
+            if divider(row.trim())
+                || tab_row(row, Some("")).is_some()
+                || action(row).is_some()
+                || key_hint::parse(row.trim()).is_some()
+                || row.chars().count() <= width
+            {
+                out.push(row.to_owned());
+                continue;
+            }
+            // As `rewrap`: the row keeps its marker column and wraps its text.
+            let chars: Vec<char> = row.chars().collect();
+            let column = chars
+                .iter()
+                .take_while(|c| c.is_whitespace() || "❯│●[]✔.0123456789".contains(**c))
+                .count();
+            let head: String = chars[..column].iter().collect();
+            let next: String = head
+                .chars()
+                .map(|c| if c == '│' { c } else { ' ' })
+                .collect();
+            let text: String = chars[column..].iter().collect();
+            for (i, part) in ink_wrap(text.trim_end(), width - column).into_iter().enumerate() {
+                out.push(format!("{}{part}", if i == 0 { &head } else { &next }));
+            }
+        }
+        out.join("\n") + "\n"
+    }
+    #[test]
+    fn recognizes_2_1_341_pages_wrapped_at_any_terminal_width() {
+        let card = json!({"questions":questions::normalize(&serde_json::from_str::<Value>(&widen(&items().to_string())).unwrap()).unwrap(),"tool_call_id":"toolu_native_fixture"});
+        for fixture in [TABS_SINGLE, TABS_MULTI, TABS_OTHER, TABS_OTHER_FILLED] {
+            let screen = widen(fixture);
+            assert!(rewrap_tabs(&screen, 82).lines().count() > screen.lines().count(), "{fixture}");
+            let expected = parse(&screen, &card).unwrap();
+            for width in 82..=160 {
+                let wrapped = rewrap_tabs(&screen, width);
+                assert_eq!(parse(&wrapped, &card).unwrap(), expected, "{width}\n{wrapped}");
+            }
+        }
+        // A gutter before each row of a long question follows it to every width.
+        let four = four();
+        let expected = parse(TABS_GUTTER, &four).unwrap();
+        for width in 82..=160 {
+            let wrapped = rewrap_tabs(TABS_GUTTER, width);
+            assert_eq!(parse(&wrapped, &four).unwrap(), expected, "{width}\n{wrapped}");
+        }
+        // Wrapping never hides a changed option or question.
+        let screen = widen(TABS_SINGLE);
+        for (from, to) in [("template.html", "template.htm"), ("1. Stable", "1. Stable build"), ("step 2.", "step 3.")] {
+            assert!(parse(&rewrap_tabs(&screen.replace(from, to), 82), &card).is_err(), "{from}");
+        }
     }
     fn other_screen(text: &str) -> String {
         include_str!("../../tests/fixtures/claude-question-other.txt")
@@ -2036,5 +2379,526 @@ mod tests {
         changed["toolUseResult"]["questions"][0]["question"] = json!("Changed request");
         fs::write(&path, format!("{changed}\n")).unwrap();
         assert!(response(&record, &card).is_err());
+    }
+
+    // Claude Code 2.1.341: a tab row under a rule, a legend of key hints, no closing rule.
+    const TABS_SINGLE: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-single-2.1.341.txt");
+    const TABS_ONE: &str = include_str!("../../tests/fixtures/claude-question-tabs-one-2.1.341.txt");
+    const TABS_MULTI: &str = include_str!("../../tests/fixtures/claude-question-tabs-multi-2.1.341.txt");
+    const TABS_REVIEW: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-review-2.1.341.txt");
+    const TABS_80_OTHER: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-80x24-other-2.1.341.txt");
+    const TABS_CLIPPED: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-clipped-80x24-2.1.341.txt");
+    const FOLDED_346: &str = include_str!("../../tests/fixtures/claude-question-folded-80x24-2.1.346.txt");
+    const TALL_346: &str = include_str!("../../tests/fixtures/claude-question-tall-80x30-2.1.346.txt");
+    // The native suite's tall question: one multi-select question whose
+    // descriptions wrap in an 80-column pane.
+    fn tall() -> Value {
+        let items: Value = serde_json::from_str(r#"
+[
+ {
+  "question": "Which release should we prepare?",
+  "header": "Провайдер",
+  "multiSelect": true,
+  "options": [
+   {
+    "label": "API-ключи",
+    "description": "Любой провайдер из списка (Z.AI, OpenRouter, DeepSeek и другие): ввести, заменить или удалить ключ на выбранной машине. Дополнительные поля провайдер описывает сам."
+   },
+   {
+    "label": "Вход через браузер",
+    "description": "Подписки: показываем ссылку и код, вход выполняется в своём браузере, даже если машина удалённая. Для этого нужен запущенный сервер на той машине."
+   },
+   {
+    "label": "Свои адреса",
+    "description": "Свой совместимый адрес (локальная модель, корпоративный прокси): URL, ключ и список моделей, которые появятся в выборе модели. Адрес проверяется перед сохранением: неподдерживаемый протокол отмечается рядом с провайдером, а изменение вступает в силу после перезапуска на выбранной машине и сохраняется в её журнале настроек."
+   },
+   {
+    "label": "Копировать на другую машину",
+    "description": "Перенести уже настроенного провайдера с одной машины на другую без повторного ввода ключа, с подтверждением на обеих сторонах. Перенос затрагивает только выбранного провайдера, сохраняет адреса и ключи остальных машин и записывает в журнал время, источник и результат переноса, чтобы администратор мог проверить каждую копию позднее."
+   }
+  ]
+ }
+]"#)
+        .unwrap();
+        json!({"questions":questions::normalize(&items).unwrap(),"tool_call_id":"toolu_native_fixture"})
+    }
+    #[test]
+    fn a_folded_question_of_2_1_346_is_not_fully_visible_until_the_pane_grows() {
+        let tall = tall();
+        // In a short pane Claude Code 2.1.346 folds the options under count rows
+        // instead of drawing the panel taller than the pane: top and legend show.
+        assert!(complete(FOLDED_346) && !clipped(FOLDED_346));
+        assert!(folded(FOLDED_346), "{FOLDED_346}");
+        assert!(partly_hidden(FOLDED_346));
+        assert_eq!(
+            parse(FOLDED_346, &tall).unwrap_err(),
+            "Claude's question is not fully visible. Open Terminal to check it."
+        );
+        // After the pane grew every option shows, and the page reads like 2.1.341's.
+        assert!(!folded(TALL_346) && !partly_hidden(TALL_346) && complete(TALL_346));
+        assert!(matches!(parse(TALL_346, &tall).unwrap(),
+            Panel::Question { index: 0, focused: 0, checked, other, empty_other: false, caret: None }
+            if checked.is_empty() && other == "Type something else"), "{TALL_346}");
+        // The older frame's clipped page and every complete page are not folded.
+        assert!(!folded(TABS_CLIPPED));
+        for screen in [TABS_SINGLE, TABS_MULTI, TABS_REVIEW, TABS_80_OTHER] {
+            assert!(!folded(screen) && !partly_hidden(screen), "{screen}");
+        }
+        // A count row alone is no panel.
+        assert!(!folded("    ↓ 3 more\n\n  esc to cancel\n"));
+    }
+    #[test]
+    fn the_2_1_341_frame_runs_from_its_rule_to_its_legend() {
+        for screen in [TABS_SINGLE, TABS_ONE, TABS_MULTI, TABS_REVIEW, TABS_80_OTHER] {
+            assert!(complete(screen), "{screen}");
+            assert!(!clipped(screen), "{screen}");
+        }
+        // Taller than its pane: the legend shows and the tab row does not.
+        assert!(clipped(TABS_CLIPPED));
+        assert!(!complete(TABS_CLIPPED));
+        // The tab row without the rule above it is clipped as well.
+        let unruled: String = TABS_SINGLE
+            .lines()
+            .filter(|row| !divider(row.trim()))
+            .map(|row| format!("{row}\n"))
+            .collect();
+        assert!(clipped(&unruled));
+        assert!(!complete(&unruled));
+        // A rule without a tab row and an empty screen are no panel.
+        for screen in [
+            String::new(),
+            "❯ Ask questions with the tool now.\n".to_owned(),
+            format!("{}\nAsk questions with the tool now.\n\n1. Yes", "─".repeat(80)),
+        ] {
+            assert!(!clipped(&screen) && !complete(&screen), "{screen}");
+        }
+        // A legend without the tab row above it is a clipped panel, never a complete one.
+        for screen in [" esc to cancel\n".to_owned(), format!("{}\n esc to cancel", "─".repeat(80))] {
+            assert!(clipped(&screen) && !complete(&screen), "{screen}");
+        }
+        // On a narrow row the legend loses its leading binding and still ends the panel.
+        assert!(TABS_80_OTHER
+            .contains("enter to submit · ctrl+g to edit in VS Code · esc to cancel"));
+    }
+    #[test]
+    fn a_tab_row_and_a_legend_are_known_by_their_shape() {
+        for (row, header, layout) in [
+            ("←  ☐ Release  ☐ Checks  ✔ Submit  →", None, Some(Layout::Classic)),
+            ("☐ Release", Some("Release"), Some(Layout::Classic)),
+            ("☒ Release", Some("Release"), Some(Layout::Classic)),
+            ("☐ Release", Some("Checks"), None),
+            ("☐ Release", None, None),
+        ] {
+            assert_eq!(tab_row(row, header), layout, "{row} {header:?}");
+        }
+        for row in [
+            "Ask",
+            "Ask · Release",
+            "Ask  Release   Checks ✔   Notes   Submit",
+            "Ask · Provider and release channel settings",
+        ] {
+            assert_eq!(tab_row(row, None), Some(Layout::Tabs), "{row}");
+            assert_eq!(tab_row(&format!("  {row}  "), None), Some(Layout::Tabs), "{row}");
+        }
+        for row in [
+            "",
+            "Ask questions with the tool now.",
+            "❯ Ask questions with the tool now.",
+            "   Notes   Extras   Submit",
+            "Asking  for more",
+            "AskMe  something",
+            "Ask·Release",
+        ] {
+            assert_eq!(tab_row(row, None), None, "{row}");
+        }
+        let rows = |screen: &str| {
+            screen
+                .trim()
+                .lines()
+                .map(|row| row.trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        // One block after a blank row, wrapped anywhere, or with leading bindings dropped.
+        for legend_text in [
+            "↑/↓ to navigate · enter to select · esc to cancel",
+            "enter to submit · ctrl+g to edit in VS Code · esc to\ncancel",
+            "enter to confirm · ctrl+g\nto edit in VS Code · esc\nto cancel",
+        ] {
+            let screen = format!(
+                "{} \n Ask · Release\n\n Question?\n\n❯ 1. Yes\n 2. No\n\n{legend_text}",
+                "─".repeat(30)
+            );
+            let rows = rows(&screen);
+            assert_eq!(
+                legend(&rows),
+                Some(rows.len() - legend_text.lines().count()),
+                "{legend_text}"
+            );
+            assert!(panel_bottom(&rows), "{legend_text}");
+        }
+        // No legend: another text, a hint without Esc, or a status row after the panel across a
+        // blank row. The older review's closing prompt ends a panel without being a legend.
+        for (tail, bottom) in [
+            ("Ready to submit your answers?", true),
+            ("enter to select · tab to amend", false),
+            ("esc to cancel\n\n✻ Waiting for 5s", false),
+        ] {
+            let screen = format!(
+                "{} \n Ask · Release\n\n Question?\n\n❯ 1. Yes\n 2. No\n\n{tail}",
+                "─".repeat(30)
+            );
+            assert_eq!(legend(&rows(&screen)), None, "{tail}");
+            assert_eq!(panel_bottom(&rows(&screen)), bottom, "{tail}");
+        }
+        // A folded panel prints its count where the blank row was: the last rows alone are the
+        // legend.
+        let folded = rows(&format!(
+            "{}\n❯ 1. Yes\n 2. No\n ↑ 12 more lines\n  ↑/↓ to navigate · space to toggle · esc to cancel",
+            "─".repeat(30)
+        ));
+        assert_eq!(legend(&folded), Some(folded.len() - 1));
+        assert!(clipped(
+            "↑ 12 more lines\n  ↑/↓ to navigate · space to toggle · esc to cancel\n"
+        ));
+    }
+    // One question, with or without multi-select.
+    fn one(multi: bool) -> Value {
+        let mut item = json!({"question":"Which release should we prepare?","header":"Release","options":[
+            {"label":"Stable","description":"Use stable build"},{"label":"Preview","description":"Use preview build"}]});
+        if multi {
+            item["multiSelect"] = json!(true);
+        }
+        json!({"questions":questions::normalize(&json!([item])).unwrap(),"tool_call_id":"toolu_native_fixture"})
+    }
+    // Four questions, the third one long, as the wrapped native fixture.
+    fn four() -> Value {
+        json!({"questions":questions::normalize(&json!([items()[0], items()[1],
+            {"question":"What else should we know? Compare /work/example/projects/a-really-long-directory-name/contracts/template-with-a-long-name.html after step 1. review.",
+             "header":"Notes","options":[{"label":"Nothing","description":"No extra notes"},{"label":"Later","description":"Discuss later"}]},
+            {"question":"Which extra checks should we include?","header":"Extras","multiSelect":true,
+             "options":[{"label":"Mac","description":"Check macOS"},{"label":"Linux","description":"Check Linux"}]}])).unwrap(),
+            "tool_call_id":"toolu_native_fixture"})
+    }
+    const TABS_OTHER: &str = include_str!("../../tests/fixtures/claude-question-tabs-other-2.1.341.txt");
+    const TABS_OTHER_FILLED: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-other-filled-2.1.341.txt");
+    const TABS_COMMITTED: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-committed-2.1.341.txt");
+    const TABS_NEXT: &str = include_str!("../../tests/fixtures/claude-question-tabs-next-2.1.341.txt");
+    const TABS_60: &str = include_str!("../../tests/fixtures/claude-question-tabs-60-2.1.341.txt");
+    const TABS_30: &str = include_str!("../../tests/fixtures/claude-question-tabs-30-2.1.341.txt");
+    const TABS_GUTTER: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-gutter-2.1.341.txt");
+    const TABS_80_OTHER_TEXT: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-80-other-2.1.341.txt");
+    #[test]
+    fn recognizes_2_1_341_question_pages() {
+        let card = card();
+        // A committed capture has no styling: its hint is text, as on the 2.1.289 frame.
+        assert!(matches!(parse(TABS_SINGLE, &card).unwrap(), Panel::Question { index: 0, focused: 0, checked, other, empty_other: false, caret: None }
+            if checked.is_empty() && other == "Type something else"));
+        assert!(matches!(parse(TABS_ONE, &one(false)).unwrap(), Panel::Question { index: 0, focused: 0, empty_other: false, .. }));
+        assert!(matches!(parse(TABS_MULTI, &card).unwrap(), Panel::Question { index: 1, focused: 0, checked, .. } if checked == BTreeSet::from([0])));
+        assert!(matches!(parse(TABS_OTHER, &one(false)).unwrap(), Panel::Question { index: 0, focused: 2, checked: _, other, empty_other: false, caret: None }
+            if other == "Type something else"));
+        assert!(matches!(parse(TABS_OTHER_FILLED, &card).unwrap(), Panel::Question { index: 0, focused: 2, other, empty_other: false, .. } if other == "hello"));
+        assert!(matches!(parse(TABS_COMMITTED, &card).unwrap(), Panel::Question { index: 0, focused: 0, checked, .. } if checked == BTreeSet::from([0])));
+        assert!(!same_panel(TABS_SINGLE, TABS_COMMITTED, &card));
+        // The common 80x24 pane shows the whole page.
+        assert!(matches!(parse(TABS_80_OTHER, &one(false)).unwrap(), Panel::Question { index: 0, focused: 2, other, .. }
+            if other == "Type something else"));
+        // The legend is read by its bindings: other words for them end the same page.
+        let reworded = TABS_SINGLE.replace("enter to select · esc to cancel", "return to pick · escape to leave");
+        assert!(same_panel(TABS_SINGLE, &reworded, &card));
+        // The same page at 60 and 30 columns, with the tab row and the legend wrapped.
+        for screen in [TABS_60, TABS_30] {
+            assert!(matches!(parse(screen, &card).unwrap(), Panel::Question { index: 1, focused: 3, checked, other, .. }
+                if checked.is_empty() && other == "Type something else"), "{screen}");
+            assert!(complete(screen) && !clipped(screen), "{screen}");
+        }
+        // A gutter before each row of a long question is decoration only.
+        assert!(matches!(parse(TABS_GUTTER, &four()).unwrap(), Panel::Question { index: 2, focused: 0, empty_other: false, .. }));
+        // A draft wrapped under the editor's text column keeps both rows and its indentation.
+        assert!(matches!(parse(TABS_80_OTHER_TEXT, &card).unwrap(), Panel::Question { index: 1, focused: 3, checked, other, .. }
+            if checked == BTreeSet::from([3]) && other.lines().count() == 2 && other.starts_with("xxxx") && other.contains('\n')));
+        for (from, to) in [("Compare", "Compare now"), ("template-with-a-long-name.html", "template-with-a-long-name.htm"), ("Discuss later", "Later")] {
+            assert!(parse(&TABS_GUTTER.replace(from, to), &four()).is_err(), "{from}");
+        }
+    }
+    #[test]
+    fn refuses_changed_clipped_or_unfocused_2_1_341_question_pages() {
+        let card = card();
+        for changed in [
+            TABS_SINGLE.replace("Which release should we prepare?", "Another question?"),
+            TABS_SINGLE.replace("Use preview build", "Different description"),
+            TABS_SINGLE.replace("2. Preview", "2. Other choice"),
+            TABS_SINGLE.replace("❯ 1.", "  1."),
+            TABS_SINGLE.replace(" · esc to cancel", ""),
+            TABS_SINGLE.replace("    3. Type something else\n", ""),
+            TABS_SINGLE.replace("    3. Type something else\n", "    3. Type something else\n  unexpected row\n"),
+            TABS_MULTI.replace("❯ 1. [✔] Unit", "❯ 1. [x] Unit"),
+            TABS_30.replace("❯ 4. [ ] Type something else", "    4. [ ] Type something else"),
+            // The tab row without its rule is no panel.
+            TABS_SINGLE.lines().filter(|row| !divider(row.trim())).map(|row| format!("{row}\n")).collect::<String>(),
+        ] {
+            assert!(parse(&changed, &card).is_err(), "{changed}");
+        }
+        // Clipped by a short pane: its top is off screen and nothing is sent.
+        assert_eq!(parse(TABS_CLIPPED, &one(true)).unwrap_err(), "Claude's question is not fully visible. Open Terminal to check it.");
+        // The focus on the row under Other is read as no option: one past the last option.
+        assert!(matches!(parse(TABS_NEXT, &card).unwrap(), Panel::Question { index: 1, focused: 4, checked, .. } if checked.is_empty()));
+    }
+    #[test]
+    fn an_empty_editor_is_known_by_its_styling_not_its_words() {
+        let card = card();
+        // The caret on the first letter; unfocused, secondary gray; a committed answer, its mark removed first.
+        for hint in ["\x1b[7mT\x1b[0;2mype something else\x1b[0m", "\x1b[38;5;246mType something else\x1b[39m",
+            "\x1b[2mWrite your own answer\x1b[0m", "\x1b[38;5;246mWrite your own answer \x1b[38;5;114m✔\x1b[39m"] {
+            let screen = TABS_OTHER_FILLED.replace("hello", hint);
+            assert!(matches!(parse(&screen, &card).unwrap(), Panel::Question { index: 0, focused: 2, empty_other: true, .. }), "{hint:?}");
+        }
+        // A draft is not empty, whatever it spells: typed text has no secondary style.
+        for draft in ["Type something else", "Type something", "Write your own answer", "x\x1b[7m \x1b[0m",
+            "\x1b[7mT\x1b[0mype something else", "Type something.\x1b[7m \x1b[0m"] {
+            let screen = TABS_OTHER_FILLED.replace("hello", draft);
+            assert!(matches!(parse(&screen, &card).unwrap(), Panel::Question { empty_other: false, .. }), "{draft:?}");
+            // A paste into it never shows the pasted text alone.
+            assert!(!pasted_projection(draft, "GUI   authoritative answer"), "{draft:?}");
+        }
+        // A committed single answer: the caret sits before the green mark.
+        let committed = TABS_OTHER_FILLED.replace("hello", "hello\x1b[7m \x1b[0m \x1b[38;5;114m✔\x1b[39m");
+        assert!(matches!(parse(&committed, &card).unwrap(), Panel::Question { index: 0, focused: 2, other, checked, empty_other: false, caret }
+            if other == "hello" && checked == BTreeSet::from([2]) && caret == Some(Caret { row: 0, column: 5, line_end: true })));
+        // The same text without that style is a literal draft.
+        assert!(matches!(parse(&TABS_OTHER_FILLED.replace("hello", "hello ✔"), &card).unwrap(),
+            Panel::Question { other, checked, .. } if other == "hello ✔" && checked.is_empty()));
+    }
+    // Claude prints `Not answered` in its secondary gray; a committed capture has no styling.
+    fn gray(screen: &str) -> String {
+        screen.replace("Not answered", "\x1b[38;5;246mNot answered\x1b[39m")
+    }
+    const TABS_REVIEW_UNANSWERED: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-review-unanswered-2.1.341.txt");
+    const TABS_REVIEW_LONG: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-review-long-2.1.341.txt");
+    #[test]
+    fn recognizes_2_1_341_reviews() {
+        let card = card();
+        assert_eq!(parse(TABS_REVIEW, &card).unwrap(), Panel::Review { answers: vec!["Preview".into(), "Unit, UI".into(), "Привет from Zerus".into()], focused: 0 });
+        // A question without an answer is no answer; the placeholder words alone are text.
+        assert_eq!(parse(&gray(TABS_REVIEW_UNANSWERED), &card).unwrap(), Panel::Review { answers: vec![String::new(); 3], focused: 0 });
+        assert_eq!(parse(TABS_REVIEW_UNANSWERED, &card).unwrap(), Panel::Review { answers: vec!["Not answered".into(); 3], focused: 0 });
+        assert!(matches!(parse(&TABS_REVIEW.replace("❯ 1. Submit answers\n    2. Cancel", "    1. Submit answers\n❯ 2. Cancel"), &card).unwrap(), Panel::Review { focused: 1, .. }));
+        // A long answer keeps its wrapped rows.
+        let long = parse(&gray(TABS_REVIEW_LONG), &four()).unwrap();
+        let Panel::Review { answers, focused } = &long else { panic!("{long:?}") };
+        assert_eq!((answers.len(), *focused), (4, 0));
+        assert!(answers[1..].iter().all(String::is_empty));
+        assert!(review_shows(answers, &[format!("{} {}", "x".repeat(60), "y".repeat(60)), String::new(), String::new(), String::new()]));
+        assert!(!review_shows(answers, &[format!("{} {}", "x".repeat(60), "z".repeat(60)), String::new(), String::new(), String::new()]));
+        assert!(!review_shows(answers, &["Not answered".to_owned(), String::new(), String::new(), String::new()]));
+    }
+    #[test]
+    fn refuses_changed_missing_or_unfocused_2_1_341_reviews() {
+        let card = card();
+        let cancel = "❯ 1. Submit answers\n    2. Cancel";
+        for changed in [
+            TABS_REVIEW.replace("Release:", "Releases:"),
+            TABS_REVIEW.replace("Checks:   Unit, UI\n", ""),
+            TABS_REVIEW.replace("    2. Cancel\n", ""),
+            TABS_REVIEW.replace("❯ 1. Submit answers", "  1. Submit answers"),
+            TABS_REVIEW.replace(cancel, "    1. Submit answers\n❯ 2. Cancel\n❯ 1. Submit answers"),
+            TABS_REVIEW.replace("Submit answers", "Send answers"),
+            format!("{TABS_REVIEW}  2. Cancel\n"),
+            TABS_REVIEW.replace(cancel, "❯ 1. Submit answers\n    2. Cancel\n  later row"),
+            // No blank row between the last answer and the controls.
+            TABS_REVIEW.replace("Привет from Zerus\n\n", "Привет from Zerus\n"),
+        ] {
+            assert!(parse(&changed, &card).is_err(), "{changed}");
+        }
+        // Without its legend the review's bottom is not on screen.
+        let cut = TABS_REVIEW.replace("  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n", "");
+        assert!(parse(&cut, &card).is_err());
+        assert!(!clipped(&cut) && !complete(&cut));
+        // The rule without the tab row is clipped: nothing is answered from it.
+        let unruled: String = TABS_REVIEW.lines().filter(|row| !divider(row.trim())).map(|row| format!("{row}\n")).collect();
+        assert!(clipped(&unruled) && parse(&unruled, &card).is_err());
+        // Nothing reaches Enter from a review that shows another answer.
+        let mut io = ClearingFixture::new(TABS_REVIEW.replace("Preview", "Stable"), vec![]);
+        assert!(submit_review(&mut io, &card, &["Stable".into(), "Unit, UI".into(), "Привет from Zerus".into()]).is_ok());
+        let mut io = ClearingFixture::new(TABS_REVIEW.replace("Preview", "Stable"), vec![]);
+        assert!(submit_review(&mut io, &card, &["Preview".into(), "Unit, UI".into(), "Привет from Zerus".into()]).is_err());
+        assert!(io.keys.is_empty());
+        // The focus on Cancel moves up first, as on the classic review.
+        let mut io = ClearingFixture::new(TABS_REVIEW.replace(cancel, "    1. Submit answers\n❯ 2. Cancel"), vec![("Up", TABS_REVIEW.to_owned())]);
+        submit_review(&mut io, &card, &["Preview".into(), "Unit, UI".into(), "Привет from Zerus".into()]).unwrap();
+        assert_eq!(io.keys, ["Up", "Enter"]);
+    }
+    #[test]
+    fn a_review_is_known_by_its_controls_and_the_placeholder_by_its_style() {
+        // An option spelled like the placeholder is an answer when it is not in the placeholder style.
+        let mut literal = card();
+        literal["questions"][0]["options"][0]["label"] = json!("Not answered");
+        let shown = TABS_REVIEW.replace("  Release:  Preview", "  Release:  Not answered");
+        assert_eq!(parse(&shown, &literal).unwrap(), Panel::Review { answers: vec!["Not answered".into(), "Unit, UI".into(), "Привет from Zerus".into()], focused: 0 });
+        // In that style it is no answer, and the review differs from the request.
+        assert_eq!(parse(&gray(&shown), &literal).unwrap(), Panel::Review { answers: vec![String::new(), "Unit, UI".into(), "Привет from Zerus".into()], focused: 0 });
+        // A question page whose question begins like a review row is a question page.
+        let mut asks = card();
+        asks["questions"][0]["question"] = json!("Release: which one should we prepare?");
+        assert!(matches!(parse(&TABS_SINGLE.replace("Which release should we prepare?", "Release: which one should we prepare?"), &asks).unwrap(), Panel::Question { index: 0, .. }));
+        // An empty header is `Q<n>`.
+        let mut unnamed = card();
+        unnamed["questions"][0]["header"] = json!("");
+        let renamed = TABS_REVIEW.replace("Release:", "Q1:");
+        assert!(matches!(parse(&renamed, &unnamed).unwrap(), Panel::Review { answers, .. } if answers[0] == "Preview"));
+        assert!(parse(&renamed, &card()).is_err());
+    }
+    const TABS_DRAFT_LINES: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-draft-lines-2.1.341.txt");
+    #[test]
+    fn a_draft_line_that_shows_only_the_caret_is_an_editor_row() {
+        let card = card();
+        // Two typed lines, the caret after the second.
+        let two = TABS_DRAFT_LINES.replace("       Second line\n", "       Second line\x1b[7m \x1b[0m\n");
+        assert!(matches!(parse(&two, &card).unwrap(), Panel::Question { index: 0, focused: 2, checked: _, other, empty_other: false,
+            caret: Some(Caret { row: 1, column: 18, line_end: true }) } if other == "First line\n       Second line"));
+        // C-u on the last line leaves it blank with the caret on it: the draft keeps that line.
+        let blank = TABS_DRAFT_LINES.replace("       Second line\n", "       \x1b[7m \x1b[0m\n");
+        assert!(matches!(parse(&blank, &card).unwrap(), Panel::Question { index: 0, focused: 2, checked: _, other, empty_other: false,
+            caret: Some(Caret { row: 1, column: 7, line_end: true }) } if other == "First line\n       "));
+        assert!(complete(&blank) && !clipped(&blank));
+        // The engine clears every line from that frame.
+        let one = TABS_DRAFT_LINES.replace("\n       Second line", "\x1b[7m \x1b[0m");
+        let empty = TABS_DRAFT_LINES.replace("❯ 3. First line\n       Second line", "❯ 3. \x1b[7mT\x1b[0;2mype something else\x1b[0m");
+        for (start, after_keys, keys) in [
+            (&blank, vec![("C-u", one.clone()), ("C-u", empty.clone())], vec!["C-u", "C-u"]),
+            (&two, vec![("C-u", blank.clone()), ("C-u", one.clone()), ("C-u", empty.clone())], vec!["C-u", "C-u", "C-u"]),
+        ] {
+            let mut io = ClearingFixture::new(start.clone(), after_keys);
+            clear_other(&mut io, &card, 0).unwrap();
+            assert_eq!(io.keys, keys);
+            assert!(io.pastes.is_empty());
+        }
+    }
+    const TABS_BLANK_LINES: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-blank-lines-2.1.341.txt");
+    #[test]
+    fn every_blank_line_of_a_draft_is_read_before_the_legend() {
+        let card = card();
+        let caret = "\x1b[7m \x1b[0m";
+        let blank_lines = "❯ 3.\n\n\n\n";
+        // A draft of two newlines with the caret at the start of its second line. The
+        // third line is a blank row like the one before the legend: only their count
+        // tells that exactly one of them parts the editor from the legend.
+        let two = TABS_BLANK_LINES.replace(blank_lines, &format!("❯ 3.\n       {caret}\n\n\n"));
+        assert!(matches!(parse(&two, &card).unwrap(), Panel::Question { index: 0, focused: 2, checked: _, other, empty_other: false,
+            caret: Some(Caret { row: 1, column: 7, line_end: true }) } if other.split('\n').count() == 3));
+        // The caret at the end of the last line.
+        let last = TABS_BLANK_LINES.replace(blank_lines, &format!("❯ 3.\n\n       {caret}\n\n"));
+        assert!(matches!(parse(&last, &card).unwrap(), Panel::Question { index: 0, focused: 2, checked: _, other, empty_other: false,
+            caret: Some(Caret { row: 2, column: 7, line_end: true }) } if other.split('\n').count() == 3));
+        // One C-u leaves one newline, with the caret on the first line: the editor is not empty.
+        let one = TABS_BLANK_LINES.replace(blank_lines, &format!("❯ 3. {caret}\n\n\n"));
+        assert!(matches!(parse(&one, &card).unwrap(), Panel::Question { index: 0, focused: 2, checked: _, other, empty_other: false,
+            caret: Some(Caret { row: 0, column: 0, line_end: true }) } if other.split('\n').count() == 2));
+        // The blank row before the legend is no line of a draft that ends with text.
+        assert!(matches!(parse(TABS_OTHER_FILLED, &card).unwrap(), Panel::Question { other, .. } if other == "hello"));
+        // The engine crosses that newline before it clears the last line.
+        let crossed = TABS_BLANK_LINES.replace(blank_lines, &format!("❯ 3.\n       {caret}\n\n"));
+        let empty = TABS_BLANK_LINES.replace(blank_lines, &format!("❯ 3. {caret}\n\n"));
+        let mut io = ClearingFixture::new(one.clone(), vec![("C-u", one.clone()), ("Right", crossed), ("C-u", empty)]);
+        clear_other(&mut io, &card, 0).unwrap();
+        assert_eq!(io.keys, ["C-u", "Right", "C-u"]);
+    }
+    const TABS_ONE_MULTI: &str =
+        include_str!("../../tests/fixtures/claude-question-tabs-one-multi-2.1.341.txt");
+    // The captured page with other checks and the focus on the first option
+    // (0), the second (1), Other (2), Submit (3) or nowhere.
+    fn one_multi_page(checks: [&str; 2], focus: Option<usize>) -> String {
+        let page = TABS_ONE_MULTI
+            .replace("1. [✔] Stable", &format!("1. {} Stable", checks[0]))
+            .replace("2. [ ] Preview", &format!("2. {} Preview", checks[1]))
+            .replace("❯    Submit", "     Submit");
+        match focus {
+            Some(0) => page.replace("  1. ", "❯ 1. "),
+            Some(1) => page.replace("  2. ", "❯ 2. "),
+            Some(2) => page.replace("  3. [ ] ", "❯ 3. [ ] "),
+            Some(_) => page.replace("     Submit", "❯    Submit"),
+            None => page,
+        }
+    }
+    const GRAY_HINT: &str = "\x1b[38;5;246mType something else\x1b[39m";
+    #[test]
+    fn one_multi_select_question_is_answered_from_its_page_on_2_1_341() {
+        let card = one(true);
+        let page = |checks: [&str; 2], focus: Option<usize>| one_multi_page(checks, focus).replace("Type something else", GRAY_HINT);
+        let answers = json!([{"question_id":"q_0","selected_option_ids":["opt_0_0","opt_0_1"],"text":""}]);
+        // Down to Other proves its editor empty; Up leaves it before the digits; Tab focuses Submit.
+        let mut io = ClearingFixture::new(page(["[ ]", "[ ]"], Some(0)), vec![
+            ("Down", page(["[ ]", "[ ]"], Some(1))), ("Down", page(["[ ]", "[ ]"], Some(2))), ("Up", page(["[ ]", "[ ]"], Some(1))),
+            ("1", page(["[✔]", "[ ]"], Some(1))), ("2", page(["[✔]", "[✔]"], Some(1))), ("Tab", page(["[✔]", "[✔]"], Some(3)))]);
+        drive(&mut io, &card, &answers).unwrap();
+        assert_eq!(io.keys, ["Down", "Down", "Up", "1", "2", "Tab", "Enter"]);
+        assert!(io.pastes.is_empty());
+        // Checked already: the two passes switch them off and on again before Tab and Enter.
+        let mut io = ClearingFixture::new(page(["[✔]", "[✔]"], Some(0)), vec![
+            ("Down", page(["[✔]", "[✔]"], Some(1))), ("Down", page(["[✔]", "[✔]"], Some(2))), ("Up", page(["[✔]", "[✔]"], Some(1))),
+            ("1", page(["[ ]", "[✔]"], Some(1))), ("2", page(["[ ]", "[ ]"], Some(1))),
+            ("1", page(["[✔]", "[ ]"], Some(1))), ("2", page(["[✔]", "[✔]"], Some(1))), ("Tab", page(["[✔]", "[✔]"], Some(3)))]);
+        drive(&mut io, &card, &answers).unwrap();
+        assert_eq!(io.keys, ["Down", "Down", "Up", "1", "2", "1", "2", "Tab", "Enter"]);
+    }
+    #[test]
+    fn enter_is_sent_only_from_a_page_that_shows_the_answer() {
+        let card = one(true);
+        let selected = BTreeSet::from([0]);
+        let page = |checks: [&str; 2], focus: Option<usize>| one_multi_page(checks, focus).replace("Type something else", GRAY_HINT);
+        let editor = |shown: &str, text: &str| shown.replace(&format!("  3. [ ] {GRAY_HINT}"), &format!("  3. [ ] {text}"));
+        let checked_other = |shown: &str| shown.replace("  3. [ ] ", "  3. [✔] ");
+        for (shown, text, ready) in [
+            (page(["[✔]", "[ ]"], Some(3)), "", true),
+            (page(["[✔]", "[ ]"], Some(3)).replace(GRAY_HINT, "\x1b[38;5;246m\x1b[39m"), "", true),
+            (page(["[ ]", "[ ]"], Some(3)), "", false),
+            (page(["[✔]", "[✔]"], Some(3)), "", false),
+            (page(["[✔]", "[ ]"], Some(0)), "", false),
+            (editor(&page(["[✔]", "[ ]"], Some(3)), "Type something else"), "", false),
+            (editor(&page(["[✔]", "[ ]"], Some(3)), "hello"), "", false),
+            (checked_other(&editor(&page(["[✔]", "[ ]"], Some(3)), "hello")), "hello", true),
+            (editor(&page(["[✔]", "[ ]"], Some(3)), "hello"), "hello", false),
+            (checked_other(&editor(&page(["[ ]", "[ ]"], Some(3)), "hello")), "hello", false),
+            (checked_other(&editor(&page(["[✔]", "[ ]"], Some(3)), "hellx")), "hello", false),
+        ] {
+            assert_eq!(page_shows_answer(&parse(&shown, &card).unwrap(), &card, 0, &selected, text), ready, "{shown:?} {text:?}");
+        }
+        // From a page that never shows the answer nothing is sent.
+        let mut io = ClearingFixture::new(page(["[ ]", "[ ]"], Some(3)), vec![]);
+        assert!(submit_single_multi(&mut io, &card, 0, &selected, "", "Stable").is_err());
+        assert!(io.keys.is_empty());
+    }
+    #[test]
+    fn one_multi_select_question_keeps_its_review_on_the_older_frame() {
+        let card = windows_review_card();
+        let screen = include_str!("../../tests/fixtures/claude-question-review-windows-2.1.332.txt");
+        let selected = BTreeSet::from([0, 2]);
+        let mut io = ClearingFixture::new(screen.into(), vec![]);
+        submit_single_multi(&mut io, &card, 0, &selected, "", "API-ключи, Свои адреса").unwrap();
+        assert_eq!(io.keys, ["Enter"]);
+        let mut io = ClearingFixture::new(screen.replace("API-ключи, Свои адреса", "Вход через браузер"), vec![]);
+        assert!(submit_single_multi(&mut io, &card, 0, &selected, "", "API-ключи, Свои адреса").is_err());
+        assert!(io.keys.is_empty());
+        assert!(!page_shows_answer(&parse(screen, &card).unwrap(), &card, 0, &BTreeSet::from([0]), ""));
+    }
+    #[test]
+    fn the_focus_under_other_sends_no_key() {
+        for (screen, card) in [(TABS_NEXT.to_owned(), card()), (TABS_ONE_MULTI.to_owned(), one(true))] {
+            let mut io = ClearingFixture::new(screen.clone(), vec![]);
+            assert_eq!(goto(&mut io, &card, 0).unwrap_err(), "Select an answer option in Terminal first");
+            assert!(io.keys.is_empty());
+        }
     }
 }

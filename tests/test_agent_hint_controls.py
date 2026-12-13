@@ -396,6 +396,77 @@ class HintFixtureControls(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 fixture.startup_answer(state(item), binding, set())
 
+    def test_the_harness_answers_the_universal_notice_only_by_its_exact_shape(self):
+        def notice(**changes):
+            item = dict(source='native_prompt', question_id='native-prompt:' + 'e' * 64, question_hash='e' * 64,
+                        can_answer=True, answer_transport='claude_tui', tool_call_id='native_prompt', run_id='run',
+                        agent_id='main', conversation_id=None, answer_unavailable_reason='',
+                        questions=[dict(id='prompt', header='Terminal', question='Security notes:', body='Notes',
+                                        multi_select=False, allow_other=False, options=[dict(id='continue', label='Continue')])])
+            item.update(changes)
+            return item
+        binding = dict(run_id='run', agent='claude', conversation_id=None)
+        selected = fixture.startup_answer(state(notice()), binding, set())
+        self.assertEqual(selected[2], dict(question_id='prompt', selected_option_ids=['continue'], text=''))
+        for change in ('agent', 'transport', 'tool', 'item', 'header', 'title', 'option', 'second option', 'labels'):
+            item = notice()
+            questions = item['questions']
+            if change == 'agent': binding = dict(binding, agent='codex')
+            if change == 'transport': item['answer_transport'] = ''
+            if change == 'tool': item['tool_call_id'] = ''
+            if change == 'item': questions[0]['id'] = 'terminal'
+            if change == 'header': questions[0]['header'] = 'Claude Code'
+            if change == 'title': questions[0]['question'] = 'Welcome to Claude Code'
+            if change == 'option': questions[0]['options'] = [dict(id='1', label='Continue')]
+            if change == 'second option': questions[0]['options'].append(dict(id='1', label='Open settings'))
+            if change == 'labels': questions[0]['options'] = [dict(id='continue', label='Proceed')]
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                fixture.startup_answer(state(item), binding, set())
+            binding = dict(run_id='run', agent='claude', conversation_id=None)
+
+    def universal_frame(self, **changes):
+        item = dict(source='native_prompt', question_id='native-prompt:' + 'e' * 64, question_hash='e' * 64,
+                    can_answer=False, answer_transport='', tool_call_id='native_prompt', run_id='run', agent_id='main',
+                    conversation_id=None, answer_unavailable_reason='Answer this in Terminal.',
+                    questions=[dict(id='prompt', header='Terminal', question='Select model', body='Your pick is the default.',
+                                    multi_select=False, allow_other=False,
+                                    options=[dict(id='1', label='Opus'), dict(id='2', label='Sonnet', description='Fast')])])
+        item.update(changes)
+        return item
+
+    def test_a_read_only_universal_card_waits_on_its_words_and_options(self):
+        binding = dict(run_id='run', agent='claude', conversation_id=None)
+        for change in ('count', 'title', 'option'):
+            item = self.universal_frame()
+            if change == 'count': item['questions'][0]['body'] = 'Your pick is the default for 14 sessions.'
+            if change == 'title': item['questions'][0]['question'] = 'Accessing workspace:'
+            if change == 'option': item['questions'][0]['options'][1] = dict(id='2', label='Unknown native option')
+            attempted = set()
+            with self.subTest(change=change):
+                self.assertIsNone(fixture.startup_answer(state(item), binding, attempted))
+                self.assertEqual(attempted, set())
+
+    def test_a_changed_read_only_universal_identity_or_schema_is_refused(self):
+        for change in ('answerable', 'transport', 'reason', 'agent', 'conversation', 'source', 'question-id', 'tool',
+                       'main', 'body-bound', 'empty-title', 'option-bound', 'option-schema', 'unknown-field'):
+            item = self.universal_frame()
+            binding = dict(run_id='run', agent='claude', conversation_id=None)
+            if change == 'answerable': item['can_answer'] = True
+            if change == 'transport': item['answer_transport'] = 'claude_tui'
+            if change == 'reason': item['answer_unavailable_reason'] = ''
+            if change == 'agent': binding = dict(binding, agent='codex')
+            if change == 'conversation': item['conversation_id'] = 'other'
+            if change == 'source': item['source'] = 'startup_terminal_choice'
+            if change == 'question-id': item['question_id'] = 'native-prompt:foreign'
+            if change == 'tool': item['tool_call_id'] = ''
+            if change == 'main': item['agent_id'] = 'child'
+            if change == 'body-bound': item['questions'][0]['body'] = 'x' * 32769
+            if change == 'empty-title': item['questions'][0]['question'] = ''
+            if change == 'option-bound': item['questions'][0]['options'] *= 9
+            if change == 'option-schema': item['questions'][0]['options'][1] = dict(id='2', label='Sonnet', description=7)
+            if change == 'unknown-field': item['questions'][0]['unknown'] = {'unbounded': []}
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                fixture.startup_answer(state(item), binding, set())
     def test_claude_generic_workspace_waits_for_exact_typed_consent_without_authorizing_a_prompt(self):
         generic = readonly_hooks()
         generic['questions'][0].update(question='Accessing workspace:', body='Full native disclosure', options=[])

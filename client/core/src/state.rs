@@ -61,8 +61,15 @@ pub struct ActivityState {
 }
 
 impl ActivityState {
-    /// A `state` frame: it replaces the summary, provider messages included.
-    pub fn replace_state(&mut self, value: Value, rev: u64) {
+    /// Only a partial, same-source window can omit accepted transcript
+    /// events. A complete replacement (including Clear) stays authoritative.
+    pub fn replace_state(&mut self, mut value: Value, rev: u64) {
+        if let Some(previous) = &self.state {
+            if previous["provider_window"]["generation"] != value["provider_window"]["generation"] {
+                self.revisions.clear();
+            }
+            reconcile_window(previous, &mut value);
+        }
         self.state = Some(value);
         self.rev = rev;
     }
@@ -102,7 +109,7 @@ impl ActivityState {
             self.revisions.clear();
         }
         self.revisions.insert(id.to_owned(), rev);
-        merge_provider_message(state, event)
+        merge_provider_message(state, event, false)
     }
 }
 
@@ -114,7 +121,74 @@ fn at(value: &Value) -> f64 {
     value.get("at").and_then(Value::as_f64).unwrap_or(f64::MAX)
 }
 
-fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> bool {
+fn reconcile_window(previous: &Value, next: &mut Value) {
+    let window = &next["provider_window"];
+    let generation = field(window, "generation");
+    if generation.is_empty()
+        || field(&previous["provider_window"], "generation") != generation
+        || ["agent", "run_id", "conversation_id"]
+            .iter()
+            .any(|key| field(next, key).is_empty() || field(previous, key) != field(next, key))
+    {
+        return;
+    }
+    let before = window["unscanned_through"]
+        .as_u64()
+        .filter(|_| window["partial"] == true);
+    for key in ["provider_messages", "user_message_bodies"] {
+        let cut = next["stream_truncated"]
+            .as_array()
+            .is_some_and(|sections| sections.iter().any(|name| name == key));
+        if !cut && before.is_none() {
+            continue;
+        }
+        let (Some(rows), Some(state)) = (previous[key].as_array(), next.as_object_mut()) else {
+            continue;
+        };
+        for row in rows {
+            // Only own transcript rows have a byte position. Never resurrect
+            // optional questions, inherited history or journal projections.
+            if row["transcript_end"]
+                .as_u64()
+                .is_some_and(|end| cut || before.is_some_and(|limit| end <= limit))
+                && row.get("inherited_from").is_none()
+            {
+                merge_provider_message(state, row.clone(), true);
+            }
+        }
+    }
+}
+
+fn bound_window(list: &mut Vec<Value>) {
+    // Limit both count and string storage after joining several frames.
+    let mut budget = 4 * 1024 * 1024usize;
+    let keep = list
+        .iter()
+        .rev()
+        .take(PROVIDER_MESSAGES)
+        .take_while(|row| {
+            let bytes = row
+                .as_object()
+                .into_iter()
+                .flat_map(|o| o.values())
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .sum::<usize>();
+            if bytes > budget {
+                return false;
+            }
+            budget -= bytes;
+            true
+        })
+        .count();
+    list.drain(..list.len() - keep);
+}
+
+fn merge_provider_message(
+    state: &mut Map<String, Value>,
+    message: Value,
+    keep_current: bool,
+) -> bool {
     let window = if field(&message, "type") == "UserMessageBody" {
         "user_message_bodies"
     } else {
@@ -147,6 +221,16 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
     let identified = codex_client(&message);
     let claude_pair = claude_prompt(&message);
     let same = list.iter().position(|old| {
+        if old.get("inherited_from") != message.get("inherited_from") {
+            return false;
+        }
+        if old["transcript_end"].is_u64()
+            && old["transcript_end"] == message["transcript_end"]
+            && field(old, "type") == kind
+            && old["source"] == message["source"]
+        {
+            return true;
+        }
         if identified && codex_client(old) {
             return old["conversation_id"] == message["conversation_id"]
                 && old["codex_client_id"] == message["codex_client_id"];
@@ -168,10 +252,11 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
     });
     if let Some(index) = same {
         // A less informative copy is not allowed to discard the client's native identity.
-        if !identified && codex_client(&list[index]) {
+        if keep_current || (!identified && codex_client(&list[index])) {
             return false;
         }
         list[index] = message;
+        bound_window(list);
         return true;
     }
     let detail = message.get("detail");
@@ -180,6 +265,10 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
         && !claude_pair
         && list.iter().any(|old| {
             field(old, "type") == kind
+                && old.get("inherited_from") == message.get("inherited_from")
+                && (id.is_empty()
+                    || field(old, "message_id").is_empty()
+                    || field(old, "message_id") == id)
                 && old.get("detail") == detail
                 && (at(old) - when).abs() <= REPEAT_SECONDS
         });
@@ -191,12 +280,7 @@ fn merge_provider_message(state: &mut Map<String, Value>, message: Value) -> boo
         .position(|old| at(old) > when)
         .unwrap_or(list.len());
     list.insert(index, message);
-    while list.len() > PROVIDER_MESSAGES {
-        let oldest = (0..list.len())
-            .min_by(|a, b| at(&list[*a]).total_cmp(&at(&list[*b])))
-            .unwrap_or(0);
-        list.remove(oldest);
-    }
+    bound_window(list);
     true
 }
 
@@ -433,7 +517,7 @@ impl CatalogState {
                         computer,
                         &state.key,
                         ActivityUpdate::State {
-                            value: state.value.clone(),
+                            value: activity.state.clone().unwrap_or_default(),
                             rev: state.rev,
                         },
                     ));
@@ -745,7 +829,8 @@ impl CatalogState {
         {
             activity.admit_fresh_state(computer, key, &mut changes);
             let rev = activity.rev + 1;
-            activity.replace_state(value.clone(), rev);
+            activity.replace_state(value, rev);
+            let value = activity.state.clone().unwrap_or_default();
             changes.push(activity_change(
                 computer,
                 key,
@@ -2546,6 +2631,72 @@ mod tests {
             .iter()
             .map(|message| message["detail"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn only_a_gap_in_the_same_transcript_can_keep_accepted_events() {
+        let summary = json!({"agent":"codex","run_id":"run","conversation_id":"thread",
+            "provider_window":{"generation":"first","partial":true,"unscanned_through":500},
+            "provider_messages":[], "user_message_bodies":[]});
+        let row = |id: &str, position| {
+            json!({"type":"AgentMessage","message_id":id,
+            "source":"codex_transcript","transcript_end":position,"detail":"Identical","at":1.0})
+        };
+        let mut activity = ActivityState::default();
+        activity.replace_state(summary.clone(), 1);
+        assert!(activity.merge_event("a", 1, row("a", 100)));
+        assert!(activity.merge_event("b", 1, row("b", 200)));
+        assert!(activity.merge_event("c", 1, row("c", 600)));
+        assert!(activity.merge_event(
+            "body",
+            1,
+            json!({"type":"UserMessageBody",
+            "source":"codex_transcript","transcript_end":300,"detail":"Body","at":1.0})
+        ));
+        let mut newer = summary.clone();
+        let mut updated = row("b", 200);
+        updated["detail"] = json!("Updated");
+        newer["provider_messages"] = json!([updated]);
+        activity.replace_state(newer, 2);
+        let mut kept = details(&activity);
+        kept.sort();
+        assert_eq!(kept, ["Identical", "Updated"]);
+        assert_eq!(
+            activity.state.as_ref().unwrap()["user_message_bodies"][0]["detail"],
+            "Body"
+        );
+
+        for update in [
+            json!({"provider_window":null}),
+            json!({"provider_window":{"generation":"first","partial":false}}),
+            json!({"provider_window":{"generation":"other","partial":true,"unscanned_through":500}}),
+            json!({"run_id":"other"}),
+            json!({"conversation_id":"other"}),
+            json!({"agent":"claude"}),
+        ] {
+            let mut next = summary.clone();
+            next.as_object_mut()
+                .unwrap()
+                .extend(update.as_object().unwrap().clone());
+            let mut changed = activity.clone();
+            changed.replace_state(next, 3);
+            assert!(details(&changed).is_empty());
+            assert_eq!(changed.state.unwrap()["user_message_bodies"], json!([]));
+        }
+    }
+
+    #[test]
+    fn live_window_limits_message_bytes_as_well_as_count() {
+        let mut activity = ActivityState::default();
+        activity.replace_state(json!({}), 1);
+        let text = "x".repeat(900_000);
+        for id in 0..6 {
+            let id = id.to_string();
+            assert!(activity.merge_event(&id, 1, message("AgentMessage", &id, &text, 1.0)));
+        }
+        let state = activity.state.unwrap();
+        assert_eq!(state["provider_messages"].as_array().unwrap().len(), 4);
+        assert_eq!(state["provider_messages"][0]["message_id"], "2");
     }
 
     #[test]

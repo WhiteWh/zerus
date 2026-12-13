@@ -113,6 +113,11 @@ pub struct ViewRow {
     pub updated_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisor_binding_id: Option<String>,
+    /// Display join for the saved Advisor. Actions still read the binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_conversation: Option<String>,
     /// The host's Keep cache warm state (`keep_warm` of the listing), as reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm: Option<Value>,
@@ -136,6 +141,10 @@ pub struct ViewRow {
     /// session by it as well (`session_selector`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favorite_revision: Option<i64>,
     /// The session that launched or adopted this one (zerus-sa9qn.2), when the
     /// listing reports a well-formed link. Presentation and attention routing
     /// only; it never authorizes an action.
@@ -1510,6 +1519,12 @@ pub fn row(value: &Value) -> ViewRow {
         summary: simplified(&session.summary()),
         updated_at: number(value, "last_event_at").filter(|at| *at > 0.0),
         advisor_binding_id: some(text(value, "advisor_binding_id")),
+        advisor_session_id: some(text(value, "advisor_session_id"))
+            .filter(|id| crate::creation::canonical_uuid(id)),
+        advisor_conversation: value
+            .get("advisor_conversation")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         keep_warm: object(value, "keep_warm").map(|warm| Value::Object(warm.clone())),
         question_routing: value
             .get("question_routing")
@@ -1522,6 +1537,11 @@ pub fn row(value: &Value) -> ViewRow {
         conversation_id: some(session.conversation_id),
         session_id: some(text(value, "session_id"))
             .filter(|id| crate::creation::canonical_uuid(id)),
+        favorite: value.get("favorite").and_then(Value::as_bool),
+        favorite_revision: value
+            .get("favorite_revision")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0),
         parent: ParentLink::from_row(value),
         // Only an explicit host classification quiets a row; an older or
         // unknown host keeps the person's attention (zerus-b5oin).
@@ -1777,6 +1797,22 @@ mod tests {
             .unwrap()
             .get("parent")
             .is_none());
+    }
+
+    #[test]
+    fn advisor_display_keeps_the_exact_conversation_and_supports_older_hosts() {
+        let id = "3f2a9c1d-0b4e-4d6a-9c1d-2e3f4a5b6c7d";
+        let mut input = json!({"name":"codex/example/one","advisor_binding_id":"v1"});
+        let legacy = serde_json::to_value(row(&input)).unwrap();
+        assert!(legacy.get("advisor_session_id").is_none());
+        assert!(legacy.get("advisor_conversation").is_none());
+        input["advisor_session_id"] = json!(id);
+        input["advisor_conversation"] = json!("");
+        let listed = row(&input);
+        assert_eq!(listed.advisor_session_id.as_deref(), Some(id));
+        assert_eq!(listed.advisor_conversation.as_deref(), Some(""));
+        input["advisor_session_id"] = json!("invalid");
+        assert!(row(&input).advisor_session_id.is_none());
     }
 
     #[test]

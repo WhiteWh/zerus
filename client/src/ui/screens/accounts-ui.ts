@@ -45,7 +45,10 @@ export function identityFields(a: Account) {
     email: identity.email.trim(),
     organization: identity.organization.trim(),
     plan: identity.plan,
-    signIn: identity.auth_method === "none" ? "" : identity.auth_method,
+    signIn: identity.auth_method === "none" ? ""
+      : identity.auth_method === "oauth_token" ? tr("OAuth token")
+      : ["api_key", "apikey"].includes(identity.auth_method) ? tr("API key")
+      : identity.auth_method,
   };
 }
 

@@ -1,12 +1,19 @@
 import { createRoot, createSignal } from "solid-js";
 import { describe, expect, it } from "vitest";
-import { createFavorites, favoriteId, parseFavorites, MAX_FAVORITES } from "./favorites";
+import { resolveStar, createFavorites, favoriteId, parseFavorites, MAX_FAVORITES } from "./favorites";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
 const SESSION = "22222222-2222-4222-8222-222222222222";
 const ID = `${MACHINE}\n${SESSION}`;
 const tick = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 describe("local durable favorites", () => {
+  it("uses a first local star only until the host has decided and masks old reports with receipts", () => {
+    expect(resolveStar(true, { on: false, revision: 0 })).toBe(true);
+    expect(resolveStar(true, { on: false, revision: 2 })).toBe(false);
+    expect(resolveStar(false, { on: true, revision: 3 })).toBe(true);
+    expect(resolveStar(false, { on: true, revision: 3 }, { on: false, revision: 4 })).toBe(false);
+    expect(resolveStar(false, { on: true, revision: 5 }, { on: false, revision: 4 })).toBe(true);
+  });
   it("requires canonical computer and durable session identity, never a name or row key", () => {
     expect(favoriteId(MACHINE, SESSION)).toBe(ID);
     for (const [machine, session] of [[undefined, SESSION], [MACHINE, undefined], ["arch", SESSION], [MACHINE, "codex/p/title"]])

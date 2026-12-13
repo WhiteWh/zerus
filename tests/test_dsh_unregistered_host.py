@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import time
 import unittest
 import uuid
@@ -129,6 +130,10 @@ class UnregisteredHostWithNodeOptions(UnregisteredHostBelowItsLauncher):
     NODE_OPTIONS_ARGV = ['--no-warnings']
 
 
+# This borrows HostStartedByHgs's setup and requires the same procfs
+# and official Linux fixture. Missing mandatory CI inputs still fail there.
+@unittest.skipUnless(sys.platform == 'linux' and (fixture.required() or DSH and HGS.exists()),
+                     'official Linux dsh and built hgs required')
 class RegisteredHostWithDamagedRecord(Hosted, unittest.TestCase):
     setUpClass = classmethod(identity_base.HostStartedByHgs.setUpClass.__func__)
     tearDownClass = classmethod(identity_base.HostStartedByHgs.tearDownClass.__func__)

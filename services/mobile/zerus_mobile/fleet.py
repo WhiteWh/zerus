@@ -90,6 +90,7 @@ class Fleet:
                 if identity not in self.contexts:
                     self.contexts[identity] = self.connector.peer_context(row["machine_id"], self.callback(identity, row["machine_id"]))
                     self.contexts[identity].send_outcome_gateway = self.connector
+                    self.contexts[identity].session_favorite_gateway = self.connector
             await asyncio.gather(*(context.accounts.close() for context in removed))
 
     def callback(self, identity, machine):

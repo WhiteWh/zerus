@@ -8,12 +8,55 @@ const CHANGE_ITEMS: usize = 32_768;
 const CHANGE_BYTES: usize = 16 << 20;
 #[cfg(target_os = "linux")]
 const CHANGE_GC_ROWS: usize = 128;
+
+// SQLite unlinks a WAL when its last connection closes. Opening it and
+// then validating the descriptor can observe a detached, zero-link file.
+// On Unix check privacy, type, link count and length in one no-follow
+// metadata lookup relative to the pinned directory, as for the main DB.
+fn wal_bytes(dir: &Directory) -> anyhow::Result<u64> {
+    #[cfg(unix)]
+    let bytes = checked(dir.private_file_metadata("index.sqlite3-wal"))?.map(|(_, len)| len);
+    #[cfg(windows)]
+    let bytes = checked(dir.read_private_optional("index.sqlite3-wal"))?
+        .map(|file| file.metadata().map(|m| m.len()))
+        .transpose()?;
+    Ok(bytes.unwrap_or(0))
+}
+
 fn wal_budget(dir: &Directory) -> anyhow::Result<()> {
-    if let Some(file) = checked(dir.read_private_optional("index.sqlite3-wal"))? {
-        anyhow::ensure!(file.metadata()?.len() <= WAL_LIMIT, WAL_QUOTA);
-    }
+    anyhow::ensure!(wal_bytes(dir)? <= WAL_LIMIT, WAL_QUOTA);
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[test]
+fn wal_budget_observes_the_name_and_still_refuses_unsafe_or_oversized_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = Directory::open(&crate::platform::canonical(root.path()).unwrap()).unwrap();
+    let name = "index.sqlite3-wal";
+    let path = dir.path.join(name);
+    let retired = dir.write_new_file(name, b"old").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(retired.metadata().unwrap().nlink(), 0);
+    assert!(!crate::platform::verify_private_file(&retired).unwrap());
+    assert_eq!(wal_bytes(&dir).unwrap(), 0);
+    let next = dir.write_new_file(name, b"next").unwrap();
+    assert_eq!(wal_bytes(&dir).unwrap(), 4);
+    next.set_len(WAL_LIMIT + 1).unwrap();
+    assert_eq!(wal_budget(&dir).unwrap_err().to_string(), WAL_QUOTA);
+    next.set_len(0).unwrap();
+    let link = dir.path.join("second");
+    std::fs::hard_link(&path, &link).unwrap();
+    assert!(wal_bytes(&dir).is_err());
+    std::fs::remove_file(&link).unwrap();
+    next.set_permissions(std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(wal_bytes(&dir).is_err());
+    std::fs::remove_file(&path).unwrap();
+    symlink("missing", path).unwrap();
+    assert!(wal_bytes(&dir).is_err());
+}
+
 #[cfg(unix)]
 fn index_metadata(dir: &Directory) -> anyhow::Result<Option<(crate::platform::FileIdentity, u64)>> {
     checked(dir.private_file_metadata("index.sqlite3"))
@@ -246,9 +289,7 @@ impl Store {
     pub(super) fn point_wal_headroom(&self) -> anyhow::Result<bool> {
         // Reserve room for the snapshot, closed interval, locator, revision
         // row and its bounded log reclamation before touching any of them.
-        let wal = checked(self.dir.read_private_optional("index.sqlite3-wal"))?;
-        Ok(wal.map(|file| file.metadata().map(|m| m.len())).transpose()?.unwrap_or(0)
-            <= WAL_LIMIT - (4 << 20))
+        Ok(wal_bytes(&self.dir)? <= WAL_LIMIT - (4 << 20))
     }
 
     /// A pinned reader never takes the advisory writer gate or initializes
@@ -375,42 +416,43 @@ impl Store {
                 && stamp.is_none_or(|stamp| stamp.len() <= 1024),
             "Invalid display revision row"
         );
-        let revision: i64 = db.query_row("SELECT revision FROM meta WHERE id=1", [], |row| row.get(0))?;
         let seed = seed.filter(|_| !tombstone);
         let bytes = key.0.len() + seed.map_or(0, str::len) + stamp.map_or(0, str::len) + 64;
-        db.execute(
-            "INSERT INTO source_changes(revision,source,seed,stamp,tombstone,bytes) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![revision, key.0, seed, stamp, tombstone, bytes as i64],
-        )?;
+        db.prepare_cached(
+            "INSERT INTO source_changes(revision,source,seed,stamp,tombstone,bytes)
+             VALUES((SELECT revision FROM meta WHERE id=1),?1,?2,?3,?4,?5)",
+        )?.execute(params![key.0, seed, stamp, tombstone, bytes as i64])?;
         Self::trim_changes(db, CHANGE_ITEMS, CHANGE_BYTES)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn trim_changes(db: &Connection, max_items: usize, max_bytes: usize) -> anyhow::Result<()> {
-        let (items, bytes): (i64, i64) = db.query_row(
-            "SELECT items,bytes FROM source_change_state WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (mut items, mut bytes): (i64, i64) = db
+            .prepare_cached("SELECT items,bytes FROM source_change_state WHERE id=1")?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         if items <= max_items as i64 && bytes <= max_bytes as i64 {
             return Ok(());
         }
-        let rows = db
-            .prepare("SELECT revision,bytes FROM source_changes ORDER BY revision,source LIMIT ?1")?
-            .query_map([CHANGE_GC_ROWS], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let (mut items, mut bytes) = (items, bytes);
-        for (revision, row_bytes) in rows {
-            if items <= max_items as i64 && bytes <= max_bytes as i64 {
-                break;
-            }
-            db.execute(
-                "UPDATE source_change_state SET floor=max(floor,?1) WHERE id=1",
-                [revision],
+        // Usually one insert displaces just one revision. Stop reading at
+        // the exact prefix we need, and release the cursor before deleting.
+        let mut expired = Vec::new();
+        {
+            let mut statement = db.prepare_cached(
+                "SELECT revision,bytes FROM source_changes ORDER BY revision,source LIMIT ?1",
             )?;
-            db.execute("DELETE FROM source_changes WHERE revision=?1", [revision])?;
-            items -= 1;
-            bytes -= row_bytes;
+            let mut rows = statement.query([CHANGE_GC_ROWS])?;
+            while items > max_items as i64 || bytes > max_bytes as i64 {
+                let Some(row) = rows.next()? else { break };
+                expired.push(row.get::<_, i64>(0)?);
+                items -= 1;
+                bytes -= row.get::<_, i64>(1)?;
+            }
+        }
+        for revision in expired {
+            db.prepare_cached("UPDATE source_change_state SET floor=max(floor,?1) WHERE id=1")?
+                .execute([revision])?;
+            db.prepare_cached("DELETE FROM source_changes WHERE revision=?1")?
+                .execute([revision])?;
         }
         anyhow::ensure!(
             items <= max_items as i64 && bytes <= max_bytes as i64,

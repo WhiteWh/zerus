@@ -475,6 +475,15 @@ pub fn validate(
     if request.contains_key("archive_id") {
         return Err(error("archive identity belongs only in inspect payload"));
     }
+    if operation == crate::session_favorite::OPERATION {
+        if !context.sessions.contains(session) {
+            return Err(error(NONARCHIVED));
+        }
+        let payload = request.get("payload").unwrap_or(&Value::Null);
+        zerus_relay::protocol::session_favorite(payload)
+            .map_err(|_| error("invalid session favorite request"))?;
+        return Ok(validated(session, Some(payload.clone())));
+    }
     if operation == crate::session_notifications::OPERATION {
         if !context.sessions.contains(session) {
             return Err(error(NONARCHIVED));

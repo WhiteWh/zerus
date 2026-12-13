@@ -42,7 +42,9 @@ export async function projectFolderSmoke(allowed: boolean) {
     await until(() => project().folders.length === 1 && project("p-aurora").folders.length === 1 && !button("Add folder…").disabled); await log("MOVED");
     button("Add folder…").click(); await until(() => dialog()?.open); input("#pf-path", original.path.replace(/folder-a$/u, "folder-c")); input("#pf-name", "New folder"); button("Add folder", dialog()).click();
     await until(() => !dialog() && project().folders.length === 2 && document.querySelector('.proj-table tr[aria-selected="true"]')?.textContent?.includes("New folder")); await log("ADDED"); await sleep(350);
-    const other = [...document.querySelectorAll<HTMLTableRowElement>(".proj-table tbody tr")].find((tr) => tr.textContent?.includes("Second folder"))!; other.click(); button("Remove folder").click();
+    const other = [...document.querySelectorAll<HTMLTableRowElement>(".proj-table tbody tr")].find((tr) => tr.textContent?.includes("Second folder"))!; other.click(); button("Unlink folder…").click();
+    await until(() => !!document.querySelector("dialog[open] #remove-folder-title"));
+    button("Remove from project").click();
     await until(() => project().folders.length === 1 && project().folders[0].name === "New folder" && !button("Add folder…").disabled);
     await invoke("exit_app", { code: 0 });
   } catch (error) { await log("FAIL " + String(error)); await invoke("exit_app", { code: 1 }); }

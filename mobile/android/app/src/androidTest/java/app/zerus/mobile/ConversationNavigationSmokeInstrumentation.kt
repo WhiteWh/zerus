@@ -37,7 +37,7 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
                 "Use fresh isolated emulator app data; this runner never clears existing state."
             }
             smoke(store)
-            result.putString("stream", "Conversation navigation passed: actual latest taps, owned pending read and duplicate lock, installed page tail, incomplete-head retry, same-key read metadata resampling, retained unseen replies, canonical own-tail prefix with later reply preservation, opening divider retirement/alias non-resurrection, draft preservation, and Sessions Read all visibility. Zero deliveries.\n")
+            result.putString("stream", "Conversation navigation passed: actual latest taps, owned pending read and duplicate lock, installed page tail, empty-inspection retry, same-key read metadata resampling, retained unseen replies, canonical own-tail prefix with later reply preservation, opening divider retirement/alias non-resurrection, draft preservation, and Sessions Read all visibility. Zero deliveries.\n")
             finish(Activity.RESULT_OK,result)
         } catch(error:Throwable) {
             result.putString("stream", "Conversation navigation failed: ${error.stackTraceToString()}\n")
@@ -131,7 +131,8 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
         store.saveReadState(ConversationReadState().head(target,"fixture-epoch",null,null,false)
             .viewport(target,"history:fixture-1",0))
         store.saveMessageState(MessageState(drafts=listOf(Draft(target,"Retained fixture draft"))))
-        val reads=AtomicInteger();val probes=AtomicInteger();val mutations=AtomicInteger();val mode=AtomicReference("complete")
+        val reads=AtomicInteger();val probes=AtomicInteger();val mutations=AtomicInteger();val mode=AtomicReference("opening")
+        val modelForLatest = AtomicReference<ZerusViewModel>()
         val gate=AtomicReference<CountDownLatch?>(null)
         val client=OkHttpClient.Builder().addInterceptor { chain ->
             val request=chain.request()
@@ -157,8 +158,28 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
             val payload=input.optJSONObject("payload") ?: JSONObject()
             val result=when(input.string("operation")) {
                 "inspect" -> {
-                    if(mode.get()=="own-tail") throw java.io.IOException("Synthetic retained control inspection unavailable")
-                    JSONObject(raw.toString())
+                    // Latest now reads a bounded fresh inspection. Keep background polls and
+                    // independent history head probes out of the accepted-read assertion.
+                    val explicit = main {
+                        modelForLatest.get()?.let { owner ->
+                            owner.javaClass.getDeclaredField("latestNavigationIntent").apply { isAccessible=true }.get(owner) != null
+                        } == true
+                    }
+                    if (explicit) {
+                        reads.incrementAndGet()
+                        gate.get()?.let { check(it.await(30,TimeUnit.SECONDS)) }
+                    }
+                    when (mode.get()) {
+                        "opening" -> JSONObject(raw.toString())
+                        "retained", "own-tail" -> throw java.io.IOException("Synthetic retained control inspection unavailable")
+                        "incomplete" -> JSONObject(raw.toString()).put("events",JSONArray())
+                        else -> {
+                            val start = if (mode.get() == "complete") 71 else 11
+                            JSONObject(raw.toString())
+                                .put("history_epoch",if (mode.get()=="reindexed") "fixture-rebuilt-epoch" else "fixture-epoch")
+                                .put("events",JSONArray((start..80).map(::row)))
+                        }
+                    }
                 }
                 "history" -> {
                     check(input.string("computer_id")==target.computerId && input.string("session")==target.session)
@@ -167,12 +188,7 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
                     check(payload.string("archive_id").isBlank() && payload.string("agent_id").isBlank())
                     val limit=payload.getInt("limit");check(limit in setOf(1,100))
                     check(!payload.has("around_incoming_seq")) { "Explicit Latest reopened unread history" }
-                    // Catalog publication can independently probe the head. Only
-                    // full reads belong to the held Latest/duplicate assertion.
-                    if(limit==100) {
-                        reads.incrementAndGet()
-                        gate.get()?.let { check(it.await(30,TimeUnit.SECONDS)) }
-                    } else {
+                    if(limit==1) {
                         probes.incrementAndGet()
                         check(listOf("before","after","around","history_epoch").none(payload::has))
                     }
@@ -196,6 +212,7 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
         val activity=startActivitySync(Intent(targetContext,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         val model=main { activity.javaClass.getDeclaredMethod("getModel").apply { isAccessible=true }.invoke(activity) as ZerusViewModel }
         fixtureModel=model
+        modelForLatest.set(model)
         try {
             await("private storage") { main { model.storageReady } }
             main {
@@ -234,6 +251,7 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
             // A delayed accepted read publishes no new keys yet: the physical
             // button must stay disabled, and a second activation cannot add a read.
             middleWindow();gate.set(CountDownLatch(1))
+            mode.set("complete")
             val before=reads.get();tap("Jump to latest messages")
             await("accepted latest read") { reads.get()==before+1 }
             // Network dispatch can precede Compose/accessibility publication.
@@ -258,12 +276,16 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
             val retained=main { model.conversationEvents }
             middleWindow();mode.set("incomplete")
             tap("Jump to latest messages")
-            await("specific incomplete-head failure") { main { !model.olderLoading && model.olderError.contains("still indexing") } }
+            await("empty latest inspection retains the old window") { main { !model.olderLoading && model.olderError.isNotBlank() } }
             check(main { model.conversationEvents==retained && model.hasNewer })
             await("retry enabled") { button("Jump to latest messages").isEnabled }
             mode.set("larger");tap("Jump to latest messages")
             await("retry reaches latest") { main { !model.olderLoading && model.olderError.isBlank() && !model.hasNewer } && visibleText("Synthetic navigation row 80.") }
             check(main { model.conversationEvents.size==70 && model.conversationEvents.first().id=="history:fixture-11" })
+            // The inspected tail has no canonical watermark. Request the same bounded
+            // head evidence used by a user opening the read controls.
+            main { model.prepareReadEvidence(target) }
+            await("verified head for Read all") { probes.get() > 0 && main { model.unreadCount(target) != null } }
             // Viewing the tail may already have read its replies. A genuine
             // local review reminder keeps this explicit action eligible without
             // racing the automatic 350 ms read or resetting its watermark.
@@ -296,6 +318,9 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
                 model.javaClass.getDeclaredMethod("observeHistoryHead",HistoryPage::class.java,Boolean::class.javaPrimitiveType)
                     .apply { isAccessible=true }.invoke(model,page,true)
             }
+            // The following deliberately injected heads extend beyond the 80 rows
+            // of the network fixture. Hold its old inspection out of this interval.
+            mode.set("retained")
             observeHead("fixture-epoch")
             await("retained visible read watermark") { main { model.unreadCount(target)==20 } && visibleText("Synthetic navigation row 80.") }
             check(main { model.firstUnreadEventId.isBlank() }) { "A newer unread head resurrected the old opening divider" }
@@ -305,15 +330,19 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
             check(main { model.unreadCount(target)==20 }) { "Divider alias handling changed unread evidence" }
             SystemClock.sleep(600)
             val stableRows=main { model.conversationEvents }
-            mode.set("reindexed")
-            observeHead("fixture-rebuilt-epoch")
             main {
+                val page=HistoryPage(target,"fixture-rebuilt-epoch",emptyList(),null,null,false,false,100,100,true,false,false,JSONObject())
+                model.javaClass.getDeclaredMethod("observeHistoryHead",HistoryPage::class.java,Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible=true }.invoke(model,page,true)
+                set(model,"setActivityVerified",false)
+                model.javaClass.getDeclaredField("activeFrameVerified").apply { isAccessible=true }.setBoolean(model,false)
                 val rows=stableRows.map { it.copy(historyEpoch="fixture-rebuilt-epoch") }
                 val window=HistoryWindow(target,"fixture-rebuilt-epoch",rows,rows.first().historyCursor,
                     rows.last().historyCursor,true,true,false)
                 model.javaClass.getDeclaredMethod("publishWindow",Target::class.java,HistoryWindow::class.java,
-                    Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType,String::class.java)
-                    .apply { isAccessible=true }.invoke(model,target,window,true,false,null)
+                    Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType,String::class.java,
+                    Map::class.java,Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible=true }.invoke(model,target,window,true,false,null,emptyMap<String,String>(),false,false)
             }
             await("same-key canonical metadata resampled") { main { model.unreadCount(target)==20 && model.historyEpoch=="fixture-rebuilt-epoch" } }
             check(main { model.conversationEvents.map { it.id }==stableRows.map { it.id } })
@@ -343,16 +372,18 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
                 // Retained canonical history is readable while control inspection
                 // is Last known, as in the owner report; never refresh native input.
                 set(model,"setActivityVerified",false)
+                model.javaClass.getDeclaredField("activeFrameVerified").apply { isAccessible = true }.setBoolean(model,false)
                 val window=HistoryWindow(target,tailEpoch,replies+own,null,null,false,false,true)
                 tailWindow.set(window)
                 model.javaClass.getDeclaredMethod("publishWindow",Target::class.java,HistoryWindow::class.java,
-                    Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType,String::class.java)
+                    Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType,String::class.java,
+                    Map::class.java,Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType)
                     .apply { isAccessible=true }.invoke(model,target,window.copy(events=listOf(own),
-                        before=own.historyCursor,hasBefore=true),true,false,null)
+                        before=own.historyCursor,hasBefore=true),true,false,null,emptyMap<String,String>(),false,false)
             }
             await("installed own-tail history") { main { model.historyEpoch==tailEpoch && !model.hasNewer } }
             SystemClock.sleep(600)
-            check(main { model.unreadCount(target)==19 }) { "Overlay acknowledged unseen tail replies" }
+            check(main { model.unreadCount(target)==19 }) { "Overlay lost the unread count. ${diagnostic()}" }
             sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             if(find(uiAutomation.rootInActiveWindow) { it.contentDescription?.toString()=="Jump to latest messages" }!=null)
                 tap("Jump to latest messages")
@@ -372,8 +403,9 @@ class ConversationNavigationSmokeInstrumentation : Instrumentation() {
             // transient incoming replacement is allowed to satisfy this case.
             main {
                 model.javaClass.getDeclaredMethod("publishWindow",Target::class.java,HistoryWindow::class.java,
-                    Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType,String::class.java)
-                    .apply { isAccessible=true }.invoke(model,target,tailWindow.get(),true,false,null)
+                    Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType,String::class.java,
+                    Map::class.java,Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType)
+                    .apply { isAccessible=true }.invoke(model,target,tailWindow.get(),true,false,null,emptyMap<String,String>(),false,false)
             }
             await("own tail acknowledges preceding canonical replies") { main {
                 model.unreadCount(target)==0 && model.historyEpoch==tailEpoch

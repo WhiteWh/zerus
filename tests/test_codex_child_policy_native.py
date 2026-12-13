@@ -62,9 +62,11 @@ class PolicyProvider(CompletionProvider):
         if exec_tool is None:
             self.send_error(400, 'The private Codex fixture needs its native shell tool')
             return
-        code = 'text(await tools.exec_command({cmd:' + json.dumps(self.server.child_command) + '}));'
-        item = dict(type='custom_tool_call', id='fc_launch_fixture_child', call_id=CALL_ID,
-                    name='exec', namespace='functions', input=code, status='completed')
+        # CI extracts the CLI alone. Exercise its native shell directly,
+        # as in the held-tool fixture, without an external code-mode host.
+        item = dict(type='function_call', id='fc_launch_fixture_child', call_id=CALL_ID,
+                    name='exec_command', namespace='functions', status='completed',
+                    arguments=json.dumps(dict(cmd=self.server.child_command, yield_time_ms=10000)))
         result = dict(id='resp_spawn_fixture', object='response', status='completed', output=[item],
                       usage=dict(input_tokens=1, output_tokens=1, total_tokens=2))
         self.begin_response()

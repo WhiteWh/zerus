@@ -21,7 +21,7 @@ fn ordinary(name: &str) -> bool {
 
 /// Root files other than bindings that change listed rows. Desktop presence
 /// changes only `catalog.meta`, which the probe refreshes.
-const ROOT_FILES: [&str; 2] = ["read-marks.json", "notifications.json"];
+const ROOT_FILES: [&str; 3] = ["read-marks.json", "notifications.json", "favorites.json"];
 /// The folder that holds routed bindings next to the root's own.
 const BINDINGS: &str = "bindings";
 /// Folders whose every entry counts.

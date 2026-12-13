@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from "vitest";
+import { chooseDropdown } from "../../perf/dropdown";
 import { createComponent } from "solid-js";
 import { render } from "solid-js/web";
 import { taskDetails, type TaskDetail } from "../../store/taskDetails";
@@ -60,7 +61,6 @@ vi.mock("../teams/team-navigation", () => ({ openTeamPage: vi.fn() }));
 vi.mock("./TaskWorkflow", () => ({ TaskWorkflow: () => null }));
 vi.mock("./TaskTitle", () => ({ TaskTitle: () => null }));
 vi.mock("./TaskInput", () => ({ TaskInput: () => null }));
-vi.mock("../lib/icons", () => ({ Icon: () => null }));
 vi.mock("../sessions/Activity", () => ({ Body: () => null }));
 import { TaskInspector } from "./TaskInspector";
 import { taskItem } from "./tasks-ui";
@@ -190,9 +190,7 @@ it.each([
   await tick();
   const button = (text: string) => [...host.querySelectorAll<HTMLButtonElement>("button")].find((item) => item.textContent === text)!;
   button(chooseLabel).click();
-  const owner = host.querySelector<HTMLSelectElement>(".tv-review-editor select")!;
-  owner.value = "person";
-  owner.dispatchEvent(new Event("change", { bubbles: true }));
+  chooseDropdown(host.querySelector<HTMLButtonElement>(".tv-review-editor [role=combobox]")!, "person");
   const field = host.querySelector<HTMLInputElement>(".tv-review-editor input")!;
   expect(field.closest("label")?.textContent).toContain(criterionLabel);
   expect(button(saveLabel).disabled).toBe(true);
@@ -204,7 +202,7 @@ it.each([
   await tick();
   expect(state.classify).toHaveBeenCalledExactlyOnceWith(before.project, before.uuid, before.history_revision, "person", "Read the release output");
   expect(host.querySelector(".tv-review-editor")).toBeNull();
-  expect(host.querySelector(".tv-stage")?.classList.contains("st-review")).toBe(true);
+  expect(host.querySelector(".tv-stage.st-review svg circle")).not.toBeNull();
   expect(host.textContent).toContain("Read the release output");
 });
 
@@ -215,7 +213,7 @@ it.each(["en", "ru"] as const)("renders the current native review projection and
   const heading = locale === "en" ? "Review outcome" : "Итог проверки";
   const needed = locale === "en" ? "Review needed" : "Нужна проверка";
   const reconcile = locale === "en" ? "Review history must be reconciled before a verdict can be recorded." : "Чтобы записать итог проверки, сначала сверьте историю.";
-  const edit = locale === "en" ? "Record review outcome…" : "Записать итог проверки…";
+  const edit = locale === "en" ? "Mark ready" : "К приёмке";
   for (const n of [0, 1, 2, 4, 5]) {
     state.read.mockResolvedValueOnce(details[n]);
     const host = mount(details[n], true);
@@ -224,7 +222,7 @@ it.each(["en", "ru"] as const)("renders the current native review projection and
     expect(outcome()).not.toBeNull();
     const button = () => [...outcome()!.querySelectorAll<HTMLButtonElement>("button")].find(item => item.textContent === edit);
     if (n < 3) {
-      expect(outcome()?.textContent).toContain(needed);
+      expect(outcome()?.textContent).not.toContain(needed);
       expect(button()?.disabled).toBe(false);
       state.read.mockRejectedValueOnce(new Error("fixture refresh failed"));
       taskDetails.refresh(); await tick();
@@ -241,8 +239,8 @@ it.each(["en", "ru"] as const)("renders the current native review projection and
 });
 
 it.each([
-  ["en", "Record review outcome…", "Save review outcome", "Accept result", "Report under review", "View report in History"],
-  ["ru", "Записать итог проверки…", "Сохранить итог проверки", "Принять результат", "Отчёт на проверке", "Показать отчёт в истории"],
+  ["en", "Mark ready", "Save review outcome", "Accept result", "Report under review", "View report in History"],
+  ["ru", "К приёмке", "Сохранить итог проверки", "Принять результат", "Отчёт на проверке", "Показать отчёт в истории"],
 ] as const)("uses the exact report in ordinary review forms and History in %s", async (locale, open, save, accept, reportChip, history) => {
   const { details } = (await import("./fixtures/task-review-projected.json")).default;
   const original = { ...details[2], review_report_id: "scoped-report:one", quick_review_status: "unclassified",
@@ -263,14 +261,14 @@ it.each([
     field.value = value; field.dispatchEvent(new Event("input", { bubbles: true }));
   };
   button(open).click();
-  const kind = host.querySelector<HTMLSelectElement>(".tv-review-editor select")!;
-  kind.value = "check"; kind.dispatchEvent(new Event("change", { bubbles: true }));
-  const assignee = [...host.querySelectorAll<HTMLSelectElement>(".tv-review-editor select")].at(-1)!;
-  expect([...assignee.options].map(v => v.value)).toEqual(["", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\nrun_id:local-run"]);
+  button(locale === "en" ? "Assign check" : "Назначить проверку").click();
+  const assignee = host.querySelector<HTMLButtonElement>(".tv-review-editor [role=combobox]")!;
+  assignee.click();
+  const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\nrun_id:local-run";
+  expect([...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].map(v => v.dataset.value)).toEqual(["", id]);
   enter("Check the published result.");
   expect(button(save).disabled).toBe(true);
-  assignee.value = assignee.options[1].value;
-  assignee.dispatchEvent(new Event("change", { bubbles: true }));
+  chooseDropdown(assignee, id);
   expect(button(save).disabled).toBe(false);
   state.quickReview.mockRejectedValueOnce("hgs: The selected review assignee is unavailable.");
   submit(); await tick();
@@ -295,7 +293,7 @@ it.each([
   button(history).click(); await tick();
   expect([...host.querySelectorAll("[data-reviewed-report]")].map(row => row.getAttribute("data-reviewed-report"))).toEqual([newer.review_report_id]);
   expect(host.querySelector("[data-reviewed-report]")?.textContent).toContain(reportChip);
-  host.querySelector<HTMLButtonElement>(".tv-back")!.click();
+  host.querySelector<HTMLButtonElement>(".tv-tabs button")!.click();
   button(accept).click(); await tick();
   expect(state.quickReview).toHaveBeenLastCalledWith(ready.project, ready.uuid,
     { op: "accept", history_revision: ready.history_revision, report_id: ready.review_report_id });
@@ -303,3 +301,23 @@ it.each([
 
 
 
+
+it("pins the manual review checkbox to the displayed active revision", async () => {
+  const { details } = (await import("./fixtures/task-review-projected.json")).default;
+  const before = { ...details[2], stage: "active", quick_review_status: undefined, review_report_id: undefined, review_lane: undefined, review_editable: false, history_revision: "a".repeat(64) };
+  const after = { ...before, history_revision: "b".repeat(64),
+    review_assignment: { owner: "person", criterion: "Review the result before closing." } };
+  state.project = before.project;
+  state.read.mockResolvedValueOnce(before).mockResolvedValue(after);
+  state.classify.mockResolvedValue(undefined);
+  const host = mount(before, true);
+  await tick();
+  const checkbox = () => host.querySelector<HTMLInputElement>(".tk-manual input")!;
+  expect(checkbox().checked).toBe(false);
+  checkbox().click(); await tick();
+  expect(state.classify).toHaveBeenCalledExactlyOnceWith(before.project, before.uuid, before.history_revision,
+    "person", after.review_assignment.criterion);
+  expect(checkbox().checked).toBe(true);
+  checkbox().click(); await tick();
+  expect(state.classify).toHaveBeenLastCalledWith(before.project, before.uuid, after.history_revision, "unspecified", "");
+});

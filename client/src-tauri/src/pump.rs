@@ -1175,6 +1175,19 @@ impl Pump {
         inner.catalog_online(computer)
     }
 
+    /// The local transport can already be live while the roster is staging.
+    pub(crate) fn loading_local_catalog(&self) -> bool {
+        let inner = self.lock();
+        let local = inner.mirror.computers.get("");
+        if local.is_some_and(|rows| !rows.rows.is_empty()) {
+            return false;
+        }
+        match &inner.service {
+            Some(service) => inner.local_catalog_delayed && service.fleet_ready(),
+            None => local.is_some_and(|rows| rows.status == Some(ComputerStatus::Probing)),
+        }
+    }
+
     /// Whether the native catalog source is Live.
     pub fn live(&self, computer: &str) -> bool {
         self.lock()
@@ -1740,6 +1753,27 @@ mod tests {
             "fleet_computers":[{"id":"studio","status":"reconnecting","attempt":2,"incarnation":incarnation,
                 "retry":{"phase":"waiting","serial":serial,"attempt":2,"delay_ms":10000,"remaining_ms":remaining}}]
         })).unwrap()
+    }
+
+    #[test]
+    fn preview_requires_a_loading_local_source_and_an_empty_mirror() {
+        let pump = Pump::default();
+        assert!(!pump.loading_local_catalog());
+        pump.push(Change::Computer { computer: ComputerId::local(), status: ComputerStatus::Probing });
+        assert!(pump.loading_local_catalog());
+        pump.push(upsert("row", "codex/example/a"));
+        assert!(!pump.loading_local_catalog());
+
+        let service = Pump::default();
+        service.local_service_ready();
+        let mut snapshot = waiting_service(1, 1, 0);
+        service.service(snapshot.clone());
+        assert!(!service.loading_local_catalog());
+        snapshot.background.entry("fleet".into()).or_default().ready = true;
+        service.service(snapshot);
+        assert!(service.loading_local_catalog());
+        service.local_catalog_current();
+        assert!(!service.loading_local_catalog());
     }
 
     fn service_remaining(pump: &Pump, at: Instant) -> u64 {

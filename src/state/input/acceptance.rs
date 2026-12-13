@@ -4,6 +4,9 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 
+mod advisor_codex;
+use advisor_codex::codex_active_boundary;
+pub(in crate::state) use advisor_codex::advisor_codex_composer;
 mod bootstrap;
 pub(super) mod codex_terminal;
 pub(in crate::state) use codex_terminal::{BusyAppend, DEFERRED_WINDOW};
@@ -889,15 +892,7 @@ pub(in crate::state) fn advisor_codex_turn(record: &Value, receipt: &Value, turn
     let Some(source) = source(Path::new(string(record, "transcript")), Some(string(record, "conversation_id")), false) else {
         return false;
     };
-    let latest_boundary = source.rows.iter().rev().find(|row| {
-        row["type"] == "event_msg" && matches!(string(&row["payload"], "type"),
-            "task_started" | "turn_started" | "task_complete" | "turn_complete" | "turn_aborted")
-    });
-    latest_boundary.is_some_and(|row| {
-        let payload = &row["payload"];
-        matches!(string(payload, "type"), "task_started" | "turn_started")
-            && codex_turn(payload).as_ref() == Some(turn)
-    }) && scan(&source.rows, "codex", record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY),
+    codex_active_boundary(&source.rows, turn).is_some() && scan(&source.rows, "codex", record["input_pending_at"].as_f64().unwrap_or(f64::INFINITY),
         None, |input, native| native == Some(turn) && input == string(receipt, "submitted_text")).is_some()
         && source.current()
 }

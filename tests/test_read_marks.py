@@ -461,8 +461,8 @@ class ReadMarks(unittest.TestCase):
         self.warm_archive_metadata()
         try:
             self.listing_index_control('enable')
-            self.wait_for(lambda: self.listing_index_control('status')['state'] == 'ready')
-            self.wait_for(lambda: not path.exists())
+            fixtures.InputTransport.wait_until(self, lambda: self.listing_index_control('status')['state'] == 'ready', 15)
+            fixtures.InputTransport.wait_until(self, lambda: not path.exists(), 15)
             self.assertEqual(rejected_path.read_bytes(), rejected_bytes, 'a mismatched SessionEnd is not completion')
             archives = list((self.state / 'archives').glob('*.json'))
             self.assertEqual(len(archives), 1)

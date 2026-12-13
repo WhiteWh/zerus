@@ -200,7 +200,8 @@ struct Dirty {
     progress: BTreeMap<String, Revision>,
     pending: BTreeSet<String>,
     halted: BTreeSet<String>,
-    running: Option<String>,
+    running: BTreeSet<String>,
+    failures: BTreeMap<String, (u64, u8)>,
     next: u64,
 }
 impl Dirty {
@@ -1177,7 +1178,7 @@ impl Service {
                 (computer.is_empty() || target.as_str() == computer)
                     && !dirty.progress.contains_key(*target)
                     && !dirty.pending.contains(*target)
-                    && dirty.running.as_ref() != Some(*target)
+                    && !dirty.running.contains(*target)
             })
             .cloned()
             .collect();
@@ -1723,7 +1724,8 @@ impl Shared {
         dirty.sources.clear();
         dirty.pending.clear();
         dirty.halted.clear();
-        dirty.running = None;
+        dirty.running.clear();
+        dirty.failures.clear();
         computers
     }
 }

@@ -58,7 +58,7 @@ export function mergeCodexQueueReceipts(events: readonly ActivityEvent[], summar
     if (uuid(receipt.codex_client_id)) clients.set(receipt.codex_client_id, 1 + (clients.get(receipt.codex_client_id) ?? 0));
   }
   const bodies = Array.isArray(summary?.user_message_bodies) ? summary.user_message_bodies.slice(-100).filter(obj) : [];
-  const accepted: QueueReceiptEvent[] = [], queued: QueueReceiptEvent[] = [];
+  const inserted: QueueReceiptEvent[] = [];
   const hidden = new Set<number>();
   for (const [request, receipt] of receipts) {
     if (pending?.has(request) || conflicted.has(request)) continue;
@@ -102,36 +102,32 @@ export function mergeCodexQueueReceipts(events: readonly ActivityEvent[], summar
           const event = { ...out[echo], ...promptText };
           if (timed) {
             hidden.add(echo);
-            accepted.push({ ...event, at });
+            inserted.push({ ...event, at });
           } else out[echo] = event;
           continue;
         }
       }
       if (timed) {
         // Native history can precede hooks. Use the original receipt for text and files.
-        accepted.push({ type: "UserPromptSubmit", source: "codex_transcript", run_id: receipt.run_id,
+        inserted.push({ type: "UserPromptSubmit", source: "codex_transcript", run_id: receipt.run_id,
           conversation_id: receipt.conversation_id, message_id: bodyId, codex_client_id: client, at, ...promptText });
         continue;
       }
     }
     const row: QueueReceiptEvent = { ...receipt, ...display, [CODEX_QUEUE_RECEIPT]: true };
-    if (stillQueued) queued.push(row);
-    else {
-      // Admission alone proves no current queue position.
-      if (row.native_queue_state === "queued") delete row.native_queue_state;
-      accepted.push(row);
-    }
+    // Admission alone proves no current queue position.
+    if (!stillQueued && row.native_queue_state === "queued") delete row.native_queue_state;
+    inserted.push(row);
   }
-  if (!queued.length && !accepted.length) return out;
-  accepted.sort((a, b) => a.at! - b.at!);
-  queued.sort((a, b) => a.at! - b.at!);
-  // Preserve journal order. Only current native queue entries sit at the live end.
+  if (!inserted.length) return out;
+  inserted.sort((a, b) => a.at! - b.at!);
+  // Keep the journal order and insert receipts at the times their cards show.
   const merged: QueueReceiptEvent[] = [];
   let cursor = 0;
   for (const [i, event] of out.entries()) {
     if (hidden.has(i)) continue;
-    while (cursor < accepted.length && accepted[cursor].at! < (event.at ?? 0)) merged.push(accepted[cursor++]);
+    while (cursor < inserted.length && inserted[cursor].at! < (event.at ?? 0)) merged.push(inserted[cursor++]);
     merged.push(event);
   }
-  return merged.concat(accepted.slice(cursor), queued);
+  return merged.concat(inserted.slice(cursor));
 }

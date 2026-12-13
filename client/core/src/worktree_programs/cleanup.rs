@@ -102,6 +102,9 @@ pub enum Reason {
     NotAdmitted,
     Changed,
     Programs,
+    Sessions,
+    Changes,
+    LocalFiles,
     Unconfirmed,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +124,14 @@ impl Report {
                 State::Removed => self.reason.is_none(),
                 State::Kept => matches!(
                     self.reason,
-                    Some(Reason::NotAdmitted | Reason::Changed | Reason::Programs)
+                    Some(
+                        Reason::NotAdmitted
+                            | Reason::Changed
+                            | Reason::Programs
+                            | Reason::Sessions
+                            | Reason::Changes
+                            | Reason::LocalFiles
+                    )
                 ),
                 State::Unknown => self.reason == Some(Reason::Unconfirmed),
             }
@@ -176,6 +186,9 @@ mod tests {
         for (state, reason) in [
             (State::Removed, None),
             (State::Kept, Some(Reason::Changed)),
+            (State::Kept, Some(Reason::Sessions)),
+            (State::Kept, Some(Reason::Changes)),
+            (State::Kept, Some(Reason::LocalFiles)),
             (State::Unknown, Some(Reason::Unconfirmed)),
         ] {
             let report = Report {

@@ -134,6 +134,77 @@ pub(super) fn slots(rows: &mut [(String, Value)]) -> BTreeMap<String, Slot> {
     slots
 }
 
+/// Keep the large display payload of a certified saved row serialized.
+/// Its header remains available for sorting, keys, subscriptions, probes
+/// and parent resolution. Children stay expanded because decoration can
+/// mutate them. Only locally encoded, round-trippable values enter this cache.
+pub(super) struct Packed {
+    wire: Box<str>,
+    pub digest: Digest32,
+}
+
+impl Packed {
+    pub fn new(row: &mut Value) -> Option<Self> {
+        if row["parent"].is_object() || row["cwd_source"] != "saved"
+            || !matches!(row["state"].as_str(), Some("stopped" | "paused"))
+            || !matches!(row["backend"].as_str(), None | Some("" | "tmux"))
+        {
+            return None;
+        }
+        let wire = serde_json::to_string(row).ok()?.into_boxed_str();
+        // A projected row can be nested more deeply than its input.
+        if serde_json::from_str::<Value>(&wire).ok().as_ref() != Some(row) {
+            return None;
+        }
+        let digest = row_digest(row);
+        row.as_object_mut()?.retain(|field, _| matches!(field.as_str(),
+            "name" | "run_id" | "session_id" | "conversation_id" | "launch_id" |
+            "state" | "process_state" | "parent" | "backend" | "tracked" | "activity" |
+            "cwd" | "cwd_source" | "cwd_canonical" | "git_root" |
+            "runtime_state" | "attached" | "process_work" | "phase" |
+            "terminal_supported" | "schedules" | "native_readiness"
+        ));
+        Some(Self { wire, digest })
+    }
+
+    pub fn expand(&self) -> Value {
+        serde_json::from_str(&self.wire).expect("immutable verified catalog JSON")
+    }
+}
+
+pub(super) fn refreshable(row: &Value) -> bool {
+    // Terminal rows from tmux omit the default running state. An explicit
+    // null or an absent state on another source is still ambiguous.
+    row["tracked"] == true && (row["state"] == "running"
+        || (row.get("state").is_none() && row["cwd_source"] == "tmux"))
+}
+
+/// Only the indexed builder marks rows with a proven saved source.
+/// Every other row must have a unique, refreshable terminal identity.
+pub(super) fn live_subset(
+    rows: &[(String, Value)],
+    slots: &BTreeMap<String, Slot>,
+    by_name: &BTreeMap<String, Vec<usize>>,
+) -> Option<Vec<usize>> {
+    let mut live = Vec::new();
+    if !slots.values().any(|slot| slot.saved_source.is_some()) {
+        return None;
+    }
+    for (index, (key, row)) in rows.iter().enumerate() {
+        if slots.get(key)?.saved_source.is_some() {
+            continue;
+        }
+        let name = row["name"].as_str()?;
+        if live.len() >= 128 || name.is_empty() || by_name.get(name)?.len() != 1
+            || !refreshable(row) || super::source::native(name)
+        {
+            return None;
+        }
+        live.push(index);
+    }
+    Some(live)
+}
+
 impl Sent {
     pub(super) fn of(row: &Value, digest: Digest32) -> Self {
         let text = |key| row.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
@@ -292,6 +363,56 @@ mod tests {
         assert!(slots["name:codex/p/b"].saved_source.is_none());
         assert_eq!(slots["run:r2"].saved_source.as_deref(), Some("c.json"));
         assert!(rows.iter().all(|(_, row)| row.get(crate::state::WATCH_SAVED_SOURCE).is_none()));
+    }
+
+    #[test]
+    fn only_certified_saved_rows_can_skip_the_terminal_safety_read() {
+        let (mut rows, _) = split(json!({"sessions":[
+            {"name":"codex/p/live","run_id":"live","tracked":true,"state":"running"},
+            {"name":"codex/p/old","run_id":"old","_watch_saved_source":"old.json"}
+        ]}));
+        let slots = slots(&mut rows);
+        let mut names = BTreeMap::from([("codex/p/live".to_owned(), vec![0])]);
+        assert_eq!(live_subset(&rows, &slots, &names), Some(vec![0]));
+        rows[0].1.as_object_mut().unwrap().remove("state");
+        assert!(live_subset(&rows, &slots, &names).is_none());
+        rows[0].1["cwd_source"] = json!("tmux");
+        assert_eq!(live_subset(&rows, &slots, &names), Some(vec![0]));
+        for state in [Value::Null, json!("paused"), json!("stopped")] {
+            rows[0].1["state"] = state;
+            assert!(live_subset(&rows, &slots, &names).is_none());
+        }
+        rows[0].1.as_object_mut().unwrap().remove("state");
+        names.get_mut("codex/p/live").unwrap().push(1);
+        assert!(live_subset(&rows, &slots, &names).is_none());
+        names.get_mut("codex/p/live").unwrap().pop();
+        rows[0].1["tracked"] = false.into();
+        assert!(live_subset(&rows, &slots, &names).is_none());
+    }
+
+    #[test]
+    fn packed_saved_rows_keep_exact_wire_data_and_parent_identity() {
+        let original = json!({
+            "name":"codex/p/old", "session_id":"parent", "launch_id":"launch",
+            "state":"stopped", "cwd_source":"saved", "cwd":"/sample",
+            "prompt":"escaped \" prompt", "goal_observed_at": 2.0,
+            "unknown":{"items":[null, true, 0.0000000031439]}
+        });
+        let mut header = original.clone();
+        let packed = Packed::new(&mut header).unwrap();
+        assert!(header.get("prompt").is_none());
+        assert_eq!(header["launch_id"], "launch");
+        assert_eq!(packed.digest, row_digest(&original));
+        assert_eq!(packed.expand(), original);
+        let mut child = original.clone();
+        child["session_id"] = json!("child");
+        child["parent"] = json!({"session_id":"parent"});
+        assert!(Packed::new(&mut child).is_none());
+        let mut rows = vec![("a".into(), header), ("b".into(), child)];
+        let mut digests = [packed.digest, row_digest(&rows[1].1)];
+        redecorate(&mut rows, &mut digests, &BTreeSet::from([1]));
+        assert_eq!(rows[1].1["parent"]["state"], "saved");
+        assert_eq!(digests[0], row_digest(&original));
     }
 
     #[test]

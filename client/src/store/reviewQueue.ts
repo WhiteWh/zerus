@@ -84,9 +84,11 @@ export function createReviewQueue() {
         setCounts(undefined);
         setLegacy(undefined);
       }
+      // Watch publications can refresh the same page many times. Keep the last
+      // rows mounted while refreshing, but never show another filter's results.
+      if (!next || JSON.stringify(target) !== JSON.stringify(next)) setPage(undefined);
       target = next;
       generation++;
-      setPage(undefined);
       setFailed(false);
       pending = !!next;
       if (pending) void read();

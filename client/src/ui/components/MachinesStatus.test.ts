@@ -11,7 +11,7 @@ vi.mock("../../bridge", () => ({ fleetRefresh: calls.retry }));
 vi.mock("../../store/ui", () => ({ setPage: calls.page, toast: calls.toast }));
 vi.mock("../../i18n", () => ({ tr: (s: string, ...args: unknown[]) => s.replace(/%(\d+)/g, (_, n) => String(args[Number(n) - 1])) }));
 import { desktopService } from "../../store/desktopService";
-import { MachinesStatus, PeerConfigurationNotice } from "./MachinesStatus";
+import { MachinesStatus } from "./MachinesStatus";
 const healthy = (): DesktopService => ({ connected: true, epoch: "fixture", generation: 1, code: "", details_available: true,
   automatic_approvals: false, attention_counts: null, background: Object.fromEntries(["fleet", "presence", "reads", "attention", "approvals"].map((name) => [name, { ready: true, code: "ready" }])) });
 let dispose: (() => void) | undefined;
@@ -51,13 +51,19 @@ it("warns with every offline machine name in its accessible tooltip, without exp
   expect(calls.retry).not.toHaveBeenCalled();
 });
 
-it("keeps the existing explicit Retry, suppresses its duplicate service action, and follows reconnection", () => {
+it("offers an icon-only Retry, suppresses its duplicate service action, and follows reconnection", () => {
   machines([["", "ended"]]); const host = mount();
-  const retry = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Retry now")!;
+  const retry = host.querySelector<HTMLButtonElement>('button[aria-label="Retry now"]')!;
+  expect(retry.title).toBe("Retry now");
+  expect(retry.textContent).toBe("");
+  expect(retry.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
   retry.click(); expect(calls.retry).toHaveBeenCalledTimes(1); expect(calls.page).not.toHaveBeenCalled();
   desktopService.apply({ ...healthy(), connected: false });
-  expect([...host.querySelectorAll("button")].some((b) => b.textContent === "Retry now")).toBe(false);
+  expect(host.querySelectorAll("button")).toHaveLength(1);
+  desktopService.apply(healthy());
+  expect(host.querySelector(".machines-retry")).not.toBeNull();
   machines([["", "live"]]);
+  expect(host.querySelectorAll("button")).toHaveLength(1);
   expect(host.querySelector(".machines-status")?.classList.contains("warn")).toBe(false);
   expect(host.querySelector(".machines-status")?.textContent).toBe("1/1");
 });
@@ -97,11 +103,4 @@ it("keeps configured initial probing calm and follows the current checked roster
   expect(button.title).not.toContain("offline"); expect(button.classList.contains("warn")).toBe(false);
   desktopService.apply({ ...healthy(), fleet_computers: [{ id: "", status: "live", attempt: 0 }] });
   expect(button.textContent).toBe("1/1"); expect(button.title).not.toContain("warming.example");
-});
-
-it("explains that HGS_PEERS changes need a service restart, without restarting it", () => {
-  const host = document.createElement("div"); document.body.append(host);
-  dispose = render(() => createComponent(PeerConfigurationNotice, {}), host);
-  expect(host.textContent).toBe("Restart the background service after changing HGS_PEERS. Existing sessions keep running.");
-  expect(host.querySelector("button")).toBeNull(); expect(calls.retry).not.toHaveBeenCalled();
 });

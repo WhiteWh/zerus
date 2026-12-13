@@ -29,7 +29,7 @@ export async function assign(project: string, task: Task, row?: Session, mode: "
   const target = freshRow ? { computer: freshRow.computer, name: freshRow.name, run_id: freshRow.runId ?? "", conversation_id: freshRow.conversationId ?? "" } : null;
   const key = freshRow?.catalogKey ?? null, id = freshRow ? sessionIdentity(freshRow) : null;
   setAssigningTask(task.uuid);
-  try { if (mode === "session") await assignTask(project, task.uuid, target, key, id); else { if (!target) throw new Error("Choose a parent with a confirmed computer and session identity."); await assignTask(project, task.uuid, target, key, id, mode); } notify("info", target ? tr("Task assigned to %1", target.name) : tr("Task assigned to Any session")); }
+  try { if (mode === "session") await assignTask(project, task.uuid, target, key, id); else { if (!target) throw new Error("Choose a parent with a confirmed computer and session identity."); await assignTask(project, task.uuid, target, key, id, mode); } notify("info", target ? tr("Task assigned to %1", target.name) : tr("Task unassigned")); }
   catch (error) { notify("error", String(error)); }
   finally { setAssigningTask(undefined); }
 }

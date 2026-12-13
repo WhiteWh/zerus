@@ -237,7 +237,13 @@ fn catalog_until(until: Instant) -> IndexResult<Catalog> {
 pub(super) fn writer_catalog() -> Result<Catalog> {
     // Acquire SQLite's writer exclusion before publishing the native file,
     // so a concurrent worker cannot invalidate this transaction's snapshot.
-    Ok(pin_transaction(refresh::writer_catalog()?, true)?)
+    let db = refresh::writer_catalog()?;
+    pin_transaction(db, true).map_err(|error| {
+        if !error.contended() {
+            refresh::request();
+        }
+        error.into()
+    })
 }
 pub(super) fn published(db: Catalog, path: &Path) {
     if refresh::published(&db, path, db.complete.get()).is_err() {
@@ -251,7 +257,8 @@ pub(super) fn before_removal(path: &Path) -> Option<Catalog> {
         return None;
     }
     let db = writer_catalog().ok()?;
-    if refresh::proof(&db).ok()? != db.directory {
+    if !matches!(refresh::proof(&db), Ok(stamp) if stamp == db.directory) {
+        refresh::request();
         return None;
     }
     db.complete.set(true);
@@ -288,6 +295,12 @@ pub(super) fn contains_existing(record: &Value) -> Result<bool> {
     }
     contains(&pin(refresh::existing()?)?, record)
 }
+pub(super) fn find_for_publication(db: &Catalog, record: &Value) -> Result<Option<String>> {
+    // A ready header can still have a damaged native witness. Preserve
+    // background repair on refusal without changing read-only probes.
+    find(db, record).inspect_err(|_| refresh::request())
+}
+
 pub(super) fn find(db: &Catalog, record: &Value) -> Result<Option<String>> {
     current_proof(db)?;
     use rusqlite::OptionalExtension;

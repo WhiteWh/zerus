@@ -45,16 +45,17 @@ export default function ProjectCatalogDialog(props: {
           <div class="form-row"><label for="np-name">{tr("Name")}</label><TextInput id="np-name" class="field" maxLength={80} data-initial value={value()} onInput={(event) => setValue(event.currentTarget.value)} /></div>
         }>{(p) => <>
           <p class="confirm-body">{p().text}</p>
-          <Dropdown class="field su-rsel" aria-label={tr("Project that receives the sessions")} value={value()} onChange={(value) => setValue(value)} options={[...((p().options) ?? []).map((option) => ({ value: option.id, label: () => <><span class="su-rssw entity" style={{ "--entity": projectColor(option) }}><Icon name="folder" size={11} /></span><span class="su-rslabel">{option.name}</span><Show when={option.is_default}><span class="su-rsdetail">{tr("Default")}</span></Show></>, textValue: `${option.name}${option.is_default ? " Default" : ""}` }))]} />
+          <label for="delete-project-target">{tr("Project that receives the sessions")}</label>
+          <Dropdown id="delete-project-target" class="field su-rsel" aria-label={tr("Project that receives the sessions")} value={value()} onChange={(value) => setValue(value)} options={[...((p().options) ?? []).map((option) => ({ value: option.id, label: () => <><span class="su-rssw entity" style={{ "--entity": projectColor(option) }}><Icon name="folder" size={11} /></span><span class="su-rslabel">{option.name}</span><Show when={option.is_default}><span class="su-rsdetail">{tr("Default")}</span></Show></>, textValue: `${option.name}${option.is_default ? " Default" : ""}` }))]} />
         </>}</Show>
       </div>
       <div class="dlg-foot"><span class="grow" />
         <Show when={prompt.kind === "delete"} fallback={<>
           <button type="button" class="btn" onClick={props.close}>{tr("Cancel")}</button>
-          <button type="submit" class="btn primary" disabled={!props.enabled || !catalogName(value())}>OK</button>
+          <button type="submit" class="btn primary" disabled={!props.enabled || !catalogName(value())}>{tr("Create project")}</button>
         </>}>
+          <button type="button" class="btn" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
           <button type="button" class="btn solid-danger" disabled={!props.enabled || !value()} onClick={confirm}>{tr("Move sessions and delete")}</button>
-          <button type="button" class="btn primary" data-initial autofocus onClick={props.close}>{tr("Cancel")}</button>
         </Show>
       </div>
     </form>

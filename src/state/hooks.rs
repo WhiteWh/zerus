@@ -2561,7 +2561,11 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
         record["transcript"] = successor.as_ref().map_or_else(|| event["transcript_path"].clone(),
             |proof| json!(proof.transcript));
     } else if sid != string(&record, "conversation_id") {
-        return Ok(0);
+        let Some(rollout) = codex_clear_recovery::first_end(&record, &event) else {
+            return Ok(0);
+        };
+        record["conversation_id"] = json!(sid);
+        record["transcript"] = json!(rollout.transcript);
     }
     let resumed_clear_end = kind == "SessionEnd" && string(&event, "agent_id").is_empty()
         && clear_context::ending_resume(&record);

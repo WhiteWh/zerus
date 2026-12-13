@@ -84,7 +84,7 @@ class NativeClaudeSuggestions(native.NativeClaudeInput):
 
     def assert_pending_requests(self, before, text, model):
         self.wait_for(self.ghost)
-        offered = self.native_requests[before:]
+        offered = self.turn_requests_since(before)
         # Like Codex's explicit thread-title control, count native auxiliary
         # inference separately; never silently filter it from the total.
         self.assertEqual(len(offered), 2, offered)
@@ -125,7 +125,7 @@ class NativeClaudeSuggestions(native.NativeClaudeInput):
         self.assertEqual(copies(suffix), 0)
         print('ZERUS_NATIVE_CLAUDE_CALLS=' + json.dumps(dict(
             case=self.id(), before=before, message_calls=1, suggestion_calls=1,
-            total_calls=len(offered), retained_history_copies=copies(auxiliary))), flush=True)
+            total_calls=len(self.native_requests[before:]), retained_history_copies=copies(auxiliary))), flush=True)
 
     def test_idle_ghost_is_replaced_and_enter_never_accepts_it(self):
         self.prepare_suggestion()

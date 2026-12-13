@@ -27,11 +27,9 @@ const RUN: &str = "fresh-member-run";
 const SID: &str = "00000000-0000-4000-8000-000000000152";
 
 fn child(case: &str) {
-    let root = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(target) => tempfile::tempdir_in(target),
-        None => tempfile::tempdir(),
-    }
-    .unwrap();
+    // A packaged source build can nest the Cargo target beyond sun_path.
+    // Use a private, short Unix root independent of the build directory.
+    let root = tempfile::tempdir_in("/tmp").unwrap();
     crate::platform::restrict_dir(root.path()).unwrap();
     // Leave room for tmux's suffix and even a ten-digit UID on both Unix hosts.
     // macOS has 104 sun_path bytes (including NUL), Linux has 108.

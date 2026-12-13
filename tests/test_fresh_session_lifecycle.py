@@ -42,6 +42,56 @@ class FreshLifecycle(test_pause.Harness):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def test_clean_codex_exit_before_any_hook_keeps_a_nonrestorable_archive(self):
+        name, original = self.cold("codex", "early-exit")
+        self.t("send-keys", "-t", "=" + name + ":", "quiet-exit", "Enter")
+        test_pause.Archive.wait_stopped(self, name)
+        rows = test_pause.Archive.rows(self, name)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["state"], "archived")
+        self.assertEqual(row["session_id"], original["session_id"])
+        self.assertEqual(row["run_id"], original["run_id"])
+        self.assertFalse(row.get("conversation_id"))
+        self.assertFalse(row["resumable"])
+        self.assertNotIn("restore", row["allowed_actions"])
+        self.assertIn("before its first message", row["action_reasons"]["restore"])
+        self.assertFalse(self.binding(name))
+        self.hgs("resume", name, "--archive", row["archive_id"], "-d", rc=1)
+        self.assertEqual(test_pause.Archive.rows(self, name)[0]["archive_id"], row["archive_id"])
+
+    def test_an_unconfirmed_crash_or_another_agent_does_not_create_an_archive(self):
+        for agent, command in (("codex", "crash"), ("claude", "quiet-exit"), ("kimi", "quiet-exit")):
+            with self.subTest(agent=agent):
+                name, original = self.cold(agent, "early-exit")
+                self.t("send-keys", "-t", "=" + name + ":", command, "Enter")
+                test_pause.Archive.wait_stopped(self, name)
+                self.assertEqual(test_pause.Archive.rows(self, name), [])
+                self.assertEqual(self.binding(name)["run_id"], original["run_id"])
+
+    def test_only_the_supervised_codex_can_supply_a_missing_conversation_at_exit(self):
+        name, original = self.cold("codex", "foreign-end")
+        foreign = str(uuid.uuid4())
+        self.send_event(name, "SessionEnd", session_id=foreign, reason="other",
+                        cwd=str(self.project), transcript_path=str(self.root / f"rollout-{foreign}.jsonl"))
+        self.assertIsNone(self.binding(name)["conversation_id"])
+        self.assertNotIn("session_end", self.binding(name))
+        self.assertEqual(self.binding(name)["run_id"], original["run_id"])
+
+    def test_early_exit_archive_retries_after_a_publication_failure(self):
+        name, original = self.cold("codex", "interrupted-archive")
+        blocked = self.root / "state" / "archives"
+        blocked.write_text("blocked archive directory")
+        self.t("send-keys", "-t", "=" + name + ":", "quiet-exit", "Enter")
+        test_pause.Archive.wait_stopped(self, name)
+        self.assertEqual(self.binding(name)["completion_reason"], "exit_before_first_message")
+        blocked.unlink()
+        self.hgs("ls", "--local", "--json", "--no-archives")
+        rows = test_pause.Archive.rows(self, name)
+        self.assertEqual([(row["state"], row["run_id"]) for row in rows],
+                         [("archived", original["run_id"])])
+        self.assertFalse(self.binding(name))
+
     def test_pause_before_any_native_event_keeps_the_original_binding(self):
         for agent in ("codex", "claude", "kimi"):
             with self.subTest(agent=agent):

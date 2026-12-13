@@ -805,7 +805,7 @@ pub(super) fn record_cleanup_result(
             ProgramRetirement::CleanupUnconfirmed
         },
     );
-    use zerus_client_core::worktree_programs::cleanup::State;
+    use zerus_client_core::worktree_programs::cleanup::{Reason, State};
     let removed = result
         .as_ref()
         .is_ok_and(|report| report.state == State::Removed);
@@ -821,9 +821,21 @@ pub(super) fn record_cleanup_result(
         });
         entry.detail = match result {
             Ok(report) if report.state == State::Removed => String::new(),
-            Ok(report) if report.state == State::Kept => zerus_client_core::source!(
-                "The working folder changed or is still in use. Review it before removing it."
-            )
+            Ok(report) if report.state == State::Kept => match report.reason {
+                Some(Reason::Programs) => {
+                    zerus_client_core::source!("Running programs use this folder")
+                }
+                Some(Reason::Sessions) => {
+                    zerus_client_core::source!("Other Zerus sessions use this folder")
+                }
+                Some(Reason::Changes) => zerus_client_core::source!("Uncommitted files"),
+                Some(Reason::LocalFiles) => {
+                    zerus_client_core::source!("Local files outside Git need review.")
+                }
+                _ => zerus_client_core::source!(
+                    "The working folder changed or is still in use. Review it before removing it."
+                ),
+            }
             .into(),
             _ => zerus_client_core::source!(
                 "Removal could not be confirmed. Check the original result before continuing."

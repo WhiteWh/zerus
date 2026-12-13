@@ -166,7 +166,8 @@ def startup_answer(state, binding, attempted):
     choices = {'claude_folder_trust': ('claude-trust:', 'trust', 'trust_1'),
                'codex_folder_trust': ('codex-trust:', 'trust', 'trust_0'),
                'codex_hooks_trust': ('codex-hooks-trust:', 'hooks_trust', 'trust'),
-               'claude_resume': ('claude-resume:', 'resume', 'resume')}
+               'claude_resume': ('claude-resume:', 'resume', 'resume'),
+               'native_prompt': ('native-prompt:', 'prompt', 'continue')}
     choice = choices.get(card.get('source'))
     if (not choice or card.get('can_answer') is not True or card.get('run_id') != binding['run_id']
             or not isinstance(card.get('question_hash'), str) or len(card['question_hash']) != 64):
@@ -184,11 +185,21 @@ def startup_answer(state, binding, attempted):
             dict(id='trust_0', label='No, exit'),
             dict(id='trust_1', label='Yes, I trust this folder')]:
         raise AssertionError('changed Claude trust choices; no answer authorized')
+    # The universal card shows whatever the pane shows. The harness answers one
+    # shape of it only: Claude's first-run security notice, by its exact shape.
+    if card['source'] == 'native_prompt' and not (
+            binding.get('agent') == 'claude' and card.get('answer_transport') == 'claude_tui'
+            and card.get('tool_call_id') == 'native_prompt' and items[0].get('header') == 'Terminal'
+            and items[0].get('question') == 'Security notes:'
+            and items[0].get('options') == [dict(id='continue', label='Continue')]):
+        raise AssertionError('unrecognized native notice; no answer authorized')
     return key, card, dict(question_id=question, selected_option_ids=[option], text='')
 
 
 def readonly_startup_frame(card, binding):
     """An identity-bound read-only chooser may wait, without selecting anything."""
+    if binding.get('agent') == 'claude' and card.get('source') == 'native_prompt':
+        return readonly_native_prompt(card, binding)
     value = card.get('question_hash')
     questions = card.get('questions')
     if not (binding.get('agent') in ('claude', 'codex') and binding.get('conversation_id') in (None, '')
@@ -214,6 +225,36 @@ def readonly_startup_frame(card, binding):
             and all(isinstance(item, dict) and set(item) == {'id', 'label'} and isinstance(item.get('id'), str)
                     and 0 < len(item['id']) <= 64 and isinstance(item.get('label'), str)
                     and 0 < len(item['label']) <= 1024 for item in options))
+
+
+def readonly_native_prompt(card, binding):
+    """An identity-bound read-only universal card may wait, whatever its words and options."""
+    keys = {'id', 'header', 'question', 'body', 'multi_select', 'allow_other', 'options'}
+    value = card.get('question_hash')
+    questions = card.get('questions')
+    if not (isinstance(binding.get('run_id'), str) and 0 < len(binding['run_id']) <= 128
+            and card.get('can_answer') is False
+            and card.get('run_id') == binding['run_id'] and card.get('agent_id') == 'main'
+            and card.get('conversation_id') in (None, '') and card.get('tool_call_id') == 'native_prompt'
+            and card.get('answer_transport') == ''
+            and card.get('answer_unavailable_reason') == 'Answer this in Terminal.'
+            and isinstance(value, str) and len(value) == 64
+            and all(char in '0123456789abcdef' for char in value)
+            and card.get('question_id') == 'native-prompt:' + value
+            and isinstance(questions, list) and len(questions) == 1 and isinstance(questions[0], dict)):
+        return False
+    question = questions[0]
+    options = question.get('options')
+    shown = lambda text: isinstance(text, str) and 0 < len(text) <= 1024
+    return (set(question) == keys and question.get('id') == 'prompt' and question.get('header') == 'Terminal'
+            and shown(question.get('question'))
+            and isinstance(question.get('body'), str) and len(question['body']) <= 32768
+            and question.get('multi_select') is False and question.get('allow_other') is False
+            and isinstance(options, list) and len(options) <= 16
+            and all(isinstance(item, dict) and set(item) in ({'id', 'label'}, {'id', 'label', 'description'})
+                    and isinstance(item.get('id'), str) and 0 < len(item['id']) <= 64
+                    and shown(item.get('label'))
+                    and ('description' not in item or shown(item['description'])) for item in options))
 
 
 def observe_unix_descendants(owned, rows):

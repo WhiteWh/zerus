@@ -26,7 +26,7 @@ const AUTOMATIC_REMOVE_TIME: Duration = Duration::from_secs(3);
 const REMOVE_GIT_TIME: Duration = Duration::from_secs(300);
 const REMOVE_SETTLE_TIME: Duration = Duration::from_secs(5);
 const REMOVE_BRANCH_TIME: Duration = Duration::from_secs(10);
-const MISSING_HEAD_TIME: Duration = Duration::from_secs(2);
+const RETAINED_HEAD_TIME: Duration = Duration::from_secs(2);
 pub(crate) const LEFTOVER_DELETE_TIME: Duration = Duration::from_secs(300);
 // Sequential automatic removal phases. Substeps capped by the review's total
 // are not charged again. Ownership is checked in review, admission, preparation
@@ -36,6 +36,7 @@ pub(super) const AUTOMATIC_REMOVE_FIXED_TIME: Duration = REMOVE_PROBE_TIME
     .saturating_mul(2)
     .saturating_add(AUTOMATIC_LOCK_TIME.saturating_mul(2))
     .saturating_add(AUTOMATIC_REVIEW_TIME)
+    .saturating_add(RETAINED_HEAD_TIME)
     .saturating_add(BINDINGS_TIME)
     .saturating_add(super::worktree_lifecycle::OWNERSHIP_GIT_TIME.saturating_mul(4))
     .saturating_add(super::worktree_lifecycle::PREPARE_ARCHIVES_TIME)
@@ -1052,6 +1053,9 @@ fn assess(tree: &Value, trees: &[Value], context: &Context, total: Instant) -> V
     }
     integration["remote_freshness"] = json!("local_refs_only");
     row["integration"] = integration.clone();
+    if row["archive_restore_ready"] == true && integration["kind"] == "remaining" {
+        row["branch_retained"] = json!(retained_branch(&context.common, &row, step(total, 2)));
+    }
     row["ahead"] = context
         .bases
         .first()
@@ -1155,7 +1159,7 @@ fn assess(tree: &Value, trees: &[Value], context: &Context, total: Instant) -> V
         )),
         _ => {}
     }
-    if archived > 0 {
+    if archived > 0 && row["archive_restore_ready"] != true {
         notes.push(reason(
             "archived_sessions",
             format!(
@@ -2525,19 +2529,62 @@ fn keep_folder(args: &[String], attempted: &mut bool) -> Result<Value> {
             .map(|c| c.host().to_owned()).unwrap_or_default()}))
 }
 
+fn retained_branch(common: &Path, row: &Value, until: Instant) -> bool {
+    let branch = string(row, "branch");
+    let head = string(row, "head");
+    !branch.is_empty() && !head.is_empty() && row["detached"] != true
+        && git(common, &["rev-parse", "--verify", "--end-of-options", &format!("refs/heads/{branch}")], until)
+            .map(text).is_ok_and(|value| value == head)
+}
+
+fn verify_retained_checkout(common: &Path, row: &Value, archive: bool) -> Result<()> {
+    let until = Instant::now() + RETAINED_HEAD_TIME;
+    if archive {
+        let path = Path::new(string(row, "path"));
+        // The archive scan may have taken time. Git protects uncommitted
+        // changes on non-forced removal, but it does not protect ignored data.
+        let current = status(path, until).map_err(|e| e.detail)?;
+        if current.changes != 0 || current.untracked != 0
+            || current.ignored.iter().any(|name| name.contains(char::REPLACEMENT_CHARACTER))
+            || !super::worktree_caches::generated_only(path, &current.ignored, until)
+        {
+            return Err("Local files changed during cleanup. Review the working folder.".into());
+        }
+        let branch = git(path, &["symbolic-ref", "--quiet", "HEAD"], until)
+            .map(text).map_err(|e| e.detail)?;
+        if branch != format!("refs/heads/{}", string(row, "branch")) {
+            return Err("The checkout changed branches during cleanup.".into());
+        }
+    }
+    if !retained_branch(common, row, until) {
+        return Err("The checkout head is not retained by its branch; review manually".into());
+    }
+    Ok(())
+}
+
+fn retry_after_exit(row: &Value) -> bool {
+    row["archive_restore_ready"] == true && row["zerus_owned"] == true
+        && row["changes"] == 0 && row["untracked"] == 0
+        && (row["ignored_count"] == 0 || row["generated_files_only"] == true)
+        && row["reasons"].as_array().is_some_and(|reasons| {
+            !reasons.is_empty() && reasons.iter().all(|r|
+                matches!(string(r, "code"), "processes" | "processes_unavailable"))
+        })
+}
+
 /// Only the CLI exposes the structured outcome. Internal lifecycle callers keep
 /// the existing Result contract. Once Git may have started, errors are uncertain.
 pub(super) fn remove_with_outcome(args: &[String]) -> (Result<Value>, bool) {
-    let (result, attempted, _) = remove_with_review(args);
+    let (result, attempted, _) = remove_with_review(args, None);
     (result, attempted)
 }
 
 /// The same operation's observed review, for the archive cleanup notice. This
 /// never performs a second check or retries an uncertain removal.
-pub(super) fn remove_with_review(args: &[String]) -> (Result<Value>, bool, Option<Value>) {
+pub(super) fn remove_with_review(args: &[String], archive: Option<(&str, Option<&str>)>) -> (Result<Value>, bool, Option<Value>) {
     let mut attempted = false;
     let mut observed = None;
-    let result = remove(args, &mut attempted, &mut observed);
+    let result = remove_inner(args, &mut attempted, &mut observed, None, archive);
     (result, attempted, observed)
 }
 
@@ -2688,17 +2735,16 @@ pub(super) fn remove_program_cleanup(
         }
         let mut args = invocation.args[2..].to_vec();
         args.extend(["--owner-id".into(), capture.owner_id.clone()]);
-        remove_inner(&args, &mut attempted, &mut observed, Some(&adapter))
+        remove_inner(&args, &mut attempted, &mut observed, Some(&adapter), None)
     })();
     (result, attempted, observed)
 }
 
-fn remove(args: &[String], attempted: &mut bool, observed: &mut Option<Value>) -> Result<Value> {
-    remove_inner(args, attempted, observed, None)
-}
 fn remove_inner(
     args: &[String], attempted: &mut bool, observed: &mut Option<Value>,
     native: Option<&ProgramCleanupAdapter<'_, '_>>,
+    // Internal only. A CLI flag can never grant the archive-specific policy.
+    archive: Option<(&str, Option<&str>)>,
 ) -> Result<Value> {
     let deadline = |duration: Duration| {
         let ordinary = Instant::now() + duration;
@@ -2848,18 +2894,35 @@ fn remove_inner(
             string(&data, "detail")
         ));
     }
-    let row = data["worktrees"]
+    let mut row = data["worktrees"]
         .as_array()
         .and_then(|rows| rows.first())
         .cloned()
         .ok_or(changed)?;
+    // A complete OS census with permission denials is distinct from a
+    // failed inventory. Known cwd, executable and file matches still block.
     *observed = Some(row.clone());
+    if automatic && archive.is_some()
+        && zerus_client_core::worktree_review::permission_denials_complete(&row)
+    {
+        row = zerus_client_core::worktree_review::without_permission_denials(&row);
+    }
     let path = PathBuf::from(string(&row, "path"));
     if options.get("--owner-id").is_some_and(|expected|row["ownership_id"].as_str()!=Some(*expected)) {
         return Err("Worktree ownership changed; the replacement checkout was kept for review".into());
     }
     if row["kind"] != "linked" {
         return Err("Only linked worktrees can be removed; the main checkout stays.".into());
+    }
+    // Leave the archive intact when a program is still using the folder.
+    // Recheck under the original ownership. Never stop programs on this path.
+    if let Some((id, head)) = archive {
+        if head.is_some_and(|expected| row["head"] != expected) {
+            return Err("The branch changed after archival. Review the working folder.".into());
+        }
+        if automatic && retry_after_exit(&row) {
+            super::worktree_maintenance::defer_archive(&row, id)?;
+        }
     }
     let discard = options.get("--discard-fingerprint").copied();
     let discardable = row["discardable"] == true || row["discardable_with_process_consent"] == true;
@@ -2917,11 +2980,6 @@ fn remove_inner(
                 || fs::symlink_metadata(&path).is_err_and(|e| e.kind()!=std::io::ErrorKind::NotFound) {
                 return Err("Missing worktree cleanup is disabled or the path cannot be verified absent".into());
             }
-            let reference=format!("refs/heads/{}",string(&row,"branch"));
-            let retained=git(&common,&["rev-parse","--verify","--end-of-options",&reference],Instant::now()+MISSING_HEAD_TIME).ok().map(text);
-            if retained.as_deref()!=Some(string(&row,"head")) {
-                return Err("The missing checkout head is not retained by its branch; review manually".into());
-            }
         } else {
         if periodic && !policy.unused_integrated { return Err("Unused worktree cleanup is disabled".into()); }
         if periodic && (row["last_activity"].as_f64().is_none_or(|at| now()-at < f64::from(policy.grace_hours)*3600.)) {
@@ -2929,11 +2987,12 @@ fn remove_inner(
         }
         if row["changes"].as_u64().unwrap_or(1) != 0
             || row["untracked"].as_u64().unwrap_or(1) != 0
-            || row["ignored_count"].as_u64().unwrap_or(1) != 0
+            || (row["ignored_count"].as_u64().unwrap_or(1) != 0
+                && (archive.is_none() || row["generated_files_only"] != true))
         {
             return Err("Uncommitted changes or local files remain; review them manually".into());
         }
-        if !matches!(
+        if archive.is_none() && !matches!(
             string(&row["integration"], "kind"),
             "ancestor" | "same_tree" | "equivalent_patches"
         ) {
@@ -2945,6 +3004,7 @@ fn remove_inner(
         return Err("Worktree changed since the review. Review it again.".into());
     }
     if row["ignored_count"].as_u64().unwrap_or(0) > 0
+        && !(automatic && archive.is_some() && row["generated_files_only"] == true)
         && options.get("--ignored-fingerprint").copied() != row["ignored_fingerprint"].as_str()
     {
         return Err("Review the local files outside Git and explicitly confirm their deletion before removing this worktree.".into());
@@ -2968,10 +3028,11 @@ fn remove_inner(
         detail: String::new(),
         volumes: None,
     };
-    super::worktree_maintenance::reserve_removal(&removal)?;
+    super::worktree_maintenance::reserve_removal(&removal, automatic)?;
     if automatic || preserve_restore {
-        if let Err(e) = super::worktree_lifecycle::prepare_removal(&common, &row)
-            .and_then(|_| super::worktree_maintenance::reserve(&common, &path))
+        if let Err(e) = super::worktree_lifecycle::prepare_removal(&common, &row, archive.map(|(id, _)| id))
+            .and_then(|_| if automatic { verify_retained_checkout(&common, &row, archive.is_some()) } else { Ok(()) })
+            .and_then(|_| super::worktree_maintenance::reserve(&common, &path, string(&row, "ownership_id")))
         {
             let _ = super::worktree_maintenance::settle_removal(&removal, None);
             return Err(e);
@@ -3068,8 +3129,8 @@ fn remove_inner(
     let result = json!({"status":if missing {"forgotten"} else {"removed"},"path":path,"branch":branch,
         "branch_deleted":deleted,"branch_error":branch_error,"common_dir":common,
         "request_id":options.get("--request-id"),"machine":data["machine"]});
-    if automatic || preserve_restore {
-        super::worktree_maintenance::removed(&path,&result)
+    if automatic || preserve_restore || row["zerus_owned"] == true {
+        super::worktree_maintenance::removed(&path, string(&row, "ownership_id"), &result)
             .map_err(|e|format!("Removal could not be confirmed: result could not be saved: {e}"))?;
     }
     drop(lock);

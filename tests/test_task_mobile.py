@@ -37,6 +37,7 @@ class Mobile(test_tasks.DeliveryFixture):
         return result.stderr.strip().removeprefix("hgs: ")
 
     def accept(self, task):
+        self.hgs("review-owner", task["ref"], "person", text="Review before accepting")
         sent = self.hgs("send", task["ref"])
         origin = sent["task"]["execution"]["current"]["id"]
         self.assertEqual(origin, sent["receipt"]["request_id"])
@@ -116,42 +117,65 @@ class Mobile(test_tasks.DeliveryFixture):
         unknown = dict(self.send_request(task), task=str(uuid.uuid4()))
         self.assertIn("no task", self.mobile("mobile-send", unknown, ok=False)["error"])
 
-    def test_a_send_that_could_not_record_is_uncertain(self):
-        # The legacy route pastes first: a record that then fails is
-        # uncertain. The person's hold keeps this unfloored task on it.
+    def test_a_held_project_never_pastes_a_legacy_send(self):
         self.hgs("cutover", "--project", "orchard", "--hold", "on")
         task = self.add("Add rate limiting")
-        self.hgs("comment", task["ref"], text="A first comment writes its updates file.")
-        tasks = self.state / "replica" / hashlib.sha256(b"project-1").hexdigest() / "tasks"
-        updates = tasks / (task["uuid"] + ".updates")
-        self.assertTrue(updates.exists())
-        updates.chmod(0o400)
+        answer = self.mobile("mobile-send", self.send_request(task), ok=False)
+        self.assertNotIn("uncertain", answer)
+        self.assertEqual(answer["error"], "the project's cutover is held")
+        self.assertEqual(self.received(), "")
+
+    def test_a_send_without_a_durable_input_receipt_is_uncertain(self):
+        warm = self.add("Initialise private input receipts")
+        self.mobile("mobile-send", self.send_request(warm))
+        self.wait_received("Initialise private input receipts")
+        self.confirm()
+        task = self.add("Add rate limiting")
+        receipts = self.state / "input_receipts"
+        receipts.chmod(0o500)
         try:
             answer = self.mobile("mobile-send", self.send_request(task), ok=False)
         finally:
-            updates.chmod(0o600)
+            receipts.chmod(0o700)
         self.assertTrue(answer.get("uncertain"), answer)
-        self.assertTrue(answer["error"].startswith("the prompt was sent, but the task could not record it"), answer)
-        self.wait_received("Add rate limiting")
+        self.assertTrue(answer["error"].startswith("delivery uncertain"), answer)
+        current = self.hgs("get", task["ref"])["task"]["execution"]
+        self.assertEqual(current["attempts"], 1)
+        self.assertIn(current["current"]["id"], current["unknown"])
 
     def test_a_send_whose_attempt_cannot_be_saved_sends_nothing(self):
-        # C3 activation: the attempt is saved before any input, so a task
-        # that cannot be written sends nothing; that is no uncertainty.
-        task = self.add("Add rate limiting")
-        self.hgs("comment", task["ref"], text="A first comment writes its updates file.")
+        # The first cutover can atomically replace the updates file. Finish
+        # it with the same stale-plan fixture as TaskDelivery, then deny the
+        # append that must persist a new attempt before any native input.
+        task = self.add("Add rate limiting", "--target", self.name)
+        plan = test_tasks.TaskDelivery.start_plan(self, task)
+        self.hgs("rename", task["ref"], text="Add rate limiting now")
+        stale = self.hgs("start-deliver", task["ref"], text=json.dumps(plan))
+        self.assertEqual(stale["state"], "refused")
+        self.assertEqual(self.hgs("cutover", "--project", "orchard")["cut_over_tasks"], 1)
+        self.assertEqual(self.received(), "")
         tasks = self.state / "replica" / hashlib.sha256(b"project-1").hexdigest() / "tasks"
         updates = tasks / (task["uuid"] + ".updates")
+        mark = updates.with_suffix(".managed")
+        prior_mark, prior_updates = mark.read_bytes(), updates.read_bytes()
         updates.chmod(0o400)
         try:
             answer = self.mobile("mobile-send", self.send_request(task), ok=False)
         finally:
             updates.chmod(0o600)
-        self.assertNotIn("uncertain", answer)
+        # fence::Admission::Uncertain covers a reservation entered without
+        # confirmed persistence, even when this fixture can observe zero input.
+        self.assertIs(answer.get("uncertain"), True, answer)
+        self.assertTrue(answer["error"].startswith("delivery uncertain:"), answer)
         self.assertIn("Permission denied", answer["error"])
+        self.assertNotEqual(mark.read_bytes(), prior_mark)
+        self.assertEqual(updates.read_bytes(), prior_updates)
         self.assertEqual(self.received(), "")
-        # The floor's write-ahead mark was written before the failed save, so
-        # this copy is now kept for review, never read as one without it.
-        self.assertIn("could not be read", self.hgs("get", task["ref"], ok=False))
+        listing = self.hgs("list", "--project", "orchard")
+        damaged = next(item for item in listing["damaged"] if item["uuid"] == task["uuid"])
+        self.assertTrue(damaged["kept"])
+        self.assertEqual(damaged["kept_reason"], "marked")
+        self.assertNotIn(task["uuid"], [item["uuid"] for item in listing["tasks"]])
 
     def test_a_phone_cancels_a_task(self):
         task = self.add("Add rate limiting")

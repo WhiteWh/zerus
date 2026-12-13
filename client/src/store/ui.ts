@@ -1,3 +1,4 @@
+import { countBlocks } from "./countBlocks";
 import { batch, createMemo, createSignal, untrack } from "solid-js";
 import { createStore } from "solid-js/store";
 import { catalog, computerConnected, orderedRows } from "./catalog";
@@ -53,7 +54,7 @@ export const [projectFilter, setProjectFilter] = createSignal<string[]>([]);
 export const [accountFilter, setAccountFilter] = createSignal<string[]>([]);
 export const accountFilterSet = createMemo(() => new Set(accountFilter()));
 export const [folderFilter, setFolderFilter] = createSignal<FolderScope>();
-export const [multi, setMulti] = createStore<Record<string, boolean>>({});
+export const [multi, setMulti] = createStore<Partial<Record<string, boolean>>>({});
 export const [peek, setPeek] = createSignal(false);
 export type DetailTab = "activity" | "terminal" | "native" | "processes" | "taskview" | "team" | "newteam" | "workflow";
 export const [detailTab, setDetailTab] = createSignal<DetailTab>("activity");
@@ -98,6 +99,8 @@ export const compactRows = new Proxy<Record<string, boolean>>({}, {
 export const setCompactRows = rowDensity.set;
 export const expandCompactRows = rowDensity.expandAll;
 export const hasCompactRows = rowDensity.any;
+// Strip geometry (SessionCardDelegate.h SessionStrip): tile side 84, strip 98.
+export const STRIP_WIDTH = 98;
 export const [stripMode, setStripMode] = createSignal(params.get("strip") === "1");
 /** Task 243: the title bar's sessions toggle asks the list (which owns the slide) to collapse or show again. */
 const [sessionsToggleTick, setSessionsToggleTick] = createSignal(0);
@@ -233,12 +236,12 @@ export const [readSelectionKey, setReadSelectionKey] = createSignal<string | und
 /** The state filter with the open row kept after its read (SessionsWindowRows.cpp:272-275). */
 export function listedByFilter(s: Session, f: StateFilter): boolean {
   if (matchesFilter(s, f)) return true;
-  return (f === "attention" || f === "active") && s.state !== "archived" && s.key === selectedKey() && s.key === readSelectionKey();
+  return (f === "attention" || f === "active") && s.state !== "archived" && s.key === readSelectionKey() && s.key === selectedKey();
 }
 
-export const counts = createMemo(() => {
+const countParts = createMemo(() => countBlocks(orderedRows(), (rows) => {
   let all = 0, active = 0, attention = 0, working = 0, paused = 0;
-  for (const s of orderedRows()) {
+  for (const s of rows) {
     all++;
     const connected = computerConnected(s.computer);
     const workingNow = isWorking(s, connected);
@@ -248,7 +251,8 @@ export const counts = createMemo(() => {
     if (s.status === "paused") paused++;
   }
   return { all, active, attention, working, paused };
-});
+}));
+export const counts = createMemo(() => countParts()());
 
 export const STATUS_LABEL: Record<Status, string> = {
   attention: trNoop("Needs attention"),

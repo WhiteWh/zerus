@@ -226,7 +226,7 @@ def main():
         sys.exit(f"measurement failed: {state['error']}")
     report = state["report"]
     report["platform"]["engine"] = f"WebKitGTK {WebKit2.get_major_version()}.{WebKit2.get_minor_version()}.{WebKit2.get_micro_version()}"
-    report["harness"] = "client/bench/harness (synthetic screen) in client/bench/run-webkitgtk.py"
+    report.setdefault("harness", "client/bench/harness (synthetic screen) in client/bench/run-webkitgtk.py")
     report["platform"]["webkit"] = {
         "display": DISPLAY_MODE if REAL else "xvfb",
         "gdk_backend": os.environ.get("GDK_BACKEND"),

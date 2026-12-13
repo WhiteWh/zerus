@@ -206,6 +206,7 @@ class RelayApi internal constructor(private val client: OkHttpClient = OkHttpCli
         firstPollDelayMs:Long = pollDelayMs): JSONObject {
         if (connection.protocolVersion == 2 && resultStream.available(connection) && maxPolls > 0 && initial.string("state") in listOf("queued", "claimed")) {
             val id = initial.getString("request_id")
+            var firstPauseStart: Long? = System.nanoTime()
             prepareReceiptWatch(connection, id)
             return coroutineScope {
                 val ordinary = pollDelayMs.coerceIn(50, 1000)
@@ -223,8 +224,18 @@ class RelayApi internal constructor(private val client: OkHttpClient = OkHttpCli
                 try {
                     ReceiptPolling.await(initial,maxPolls,pollDelayMs,firstPollDelayMs,
                         pause = { pause -> RelayReadTiming.measure(RelayReadTiming.Stage.PollDelay) {
+                            // Charge protected watch setup to the first pause. A
+                            // failed watch is not a ready hint and shouldn't use
+                            // up one of the bounded receipt GETs prematurely.
+                            val start = firstPauseStart ?: System.nanoTime()
+                            firstPauseStart = null
+                            fun remaining() = (pause - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).coerceAtLeast(0)
                             if (consumed) delay(pause)
-                            else if (withTimeoutOrNull(pause) { readiness.await() } != null) consumed = true
+                            else when (withTimeoutOrNull(remaining()) { readiness.await() }) {
+                                true -> consumed = true
+                                false -> { consumed = true; delay(remaining()) }
+                                null -> Unit
+                            }
                         } },
                         // The ordinary path still verifies fresh membership,
                         // signature, original request/route and journal settlement.

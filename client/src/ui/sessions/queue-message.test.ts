@@ -44,7 +44,10 @@ describe("native queued outgoing presentation", () => {
     expect(item.attachments).toBeUndefined();
     expect(item.local).toBeUndefined();
     expect(JSON.stringify(item)).not.toContain("zerus://");
+    expect(JSON.stringify(item)).not.toContain("fixture-run");
+    expect(item.mentions?.[0].queueIdentity?.()).toMatchObject({ name: "kimi/example/helper&test", run: "fixture-run" });
     const [clipped] = queuedMessages(queue({ text: `❯ ${prefix}…` }), []);
+    expect(clipped.mentions).toBeUndefined();
     expect(clipped).toMatchObject({ sender: item.sender, body: "Message preview unavailable in Terminal", at: "" });
     const [unknown] = queuedMessages(queue({ text: '❯ <zerus-message from="kimi/example/hel…' }), []);
     expect(unknown).toMatchObject({ body: "Message preview unavailable in Terminal" });

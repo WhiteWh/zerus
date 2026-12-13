@@ -16,7 +16,7 @@ pub(super) mod rollback_backup;
 #[path = "store_startup.rs"]
 mod startup;
 
-pub const SCHEMA: i64 = super::person_mark::SCHEMA;
+pub const SCHEMA: i64 = super::advisor_input::SCHEMA;
 pub struct HandoffLock {
     _lock: platform::FileLock,
     root: PathBuf,
@@ -475,7 +475,12 @@ impl Store {
             "desktop state belongs to another configuration"
         );
         initial.commit()?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA max_page_count=131072; PRAGMA journal_size_limit=67108864;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA journal_size_limit=67108864;")?;
+        // A 3 KiB catalog row often occupies its own 4 KiB leaf. Budget
+        // physical pages separately for indexes, metadata and the ledger.
+        let page_size: i64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        let pages = 2 * zerus_desktop_catalog::MAX_BYTES / page_size;
+        db.pragma_update(None, "max_page_count", pages)?;
         if version < 2 {
             let tx = db.transaction()?;
             zerus_desktop_ledger::migrate(&tx)?;
@@ -744,6 +749,12 @@ impl Store {
             let tx = db.transaction()?;
             super::person_mark::migrate(&tx)?;
             tx.pragma_update(None, "user_version", super::person_mark::SCHEMA)?;
+            tx.commit()?;
+        }
+        if version < super::advisor_input::SCHEMA {
+            let tx = db.transaction()?;
+            super::advisor_input::migrate(&tx)?;
+            tx.pragma_update(None, "user_version", super::advisor_input::SCHEMA)?;
             tx.commit()?;
         }
         // Opening Store follows acquisition of the real exclusive serve owner.

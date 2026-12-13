@@ -112,7 +112,17 @@ object Demo {
                 .put("subagent_source", "hooks").put("subagent_count", 1).put("subagent_total_count", 1).put("subagent_counts_complete", true)
                 .put("subagents", JSONObject().put("reviewer", JSONObject().put("label", "Accessibility review").put("state", "working")
                     .put("task", "Checking focus order and contrast in the session list."))) }) }
-    val events = listOf(Event("1", "You", "Review the API migration and call out any compatibility risks.", "10:42"),
+    fun activity(session: Session): List<Event> = when (session.target.session) {
+        "example-1" -> listOf(
+            Event("design-1", "You", "Check the dashboard in both orientations.", "11:20"),
+            Event("design-2", session.agent, "The session list stays in place when you open a conversation.", "11:21"),
+            Event("design-3", session.agent, session.preview, "11:22"))
+        "example-2" -> listOf(
+            Event("release-1", "You", "Prepare release notes for the mobile update.", "09:10"),
+            Event("release-2", session.agent, session.preview, "09:12"))
+        else -> migrationEvents
+    }
+    private val migrationEvents = listOf(Event("1", "You", "Review the API migration and call out any compatibility risks.", "10:42"),
         Event("2", "Codex", "I found two clients using the previous endpoint. I can keep a compatibility route while the new API rolls out.", "10:43"),
         Event("3", "Codex", "Should I keep the previous endpoint available during migration?", "10:44"))
 }

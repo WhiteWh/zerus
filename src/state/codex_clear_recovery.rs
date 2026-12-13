@@ -1,4 +1,4 @@
-//! Observe a clear successor only from a new real main hook and the
+//! Recover a missing Codex binding only from a real main hook and the
 //! original supervised Codex's actually open native rollout. Never replay input
 //! or fabricate a missing SessionStart event.
 use super::*;
@@ -9,12 +9,36 @@ use std::time::{Duration, Instant};
 
 pub(super) const MISMATCH: &str = "agent resumed a different conversation";
 
-pub(super) struct Successor {
+pub(super) struct Rollout {
     pub transcript: PathBuf,
     _header: File,
 }
 
-pub(super) fn observe(record: &Value, event: &Value) -> Option<Successor> {
+/// Codex can defer SessionStart until the first prompt, yet emit SessionEnd
+/// with the original thread's rollout when the person quits an empty TUI.
+/// Apply the same native ownership proof as a clear, without recording a start.
+pub(super) fn first_end(record: &Value, event: &Value) -> Option<Rollout> {
+    if event["hook_event_name"] != "SessionEnd"
+        || event["reason"] != "other"
+        || !string(event, "agent_id").is_empty()
+        || record["agent"] != "codex"
+        || terminating::pending(record)
+        || record.get("pausing").is_some()
+        || !lifecycle::unconfirmed_fresh(record)
+        || !record["transcript"].is_null()
+        || !external_agents::main_codex_hook(record)
+        || !external_agents::main_start(record, event)
+    {
+        return None;
+    }
+    prove(
+        record,
+        event,
+        record["created"].as_f64().filter(|at| *at > 0.0)?,
+    )
+}
+
+pub(super) fn observe(record: &Value, event: &Value) -> Option<Rollout> {
     // Stop/PostToolUse are completion observations admitted during Terminate,
     // but must not turn into a successor's main-start binding transition.
     if terminating::pending(record)
@@ -43,7 +67,7 @@ pub(super) fn observe(record: &Value, event: &Value) -> Option<Successor> {
 /// A fresh, unrequested Terminal clear is separate from recovery of an old
 /// refusal. It needs the exact native end binding, the original open rollout,
 /// and a genuine clear SessionStart. Never synthesize a request for this path.
-pub(super) fn terminal_start(record: &Value, event: &Value) -> Option<Successor> {
+pub(super) fn terminal_start(record: &Value, event: &Value) -> Option<Rollout> {
     if terminating::pending(record)
         || !clear_context::ended_terminal_resume(record)
         || event["hook_event_name"] != "SessionStart"
@@ -60,7 +84,7 @@ pub(super) fn terminal_start(record: &Value, event: &Value) -> Option<Successor>
     prove(record, event, created)
 }
 
-fn prove(record: &Value, event: &Value, since: f64) -> Option<Successor> {
+fn prove(record: &Value, event: &Value, since: f64) -> Option<Rollout> {
     let id = string(event, "session_id");
     if uuid::Uuid::parse_str(id).is_err() || id == string(record, "conversation_id") {
         return None;
@@ -130,7 +154,7 @@ fn prove(record: &Value, event: &Value, since: f64) -> Option<Successor> {
     {
         return None;
     }
-    Some(Successor {
+    Some(Rollout {
         transcript: path,
         _header: file,
     })

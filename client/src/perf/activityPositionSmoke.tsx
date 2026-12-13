@@ -21,7 +21,7 @@ const check = (ok: unknown, message: string) => { if (!ok) failures.push(message
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const page = (start: number, count = 100): ActivityEvent[] => Array.from({ length: count }, (_, i) => ({
   seq: start + i, type: "AgentMessage", source: "claude_transcript", at: 1793000000 + start + i,
-  detail: `## Reply ${start + i}\n\n` + "Variable height **Markdown** content that wraps while reading.\n\n".repeat(1 + i % 7),
+  detail: `## Reply ${start + i}\n\n` + "Variable height **Markdown** content that wraps while reading.\n\n".repeat(1 + (start + i - 1) % 7),
 }));
 const [target, setTarget] = createSignal({ id: "first" });
 const [events, setEvents] = createSignal(page(1));
@@ -87,7 +87,9 @@ async function run() {
     check(!following(), `${label}: unexpectedly following`);
   };
   await placed();
-  const first = await read(1800);
+  const initial = await read(1800);
+  // Keep the marker partly visible across transcript styles and font metrics.
+  const first = await read(scroller().scrollTop + initial.offset + 24);
   await visit("second", 501);
   const second = await read(3100);
   await visitRows("first", page(1, 110), { label: "warm return with new replies", key: first.key }); verify("first return with new replies", first);
@@ -146,6 +148,38 @@ async function run() {
   await visitRows("staggered", page(7001), { label: "receipts before a delayed journal page" }, { ...scope, codex_queued_messages: receipts });
   check(atLatest(), "The delayed journal opened away from Latest");
   check(scroller().textContent?.includes("Early receipt 5"), "The placed journal lost early receipts");
+  const shortReplies = page(8001, 180).map((event, index) => ({
+    ...event, detail: index % 8 ? `Reply ${index}` : event.detail,
+  }));
+  await visitRows("first-wheel", shortReplies);
+  await visit("second", 501);
+  await visitRows("first-wheel", shortReplies);
+  const firstScroll = scroller();
+  const viewportRows = activityReadingRows(firstScroll);
+  const wheel = -31;
+  let maxDrift = 0;
+  const sampleDrift: unknown[] = [];
+  for (let step = 0; step < 32; step++) {
+    const anchor = viewportRows.visible()[0];
+    if (!anchor) throw Error("The first scroll lost all visible rows");
+    const top = firstScroll.scrollTop;
+    firstScroll.dispatchEvent(new WheelEvent("wheel", { deltaY: wheel, bubbles: true }));
+    firstScroll.scrollBy({ top: wheel, behavior: "instant" });
+    for (let frame = 0; frame < 3; frame++) {
+      await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      const after = viewportRows.offset(anchor.key);
+      if (after !== undefined) {
+        const drift = Math.abs(after - anchor.offset + wheel);
+        maxDrift = Math.max(maxDrift, drift);
+        if (drift > 1.5 && sampleDrift.length < 8) sampleDrift.push({
+          step, frame, top, landed: firstScroll.scrollTop, anchor, after,
+          first: firstScroll.querySelector<HTMLElement>(".act-virtual-row")?.dataset.index,
+        });
+      }
+    }
+  }
+  cases.push({ label: "first scroll after reopening", maxDrift, sampleDrift });
+  check(maxDrift <= 1.5, `First scroll shifted visible rows by up to ${maxDrift}px beyond wheel movement`);
   dispose();
   return { failures, cases, reads, switches };
 }

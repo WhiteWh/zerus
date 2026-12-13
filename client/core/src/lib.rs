@@ -32,6 +32,7 @@ pub mod download_cache;
 pub mod drafts;
 pub mod end_action;
 pub mod external_file;
+pub mod favorite;
 pub mod file_download;
 pub mod fleet;
 pub mod fork_update;

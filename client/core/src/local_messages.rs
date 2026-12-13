@@ -64,6 +64,9 @@ pub struct LocalMessage {
     /// The associated provider message, or the Zerus receipt ID for terminal sends.
     #[serde(default)]
     pub message_id: Option<String>,
+    /// Admission to an exact Codex task queue. This is not a turn ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_task_queue_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_native_input: Option<ClaudeNativeInput>,
     #[serde(default)]
@@ -297,6 +300,7 @@ impl LocalMessages {
             error: String::new(),
             uncertain: false,
             message_id: None,
+            codex_task_queue_id: None,
             claude_native_input: None,
             submitted_text: None,
             source: source.map(str::to_owned),
@@ -357,6 +361,29 @@ impl LocalMessages {
             .and_then(|rows| rows.iter_mut().find(|row| row.id == request_id))
         else {
             return detail;
+        };
+        // A multi-task Codex process routes ordinary Send through its native
+        // queue. Keep the original request for reconciliation and expose the
+        // queue acknowledgement separately, without claiming native consumption.
+        row.codex_task_queue_id = match outcome {
+            Outcome::Done { receipt, .. }
+                if matches!(
+                    row.source.as_deref(),
+                    Some(TERMINAL_STATUS_SOURCE | OUTBOX_SOURCE)
+                ) && !row.run_id.is_empty()
+                    && !row.conversation_id.is_empty()
+                    && receipt["transport"] == "codex_queue"
+                    && receipt["status"] == "submitted"
+                    && receipt["request_id"] == row.id
+                    && receipt["run_id"] == row.run_id
+                    && receipt["conversation_id"] == row.conversation_id =>
+            {
+                receipt["native_queued_message_id"]
+                    .as_str()
+                    .filter(|id| crate::creation::canonical_uuid(id))
+                    .map(str::to_owned)
+            }
+            _ => None,
         };
         row.claude_native_input = match outcome {
             Outcome::Done { receipt, .. } => direct_claude_input(row, receipt),
@@ -685,6 +712,7 @@ impl LocalMessages {
             error: String::new(),
             uncertain: false,
             message_id: Some(id),
+            codex_task_queue_id: None,
             claude_native_input: None,
             submitted_text: None,
             source: Some("hgs_voice".into()),
@@ -855,6 +883,54 @@ mod tests {
         );
         assert!(messages.rows(KEY)[0].uncertain);
         assert!(messages.rows(KEY)[0].claude_native_input.is_none());
+    }
+
+    #[test]
+    fn codex_task_queue_admission_is_distinct_from_the_request_and_turn() {
+        let id = "00000001-2222-4444-8888-000000000001";
+        let native = "00000002-2222-4444-8888-000000000002";
+        let receipt = json!({"transport":"codex_queue","status":"submitted","request_id":id,
+            "native_queued_message_id":native,"run_id":"run-1","conversation_id":"conv-1"});
+        for source in [TERMINAL_STATUS_SOURCE, OUTBOX_SOURCE] {
+            let mut messages = LocalMessages::default();
+            messages.sending(
+                KEY,
+                id,
+                None,
+                "same",
+                &[],
+                "run-1",
+                "conv-1",
+                100.0,
+                Some(source),
+            );
+            let mut finish = |value| {
+                messages.finished(
+                    KEY,
+                    id,
+                    &Outcome::Done {
+                        receipt: value,
+                        cleanup: None,
+                    },
+                );
+                messages.rows(KEY)[0].codex_task_queue_id.clone()
+            };
+            assert_eq!(finish(receipt.clone()).as_deref(), Some(native));
+            for (field, invalid) in [
+                ("run_id", "other"),
+                ("conversation_id", "other"),
+                ("request_id", "other"),
+                ("native_queued_message_id", "not-a-uuid"),
+                ("status", "waiting"),
+                ("transport", "terminal"),
+            ] {
+                let mut value = receipt.clone();
+                value[field] = json!(invalid);
+                assert_eq!(finish(value), None, "{field}");
+            }
+            assert_eq!(finish(receipt.clone()).as_deref(), Some(native));
+            assert_eq!(messages.rows(KEY)[0].message_id.as_deref(), Some(id));
+        }
     }
 
     #[test]

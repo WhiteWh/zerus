@@ -12,11 +12,11 @@ describe("empty Activity guidance", () => {
 
   it("invites the first message to a live, idle native session", () => {
     expect(emptyActivity(native, true)).toEqual({
-      title: "Ready for your first message", text: "Send a message below. The agent's replies, tools and approvals will appear here." });
+      title: "Ready for your first message", text: "Send a message below to start the conversation." });
   });
 
   it("otherwise says activity will appear, or points an untracked session to its terminal", () => {
-    const appear = { title: "Activity will appear here", text: "Messages, tools and approvals will appear as your agent works." };
+    const appear = { title: "Activity will appear here", text: "Messages and approvals will appear as your agent works." };
     for (const summary of [undefined, {}, { ...native, activity: "busy" }, { ...native, runtime_state: "stopped" },
       { ...native, read_only: true }, { ...native, backend: "tmux" }, { ...native, read_only: true, auth_required: true }]) {
       expect(emptyActivity(summary, true)).toEqual(appear);

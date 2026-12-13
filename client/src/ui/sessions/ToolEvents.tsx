@@ -15,7 +15,7 @@ function OutputEvent(props: { event: ToolEvent; shown?: number; onMore: () => vo
   const query = useContext(HighlightQuery);
   return (
     <div class="act-tool-event">
-      <div class="act-tool-event-head"><b>{props.event.label}</b><span class="act-time">{props.event.at}</span></div>
+      <div class="act-tool-event-head"><Icon name={props.event.icon ?? "settings"} size={13} /><b>{props.event.label}</b><span class="act-time">{props.event.at}</span></div>
       <Show when={props.event.process && props.process?.linkable(props.event.process) ? props.event.process : undefined}>{(process) =>
         <button type="button" class="link act-tool-process" onClick={() => props.process?.open(process())}>{tr("View process")}</button>
       }</Show>
@@ -49,12 +49,13 @@ export function ToolRow(props: {
   const it = () => props.item;
   const query = useContext(HighlightQuery);
   return (
-    <div class="act-tools" id={`item-${it().id}`} classList={{ open: props.open, warn: !!it().warn, warm: it().kind === "warm", inherited: !!it().inherited }}>
-      <button class="act-tools-head" onClick={() => props.onToggle()} aria-expanded={props.open}>
+    <div class="act-tools" data-tone={it().tone} id={`item-${it().id}`} classList={{ open: props.open, warn: !!it().warn, warm: it().kind === "warm", inherited: !!it().inherited }}>
+      <button type="button" class="act-tools-head" onClick={() => props.onToggle()} aria-expanded={props.open}>
         <Icon name="chevron-right" size={12} class="chev" />
+        <Icon name={it().events?.[0]?.icon ?? "settings"} size={13} class="act-tool-symbol" />
         <b>{it().title}</b>
-        <Show when={it().kind === "tools"}><span class="muted">/ {it().body}</span></Show>
         <span class="act-time">{it().at}</span>
+        <Show when={it().kind === "tools"}><span class="act-tool-summary ell muted" title={it().body}>{it().body}</span></Show>
       </button>
       <Show when={it().kind === "tool" && !props.open}><div class="act-tool-cmd mono">{it().body}</div></Show>
       <Show when={props.open && it().lines}>

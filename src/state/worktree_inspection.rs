@@ -267,6 +267,6 @@ fn seed_pending_removal_for_observation() {
         detail: String::new(),
         volumes: None,
     };
-    super::worktree_maintenance::reserve_removal(&request).unwrap();
+    super::worktree_maintenance::reserve_removal(&request, false).unwrap();
     assert_eq!(super::worktree_maintenance::removal_count(&common).unwrap(), 1);
 }

@@ -87,12 +87,21 @@ data class HistoryWindow(val target:Target,val epoch:String,val events:List<Even
         val incomingCanonical=page.events.filter { it.historyId.isNotBlank() }.map { it.id }.toSet()
         val oldOrder=events.filterNot { it.historyId.isBlank() && aliases.supersededIds[it.id] in incomingCanonical }
         val order=if(direction=="before") page.events+oldOrder else oldOrder+page.events
-        val rows=order.mapNotNull { row -> values[aliases.supersededIds[row.id] ?: row.id] }.distinctBy { it.id }.toMutableList()
-        var dropped=false
-        while(rows.size>maxEvents || EventHistoryCodec.encode(rows).toString().toByteArray(Charsets.UTF_8).size>maxBytes) {
-            if(rows.isEmpty()) break
-            rows.removeAt(if(direction=="before") rows.lastIndex else 0);dropped=true
+        val ordered = order.mapNotNull { row -> values[aliases.supersededIds[row.id] ?: row.id] }.distinctBy { it.id }
+        // Keep the requested end, counting the exact UTF-8 array budget once per
+        // row. Re-encoding the whole window after every eviction was quadratic.
+        val beforePage = direction == "before"
+        val candidates = if (beforePage) ordered else ordered.asReversed()
+        var bytes = 2L // brackets
+        var count = 0
+        for (row in candidates) {
+            if (count >= maxEvents) break
+            bytes += EventHistoryCodec.row(row).toString().toByteArray(Charsets.UTF_8).size + if (count > 0) 1 else 0
+            if (bytes > maxBytes) break
+            count++
         }
+        val dropped = count < ordered.size
+        val rows = if (beforePage) ordered.take(count) else ordered.takeLast(count)
         val nextHasAfter=if(direction=="after") page.hasAfter else hasAfter || dropped
         return copy(events=rows,before=if(direction=="before") page.before else if(dropped) rows.firstOrNull()?.historyCursor else before,
             after=if(direction=="after") page.after else if(dropped) rows.lastOrNull()?.historyCursor else after,
@@ -103,8 +112,10 @@ data class HistoryWindow(val target:Target,val epoch:String,val events:List<Even
     fun inspection(incoming:List<Event>,previousInspection:List<Event> = emptyList()):HistoryWindow {
         if(!atHead) return this
         val known=events.flatMap { HistoryInspection.identities(it) }.toSet()
+        val byId = incoming.groupBy { it.id }
         val updated=events.map { canonical ->
-            val exact=incoming.filter { row -> row.id in HistoryInspection.identities(canonical) && row.source==canonical.source && row.nativeType==canonical.nativeType && row.role==canonical.role }.singleOrNull()
+            val exact = HistoryInspection.identities(canonical).distinct().flatMap { byId[it].orEmpty() }
+                .singleOrNull { it.source == canonical.source && it.nativeType == canonical.nativeType && it.role == canonical.role }
             val refreshed=if(exact!=null && (!exact.detailTruncated || canonical.detailTruncated)) {
                 val voice = exact.voice?.let { VoiceProtocol.newer(canonical.voice, it) } ?: canonical.voice
                 canonical.copy(text=voice?.transcript ?: exact.text,attachments=if (voice == null) exact.attachments else listOf(voice.audio),detailTruncated=exact.detailTruncated,voice=voice)

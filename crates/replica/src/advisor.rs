@@ -91,13 +91,17 @@ impl Consultation {
         }
         for reference in [&self.advisor_reference, &self.requester_reference] {
             if reference.chars().count() > 1024 || !reference.starts_with("zerus://session?") {
-                return Err(Error::new("A consultation session reference is not bounded."));
+                return Err(Error::new(
+                    "A consultation session reference is not bounded.",
+                ));
             }
         }
         if self.input_digest.len() > 128
             || !self.input_digest.chars().all(|c| c.is_ascii_hexdigit())
         {
-            return Err(Error::new("The consultation input digest is not bounded hex."));
+            return Err(Error::new(
+                "The consultation input digest is not bounded hex.",
+            ));
         }
         if let Some(request) = &self.delivery_request_id {
             if !crate::ids::is_uuid(request) {
@@ -203,8 +207,13 @@ mod tests {
     fn a_recorded_consultation_reads_back_under_its_writer() {
         let mut task = task();
         let writer = writer();
-        task.record_consultation(&consultation("w1", Outcome::Consulted), &writer, "consulted", 2)
-            .unwrap();
+        task.record_consultation(
+            &consultation("w1", Outcome::Consulted),
+            &writer,
+            "consulted",
+            2,
+        )
+        .unwrap();
         let view = task.view().unwrap();
         let records: Vec<_> = view.consultations().cloned().collect();
         assert_eq!(records.len(), 1);
@@ -226,8 +235,13 @@ mod tests {
     fn a_late_reply_correlates_with_its_wait_and_keeps_the_cancellation_final() {
         let mut task = task();
         let writer = writer();
-        task.record_consultation(&consultation("w1", Outcome::Cancelled), &writer, "cancelled", 2)
-            .unwrap();
+        task.record_consultation(
+            &consultation("w1", Outcome::Cancelled),
+            &writer,
+            "cancelled",
+            2,
+        )
+        .unwrap();
         let mut late = consultation("w1", Outcome::Late);
         late.delivery_request_id = Some("11111111-2222-3333-4444-555555555555".into());
         task.record_consultation(&late, &writer, "late", 3).unwrap();
@@ -291,7 +305,10 @@ mod tests {
             (Outcome::Late, "late"),
         ] {
             assert_eq!(outcome.as_str(), word);
-            assert_eq!(serde_json::to_value(outcome).unwrap(), serde_json::json!(word));
+            assert_eq!(
+                serde_json::to_value(outcome).unwrap(),
+                serde_json::json!(word)
+            );
         }
         // The history message carries the bare word, never a quoted string.
         let message = consultation_message(&consultation("w1", Outcome::Consulted));

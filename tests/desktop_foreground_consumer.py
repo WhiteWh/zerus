@@ -62,7 +62,13 @@ def environment_withheld(pid):
         offset += 1
     for _ in range(count):
         offset = raw.index(b'\0', offset) + 1
-    return not any(raw[offset:])
+    tail = raw[offset:]
+    if not any(tail):
+        return True
+    # Some hosted macOS runners expose the restricted shell's environment.
+    # Require the actual fixture marker before expecting a positive refusal.
+    assert b'HGS_RUN_ID=private-withheld-marker' in tail.split(b'\0')
+    return False
 
 
 def caller(hgs, folder):
@@ -107,13 +113,16 @@ def run(hgs, folder, image, env, restricted=False):
             while (not (folder / 'inherited').exists() or not (folder / 'inherited').stat().st_size) and time.monotonic() < until:
                 time.sleep(.01)
             assert (folder / 'inherited').read_text().strip() == 'inherited'
-            assert environment_withheld(process.pid), 'restricted-shell control needs a withheld tail'
+            withheld = environment_withheld(process.pid)
         assert before['pid'] == before['group'] == before['foreground'] == child['group']
         assert child['parent'] != before['pid']
         (folder / 'go').touch()
         result = wait_json(folder / 'result.json')
         after = identity(process.pid)
         assert before == after, (before, after)
+        if restricted:
+            assert environment_withheld(process.pid) == withheld
+            result['withheld'] = withheld
         result.update(leader=before, caller=child)
         return result
     finally:

@@ -52,6 +52,7 @@ impl Fixture {
         }
         fs::create_dir(state.join("telemetry")).unwrap();
         storage::atomic(&state.join(".lock"), "").unwrap();
+        crate::state::watch_source::prepare_listing_paths(&state);
         enable(&state);
         let mut fixture = Self {
             root,
@@ -693,6 +694,70 @@ fn supersession_waits_for_coverage_of_the_intact_new_generation() {
 }
 
 #[test]
+fn cold_watch_paths_do_not_invalidate_the_first_published_roster() {
+    let mut fixture = Fixture::new(1);
+    for name in [".lock", "metadata-cache", "scan-cache", "telemetry"] {
+        assert!(fixture.state.join(name).exists(), "{name}");
+    }
+    fixture.publish(0);
+    let before = repair::directories_at(&Directory::open(&fixture.state).unwrap()).unwrap();
+    crate::state::watch_source::prepare_listing_paths(&fixture.state);
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert!(step.complete && step.published_cut.is_none());
+    assert_eq!(step.cloned_rows, 0);
+    assert_eq!(repair::directories_at(&Directory::open(&fixture.state).unwrap()).unwrap(), before);
+}
+
+#[test]
+fn saved_burst_keeps_a_complete_predecessor_and_checks_the_entire_interval() {
+    let mut fixture = Fixture::new(20);
+    fixture.publish(0);
+    let original = fixture.reader().active_cut().unwrap().unwrap();
+    let applied = watch::WatchCut::observe(&fixture.state).unwrap();
+    for name in &fixture.names {
+        fixture.replace_prompt(name, "A single burst");
+    }
+    // Exercise the complete interval even when the debug runner is preempted.
+    fixture.work.as_mut().unwrap().next_point_budget = Some(Duration::from_secs(2));
+    let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
+    assert_eq!(step.cloned_rows, 0);
+    let cut = step.published_cut.unwrap();
+    assert_eq!(cut.generation, original.generation);
+    assert_eq!(cut.high_water, original.high_water + 20);
+    let watch::SavedChange::Replace(batch) = applied.saved_change(&fixture.state).unwrap() else { panic!() };
+    assert_eq!(batch.rows.len(), 20);
+    batch.verify(&fixture.state).unwrap();
+    let cursor = pages::Cursor::after_cut(&original, "");
+    let reader = fixture.reader();
+    let old = reader.page_limit(Some(&cursor), 128).unwrap();
+    assert_eq!(old.rows.len(), 20);
+    assert!(old.rows.iter().all(|(_, v)| v["record"]["prompt"] != "A single burst"));
+    let current = reader.page_limit(None, 128).unwrap();
+    assert_eq!(current.rows.len(), 20);
+    assert!(current.rows.iter().all(|(_, v)| v["record"]["prompt"] == "A single burst"));
+    drop(reader);
+    let writer = Store::open_index(&fixture.state, store::Index::Certified).unwrap();
+    writer.db.execute("DELETE FROM point_versions WHERE until_revision=?1", [cut.high_water - 1]).unwrap();
+    assert!(fixture.reader().page_limit(Some(&cursor), 1).is_err());
+    assert!(applied.saved_change(&fixture.state).is_err());
+}
+
+#[test]
+fn expired_point_budget_rebuilds_the_burst_in_a_new_generation() {
+    let mut fixture = Fixture::new(20);
+    let (generation, revision) = fixture.publish(0);
+    for name in &fixture.names {
+        fixture.replace_prompt(name, "Rebuild this burst");
+    }
+    fixture.work.as_mut().unwrap().next_point_budget = Some(Duration::ZERO);
+    let (_, rebuilt) = fixture.publish(generation);
+    assert_eq!(rebuilt, revision + 20);
+    let current = fixture.reader().page_limit(None, 128).unwrap();
+    assert_eq!(current.rows.len(), 20);
+    assert!(current.rows.iter().all(|(_, v)| v["record"]["prompt"] == "Rebuild this burst"));
+}
+
+#[test]
 fn held_watch_recovers_two_replacements_from_its_applied_cut_in_one_delta() {
     let mut fixture = Fixture::new(2);
     fixture.publish(0);
@@ -806,28 +871,125 @@ fn point_publications_retain_one_predecessor_and_restart_a_held_watch_walk() {
 }
 
 #[test]
-fn point_proof_limits_require_a_new_generation_before_more_replacements() {
+fn a_replacement_between_the_idle_drain_and_directory_check_uses_its_queued_event() {
+    let mut fixture = Fixture::new(8);
+    fixture.publish(0);
+    let cut = fixture.reader().active_cut().unwrap().unwrap();
+    let applied = WatchCut::observe(&fixture.state).unwrap();
+    let path = fixture.binding(fixture.names.iter().next().unwrap());
+    fixture.work.as_mut().unwrap().after_idle_drain = Some(Box::new(move || {
+        let mut record: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        record["prompt"] = json!("Arrived just after the drain");
+        checked(storage::atomic(&path, &record.to_string()))
+    }));
+    fixture.publish_point(&cut);
+    let watch::SavedChange::Replace(batch) = applied.saved_change(&fixture.state).unwrap() else { panic!() };
+    batch.verify(&fixture.state).unwrap();
+    assert_eq!(batch.rows[0].row["prompt"], "Arrived just after the drain");
+}
+
+#[test]
+fn probe_worker_leaves_the_control_loop_available() {
+    let mut fixture = Fixture::new(1);
+    fixture.publish(0);
+    fixture.write_gate("armed", "");
+    let mut stream = fixture.stream("refresh");
+    stream.snapshot(&fixture.names);
+    fixture.held("refresh", &mut stream);
+    stream.ping();
+    stream.deadline = Instant::now() + Duration::from_secs(3);
+    stream.quiescent_through_pong();
+    fixture.write_gate("refresh-release", "");
+}
+
+#[test]
+fn point_proof_limits_require_a_new_generation_for_distinct_sources() {
     for (extra_bytes, admitted) in [(0, 32), (64 << 10, 7)] {
-        let mut fixture = Fixture::new(1);
-        let name = fixture.names.iter().next().unwrap().clone();
-        let path = fixture.binding(&name);
-        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        record["recovery_user_text"] = json!("r".repeat(extra_bytes));
-        storage::atomic(&path, &record.to_string()).unwrap();
+        let mut fixture = Fixture::new(admitted + 1);
+        let names: Vec<_> = fixture.names.iter().cloned().collect();
+        for name in &names {
+            let path = fixture.binding(name);
+            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            record["recovery_user_text"] = json!("r".repeat(extra_bytes));
+            storage::atomic(&path, &record.to_string()).unwrap();
+        }
         fixture.publish(0);
         let mut cut = fixture.reader().active_cut().unwrap().unwrap();
-        for replacement in 0..admitted {
-            fixture.replace_prompt(&name, &format!("Replacement {replacement}"));
+        for name in &names[..admitted] {
+            fixture.replace_prompt(name, "Replacement");
             cut = fixture.publish_point(&cut);
         }
-        fixture.replace_prompt(&name, "Replacement at the proof bound");
+        fixture.replace_prompt(&names[admitted], "Replacement at the proof bound");
         let (generation, revision) = fixture.publish(cut.generation);
         assert!(generation > cut.generation);
         assert_eq!(revision, cut.high_water + 1);
         let rebuilt = fixture.reader().active_cut().unwrap().unwrap();
-        fixture.replace_prompt(&name, "Replacement after the full publication");
+        fixture.replace_prompt(&names[0], "Replacement after the full publication");
         fixture.publish_point(&rebuilt);
     }
+}
+
+#[test]
+fn proof_compaction_preserves_the_predecessor_and_each_last_change() {
+    for extra_bytes in [0, 64 << 10] {
+        let mut fixture = Fixture::new(2);
+        let names: Vec<_> = fixture.names.iter().cloned().collect();
+        let path = fixture.binding(&names[0]);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["recovery_user_text"] = json!("r".repeat(extra_bytes));
+        storage::atomic(&path, &record.to_string()).unwrap();
+        fixture.publish(0);
+        let original = fixture.reader().active_cut().unwrap().unwrap();
+        let mut cut = original.clone();
+        for i in 0..70 {
+            let held = WatchCut::observe(&fixture.state).unwrap();
+            let index = i % 2;
+            fixture.replace_prompt(&names[index], &format!("Replacement {i}"));
+            let previous = cut;
+            cut = fixture.publish_point(&previous);
+            let watch::SavedChange::Replace(batch) = held.saved_change(&fixture.state).unwrap() else { panic!() };
+            batch.verify(&fixture.state).unwrap();
+            assert_eq!(batch.rows[0].row["prompt"], format!("Replacement {i}"));
+            let reader = fixture.reader();
+            let old = reader.page_limit(Some(&pages::Cursor::after_cut(&previous, "")), 128).unwrap();
+            assert!(!old.fresh);
+            if i >= 2 {
+                let prior = old.rows.iter().find(|(_, r)| r["record"]["name"] == names[index]).unwrap();
+                assert_eq!(prior.1["record"]["prompt"], format!("Replacement {}", i - 2));
+            }
+        }
+        assert_eq!(cut.high_water, original.high_water + 70);
+        let db = Connection::open(fixture.index_path()).unwrap();
+        let base: i64 = db.query_row("SELECT base_revision FROM point_frontier", [], |row| row.get(0)).unwrap();
+        assert!(base > original.high_water && cut.high_water - base <= point::PROOF_ROWS);
+        let reader = fixture.reader();
+        assert!(reader.page_limit(Some(&pages::Cursor::after_cut(&original, "")), 128).is_err());
+        drop(reader);
+        // Losing a covered revision must still fail closed after rotations.
+        db.execute("DELETE FROM source_changes WHERE revision=?1", [cut.high_water - 1]).unwrap();
+        assert!(WatchCut::observe(&fixture.state).err().unwrap().to_string().contains("proof is incomplete"));
+    }
+}
+
+#[test]
+fn compaction_rolls_back_with_a_failed_publication() {
+    let mut fixture = Fixture::new(1);
+    fixture.publish(0);
+    let name = fixture.names.iter().next().unwrap().clone();
+    let mut cut = fixture.reader().active_cut().unwrap().unwrap();
+    let base = cut.high_water;
+    for i in 0..point::PROOF_ROWS {
+        fixture.replace_prompt(&name, &format!("Replacement {i}"));
+        cut = fixture.publish_point(&cut);
+    }
+    fixture.replace_prompt(&name, "Uncommitted");
+    fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(|| anyhow::bail!("Rollback compacted proof")));
+    let error = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap_err();
+    assert!(error.to_string().contains("Rollback compacted proof"));
+    let reader = fixture.reader();
+    assert_eq!(reader.active_cut().unwrap().unwrap(), cut);
+    assert_eq!(reader.db.query_row("SELECT base_revision FROM point_frontier", [], |row| row.get::<_, i64>(0)).unwrap(), base);
+    point::verify_active_rows(&reader, &cut).unwrap();
 }
 
 #[test]
@@ -871,15 +1033,16 @@ fn staged_point_rollback_preserves_cuts_and_reclamation_recovers_capacity() {
         ).unwrap();
     }
     tx.commit().unwrap();
-    assert!(!point::reserve(&writer, 1024).unwrap());
+    assert!(!point::reserve(&writer, 1024, 1).unwrap());
     drop(writer);
+    await_writer_release(&fixture.state);
 
     let idle = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
-    assert!(idle.complete && idle.published_cut.is_none());
+    assert!(idle.complete && idle.published_cut.is_none(), "{idle:?}");
     let reader = fixture.reader();
     let remaining: i64 = reader.db.query_row("SELECT items FROM point_history", [], |row| row.get(0)).unwrap();
     assert!((1..=128).contains(&(4096 - remaining)));
-    assert!(point::reserve(&reader, 1024).unwrap());
+    assert!(point::reserve(&reader, 1024, 1).unwrap());
     drop(reader);
 
     fixture.replace_prompt(&other, "Never certified");
@@ -930,14 +1093,15 @@ fn idle_reclamation_obeys_the_history_byte_reservation() {
         ).unwrap();
     }
     tx.commit().unwrap();
-    assert!(!point::reserve(&writer, 1024).unwrap());
+    assert!(!point::reserve(&writer, 1024, 1).unwrap());
     drop(writer);
+    await_writer_release(&fixture.state);
     let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
     assert!(step.complete && step.published_cut.is_none());
     let reader = fixture.reader();
     let bytes: i64 = reader.db.query_row("SELECT bytes FROM point_history", [], |row| row.get(0)).unwrap();
     assert!((1..=512 << 10).contains(&((16 << 20) - bytes)));
-    assert!(point::reserve(&reader, 1024).unwrap());
+    assert!(point::reserve(&reader, 1024, 1).unwrap());
 }
 
 #[test]
@@ -1158,17 +1322,17 @@ fn final_reopen_preserves_the_published_catalog_on_contention_or_hard_error() {
             }
             _ => "",
         };
+        // Even a held final verification must leave the control loop live.
         stream.ping();
+        stream.quiescent_through_pong();
         fixture.write_gate(
             "final-release",
             if diagnostic.is_empty() { fault } else { "" },
         );
         if diagnostic.is_empty() {
-            stream.quiescent_through_pong();
             stream.replacement_delta(previous, &added, &keys[&removed]);
         } else {
             stream.listing_failure(diagnostic);
-            stream.quiescent_through_pong();
         }
     }
 }

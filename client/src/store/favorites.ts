@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { changeFavorite, inTauri } from "../bridge";
 import type { Session } from "../ui/sessions/types";
 import { machineCards } from "./machines";
 import { setSetting, settings, settingsReady } from "./settings";
@@ -7,7 +8,7 @@ export const FAVORITES = "sessions/favorites";
 export const MAX_FAVORITES = 2048;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
-/** A device-local preference, never a session action or an editable label. */
+/** The same durable identity on every desktop, including through a rename. */
 export function favoriteId(machine: string | undefined, session: string | undefined): string | undefined {
   return machine && session && UUID.test(machine) && UUID.test(session) ? `${machine}\n${session}` : undefined;
 }
@@ -68,8 +69,54 @@ const store = createFavorites({ value: () => settings[FAVORITES], ready: setting
 export function favoriteIdentity(row: Session | undefined): string | undefined {
   return row ? favoriteId(machineCards[row.computer]?.machine_id, row.sessionId) : undefined;
 }
-export const favorite = (row: Session) => store.has(favoriteIdentity(row));
-export function setFavorite(row: Session, on: boolean) {
+type Star = { on: boolean; revision: number };
+const writes = new Map<string, Star>();
+const pending = new Set<string>();
+const [revision, tick] = createSignal(0);
+
+/** Revision zero is an untouched host. A later explicit removal always wins
+ * over an old device's local star. Keep a confirmed receipt until watch catches up. */
+export function resolveStar(local: boolean, reported?: Star, write?: Star): boolean {
+  if (write && write.revision >= (reported?.revision ?? 0)) return write.on;
+  return reported?.revision ? reported.on : local;
+}
+
+export function favorite(row: Session): boolean {
   const id = favoriteIdentity(row);
-  if (id) store.set(id, on);
+  if (!id) return false;
+  revision();
+  return resolveStar(store.has(id), row.sharedFavorite, writes.get(id));
+}
+
+export async function setFavorite(row: Session, on: boolean, importing = false) {
+  const id = favoriteIdentity(row);
+  if (!id || pending.has(id)) return;
+  if (!row.sharedFavorite || !row.sessionId || !row.runId || !row.conversationId || !inTauri()) {
+    if (!importing) store.set(id, on);
+    return;
+  }
+  const prior = writes.get(id);
+  const expected = Math.max(row.sharedFavorite.revision, prior?.revision ?? 0);
+  if (importing && (expected !== 0 || !store.has(id))) return;
+  if (pending.size >= MAX_FAVORITES) return;
+  pending.add(id);
+  writes.set(id, { on, revision: expected });
+  tick((n) => n + 1);
+  try {
+    const next = await changeFavorite({ computer: row.computer, name: row.name, run_id: row.runId,
+      conversation_id: row.conversationId }, row.sessionId, on, expected);
+    writes.set(id, { on, revision: next });
+    if (!importing) store.set(id, on);
+  } catch (error) {
+    if (prior) writes.set(id, prior);
+    else writes.delete(id);
+    throw error;
+  } finally {
+    pending.delete(id);
+    for (const key of writes.keys()) {
+      if (writes.size <= MAX_FAVORITES) break;
+      if (!pending.has(key)) writes.delete(key);
+    }
+    tick((n) => n + 1);
+  }
 }

@@ -547,7 +547,8 @@ fn storage_limit_refuses_entire_frame_and_keeps_visible_generation() {
         [MAX_BYTES],
     )
     .unwrap();
-    assert!(apply(&mut db, &source, &delta(3, 2, vec![item(2)], &[])).is_err());
+    let error = apply(&mut db, &source, &delta(3, 2, vec![item(2)], &[])).unwrap_err();
+    assert!(error.is::<CapacityExceeded>());
     assert_eq!(visible(&db), vec![item(1).row]);
     assert!(!status(&db, "peer").unwrap().complete);
     let count: i64 = db

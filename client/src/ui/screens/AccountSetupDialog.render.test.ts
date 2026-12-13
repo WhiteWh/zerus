@@ -50,3 +50,47 @@ it.each(["en", "ru"] as const)("omits retired Antigravity setup and keeps Codex 
     dispose();
   }
 });
+
+it("separates saved profiles from new ones, preserves the name and clears a key on Back", async () => {
+  fixture.language = "en";
+  const machine: AccountSetupHost = { key: "desktop", machine: "Desk", label: "Desk", online: true,
+    providers: ["codex", "dsh"], saved: [{ id: "codex-first", label: "Personal", provider: "codex", installed: true }],
+    listed: [], deepseek_installed: true };
+  const host = document.body.appendChild(document.createElement("div"));
+  const confirm = vi.fn();
+  const dispose = render(() => createComponent(AccountSetupDialog, {
+    prompt: { handle: "plan", kind: "add", host: "", provider: "codex", label: "", origin: host, preferredHost: "*",
+      hosts: [{...machine, key: "", online: false}, machine] },
+    busy: false, close: vi.fn(), confirm,
+  }), host);
+  const input = (id: string, value: string) => {
+    const field = host.querySelector<HTMLInputElement>(id)!;
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const click = (id: string) => host.querySelector<HTMLButtonElement>(id)!.click();
+  const submit = () => host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  try {
+    expect(host.querySelector("#aa-name")!.closest("[hidden]")).toBeTruthy();
+    click(".acct-choice button:last-child");
+    expect(host.querySelector("#aa-saved")!.closest("[hidden]")).toBeTruthy();
+    expect(host.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(true);
+    input("#aa-name", "Work");
+    click(".acct-choice button:first-child");
+    expect(host.querySelector<HTMLButtonElement>("#aa-saved")!.value).toBe("codex-first");
+    click(".acct-agent:last-child");
+    submit();
+    await Promise.resolve();
+    expect(document.activeElement?.id).toBe("ak-key");
+    input("#ak-key", "discard");
+    click(".dlg-foot .ghost");
+    expect(host.querySelector<HTMLInputElement>("#aa-name")!.value).toBe("Work");
+    submit();
+    expect(host.querySelector<HTMLInputElement>("#ak-key")!.value).toBe("");
+    expect(confirm).not.toHaveBeenCalled();
+    input("#ak-key", "fixture");
+    submit();
+    expect(confirm).toHaveBeenCalledExactlyOnceWith({ host: "desktop", provider: "dsh", saved: "", label: "Work", api_key: "fixture" }, "plan");
+    expect(host.querySelector<HTMLInputElement>("#ak-key")!.value).toBe("");
+  } finally { dispose(); }
+});

@@ -38,15 +38,34 @@
   .irow-val { flex: 1; min-width: 0; }
   .advisor-value { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; vertical-align: middle; }
   .advisor-value svg { flex: none; }
-  dialog.dlg.advisor-picker { width: 540px; height: min(440px, calc(100vh - 64px)); overflow: hidden; }
-  .advisor-picker > form { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; flex: 1; min-height: 0; }
-  .advisor-picker-search { min-width: 0; padding: 4px 16px 10px; }
-  .advisor-picker-body { display: flex; flex-direction: column; min-height: 0; gap: 6px; margin: 0 16px 10px; overflow: hidden; }
-  .advisor-picker-results { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; contain: paint; }
-  .advisor-picker-option { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; }
-  .advisor-picker-option > :last-child { text-align: right; }
-  .advisor-picker-option.on { background: var(--z-color-card-selected); }
-  .advisor-picker-empty { display: grid; place-items: center; min-height: 100%; padding: 12px; text-align: center; }
+  .advisor-value.link[aria-busy="true"] { color: var(--z-color-accent); }
+  .advisor-placeholder { width: 10ch; height: .85em; border-radius: var(--z-radius-sm); background: var(--z-color-hover); }
+  .advisor-action:disabled { opacity: .55; cursor: default; }
+  .advisor-card .icard-head { container: advisor-header / inline-size; }
+  .advisor-card .icard-toggle { flex: none; }
+  .advisor-card .icard-aside { flex: 1; justify-content: flex-end; max-width: none; }
+  .advisor-usage { display: flex; align-items: center; gap: 6px; }
+  .advisor-usage .btn { flex: none; }
+  .advisor-usage-count, .advisor-usage.paired .advisor-usage-label { display: none; }
+  .advisor-usage.paired .advisor-usage-count { display: inline-flex; align-items: center; gap: 4px; }
+  @container advisor-header (max-width: 300px) {
+    .advisor-usage-label, .advisor-usage.paired .advisor-replace { display: none; }
+    .advisor-usage-count { display: inline-flex; align-items: center; gap: 4px; }
+  }
+  .advisor-meta { display: grid; grid-template-rows: 0fr; opacity: 0; }
+  .advisor-meta.expanded { grid-template-rows: 1fr; opacity: 1; }
+  .advisor-meta > div { min-height: 0; min-width: 0; overflow: hidden; margin: 0 -6px; padding: 0 6px; }
+  :root:not([data-reduce-motion="1"]) .advisor-meta {
+    transition: grid-template-rows var(--z-motion-base) var(--ease), opacity var(--z-motion-fast);
+  }
+  dialog.dlg.advisor-picker { width: 540px; height: min(510px, calc(100vh - 64px)); overflow: hidden; }
+  .advisor-picker > form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  .advisor-picker-body { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 10px; margin: 4px 16px 10px; overflow: auto; }
+  .advisor-picker-summary, .advisor-picker-review { display: grid; gap: 5px; overflow-wrap: anywhere; }
+  dialog.dlg.advisor-picker:has(.advisor-picker-review) { height: fit-content; }
+  .advisor-picker-review { gap: 10px; padding-bottom: 6px; }
+  .advisor-picker-review svg { color: var(--z-color-accent); }
+  .advisor-picker-review p { color: var(--z-color-text-2); }
   .advisor-picker-error { margin: 0; overflow-wrap: anywhere; }
   [data-queue-index] .irow { align-items: flex-start; }
   [data-queue-index] .irow-val { white-space: pre-wrap; overflow-wrap: anywhere; }

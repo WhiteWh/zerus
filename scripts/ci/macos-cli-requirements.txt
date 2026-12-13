@@ -1,0 +1,5 @@
+# CPython 3.13, 3.14 and 3.15 on the Apple Silicon CLI runners.
+PyYAML==6.0.4 \
+    --hash=sha256:9d4211f080920629a90c9e31c51e326fb70cfae38f18d4128b9913c23642bace \
+    --hash=sha256:7335809813ec838d9cd334b1744cda33deb141c9ef23a9c0df371c37980d3851 \
+    --hash=sha256:070c22b6f490d6cc30912be9fb9ab1af9c752769b39b53616f6510c3f038ee6a

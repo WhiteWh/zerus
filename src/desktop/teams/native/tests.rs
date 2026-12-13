@@ -70,6 +70,27 @@ fn usage_inspection_checks_identity_authentication_and_reset_units() {
     assert!(arguments::usage(&v, "claude", "a").is_err());
 }
 #[test]
+fn a_plan_reply_is_signed_in_only_as_its_own_sign_in_says() {
+    let marker = json!({"source":"zai","credential":"7777aaaa3333ffff"});
+    let mut data = json!({"id":"a","provider":"claude","status":"ok","auth_status":"",
+        "windows":[{"used_percent":20,"window_minutes":300,"resets_at":1796953417}],"usage_binding":marker});
+    // Plan usage alone never signs an account in; Accounts follows auth_status alone.
+    assert!(!arguments::usage(&data, "claude", "a").unwrap().signed_in);
+    // A plan window keeps its reset time: whole seconds, as every provider sends them.
+    assert_eq!(
+        arguments::usage(&data, "claude", "a").unwrap().windows[0].resets_at,
+        Some(1796953417)
+    );
+    data["auth_status"] = json!("signed_out");
+    assert!(!arguments::usage(&data, "claude", "a").unwrap().signed_in);
+    data["auth_status"] = json!("signed_in");
+    assert!(arguments::usage(&data, "claude", "a").unwrap().signed_in);
+    // A reply about no plan keeps today's rule.
+    data["auth_status"] = json!("");
+    data.as_object_mut().unwrap().remove("usage_binding");
+    assert!(arguments::usage(&data, "claude", "a").unwrap().signed_in);
+}
+#[test]
 fn unknown_authentication_is_not_an_unmeasured_signed_in_account() {
     let v = json!({"id":"a","provider":"codex","status":"unavailable","windows":[]});
     assert!(!arguments::usage(&v, "codex", "a").unwrap().signed_in);

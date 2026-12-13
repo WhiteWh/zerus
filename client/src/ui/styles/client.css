@@ -19,9 +19,9 @@
   .act-tools.warm { border-color: transparent; padding-top: 2px; padding-bottom: 2px; color: var(--z-color-dim); }
   .act-tools.warm .act-tools-head b { font-weight: normal; color: var(--z-color-dim); }
   .act-live b { min-width: 0; }
-  /* Settings so far (ui/components/SettingsScreen.tsx): the mockup's rows (design/webui styles/settings.css). */
+  /* Keep the active section centered inside the remaining detail pane. */
   .set-scroll { flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; }
-  .set-content { max-width: 850px; padding: 22px 28px 48px; display: flex; flex-direction: column; gap: 14px; }
+  .set-content { width: min(100%, 850px); margin-inline: auto; padding: 22px 28px 48px; display: flex; flex-direction: column; gap: 14px; }
   .set-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 2px; }
   .set-head h2 { font-size: var(--fs-2xl); font-weight: 600; letter-spacing: -.01em; }
   .set-intro { color: var(--z-color-muted); font-size: var(--fs-sm); max-width: 680px; line-height: 1.5; }

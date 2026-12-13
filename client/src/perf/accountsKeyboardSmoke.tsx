@@ -18,7 +18,10 @@ const startupCalls = new Set(["pending_read_marks", "attention_marks", "cancel_c
 const check = (value: unknown, message: string) => { if (!value) failures.push(message); };
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 const report = (value: unknown) => (window as unknown as { webkit: { messageHandlers: { result: { postMessage(text: string): void } } } }).webkit.messageHandlers.result.postMessage(JSON.stringify(value));
-Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) => {
+Object.assign(window, { __TAURI_INTERNALS__: { transformCallback: () => 1, invoke: async (command: string) => {
+  if (command === "plugin:event|listen") return 1;
+  if (command === "creations_view") return [];
+  if (command === "termination_cleanup_view") return { revision: 0, rows: [], busy: false };
   calls.push(command);
   if (command === "pending_read_marks") return [];
   if (command === "attention_marks") return { marks: {}, replies: {} };
@@ -105,6 +108,67 @@ async function checkToolbar() {
   check(agent.value === "kimi" && agent.textContent === "Kimi", "decorated provider choices support type-ahead and keyboard selection");
   toolbar.querySelector<HTMLButtonElement>('[aria-label="Clear filters"]')!.click();
   setAccountMachine("*"); setSessionsWidth(undefined);
+}
+
+async function checkLoadingScroll() {
+  const list = document.querySelector<HTMLElement>(".acct-scroll")!;
+  const rows = () => [...list.querySelectorAll<HTMLButtonElement>(".acct-row")];
+  const offset = (row: HTMLElement) => row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const find = (label: string) => rows().find(row => row.querySelector("b")?.textContent === label)!;
+  const accounts = Array.from({ length: 32 }, (_, i) => ({
+    ...single, key: `row-${i}`, label: `Profile ${i}`, members: [profile(20 + i)],
+  }));
+  const initial = { ...emptyAccounts(), accounts, snapshot: true, busy: true, pending: 5, subscriptions: [{
+    key: "plan", label: "Plan", name: "Plan", host: "remote", machine: "Remote", online: true,
+    id: "plan", state: "ready" as const, key_saved: true, detail: null, usage: emptyUsage("zai"),
+  }] };
+  const metered = { ...accounts[0], usage: { ...accounts[0].usage, windows: [
+    { id: "five-hour", label: "5h", used: 20, minutes: 300, resets_at: null },
+  ] } };
+  for (const width of [270, 410]) {
+    setSessionsWidth(width);
+    setAccountsPage(initial); await frame();
+    rows()[0].click(); await frame();
+    const reading = find("Profile 12");
+    list.scrollTop += offset(reading) + 13;
+    const top = list.scrollTop;
+    setAccountsPage({ ...initial, pending: 4 }); await frame();
+    check(top > 0 && list.scrollTop === top, `${width}: progress must not reveal the selected account (${top} -> ${list.scrollTop})`);
+
+    list.scrollTop = top;
+    reading.focus({ preventScroll: true });
+    const y = offset(reading);
+    const steady = (why: string) => check(Math.abs(offset(find("Profile 12")) - y) < 1, `${width}: ${why} moved the reading row`);
+    const updated = [account, metered, ...accounts.slice(1)];
+    setAccountsPage({ ...initial, accounts: updated }); await frame();
+    steady("earlier machine and new usage meter");
+    check(document.activeElement === reading && find("Profile 12") === reading, `${width}: focus follows the same account`);
+    const identified = updated.map(a => ({ ...a, key: "resolved-" + a.key }));
+    setAccountsPage({ ...initial, accounts: identified }); await frame();
+    steady("resolving profile identities");
+
+    // The browser may have accepted a wheel step before dispatching its scroll event.
+    list.scrollTop += 170;
+    const latest = list.scrollTop;
+    setAccountsPage({ ...initial, accounts: identified, busy: false, pending: 0 }); await frame();
+    check(list.scrollTop === latest, `${width}: completion keeps the newest scroll position`);
+    list.scrollTop = list.scrollHeight;
+    const plan = find("Plan"), planTop = offset(plan);
+    setAccountsPage({ ...initial, accounts: [single, ...identified] }); await frame();
+    check(Math.abs(offset(plan) - planTop) < 1, `${width}: subscriptions stay in place as accounts arrive (${planTop} -> ${offset(plan)})`);
+    setRequestedProfile(accounts[1].members[0].key); await frame();
+    const target = find("Profile 1");
+    check(target.classList.contains("on") && offset(target) >= -1 && offset(target) < list.clientHeight,
+      `${width}: explicit profile navigation still reveals its row (${target.className}, offset ${offset(target)}, top ${list.scrollTop})`);
+    target.focus();
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true })); await frame();
+    check(document.activeElement === plan && plan.classList.contains("on") && offset(plan) < list.clientHeight,
+      `${width}: End reaches the subscription`);
+    list.scrollTop = 0;
+    setAccountsPage(initial); await frame();
+    check(list.scrollTop === 0, `${width}: the top remains at the top`);
+  }
+  setSessionsWidth(undefined);
 }
 
 async function run() {
@@ -217,6 +281,7 @@ async function run() {
     refreshedSearch()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     await frame(); check(document.activeElement === refreshMore && !refreshedSearch(), "refreshed Detail keeps its popover focus return");
     await checkToolbar();
+    await checkLoadingScroll();
     setAccountsPage(initialView); await frame();
     check(calls.every((command) => startupCalls.has(command)), `profile navigation submitted IPC: ${calls.filter((command) => !startupCalls.has(command)).join(", ")}`);
   } catch (error) { dispose(); throw error; }
@@ -225,6 +290,14 @@ async function run() {
   const card_geometry = [...document.querySelectorAll<HTMLElement>(".acct-row")].map((row) => {
     const { x, y, width, height } = row.getBoundingClientRect(); return { x, y, width, height };
   });
-  report({ failures, card_geometry, accessibility_lists: [{ name: "Agent accounts", buttons: ["Example", "Single profile"] }], cases: ["roving Tab entry", "arrows wrap and Home/End", "exact profile and offline selection", "separate default action", "hidden profile and account reset", "popover search and focus return", "truncated count", "seeded/fresh/unknown timestamps", "same-key snapshot preserves Detail", "toolbar at 270 and 470 px", "busy and offline keep list geometry", "provider glyphs and type-ahead", "no management IPC"] });
+  report({
+    failures, card_geometry,
+    // The accessible name begins with the account mark's alternative text.
+    accessibility_lists: [{ name: "Agent accounts", buttons: ["Account: Example", "Account: Single profile"] }],
+    cases: ["roving Tab entry", "arrows wrap and Home/End", "exact profile and offline selection", "separate default action",
+      "hidden profile and account reset", "popover search and focus return", "truncated count", "seeded/fresh/unknown timestamps",
+      "same-key snapshot preserves Detail", "toolbar at 270 and 470 px", "busy and offline keep list geometry",
+      "provider glyphs and type-ahead", "scroll and focus during progressive loading at 270 and 410 px", "no management IPC"],
+  });
 }
 void run().catch((error) => report({ failures: [String(error)] }));

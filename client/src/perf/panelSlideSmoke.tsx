@@ -3,15 +3,18 @@
 // back against the slide, such as the full panel again after a closing slide.
 // The panel is painted magenta on black, so menu-smoke.py --paint-row reads
 // the panel's right edge in every presented frame.
-// Served by Vite, outside the app entry; IPC is refused. Run:
+// Served by Vite, outside the app entry; only the event subscription is stubbed. Run:
 //   npx vite --port <free port> --strictPort, then
 //   python3 scripts/menu-smoke.py --title "Zerus panel slide regression" --paint-row 300 \
 //     --url http://127.0.0.1:<port>/scripts/panel-slide-smoke.html
 // in its own private Xvfb by default, or with --real-display under
 // flock -w 1800 /tmp/zerus-arch-display.lock (the owner's vblank-paced
 // WebKitGTK at 144 Hz presents frames a stock build does not).
-const native = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
-native.__TAURI_INTERNALS__ = { invoke: (command) => Promise.reject(new Error(`synthetic smoke refuses ${command}`)) };
+const native = window as unknown as { __TAURI_INTERNALS__?: { transformCallback: () => number; invoke: (command: string) => Promise<unknown> } };
+native.__TAURI_INTERNALS__ = { transformCallback: () => 1, invoke: async (command) => {
+  if (command.startsWith("plugin:event|")) return 1;
+  throw new Error(`synthetic smoke refuses ${command}`);
+} };
 
 import { render } from "solid-js/web";
 import { SessionList } from "../ui/sessions/SessionList";

@@ -47,7 +47,7 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
         val result = Bundle()
         try {
             check(BuildConfig.DEBUG && Build.HARDWARE in setOf("ranchu", "goldfish"))
-            check(scenario in setOf("recovery", "restart", "timeout"))
+            check(scenario in setOf("recovery", "restart", "timeout", "drafts"))
             smoke()
             result.putString("recovery_scenario", scenario)
             result.putString("recovery_checks", observations.joinToString(","))
@@ -247,7 +247,13 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
             check(store.messageState() == MessageState()) { "Use fresh isolated app data for recovery/timeout" }
             val initial = if (scenario == "timeout") emptyList() else listOf(OutgoingMessage(originalId, target, originalText, emptyList(),
                 System.currentTimeMillis() / 1000.0 - 10, status = "uncertain", error = "Synthetic original delivery remains unknown."))
-            store.saveMessageState(MessageState(drafts = listOf(Draft(target, if (scenario == "timeout") originalText else nextText)), outgoing = initial))
+            val editor = Draft(target, if (scenario == "timeout") originalText else nextText)
+            if (scenario == "drafts") {
+                val failed = initial.single().copy(requestId = "00000000-0000-4000-8000-000000000702",
+                    createdAt = initial.single().createdAt + 1, status = "failed", error = "The computer rejected this message.",
+                    deliveryDismissed = true, text = "Please check the session list and its favorites.\n".repeat(12))
+                store.saveMessageState(MessageState(drafts = listOf(editor), outgoing = initial + failed))
+            } else store.saveMessageState(MessageState(drafts = listOf(editor), outgoing = initial))
         } else {
             val disk = PrivateStore(targetContext).messageState()
             check(disk.outgoing.single().let { it.requestId == originalId && it.status == "uncertain" && it.deliveryDismissed && it.text == originalText })
@@ -265,13 +271,22 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
                 set(model, "setMachines", listOf(Machine(target.connectionId, target.computerId, "Fixture computer", true)))
                 set(model, "setRelayOperations", mapOf(target.connectionId to setOf("inspect", "send")))
                 set(model, "setMachineOperations", mapOf(MachineKey(target.connectionId, target.computerId) to setOf("inspect", "send")))
-                model.open(Session(target, "Delivery recovery fixture", "codex", "idle", "", "", 0, network.raw))
+                val session = Session(target, "Delivery recovery fixture", "codex", "idle", "", "", 0, network.raw)
+                if (scenario == "drafts") {
+                    set(model, "setSessions", listOf(session))
+                    val operations = setOf("inspect", "send", MobileDelivery.OPERATION)
+                    set(model, "setRelayOperations", mapOf(target.connectionId to operations))
+                    set(model, "setMachineOperations", mapOf(MachineKey(target.connectionId, target.computerId) to operations))
+                    set(model, "setMachines", listOf(Machine(target.connectionId, target.computerId, "Fixture computer", true,
+                        route = MachineRoute.Direct, mobileDelivery = "away_5")))
+                } else model.open(session)
             }
-            await("verified fixture") { main { model.activityVerified && !model.detailBusy } }
+            if (scenario != "drafts") await("verified fixture") { main { model.activityVerified && !model.detailBusy } }
             when (scenario) {
                 "recovery" -> recovery(model, network)
                 "restart" -> restart(model, network)
                 "timeout" -> timeout(model, network)
+                "drafts" -> drafts(model, network)
             }
             check(network.posted().none { it.first == originalId })
             screenshot("passed")
@@ -283,6 +298,68 @@ class MobileDeliveryRecoverySmokeInstrumentation : Instrumentation() {
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
         }
+    }
+
+    private fun drafts(model: ZerusViewModel, network: Network) {
+        fun show(label: String) {
+            repeat(12) {
+                uiAutomation.waitForIdle(120, 1500)
+                if (visible(label) != null) return
+                val scroll = find(uiAutomation.rootInActiveWindow) { it.isScrollable } ?: return@repeat
+                // A whole accessibility page can skip a control on a short screen.
+                val area = Rect().also { scroll.getBoundsInScreen(it) }
+                val start = SystemClock.uptimeMillis()
+                for (i in 0..10) {
+                    val action = when (i) {
+                        0 -> MotionEvent.ACTION_DOWN
+                        10 -> MotionEvent.ACTION_UP
+                        else -> MotionEvent.ACTION_MOVE
+                    }
+                    val y = area.top + area.height() * (.76f - .05f * minOf(i, 8))
+                    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, area.exactCenterX(), y, 0)
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    try { check(uiAutomation.injectInputEvent(event, true)) } finally { event.recycle() }
+                    SystemClock.sleep(24)
+                }
+            }
+            check(visible(label) != null) { "Missing $label" }
+        }
+        tap("Drafts")
+        await("drafts header") { visible("Saved drafts") != null }
+        uiAutomation.waitForIdle(120, 2000)
+        screenshot("drafts")
+        show("Delete local message")
+        tap("Delete local message")
+        tap("Cancel")
+        check(main { model.outgoing.size == 2 })
+        tap("Delete local message")
+        tap("Delete")
+        await("rejected row removed") { main { model.outgoing.singleOrNull()?.requestId == originalId } }
+        show("Remove from Drafts")
+        tap("Remove from Drafts")
+        tap("Remove")
+        await("uncertain retained outside Drafts") { main {
+            model.outgoing.single().let { it.removedFromDrafts && it.deliveryDismissed && !it.blocksSending }
+        } }
+        await("outbox absent") { visible("Outgoing messages") == null }
+        check(PrivateStore(targetContext).messageState().let { state ->
+            state.outgoing.single().let { it.requestId == originalId && it.status == "uncertain" && it.removedFromDrafts } &&
+                state.drafts.single().text == nextText
+        })
+        screenshot("drafts-after")
+        tap("Machines")
+        show("Session alerts")
+        screenshot("machines")
+        show("After 5 minutes away")
+        tap("After 5 minutes away")
+        show("After 10 minutes away")
+        screenshot("delivery-options")
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        network.confirmOriginal.set(true)
+        main { model.checkOutgoing(model.outgoing.single()) }
+        await("late receipt accepted") { main { model.outgoing.single().status == "submitted" } }
+        check(network.posted().isEmpty())
+        observations += "delete_and_cancel=true, unknown_receipt_retained=true, original_posts=0"
     }
 
     private fun dismiss(model: ZerusViewModel, id: String) {

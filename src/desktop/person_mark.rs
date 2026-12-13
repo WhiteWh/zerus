@@ -1,19 +1,23 @@
 //! Person message marks (zerus-46l1q, S1). A mark says that the person typed
 //! one message in the desktop composer and the window admitted it for one
-//! exact session, run and conversation. Only the deferred-send frontend
-//! admission writes one, in the same transaction as its original row
-//! ([`record`]); question routes, `hgs send`, launches, hand-outs, task
-//! dispatch, timers, recovery and keep-warm never do.
+//! exact session, run and conversation. The deferred-send actor records one with
+//! its original row. Direct and outbox sends use a separate native frontend
+//! permit before offering the exact bytes. Question routes, CLI sends,
+//! launches, hand-outs, task dispatch, timers and recovery never do.
 //!
 //! A mark grants nothing by itself. The prompt hook of the asked session
 //! binds it to the native turn that accepts exactly that input
 //! (`state::person_turn`), and `caller::person_request` reads both again. The
 //! CLI reads marks only through [`lookup`], read-only, from this computer's
 //! own desktop store at its canonical location.
-use super::store::{self, Location};
+use super::{
+    store::{self, Location, Store},
+    ui_authority::Validated,
+};
 use crate::config::Config;
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use serde_json::{json, Value};
 use std::time::Duration;
 use zerus_client_core::desktop::deferred_send::{Kind, Verified};
 
@@ -70,8 +74,67 @@ pub(super) fn record(tx: &Transaction<'_>, original: &Verified, at: i64) -> Resu
         binding.kind == Kind::DeferredSend,
         "only the person's deferred send is marked"
     );
+    insert(
+        tx,
+        &binding.request_id,
+        &binding.session,
+        &binding.run_id,
+        &binding.conversation_id,
+        &binding.input_sha256,
+        at,
+    )
+}
+
+/// The permit covers only the original local composer input. The send still
+/// needs its own receipt, native witness and matching prompt to grant anything.
+pub(super) fn register(
+    location: &Location,
+    store: &mut Store,
+    epoch: &str,
+    permit: Validated,
+) -> Value {
+    let result = (|| -> Result<bool> {
+        ensure!(
+            cfg!(any(target_os = "linux", target_os = "macos"))
+                && super::ownership::service_granted(store, &location.configuration)?,
+            "native composer service ownership changed"
+        );
+        let tx = store
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let input = permit.person_composer_input()?;
+        ensure!(
+            input.valid_person_input()
+                && input.scope.configuration == location.configuration
+                && input.scope.service_epoch == epoch,
+            "composer input source changed"
+        );
+        let recorded = insert(
+            &tx,
+            &input.request_id,
+            &input.session,
+            &input.run_id,
+            &input.conversation_id,
+            &input.input_sha256,
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        tx.commit()?;
+        Ok(recorded)
+    })();
+    json!({"recorded": result.unwrap_or(false)})
+}
+
+fn insert(
+    tx: &Transaction<'_>,
+    request_id: &str,
+    session: &str,
+    run_id: &str,
+    conversation_id: &str,
+    input_sha256: &str,
+    at: i64,
+) -> Result<bool> {
     ensure!(at > 0, "invalid person mark time");
-    if binding.conversation_id.is_empty() {
+    if conversation_id.is_empty() {
         return Ok(false);
     }
     tx.execute(
@@ -87,12 +150,12 @@ pub(super) fn record(tx: &Transaction<'_>, original: &Verified, at: i64) -> Resu
     let written = tx.execute(
         "INSERT OR IGNORE INTO desktop_person_marks VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
-            binding.request_id,
-            binding.session,
-            binding.run_id,
-            binding.conversation_id,
+            request_id,
+            session,
+            run_id,
+            conversation_id,
             DESKTOP,
-            binding.input_sha256,
+            input_sha256,
             at
         ],
     )?;

@@ -53,3 +53,66 @@ e23dea342b67045e701e7c417d9924443b2cf08f:tests/fixtures/secret-scan-vectors.json
 # The same playbook (i) vector in the working tree (gitleaks dir): the test must hold
 # a real-format sk- key to prove the check still flags one.
 src/state/teams/tests/playbook.rs:generic-api-key:178
+
+# Z.ai usage fixtures from deliveries 1–3. These exact historical lines use
+# counting sequences and their truncated, invalid or reversed variants to
+# exercise public 16-hex quota markers. The current fixtures use repeated
+# digits. Keep the directory scan and all other history fully covered.
+33f26913be712b09a0d0f0713c024011f8c7dcc4:client/core/src/views/accounts.rs:generic-api-key:1475
+33f26913be712b09a0d0f0713c024011f8c7dcc4:client/core/src/views/accounts.rs:generic-api-key:1639
+33f26913be712b09a0d0f0713c024011f8c7dcc4:client/core/src/views/session_usage.rs:generic-api-key:293
+33f26913be712b09a0d0f0713c024011f8c7dcc4:client/core/src/views/session_usage.rs:generic-api-key:307
+33f26913be712b09a0d0f0713c024011f8c7dcc4:client/core/src/views/usage.rs:generic-api-key:650
+33f26913be712b09a0d0f0713c024011f8c7dcc4:client/core/src/views/usage.rs:generic-api-key:693
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:1003
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:794
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:807
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:817
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:940
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:955
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d1.md:generic-api-key:968
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:1000
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:1240
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:771
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:780
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:805
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:861
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:891
+33f26913be712b09a0d0f0713c024011f8c7dcc4:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:903
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2703
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2723
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2732
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2733
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2734
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2735
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2736
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2743
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2750
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/accounts/inspection.rs:generic-api-key:2758
+33f26913be712b09a0d0f0713c024011f8c7dcc4:src/desktop/teams/native/tests.rs:generic-api-key:74
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:361
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:367
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:427
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:469
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:476
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:485
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:489
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/account_actions/setup.rs:generic-api-key:490
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2104
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2199
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2274
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2299
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2394
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2464
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/accounts.rs:generic-api-key:2595
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/schedule.rs:generic-api-key:681
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/core/src/views/schedule.rs:generic-api-key:702
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/src-tauri/src/screens.rs:generic-api-key:2380
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:client/src-tauri/src/screens/account_edits/usage_keys.rs:generic-api-key:311
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:docs/superpowers/plans/2026-12-12-zai-coding-plan-usage-d2.md:generic-api-key:831
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:services/mobile/connector/tests/account_subscriptions.rs:generic-api-key:11
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:services/mobile/connector/tests/account_subscriptions.rs:generic-api-key:16
+985ae0adb9c8e87d74ba6d44678d86f4b242a372:services/mobile/connector/tests/account_subscriptions.rs:generic-api-key:67
+ed60964ec1217e053f23ffa5c49ce76a254187e6:client/core/src/account_actions/setup.rs:generic-api-key:574
+ed60964ec1217e053f23ffa5c49ce76a254187e6:client/core/tests/support/fake_hgs_account_edits.py:generic-api-key:38
+ed60964ec1217e053f23ffa5c49ce76a254187e6:client/core/tests/support/fake_hgs_account_edits.py:generic-api-key:39

@@ -4,7 +4,7 @@ import * as bridge from "../bridge";
 import type { Outcome } from "../types";
 import type { ActionRow } from "../ui/sessions/actions-ui";
 import { bus, sessionNoticeKey, type NoticeAction } from "./notices";
-import { cleanup, closeCleanup, openCleanup, refreshCleanup, type CleanupRow, type RestoreSource } from "./terminationCleanup";
+import { cleanup, cleanupDialog, checkCleanup, closeCleanup, openCleanup, refreshCleanup, type CleanupRow, type RestoreSource } from "./terminationCleanup";
 import { tr } from "../i18n";
 
 interface Warning {
@@ -50,6 +50,7 @@ export function syncCleanupNotices() {
   for (const row of rows) {
     if (!row.source) continue;
     const key = sessionNoticeKey(row.source.computer, row.source.name);
+    if (cleanupDialog()?.decision?.row.id === row.id) continue;
     if (row.busy) {
       const signature = `progress:${row.status}`;
       if (seen.get(row.id) === signature) continue;
@@ -91,13 +92,31 @@ export async function restoreCleanup(source: RestoreSource): Promise<void> {
 }
 
 /** Called once for the original action outcome, including rows beyond the cap. */
-export async function reportCleanup(outcome: Extract<Outcome, { outcome: "done" }>, row: Pick<ActionRow, "computer" | "name">) {
+export async function reportCleanup(outcome: Extract<Outcome, { outcome: "done" }>, row: Pick<ActionRow, "computer" | "name">, prompt = true) {
   const report = outcome.cleanup;
   if (!report || !["kept", "unconfirmed"].includes(report.status)) return;
   await refreshCleanup();
   syncCleanupNotices();
   const captured = outcome.cleanup_capture;
-  if (captured?.id && cleanup().rows.some((r) => r.id === captured.id)) return;
+  const exact = captured?.id ? cleanup().rows.find((r) => r.id === captured.id) : undefined;
+  if (exact) {
+    // Ask once for the just-archived folder. Restored notices, a batch
+    // review and unknown results never trigger a new operation on display.
+    if (prompt && report.status === "kept" && exact.status === "kept" && exact.local_files
+        && exact.can_check && !exact.busy && !exact.can_force && !exact.program_stop_check
+        && exact.path === report.path && exact.source?.computer === row.computer && exact.source.name === row.name
+        && !cleanup().busy && !cleanup().rows.some((r) => r.ready || r.status === "unknown" && r.folder_key === exact.folder_key)
+        && !cleanupDialog() && !document.querySelector?.("dialog[open]")) {
+      const key = sessionNoticeKey(row.computer, row.name);
+      bus.clearNotice(key);
+      warnings.delete(key);
+      openCleanup(exact.id, true);
+      const revision = cleanup().revision;
+      await checkCleanup(exact.id);
+      if (cleanupDialog()?.decision?.row.id === exact.id && cleanup().revision === revision) openCleanup(exact.id);
+    }
+    return;
+  }
   const key = sessionNoticeKey(row.computer, row.name);
   publish({ key, text: captured?.notice ?? tr("Working folder kept for review."), restore: captured?.restore,
     review: async () => {

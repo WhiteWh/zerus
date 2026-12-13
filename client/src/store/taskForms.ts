@@ -1,5 +1,5 @@
 import { createTaskEditor } from "./taskEditor";
-import { taskFormOpen, taskFormEdit, taskFormSubmit, taskFormCancel } from "../bridge";
+import { taskFormOpen, taskFormEdit, taskFormFiles, taskFormSubmit, taskFormCancel } from "../bridge";
 import { exitFlush } from "./exitFlush";
 import { notify } from "./actions";
 import { groupOf } from "./organization";
@@ -20,6 +20,7 @@ export interface FormSubmit {
 let creation: Pick<FormSubmit, "backlog" | "target" | "catalog_key" | "session_id" | "team" | "team_role" | "team_pipeline"> | undefined;
 function makeForm(kind: FormKind) {
   const form = createTaskEditor<FormKind>({
+    files: (handle, rev, change) => taskFormFiles(handle, rev, change),
     open: taskFormOpen, edit: (input) => taskFormEdit(kind, input),
     pick: () => Promise.reject(new Error("Task titles do not have attachments.")),
     remove: () => Promise.reject(new Error("Task titles do not have attachments.")),
@@ -34,6 +35,10 @@ export async function createCard(project: string, backlog: boolean, session?: Se
   if (newCard.locked() || newCard.view()?.project !== project) return false;
   if (session && groupOf(session.key) !== project) { notify("error", tr("The selected project changed. The new task draft was kept.")); return false; }
   const id = session && session.tracked && session.state !== "archived" ? sessionIdentity(session) : "";
+  if (!team && !newCard.view()?.recovery && session && (!id || !session.catalogKey)) {
+    notify("error", tr("The selected session changed. Choose a session again or leave the task unassigned."));
+    return false;
+  }
   creation = { backlog, target: team ? null : id && session ? { computer: session.computer, name: session.name, run_id: session.runId ?? "", conversation_id: session.conversationId ?? "" } : null,
     catalog_key: team ? null : id ? session!.catalogKey : null, session_id: team ? null : id || null, ...(team ? { team } : {}),
     ...(team && route?.role ? { team_role: route.role } : {}), ...(team && route?.pipeline ? { team_pipeline: route.pipeline } : {}) };

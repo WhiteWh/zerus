@@ -21,12 +21,14 @@ WRAPPED_ITEMS=[dict(ITEMS[0],options=[dict(label='Stable',description='Use stabl
  dict(ITEMS[2],question='What else should we know? Compare /work/example/projects/a-really-long-directory-name/contracts/template-with-a-long-name.html after step 1. review.'),ITEMS[3]]
 
 # A single multi-select question with long Cyrillic descriptions: taller than
-# the 24 rows of a pane no client has attached to (tmux's default-size).
+# the 24 rows of a pane no client has attached to (tmux's default-size) on
+# both panel frames. Claude Code 2.1.341 spends no blank rows or closing rule
+# on it, so the last two descriptions wrap to five rows at 80 columns.
 TALL_ITEMS=[dict(question='Which release should we prepare?',header='Провайдер',multiSelect=True,options=[
  dict(label='API-ключи',description='Любой провайдер из списка (Z.AI, OpenRouter, DeepSeek и другие): ввести, заменить или удалить ключ на выбранной машине. Дополнительные поля провайдер описывает сам.'),
  dict(label='Вход через браузер',description='Подписки: показываем ссылку и код, вход выполняется в своём браузере, даже если машина удалённая. Для этого нужен запущенный сервер на той машине.'),
- dict(label='Свои адреса',description='Свой совместимый адрес (локальная модель, корпоративный прокси): URL, ключ и список моделей, которые появятся в выборе модели.'),
- dict(label='Копировать на другую машину',description='Перенести уже настроенного провайдера с одной машины на другую без повторного ввода ключа, с подтверждением на обеих сторонах.')])]
+ dict(label='Свои адреса',description='Свой совместимый адрес (локальная модель, корпоративный прокси): URL, ключ и список моделей, которые появятся в выборе модели. Адрес проверяется перед сохранением: неподдерживаемый протокол отмечается рядом с провайдером, а изменение вступает в силу после перезапуска на выбранной машине и сохраняется в её журнале настроек.'),
+ dict(label='Копировать на другую машину',description='Перенести уже настроенного провайдера с одной машины на другую без повторного ввода ключа, с подтверждением на обеих сторонах. Перенос затрагивает только выбранного провайдера, сохраняет адреса и ключи остальных машин и записывает в журнал время, источник и результат переноса, чтобы администратор мог проверить каждую копию позднее.')])]
 
 def records(path):
  """JSON Lines records of a file that a native agent may still be appending
@@ -153,7 +155,10 @@ class NativeClaudeQuestions(unittest.TestCase):
   # A drawn panel does not prove Claude has created its transcript yet. Both
   # must be ready within the existing startup wait before the fixture binds it.
   def ready():
-   shown=('Fixture complete.' if self.message_fixture else getattr(self,'panel_question','Do you want to proceed?') if self.approval_fixture else 'Enter to select' if tall else 'Which release should we prepare?') in self.screen()
+   # Both frames end the panel with `Esc to cancel`. A tall panel's top can be
+   # off screen, and Claude Code 2.1.341 prints no `Enter to select` there.
+   drawn=('to cancel' in self.screen().lower()) if tall else ('Which release should we prepare?' in self.screen())
+   shown=('Fixture complete.' in self.screen()) if self.message_fixture else (getattr(self,'panel_question','Do you want to proceed?') in self.screen()) if self.approval_fixture else drawn
    return next((self.root/'.claude/projects').glob('*/*.jsonl'),None) if shown else None
   transcript=self.wait_for(ready);self.conversation_id=transcript.stem
   pid=int(self.tmux('display-message','-p','-t',self.pane,'#{pane_pid}'))
@@ -176,6 +181,20 @@ class NativeClaudeQuestions(unittest.TestCase):
    self.fail(json.dumps(diagnostics,ensure_ascii=False))
   self.card=inspection['pending_questions'][0]
  def screen(self):return self.tmux('capture-pane','-p','-t',self.pane,'-J')
+ def review_shown(self,screen=None):
+  # Both frames end their review with its controls. Claude Code 2.1.341
+  # prints no review title above them.
+  return 'Submit answers' in (self.screen() if screen is None else screen)
+ def panel_region(self,screen=None):
+  # The panel from its first row on both frames: the older tab row (a `☐`,
+  # or boxed from `←`), or the rule above the tab row of Claude Code 2.1.341.
+  # The logo above the panel animates; the panel does not.
+  rows=(self.screen() if screen is None else screen).splitlines()
+  rule=lambda row:len(row.strip())>10 and set(row.strip())=={'─'}
+  tab=lambda row:row.strip()=='Ask' or row.strip().startswith(('Ask · ','Ask  '))
+  first=next((i for i,row in enumerate(rows) if '☐' in row or row.lstrip().startswith('←') or (i and rule(rows[i-1]) and tab(row))),None)
+  self.assertIsNotNone(first,'No question panel on screen')
+  return rows[first:]
  def key(self,key):self.tmux('send-keys','-t',self.pane,key);time.sleep(.15)
  def enable_gutter_capture(self,gutter=True):
   # Reproduce the dim gutter observed in the user's Claude terminal
@@ -213,13 +232,22 @@ if fault.exists():
 if GUTTER and args and args[0]=='capture-pane' and result.returncode==0:
  rows=result.stdout.decode().splitlines()
  plain=lambda row:re.sub(r'\x1b\[[0-9;:]*m','',row).strip()
- starts=[i for i,r in enumerate(rows) if plain(r).startswith('←') and '✔ Submit' in plain(r)]
+ rule=lambda i:len(plain(rows[i]))>10 and set(plain(rows[i]))=={'─'}
+ tab=lambda r:plain(r)=='Ask' or plain(r).startswith(('Ask · ','Ask  '))
+ # The boxed tab row of the older frame, or the tab row of Claude Code 2.1.341 under its rule.
+ starts=[i for i,r in enumerate(rows) if (plain(r).startswith('←') and '✔ Submit' in plain(r)) or (i and rule(i-1) and tab(r))]
  if starts:
-  start=starts[-1]+1; reviewing=any(plain(r)=='Review your answers' for r in rows[start:])
+  boxed=plain(rows[starts[-1]]).startswith('←'); start=starts[-1]+1
+  if not boxed:
+   # The tab names of 2.1.341 may wrap; they are no question text.
+   while start<len(rows) and plain(rows[start]):start+=1
+  reviewing=any(plain(r)=='Review your answers' or re.fullmatch(r'(?:❯ *)?1\. Submit answers',plain(r)) for r in rows[start:])
   question=False
   for i in range(start,len(rows)):
    row=plain(rows[i])
    if reviewing:
+    # The review of 2.1.341 lists a tab name and an answer per row: no gutter.
+    if not boxed:continue
     if row=='Ready to submit your answers?':break
     if row.startswith('● '):question=True
     elif row.startswith('→ '):question=False
@@ -229,7 +257,8 @@ if GUTTER and args and args[0]=='capture-pane' and result.returncode==0:
     if row:rows[i]='\x1b[2m│\x1b[0m '+rows[i]
   with (pathlib.Path(ROOT)/'gutter-observed').open('a') as log:log.write(('review' if reviewing else 'question')+'\n')
   if reviewing and (pathlib.Path(ROOT)/'changed-review').exists():
-   rows=[r.replace('Which release should we prepare?','A different question?') for r in rows]
+   # The review of 2.1.341 prints tab names and answers, not questions.
+   rows=[r.replace('Release:','Releases:') if not boxed else r.replace('Which release should we prepare?','A different question?') for r in rows]
  sys.stdout.write('\n'.join(rows)+'\n')
 else:sys.stdout.buffer.write(result.stdout)
 sys.exit(result.returncode)
@@ -272,16 +301,23 @@ sys.exit(result.returncode)
   # The focused Other editor's rows, and its rows up to Claude's inverse caret.
   plain=lambda row:re.sub(r'\x1b\[[0-9;:]*m','',row)
   rows=self.tmux('capture-pane','-p','-e','-t',self.pane).splitlines()
-  start=next((i for i,row in enumerate(rows) if re.match(r'❯ \d+\.',plain(row))),None)
+  start=next((i for i,row in enumerate(rows) if re.match(r' *❯ \d+\.',plain(row))),None)
   if start is None:return None
-  # Text follows "❯ N. " and any checkbox; tmux trims the space ending a blank row.
-  number,box=re.match(r'(❯ \d+\.) ?(\[[ ✔]\])?',plain(rows[start])).groups()
-  column=len(number)+1+(len(box)+1 if box else 0)
-  shown,before=[],None
-  for row in rows[start:]:
-   if plain(row).startswith('─') or plain(row).strip() in ('Next','Submit','❯ Next','❯ Submit'):break
+  # Text follows "❯ N. " and any checkbox, after the margin of Claude Code
+  # 2.1.341; tmux trims the space ending a blank row.
+  margin,number,box=re.match(r'( *)(❯ \d+\.) ?(\[[ ✔]\])?',plain(rows[start])).groups()
+  column=len(margin)+len(number)+1+(len(box)+1 if box else 0)
+  shown,before=[],None;legend=False
+  for i,row in enumerate(rows[start:],start):
+   text=plain(row)
+   # The editor ends at the older frame's rule, at the row under Other, or at
+   # the legend of 2.1.341: the first later row that starts left of the editor's text.
+   if text.startswith('─') or re.fullmatch(r'(?:❯ *)?(?:Next|Submit)',text.strip()):break
+   if i>start and text.strip() and len(text)-len(text.lstrip(' '))<column:legend=True;break
    if before is None and '\x1b[7m' in row:before=shown+[plain(row.split('\x1b[7m')[0])[column:]]
-   shown.append(plain(row)[column:].rstrip(' '))
+   shown.append(text[column:].rstrip(' '))
+  # One blank row parts that legend from the editor; the editor's own blank rows stay.
+  if legend and shown and shown[-1]=='':shown.pop()
   return None if before is None else (shown,before)
  def assert_native_answer(self,payload):
   expected={}
@@ -304,7 +340,7 @@ sys.exit(result.returncode)
   self.enable_gutter_capture(False);self.native_draft(draft,cursor);self.reset_events()
   before=self.screen();card=self.inspect()['pending_questions'][0]
   self.assertTrue(card['can_answer'],card['answer_unavailable_reason'])
-  self.assertEqual(self.events(),[]);self.assertEqual(before.partition('☐')[2],self.screen().partition('☐')[2])
+  self.assertEqual(self.events(),[]);self.assertEqual(self.panel_region(before),self.panel_region())
   payload=self.payload();payload['answers'][0]=dict(question_id='q_0',selected_option_ids=[],text='GUI   authoritative answer | Привет')
   receipt=self.answer(payload);self.assertEqual(receipt['status'],'answered');self.assert_native_answer(payload)
   self.assert_pastes([payload['answers'][0]['text']])
@@ -392,7 +428,7 @@ sys.exit(result.returncode)
   self.enable_gutter_capture()
   self.key('2');self.key('1');self.key('3');self.key('Tab')
   self.key('1');self.key('2');self.key('Tab')
-  self.wait_for(lambda:'Review your answers' in self.screen())
+  self.wait_for(self.review_shown)
   payload=self.payload();payload['answers'][0]['selected_option_ids']=['opt_0_0']
   payload['answers'][2]=dict(question_id='q_2',selected_option_ids=['opt_2_1'],text='')
   payload['answers'][3]=dict(question_id='q_3',selected_option_ids=['opt_3_1'],text='')
@@ -404,7 +440,7 @@ sys.exit(result.returncode)
   self.enable_gutter_capture(False);before=self.screen()
   for field,value in [('expected_question_hash','0'*64),('expected_run_id',str(uuid.uuid4())),('expected_conversation_id',str(uuid.uuid4())),('question_id','different-question')]:
    with self.subTest(field=field):self.answer(self.payload(**{field:value}),success=False);self.assertEqual(self.events(),[])
-  self.assertEqual(before.partition('←')[2],self.screen().partition('←')[2])
+  self.assertEqual(self.panel_region(before),self.panel_region())
  def test_preselected_options_are_reconciled_in_order(self):
   self.key('Tab');self.key('3');self.key('1');self.key('2');self.key('Left')
   self.assertEqual(self.answer()['status'],'answered')
@@ -412,7 +448,7 @@ sys.exit(result.returncode)
   self.enable_gutter_capture(False);self.native_draft('Foreign native draft','middle');self.key('Enter');self.reset_events()
   before=self.screen();card=self.inspect()['pending_questions'][0]
   self.assertTrue(card['can_answer'],card['answer_unavailable_reason'])
-  self.assertEqual(self.events(),[]);self.assertEqual(self.screen().partition('←')[2],before.partition('←')[2])
+  self.assertEqual(self.events(),[]);self.assertEqual(self.panel_region(),self.panel_region(before))
   payload=self.payload();self.assertEqual(self.answer(payload)['status'],'answered');self.assert_native_answer(payload)
   self.assertIn('C-u',[event[-1] for event in self.events() if event[0]=='send-keys'])
   self.assert_pastes([answer['text'] for answer in payload['answers'] if answer['text']])
@@ -441,13 +477,13 @@ sys.exit(result.returncode)
   # differ. Reusing a normalized Review would submit the wrong native receipt.
   self.native_draft('Привет   from Zerus');self.key('Enter')
   self.native_draft('  Browser check  ',choice=('Down',)*2);self.key('Up');self.key('Tab')
-  self.wait_for(lambda:'Review your answers' in self.screen());self.enable_gutter_capture(False);self.reset_events()
+  self.wait_for(self.review_shown);self.enable_gutter_capture(False);self.reset_events()
   payload=self.payload();self.assertEqual(self.answer(payload)['status'],'answered');self.assert_native_answer(payload)
   self.assert_pastes([answer['text'] for answer in payload['answers'] if answer['text']])
  def test_review_custom_preset_label_is_cleared_for_exact_gui_preset(self):
   self.native_draft('  Preview  ');self.key('Enter')
   self.key('1');self.key('3');self.key('Tab');self.key('2');self.key('2');self.key('Tab')
-  self.wait_for(lambda:'Review your answers' in self.screen());self.enable_gutter_capture(False);self.reset_events()
+  self.wait_for(self.review_shown);self.enable_gutter_capture(False);self.reset_events()
   payload=self.payload()
   payload['answers'][2]=dict(question_id='q_2',selected_option_ids=['opt_2_1'],text='')
   payload['answers'][3]=dict(question_id='q_3',selected_option_ids=['opt_3_1'],text='')
@@ -562,6 +598,14 @@ sys.exit(result.returncode)
   payload=self.payload(answers=[dict(question_id='q_0',selected_option_ids=['opt_0_1','opt_0_3'],text='')])
   receipt=self.answer(payload);self.assertEqual((receipt['status'],receipt['transport']),('answered','claude_tui'))
   self.assert_native_answer(payload)
+ def test_tall_question_with_other_text_is_sent_from_the_submit_row(self):
+  # No other test sends Other text for one multi-select question. On Claude
+  # Code 2.1.341 that answer leaves from the focused Submit row, with no review.
+  card=self.wait_for(lambda:next((card for card in self.inspect()['pending_questions'] if card['can_answer']),None))
+  self.enable_gutter_capture(False);self.assertEqual(card['answer_transport'],'claude_tui')
+  payload=self.payload(answers=[dict(question_id='q_0',selected_option_ids=[],text='Tall   other answer | Привет')])
+  receipt=self.answer(payload);self.assertEqual((receipt['status'],receipt['transport']),('answered','claude_tui'))
+  self.assert_native_answer(payload);self.assert_pastes([payload['answers'][0]['text']])
  def test_missing_native_receipt_is_uncertain_and_never_retried(self):
   self.enable_gutter_capture(False)
   other=self.root/'unconfirmed';other.mkdir();path=other/(self.conversation_id+'.jsonl');path.write_text('')
@@ -571,6 +615,7 @@ sys.exit(result.returncode)
   before=self.events()
   self.assertIn('may already be in Terminal',self.answer(payload,success=False))
   self.assertEqual(self.events(),before)
-  self.assertNotIn('Review your answers',self.screen())
+  # The answers were sent: the review is gone on either frame.
+  self.assertFalse(self.review_shown())
 
 if __name__=='__main__':unittest.main()

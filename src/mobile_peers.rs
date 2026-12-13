@@ -336,6 +336,7 @@ fn selected_auxiliary(request: &LocalRequest) -> Result<Option<LocalRequest>> {
         "terminal",
         "hooks",
         "read",
+        "favorite",
         "notifications",
         "file-read",
         "attachment",
@@ -346,6 +347,9 @@ fn selected_auxiliary(request: &LocalRequest) -> Result<Option<LocalRequest>> {
     };
     if !AUXILIARY.contains(&command.as_str()) || flag != "--session-id" {
         return Ok(None);
+    }
+    if command == "favorite" {
+        ensure!(request.payload.as_ref().is_some_and(|p| p["session_id"] == *id), "favorite selector mismatch");
     }
     ensure!(
         session(name) && crate::state::session_id::canonical(id),
@@ -740,6 +744,17 @@ fn validate(request: &LocalRequest) -> Result<()> {
                 "native read requires scoped JSON"
             );
             read_mark(&request.payload)?;
+        }
+        "favorite" => {
+            ensure!(rest.len() == 2 && session(&rest[0]) && rest[1] == "--json", "native favorite requires scoped JSON");
+            let value = request.payload.as_ref().context("favorite payload is required")?;
+            ensure!(value.as_object().is_some_and(|o| o.len() == 5)
+                && value["run_id"].as_str().is_some_and(|v| text(v, 128, false) && v.len() <= 128)
+                && value["conversation_id"].as_str().is_some_and(|v| text(v, 256, false) && v.len() <= 256)
+                && value["session_id"].as_str().is_some_and(crate::state::session_id::canonical)
+                && value["favorite"].is_boolean()
+                && value["expected_revision"].as_i64().is_some_and(|r| r >= 0),
+                "invalid favorite identity or revision");
         }
         "notifications" => {
             ensure!(
@@ -2320,6 +2335,19 @@ mod tests {
         let mut empty = mark;
         empty["run_id"] = json!("");
         assert!(validate(&request(&["read", "codex/project", "--json"], Some(empty))).is_err());
+    }
+
+    #[test]
+    fn favorite_requires_exact_identity_and_matching_selector() {
+        let payload = json!({"run_id":"run","conversation_id":"conversation","session_id":ID,"favorite":true,"expected_revision":0});
+        let argv = ["favorite", "codex/project", "--session-id", ID, "--json"];
+        assert!(validate(&request(&argv, Some(payload.clone()))).is_ok());
+        for (field, value) in [("session_id", json!("aaaaaaaa-1111-2222-3333-444444444444")),
+            ("favorite",json!(1)), ("expected_revision",json!(-1)), ("run_id",json!("")), ("muted",json!(true))] {
+            let mut bad = payload.clone();
+            bad[field] = value;
+            assert!(validate(&request(&argv, Some(bad))).is_err());
+        }
     }
 
     #[test]

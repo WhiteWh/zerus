@@ -5,14 +5,14 @@
 //! finish (AccountUsageStore.cpp:24-64), SwarmController's 5 s poll.
 
 use super::accounts::{AccountsState, UsageRef};
-use super::{items, text};
+use super::{flag, items, text};
 use crate::ComputerId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One `account ls` per host per 30 s unless forced (AccountsPage.cpp:456).
 pub const CATALOG_INTERVAL: u64 = 30_000;
-/// One inspect per profile per 5 minutes (AccountUsageStore::RefreshInterval).
+/// One inspect per profile or subscription per 5 minutes (AccountUsageStore::RefreshInterval).
 pub const USAGE_INTERVAL: u64 = 300_000;
 /// Inspects in flight at once (AccountUsageStore::dispatch).
 pub const USAGE_CONCURRENCY: usize = 2;
@@ -167,7 +167,9 @@ impl AccountsState {
     }
 
     /// Files a reply; true when a queued follow-up starts now (marked running).
-    /// A fresh catalog drops the inspects of profiles it no longer lists.
+    /// A fresh catalog drops the inspects of profiles it no longer lists, and
+    /// of subscriptions it no longer lists with a saved key: an older hgs
+    /// lists none, and a removed key is no longer read.
     pub fn finish_catalog(
         &mut self,
         host: &ComputerId,
@@ -179,9 +181,17 @@ impl AccountsState {
         slot.pending = false;
         match reply {
             Ok(value) => {
+                // A subscription uses its stable key ID in the home slot.
                 let listed: Vec<(String, String)> = items(&value, "profiles")
                     .iter()
                     .map(|raw| (text(raw, "id"), text(raw, "home")))
+                    .chain(
+                        items(&value, "subscriptions")
+                            .iter()
+                            .filter(|raw| flag(raw, "key_saved"))
+                            .filter_map(|raw| super::accounts::subscription_ref(host, raw))
+                            .map(|r| (r.id, r.home)),
+                    )
                     .collect();
                 slot.data = Some(value);
                 slot.error = None;
@@ -203,16 +213,23 @@ impl AccountsState {
         false
     }
 
-    /// Queues a profile's inspect when it is due (AccountUsageStore::ensure).
+    /// Queues a profile's or a subscription's inspect when it is due
+    /// (AccountUsageStore::ensure).
     pub fn ensure_usage(&mut self, r: &UsageRef, reachable: bool, now: u64, force: bool) {
         if r.id.is_empty() {
             return;
         }
         let slot = self.usage.entry(r.key()).or_default();
-        if slot.pending {
-            return;
-        }
         let changed = !r.auth_revision.is_empty() && r.auth_revision != slot.auth_revision;
+        if slot.pending {
+            if !(changed && r.subscription && !r.home.is_empty()) {
+                return;
+            }
+            // Replace a queued read. An older in-flight reply releases only its own
+            // concurrency slot and cannot complete this credential's new read.
+            self.queue.retain(|pending| pending.key() != r.key());
+            slot.pending = false;
+        }
         if changed && !slot.auth_revision.is_empty() {
             slot.data = None;
             slot.failed = false;
@@ -254,18 +271,30 @@ impl AccountsState {
     }
 
     /// Files an inspect's reply; None is a failed read (AccountUsageStore::finish).
-    /// A failure keeps the previous data and stores nothing when there was none.
+    /// A failure keeps the previous data and stores nothing when there was none,
+    /// unless the reply reports another account, or another plan, than the
+    /// retained data.
     pub fn finish_usage(&mut self, r: &UsageRef, reply: Option<Value>) {
         self.running = self.running.saturating_sub(1);
-        // The profile left the catalog meanwhile: nothing to file.
+        // The profile or subscription left the catalog meanwhile: nothing to file.
         let Some(slot) = self.usage.get_mut(&r.key()) else {
             return;
         };
+        if r.subscription && !r.home.is_empty() && slot.auth_revision != r.auth_revision {
+            return;
+        }
         slot.pending = false;
         let matches = reply.as_ref().is_some_and(|data| {
             data.get("status").is_some()
                 && text(data, "id") == r.id
-                && (r.home.is_empty() || text(data, "home") == r.home)
+                && (r.home.is_empty()
+                    || if r.subscription {
+                        data["key_id"] == r.home
+                            && data["usage_binding"]["source"] == r.id
+                            && data["usage_binding"]["credential"] == r.auth_revision
+                    } else {
+                        text(data, "home") == r.home
+                    })
                 && (text(data, "provider").is_empty() || text(data, "provider") == r.provider)
         });
         let failed = !matches
@@ -277,7 +306,10 @@ impl AccountsState {
             && reply
                 .as_ref()
                 .zip(slot.data.as_ref())
-                .is_some_and(|(next, old)| super::usage::changed_claude_account(old, next));
+                .is_some_and(|(next, old)| {
+                    super::usage::changed_claude_account(old, next)
+                        || super::usage::replaces_plan(old, next)
+                });
         if !failed || changed {
             slot.data = reply;
         }
@@ -301,8 +333,8 @@ impl AccountsState {
 
     /// When the next `account ls` of `hosts` or inspect of `refs` falls due,
     /// on the hub's clock. Running and queued reads are left out (a reply
-    /// wakes the hub), and so are profiles on unreachable hosts (a fleet
-    /// change does).
+    /// wakes the hub), and so are profiles and subscriptions on unreachable
+    /// hosts (a fleet change does).
     pub fn next_due(&self, hosts: &[ComputerId], refs: &[(UsageRef, bool)]) -> Option<u64> {
         let catalogs = hosts.iter().filter_map(|host| {
             let slot = self.catalogs.get(host).filter(|slot| !slot.pending)?;
@@ -378,6 +410,20 @@ mod tests {
             home: format!("/home/example/{id}"),
             provider: "claude".into(),
             auth_revision: "a1".into(),
+            subscription: false,
+        }
+    }
+
+    /// A saved usage-plan key's ref, as `account ls` lists it: no home, no
+    /// provider, and the key's marker as its revision.
+    fn sub(revision: &str) -> UsageRef {
+        UsageRef {
+            host: ComputerId::local(),
+            id: "zai".into(),
+            home: String::new(),
+            provider: String::new(),
+            auth_revision: revision.into(),
+            subscription: true,
         }
     }
 
@@ -638,6 +684,65 @@ mod tests {
         );
         assert!(!s.usage[&r("c").key()].pending);
         assert!(!s.reading());
+    }
+
+    // Review Focus 2: a replaced key whose cache entry is gone reads as
+    // revision `none`; that still drops the old windows and reads at once.
+    #[test]
+    fn a_replaced_subscription_key_drops_the_old_windows_and_reads_at_once() {
+        let mut s = AccountsState::default();
+        let key = sub("7777aaaa3333ffff").key();
+        s.ensure_usage(&sub("7777aaaa3333ffff"), true, 1_000, false);
+        s.finish_usage(&sub("7777aaaa3333ffff"), Some(json!({"id":"zai","status":"ok",
+            "usage_binding":{"source":"zai","credential":"7777aaaa3333ffff"},"windows":[{"id":"five_hour","used_percent":40}]})));
+        assert_eq!(
+            s.usage[&key].data.as_ref().unwrap()["windows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        s.ensure_usage(&sub("none"), true, 60_000, false);
+        assert!(
+            s.usage[&key].data.is_none() && s.usage[&key].pending,
+            "not five minutes yet, but the key changed"
+        );
+    }
+
+    #[test]
+    fn a_reply_of_another_plan_replaces_the_retained_one_even_when_unavailable() {
+        let mut s = AccountsState::default();
+        let r = sub("7777aaaa3333ffff");
+        s.ensure_usage(&r, true, 1_000, false);
+        s.finish_usage(&r, Some(json!({"id":"zai","status":"ok",
+            "usage_binding":{"source":"zai","credential":"7777aaaa3333ffff"},"windows":[{"id":"five_hour","used_percent":40}]})));
+        // The key was replaced after the listing was read: the listing's revision did not move yet.
+        s.ensure_usage(&r, true, 400_000, false);
+        // What hgs sends for a key without a snapshot: unavailable, no windows.
+        s.finish_usage(&r, Some(json!({"id":"zai","status":"unavailable","windows":[],"usage_binding":{"source":"zai","credential":"ffffffffffffffff"}})));
+        let slot = &s.usage[&r.key()];
+        assert!(
+            slot.failed
+                && slot.data.as_ref().unwrap()["windows"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+            "another plan's reply replaces the retained one"
+        );
+        // Give that plan its own windows, then a failed refresh of the same plan.
+        s.finish_usage(&r, Some(json!({"id":"zai","status":"ok","windows":[{"id":"five_hour","used_percent":70}],"usage_binding":{"source":"zai","credential":"ffffffffffffffff"}})));
+        s.ensure_usage(&r, true, 800_000, false);
+        s.finish_usage(&r, Some(json!({"id":"zai","status":"unavailable","windows":[],"usage_binding":{"source":"zai","credential":"ffffffffffffffff"}})));
+        let slot = &s.usage[&r.key()];
+        assert!(
+            slot.failed
+                && slot.data.as_ref().unwrap()["windows"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    == 1,
+            "a failed refresh of the same plan keeps the last windows"
+        );
     }
 
     #[test]

@@ -1,0 +1,104 @@
+/* Activity keeps the skin's bubble and primary actions. Author colors belong
+   to headings and stripes. A delivery change only recolors the stamp. */
+@layer components {
+  :root {
+    --activity-user: #8bdfc0;
+    --activity-agent: #9ac8ff;
+    --activity-peer: #ccb4ff;
+    --activity-quiet: #b3c0d0;
+    --activity-meta: #abb9ca;
+    --activity-review: #f6c77f;
+    --activity-error: #ffa6ae;
+    --activity-peer-fill: color-mix(in srgb, var(--activity-peer) 7.5%, var(--z-color-surface));
+  }
+  :root[data-appearance="light"] {
+    --activity-user: #10684e;
+    --activity-agent: #205d9f;
+    --activity-peer: #6643a6;
+    --activity-quiet: #495d73;
+    --activity-meta: #506175;
+    --activity-review: #80500a;
+    --activity-error: #a22a42;
+    --activity-peer-fill: color-mix(in srgb, var(--activity-peer) 6.5%, var(--z-color-surface));
+  }
+
+  .act-col .act-msg.k-user { --author: var(--activity-user); }
+  .act-col .act-msg.k-agent { --author: var(--activity-agent); --act-stripe-color: var(--author); }
+  .act-col .act-msg:is(.k-system,.k-receipt,.k-cleared), .act-col .act-notice[data-tone] {
+    --author: var(--activity-quiet);
+    --act-stripe-color: var(--z-color-border);
+    background-color: transparent;
+  }
+  .act-col :is(.act-msg,.act-notice)[data-tone="peer"] {
+    --author: var(--activity-peer);
+    --act-stripe-color: var(--author);
+    background-color: var(--activity-peer-fill);
+  }
+  .act-col :is(.act-msg,.act-notice)[data-tone="error"],
+  .act-col :is(.act-msg,.act-notice)[data-tone="review"] {
+    --author: var(--activity-error);
+    --act-stripe-color: var(--author);
+    background-color: color-mix(in srgb, var(--author) 9%, var(--z-color-surface));
+  }
+  .act-col .act-msg[data-tone="review"] { --author: var(--activity-review); }
+  .act-col .act-msg > header > b, .act-col .act-notice .act-report-head b,
+  .act-col .act-notice .link { color: var(--author, var(--activity-quiet)); }
+  .act-col .act-notice .link { text-decoration: underline; text-underline-offset: 3px; }
+  .act-col .act-refusal { display: inline-block; vertical-align: -.16em; margin-inline-end: 5px; }
+  .act-col .act-notice-text { white-space: pre-line; }
+  .act-col .act-report-head, .act-col .act-msg.media header { flex-wrap: wrap; }
+  .act-col .act-report-head > :is(b,.muted), .act-col .act-message-head > b { min-width: 0; overflow-wrap: anywhere; }
+  .act-col .act-msg:not(.k-user) .act-message-head { flex-wrap: wrap; }
+  .act-col .act-msg.media header .act-time, .act-col .act-time,
+  .act-col .act-report-head .muted, .act-col .act-inbox-hint { color: var(--activity-meta); }
+
+  /* Link affordance remains visible without color or hover. */
+  button.act-session-link {
+    display: inline; padding: 0; border: 0; background: transparent;
+    font: inherit; font-weight: 600; color: var(--activity-peer); cursor: pointer;
+    text-align: inherit; white-space: inherit; letter-spacing: normal; text-transform: none;
+    overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px;
+  }
+  button.act-session-link:is(:hover,:focus-visible) {
+    background: color-mix(in srgb, var(--activity-peer) 18%, transparent);
+    color: var(--z-color-text); text-decoration-thickness: 2px;
+  }
+  button.act-session-link:focus-visible { outline: 2px solid var(--activity-peer); outline-offset: 2px; }
+  .act-route-ref .ell .act-session-link { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+
+  .act-col .act-msg.k-cleared {
+    position: relative; border: 0; background-image: none; padding: 4px 26px; text-align: center;
+  }
+  .act-col .act-msg.k-cleared header { justify-content: center; }
+  .act-col .act-msg.k-cleared header b {
+    color: var(--z-color-text-2); background: var(--z-color-tile); padding: 2px 10px; border-radius: 16px;
+  }
+  .act-col .act-msg.k-cleared .grow { display: none; }
+  .act-col .act-msg.k-cleared .act-copy { position: absolute; inset-inline-end: 4px; top: 3px; }
+  .act-col .act-msg.k-cleared .act-body { color: var(--activity-meta); }
+  .act-col :is(.act-msg,.act-tools,.act-thinking,.act-notice).inherited { opacity: 1; }
+  .act-col :is(.act-tools,.act-thinking).inherited { border-inline-start-style: dashed; }
+  .act-col :is(.act-msg,.act-notice).inherited {
+    background-image: none; border-inline-start: 3px dashed var(--act-stripe-color);
+  }
+  .act-col .act-tools[data-tone], .act-col .act-tools.warm, .act-col .act-thinking,
+  .act-col .act-label, .act-col .act-transport-receipt { --event: var(--activity-quiet); color: var(--event); }
+  .act-col .act-tools[data-tone="error"] { --event: var(--activity-error); }
+  .act-col .act-tools[data-tone="review"] { --event: var(--activity-review); }
+  .act-col .act-tools.warn[data-tone] { border-color: var(--event); }
+  .act-col .act-tools .act-tools-head :is(b,.act-tool-symbol) { color: var(--event, var(--activity-quiet)); }
+  .act-col .act-message-head :is(.act-stamp,.act-receipt)[data-delivery] { gap: 4px; color: var(--activity-quiet); }
+  .act-col .act-message-head [data-delivery] svg { flex: none; }
+  .act-col .act-message-head :is(.act-stamp,.act-receipt):is([data-delivery="unknown"],[data-undelivered]),
+  .act-col .act-msg .act-error[data-uncertain] { color: var(--activity-review); }
+  .act-col .act-message-head .act-stamp[data-delivery="failed"], .act-col .act-msg .act-error { color: var(--activity-error); }
+
+  .cmp-col .qcard {
+    --decision: var(--activity-review);
+    border-color: var(--decision); border-radius: 8px;
+    background: color-mix(in srgb, var(--decision) 9%, var(--z-color-surface));
+  }
+  .cmp-col .qcard[data-optional] { --decision: var(--activity-quiet); background: var(--z-color-surface); }
+  .cmp-col .qcard-head :is(.qcard-title,svg.warn) { color: var(--decision); }
+  .cmp-col .qcard-head .qcard-dim { color: var(--activity-meta); }
+}

@@ -3,8 +3,8 @@ import { tr } from "../../i18n";
 import { Body } from "./MarkdownBody";
 
 /** Keep ordinary messages whole; larger bodies have an explicit expansion. */
-export function OwnMessageBody(props: { text: string; truncated?: boolean }) {
-  const [expanded, setExpanded] = createSignal(false);
+export function OwnMessageBody(props: { text: string; truncated?: boolean; initiallyExpanded?: boolean }) {
+  const [expanded, setExpanded] = createSignal(props.initiallyExpanded === true);
   const prefix = createMemo(() => {
     let count = 0, end = 0;
     for (const character of props.text) {

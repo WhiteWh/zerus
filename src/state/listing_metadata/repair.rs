@@ -21,6 +21,10 @@ pub(in crate::state) struct Background {
     deferred_rename: Option<PendingRename>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) before_point_commit: Option<PointCommitHook>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) next_point_budget: Option<Duration>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) after_idle_drain: Option<PointCommitHook>,
 }
 #[derive(Default, Debug)]
 pub(in crate::state) struct Stats {
@@ -436,9 +440,13 @@ fn observe(store: &Store, key: &Key, stats: &mut Stats) -> anyhow::Result<Observ
         Err(e) => return Err(e.into()),
     };
     let stamp = store::version(&file)?;
-    let cached:Option<String>=store.db.query_row("SELECT CASE WHEN length(CAST(seed AS BLOB))<=262144 THEN seed ELSE NULL END FROM sources WHERE source=?1 AND stamp=?2 AND tombstone=0 AND issue IS NULL",params![key.0,stamp],|r|r.get(0)).optional()?.flatten();
-    if let Some(seed) = cached.filter(|seed| model::display_decode(key, seed).is_ok()) {
-        let projected = model::display_decode(key, &seed)?;
+    let cached: Option<String> = store.db.prepare_cached(
+        "SELECT CASE WHEN length(CAST(seed AS BLOB))<=262144 THEN seed ELSE NULL END
+         FROM sources WHERE source=?1 AND stamp=?2 AND tombstone=0 AND issue IS NULL",
+    )?.query_row(params![key.0, stamp], |r| r.get(0)).optional()?.flatten();
+    if let Some((seed, projected)) = cached.and_then(|seed| {
+        model::display_decode(key, &seed).ok().map(|value| (seed, value))
+    }) {
         if projected.get("damaged").is_some() {
             damage::legacy_route_absent(&store.root, key)?;
         } else if !current_route(store, key, &projected["record"], stats)? {
@@ -503,43 +511,28 @@ fn project(store: &Store, s: &mut Scan, key: &Key, stats: &mut Stats) -> anyhow:
                 return Ok(false);
             }
             stats.seed_bytes += size;
-            store
-                .db
-                .execute("UPDATE meta SET revision=revision+1 WHERE id=1", [])?;
-            store.db.execute("INSERT INTO sources(source,seed,stamp,revision,tombstone,issue) VALUES(?1,?2,?3,(SELECT revision FROM meta WHERE id=1),?4,NULL)
-                ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",params![key.0,seed,stamp,i64::from(stamp.is_none())])?;
-            store
-                .db
-                .execute("DELETE FROM intents WHERE source=?1", [&key.0])?;
+            store.db.prepare_cached("UPDATE meta SET revision=revision+1 WHERE id=1")?
+                .execute([])?;
+            store.db.prepare_cached(
+                "INSERT INTO sources(source,seed,stamp,revision,tombstone,issue)
+                 VALUES(?1,?2,?3,(SELECT revision FROM meta WHERE id=1),?4,NULL)
+                 ON CONFLICT(source) DO UPDATE SET seed=excluded.seed,stamp=excluded.stamp,
+                 revision=excluded.revision,tombstone=excluded.tombstone,issue=NULL",
+            )?.execute(params![key.0, seed, stamp, i64::from(stamp.is_none())])?;
+            store.db.prepare_cached("DELETE FROM intents WHERE source=?1")?.execute([&key.0])?;
+            let value = seed.as_deref().map(serde_json::from_str::<Value>).transpose()?;
+            let shadow = value.as_ref().is_some_and(|value| value["record"]["rename_shadow"] == true);
             #[cfg(target_os = "linux")]
-            {
-                let shadow = seed.as_deref().map(serde_json::from_str::<Value>).transpose()?;
-                Store::record_change(
-                    &store.db,
-                    key,
-                    seed.as_deref(),
-                    stamp.as_deref(),
-                    stamp.is_none() || shadow.as_ref().is_some_and(|value| value["record"]["rename_shadow"] == true),
-                )?;
-            }
-            if let Some(seed) = seed {
-                let value: Value = serde_json::from_str(&seed)?;
-                if value.get("damaged").is_some() || value["record"]["rename_shadow"] != true {
-                    store.db.execute(
-                        "INSERT OR REPLACE INTO snapshots(generation,source,seed,stamp) VALUES(?1,?2,?3,?4)",
-                        params![s.generation, key.0, seed, stamp],
-                    )?;
-                } else {
-                    store.db.execute(
-                        "DELETE FROM snapshots WHERE generation=?1 AND source=?2",
-                        params![s.generation, key.0],
-                    )?;
-                }
+            Store::record_change(
+                &store.db, key, seed.as_deref(), stamp.as_deref(), stamp.is_none() || shadow,
+            )?;
+            if let Some(seed) = seed.filter(|_| !shadow || value.as_ref().is_some_and(|v| v.get("damaged").is_some())) {
+                store.db.prepare_cached(
+                    "INSERT OR REPLACE INTO snapshots(generation,source,seed,stamp) VALUES(?1,?2,?3,?4)",
+                )?.execute(params![s.generation, key.0, seed, stamp])?;
             } else {
-                store.db.execute(
-                    "DELETE FROM snapshots WHERE generation=?1 AND source=?2",
-                    params![s.generation, key.0],
-                )?;
+                store.db.prepare_cached("DELETE FROM snapshots WHERE generation=?1 AND source=?2")?
+                    .execute(params![s.generation, key.0])?;
             }
         }
         Err(error) => {
@@ -650,6 +643,62 @@ pub(super) fn saved_prompt_change(key: &Key, old: &str, new: &str) -> anyhow::Re
     Ok(before == after)
 }
 
+/// A short drain can itself observe the middle of a burst. Continue
+/// until quiet, within the original event budget and at most eight
+/// samples. The post-staging drain remains mandatory even after silence.
+#[cfg(target_os = "linux")]
+fn settle_batch(
+    batch: &mut changes::Batch,
+    mut sample: impl FnMut(usize, Duration) -> anyhow::Result<changes::Batch>,
+) -> anyhow::Result<()> {
+    for round in 0..8 {
+        if batch.restart || !batch.caught_up || batch.entries >= STEP_ENTRIES
+            || batch.keys.len() > point::PROOF_ROWS as usize
+        {
+            break;
+        }
+        let delay = Duration::from_millis(if round == 0 { 4 } else { 8 });
+        let extra = sample(STEP_ENTRIES - batch.entries, delay)?;
+        batch.entries += extra.entries;
+        batch.caught_up = extra.caught_up;
+        batch.restart |= extra.restart;
+        batch.rename |= extra.rename;
+        batch.keys.extend(extra.keys);
+        batch.keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        batch.keys.dedup_by(|a, b| a.0 == b.0);
+        if extra.entries == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn burst_drains_stop_on_quiet_loss_or_budget_and_deduplicate_across_samples() {
+    let events = |entries, key: &str| changes::Batch {
+        entries, keys: vec![Key(key.into())], restart: false, rename: false, caught_up: true,
+    };
+    let mut batch = events(1, "first");
+    let mut samples = [events(2, "second"), events(1, "first"), events(3, "third"),
+        changes::Batch { entries: 0, keys: Vec::new(), restart: false, rename: false, caught_up: true }].into_iter();
+    settle_batch(&mut batch, |_, _| Ok(samples.next().unwrap())).unwrap();
+    assert_eq!((batch.entries, batch.keys.len()), (7, 3));
+    let mut batch = events(1, "first");
+    settle_batch(&mut batch, |_, _| Ok(events(1, "first"))).unwrap();
+    assert_eq!((batch.entries, batch.keys.len()), (9, 1));
+    let mut batch = events(STEP_ENTRIES - 2, "first");
+    settle_batch(&mut batch, |left, _| {
+        assert_eq!(left, 2);
+        Ok(events(left, "second"))
+    }).unwrap();
+    assert_eq!(batch.entries, STEP_ENTRIES);
+    let mut batch = events(1, "first");
+    settle_batch(&mut batch, |_, _| Ok(changes::Batch { restart: true, ..events(1, "lost") })).unwrap();
+    assert!(batch.restart);
+    assert_eq!(batch.entries, 2);
+}
+
 #[cfg(target_os = "linux")]
 fn try_point(
     store: &Store,
@@ -658,8 +707,10 @@ fn try_point(
     batch: &mut changes::Batch,
     stats: &mut Stats,
     #[cfg(test)] before_commit: &mut Option<PointCommitHook>,
+    #[cfg(test)] point_budget: Option<Duration>,
 ) -> anyhow::Result<bool> {
-    if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.len() != 1 {
+    if store.index != store::Index::Certified || !batch.caught_up || batch.restart || batch.keys.is_empty()
+        || batch.keys.len() > point::PROOF_ROWS as usize {
         return Ok(false);
     }
     let Some(cut) = store.active_cut()? else { return Ok(false) };
@@ -671,57 +722,82 @@ fn try_point(
     if !ready || revision != cut.high_water || !store.matches_certificate(&cut) {
         return Ok(false);
     }
-    let key = batch.keys[0].clone();
     let dirs = directories(store)?;
     let gap = gap_stamp(store)?;
-    if gap != old_gap || !same_point_namespace(&old_dirs, &dirs, &key)? {
-        return Ok(false);
+    let budget = Duration::from_millis(50);
+    #[cfg(test)]
+    let budget = point_budget.unwrap_or(budget);
+    let until = Instant::now() + budget;
+    let mut replacements = Vec::new();
+    let mut replacement_charge = 0;
+    let mut retained_charge = 0;
+    let mut seed_bytes = 0;
+    for key in &batch.keys {
+        if Instant::now() >= until || gap != old_gap || !same_point_namespace(&old_dirs, &dirs, key)? {
+            return Ok(false);
+        }
+        let Some((old_seed, old_stamp, from_revision)): Option<(String, String, i64)> = store.db.query_row(
+            "SELECT p.seed,p.stamp,s.revision FROM snapshots p JOIN sources s ON s.source=p.source
+             WHERE p.generation=?1 AND p.source=?2 AND s.tombstone=0 AND s.issue IS NULL
+               AND s.seed=p.seed AND s.stamp=p.stamp AND s.revision BETWEEN 1 AND ?3
+               AND length(CAST(p.seed AS BLOB))<=262144 AND length(CAST(p.stamp AS BLOB))<=1024",
+            params![cut.generation, key.0, revision],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()? else { return Ok(false) };
+        let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp) }) = observe(store, key, stats) else {
+            return Ok(false);
+        };
+        if stamp == old_stamp || !saved_prompt_change(key, &old_seed, &seed).unwrap_or(false) {
+            return Ok(false);
+        }
+        let charge = (key.0.len() + old_seed.len() + old_stamp.len() + 64) as i64;
+        retained_charge += charge;
+        replacement_charge += (key.0.len() + seed.len() + stamp.len() + 64) as i64;
+        seed_bytes += seed.len() + old_seed.len();
+        if seed_bytes > 512 << 10 || retained_charge > point::PROOF_BYTES || replacement_charge > point::PROOF_BYTES {
+            return Ok(false);
+        }
+        replacements.push((key.clone(), old_seed, old_stamp, from_revision, seed, stamp, charge));
     }
-    let Some((old_seed, old_stamp, from_revision)): Option<(String, String, i64)> = store.db.query_row(
-        "SELECT p.seed,p.stamp,s.revision FROM snapshots p JOIN sources s ON s.source=p.source
-         WHERE p.generation=?1 AND p.source=?2 AND s.tombstone=0 AND s.issue IS NULL
-           AND s.seed=p.seed AND s.stamp=p.stamp AND s.revision BETWEEN 1 AND ?3
-           AND length(CAST(p.seed AS BLOB))<=262144 AND length(CAST(p.stamp AS BLOB))<=1024",
-        params![cut.generation, key.0, revision],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()? else { return Ok(false) };
-    let Ok(Observation::Known { seed: Some(seed), stamp: Some(stamp) }) = observe(store, &key, stats) else {
-        return Ok(false);
+    let single = match replacements.as_slice() {
+        [(key, _, _, _, _, stamp, _)] => Some((key, stamp.as_str())),
+        _ => None,
     };
-    if stamp == old_stamp || !saved_prompt_change(&key, &old_seed, &seed).unwrap_or(false) {
-        return Ok(false);
-    }
-    let charge = (key.0.len() + old_seed.len() + old_stamp.len() + 64) as i64;
-    if !point::reserve(store, charge)? {
-        return Ok(false);
-    }
-    let Some(canonical) = store.point_fence(&cut, &key, &stamp)? else { return Ok(false) };
-    let next = revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("Display revision is exhausted"))?;
+    let Some(canonical) = store.point_fence(&cut, single)? else { return Ok(false) };
+    // A single commit and certificate cover the entire burst. Each key gets
+    // its own contiguous revision so older journal readers can still follow.
     let tx = store.db.unchecked_transaction()?;
-    // Keep the base proof in the same SQLite view as the replacement.
-    let replacement_charge = (key.0.len() + seed.len() + stamp.len() + 64) as i64;
-    if !point::reserve_proof(store, &cut, replacement_charge)? {
+    let count = replacements.len() as i64;
+    if !point::reserve_proof(store, &cut, replacement_charge, count)?
+        || !point::reserve(store, retained_charge, count)? {
         return Ok(false);
     }
-    tx.execute(
-        "INSERT INTO point_versions VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![next, cut.generation, key.0, from_revision, old_seed, old_stamp, charge],
-    )?;
-    tx.execute("UPDATE meta SET revision=?1 WHERE id=1", [next])?;
-    tx.execute(
-        "UPDATE sources SET seed=?2,stamp=?3,revision=?4 WHERE source=?1",
-        params![key.0, seed, stamp, next],
-    )?;
-    tx.execute(
-        "UPDATE snapshots SET seed=?3,stamp=?4 WHERE generation=?1 AND source=?2",
-        params![cut.generation, key.0, seed, stamp],
-    )?;
-    Store::record_change(&tx, &key, Some(&seed), Some(&stamp), false)?;
+    let mut next = revision;
+    for (key, old_seed, old_stamp, from_revision, seed, stamp, charge) in &replacements {
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        next = next.checked_add(1).ok_or_else(|| anyhow::anyhow!("Display revision is exhausted"))?;
+        tx.execute(
+            "INSERT INTO point_versions VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![next, cut.generation, key.0, from_revision, old_seed, old_stamp, charge],
+        )?;
+        tx.execute("UPDATE meta SET revision=?1 WHERE id=1", [next])?;
+        tx.execute(
+            "UPDATE sources SET seed=?2,stamp=?3,revision=?4 WHERE source=?1",
+            params![key.0, seed, stamp, next],
+        )?;
+        tx.execute(
+            "UPDATE snapshots SET seed=?3,stamp=?4 WHERE generation=?1 AND source=?2",
+            params![cut.generation, key.0, seed, stamp],
+        )?;
+        Store::record_change(&tx, key, Some(seed), Some(stamp), false)?;
+    }
     tx.execute(
         "UPDATE generations SET high_water=?2,dirs=?3 WHERE generation=?1",
         params![cut.generation, next, dirs],
     )?;
-    let published = store.certify(coverage, Some(canonical), Some(&cut), Some(&key))?;
+    let published = store.certify(coverage, Some(canonical), Some(&cut), Some(&batch.keys[0]))?;
     #[cfg(test)]
     if let Some(hook) = before_commit.take() {
         hook()?;
@@ -736,16 +812,20 @@ fn try_point(
     // versions are visible until the source, fence and namespace recheck.
     store.verify()?;
     if !stable || watch::WatchIndexDisabled::observed(&store.root.path)
-        || store.source_stamp(&key)?.as_deref() != Some(stamp.as_str())
         || directories(store)? != dirs || gap_stamp(store)? != gap
         || !store.covers(&published)
     {
         return Ok(false);
     }
+    for (key, _, _, _, _, stamp, _) in &replacements {
+        if store.source_stamp(key)?.as_deref() != Some(stamp.as_str()) {
+            return Ok(false);
+        }
+    }
     tx.commit()?;
     stats.entries = batch.entries;
-    stats.rows = 1;
-    stats.seed_bytes = seed.len() + old_seed.len();
+    stats.rows = replacements.len();
+    stats.seed_bytes = seed_bytes;
     stats.complete = true;
     stats.done = true;
     stats.published_cut = Some(published);
@@ -891,11 +971,42 @@ impl Background {
             let changes = self.changes.as_mut().unwrap();
             #[allow(unused_mut)]
             let mut batch = changes.drain(STEP_ENTRIES)?;
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(hook) = self.after_idle_drain.take() {
+                hook()?;
+            }
+            // An atomic replacement can land after an empty drain, before
+            // the directory observation. Check for its queued event before
+            // paying for a census or cloning the entire generation. Reuse
+            // this observation below so there is no second such window.
+            let current: Option<(bool, String, String)> = if batch.caught_up && batch.keys.is_empty() && !batch.restart {
+                store.db.query_row(
+                    "SELECT m.ready,g.dirs,g.gap FROM meta m JOIN generations g
+                     ON g.generation=m.generation AND g.complete=1 WHERE m.id=1",
+                    [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).optional()?
+            } else {
+                None
+            };
+            let observed = current.as_ref().and_then(|_| directories(&store).ok());
+            #[cfg(target_os = "linux")]
+            let raced = current.as_ref().is_some_and(|(ready, dirs, _)| {
+                *ready && observed.as_ref().is_some_and(|now| now != dirs)
+            });
+            #[cfg(target_os = "linux")]
+            if (batch.entries > 0 || raced) && store.index == store::Index::Certified {
+                settle_batch(&mut batch, |limit, delay| {
+                    std::thread::sleep(delay);
+                    changes.drain(limit)
+                })?;
+            }
             #[cfg(target_os = "linux")]
             if try_point(
                 &store, &coverage, changes, &mut batch, &mut point_stats,
                 #[cfg(test)]
                 &mut self.before_point_commit,
+                #[cfg(test)]
+                self.next_point_budget.take(),
             )? {
                 self.covered_cut = point_stats.published_cut.clone();
                 return Ok(point_stats);
@@ -922,14 +1033,12 @@ impl Background {
                     ..Stats::default()
                 });
             }
-            // `complete` is our generation column, never a label manifest.
-            let current:Option<(bool,String,String)>=store.db.query_row("SELECT m.ready,g.dirs,g.gap FROM meta m JOIN generations g ON g.generation=m.generation AND complete=1 WHERE m.id=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
             let idle_cut = batch.caught_up
                 && batch.keys.is_empty()
                 && (self.storage == store::Index::Shared
                     || store.active_cut()?.is_some_and(|cut| store.covers(&cut)));
             if let (true, Some((true, dirs, gap))) = (idle_cut, current.as_ref()) {
-                if let Some(observed) = directories(&store).ok().filter(|observed| {
+                if let Some(observed) = observed.filter(|observed| {
                     // The resident publisher can finish a bounded large roster
                     // while foreground readers retain their shorter deadline.
                     recorded_membership_matches(
@@ -1030,7 +1139,8 @@ impl Background {
                                     s.problems += 1;
                                 }
                                 if let Some(key) = Key::at(&store.root.path, &entry.path()) {
-                                    store.db.execute("INSERT OR IGNORE INTO queue(generation,source) VALUES(?1,?2)",params![s.generation,key.0])?;
+                                    store.db.prepare_cached("INSERT OR IGNORE INTO queue(generation,source) VALUES(?1,?2)")?
+                                        .execute(params![s.generation, key.0])?;
                                 }
                             }
                             Some(Err(e)) => return Err(e.into()),
@@ -1084,7 +1194,9 @@ impl Background {
                                 break;
                             }
                             if s.phase == 3 {
-                                let visited:bool=store.db.query_row("SELECT EXISTS(SELECT 1 FROM queue WHERE generation=?1 AND source=?2)",params![s.generation,name],|r|r.get(0))?;
+                                let visited: bool = store.db.prepare_cached(
+                                    "SELECT EXISTS(SELECT 1 FROM queue WHERE generation=?1 AND source=?2)",
+                                )?.query_row(params![s.generation, name], |r| r.get(0))?;
                                 if visited {
                                     s.after = name;
                                     stats.entries += 1;
@@ -1308,6 +1420,10 @@ pub(super) fn background_for(
             deferred_rename: None,
             #[cfg(all(test, target_os = "linux"))]
             before_point_commit: None,
+            #[cfg(all(test, target_os = "linux"))]
+            next_point_budget: None,
+            #[cfg(all(test, target_os = "linux"))]
+            after_idle_drain: None,
         });
     }
     let mut result = state.as_mut().unwrap().step();

@@ -138,6 +138,9 @@ extension QuestionPolicies {
     /// Submit appears only on a card that can be answered here; approvals use their own buttons, except native choices.
     public static func showsSubmit(_ question: Question) -> Bool { question.canAnswer && (!question.approval || nativeChoices(question)) }
 
+    /// A prompt read from the agent's terminal by its layout (`native_prompt`): its words are the agent's own and stay literal.
+    public static func terminalPanel(_ question: Question) -> Bool { question.source == "native_prompt" }
+
     public static func approvalSupported(_ question: Question) -> Bool {
         guard question.approval, question.prompts.count == 1, let prompt = question.prompts.first, !prompt.multi else { return false }
         return prompt.choices.contains { $0.id == "allow" } && prompt.choices.contains { $0.id == "deny" }

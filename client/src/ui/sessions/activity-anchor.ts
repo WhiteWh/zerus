@@ -75,6 +75,9 @@ export function createActivityAnchor(rows: ReadingRows, released: () => boolean,
 
 /** Direct transcript rows today; the virtualizer uses the same key contract. */
 export function activityReadingRows(scroller: HTMLElement): ReadingRows {
+  // Live transitions move a card inside its final measured box. Never feed
+  // a presentation offset back into the reading anchor or saved position.
+  const layout = (card: HTMLElement) => card.parentElement?.classList.contains("act-virtual-row") ? card.parentElement : card;
   const top = () => scroller.getBoundingClientRect().top + scroller.clientTop;
   return {
     visible() {
@@ -83,15 +86,15 @@ export function activityReadingRows(scroller: HTMLElement): ReadingRows {
       if (!rows?.length) return [];
       const edge = top(), bottom = edge + scroller.clientHeight;
       let lo = 0, hi = rows.length;
-      while (lo < hi) { const mid = (lo + hi) >>> 1; if (rows[mid].getBoundingClientRect().bottom <= edge) lo = mid + 1; else hi = mid; }
+      while (lo < hi) { const mid = (lo + hi) >>> 1; if (layout(rows[mid]).getBoundingClientRect().bottom <= edge) lo = mid + 1; else hi = mid; }
       const visible: ReadingAnchor[] = [];
       for (let i = lo; i < rows.length && visible.length < 8; i++) {
-        const rect = rows[i].getBoundingClientRect(); if (rect.top >= bottom) break;
+        const rect = layout(rows[i]).getBoundingClientRect(); if (rect.top >= bottom) break;
         visible.push({ key: rows[i].id, offset: rect.top - edge });
       }
       return visible;
     },
-    offset(key) { const row = scroller.ownerDocument.getElementById(key); return row && scroller.contains(row) ? row.getBoundingClientRect().top - top() : undefined; },
+    offset(key) { const row = scroller.ownerDocument.getElementById(key); return row && scroller.contains(row) ? layout(row).getBoundingClientRect().top - top() : undefined; },
     adjust(delta) { scroller.scrollTo({ top: scroller.scrollTop + delta, behavior: "instant" }); },
     scrollTop: () => scroller.scrollTop,
   };

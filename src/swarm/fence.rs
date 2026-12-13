@@ -2519,17 +2519,25 @@ printf '{{"node_id":"{PEER}"}}'
         let links=names[1..].iter().map(|name|("a",*name)).collect::<Vec<_>>();
         let members=members(&names,&links);
         let task=floored(&members,"a");
-        struct Sleeping<'a>(InProcess<'a>);
+        // The last route must represent a responsive peer. hello() also
+        // rewrites its catalog, which can exhaust a single probe on a loaded
+        // Windows volume. Prepare that real reply outside the timed interval;
+        // keep the sleeps, budget checks and all replica operations live.
+        let healthy=transport::hello(&members.configs["z"],false).unwrap();
+        struct Sleeping<'a>(InProcess<'a>,Value);
         impl Net for Sleeping<'_> {
             fn call(&self,swarm:&str,route:Route<'_>,command:&str,input:Option<&Value>,deadline:Instant)->Result<Value> {
-                if command=="hello" && route.nodes.last()!=Some(&self.0.members.ids["z"]) {
+                if command=="hello" {
+                    if route.nodes.last()==Some(&self.0.members.ids["z"]) {
+                        return Ok(self.1.clone());
+                    }
                     std::thread::sleep(left(deadline));
                     anyhow::bail!("the absent route actually exhausted its supplied probe deadline");
                 }
                 self.0.call(swarm,route,command,input,deadline)
             }
         }
-        let net=Sleeping(InProcess::new(&members,Faults::default()));
+        let net=Sleeping(InProcess::new(&members,Faults::default()),healthy);
         let deadline=Instant::now()+Duration::from_secs(15);
         let proof=prove(&members.configs["a"],&net,"p",task.uuid(),deadline).unwrap().1.unwrap();
         assert!(proof.nodes.contains_key(&members.ids["z"]),"a healthy later peer was starved by absent routes");

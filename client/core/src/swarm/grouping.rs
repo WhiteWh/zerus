@@ -274,15 +274,35 @@ impl Grouping {
     ) {
         let at = (computer.clone(), key.to_owned());
         let member = super::member(machine, name);
-        let mut seq = None;
-        if let Some(slot) = self.rows.get(&at) {
-            seq = Some(slot.seq);
-        }
+        let slot = self.rows.get(&at);
+        let seq = slot.map(|slot| slot.seq);
         let remembered = key
             .strip_prefix("run:")
             .and_then(|run| self.runs.observe(machine, run, name));
-        // A live upsert and a restart use the same machine-scoped token.
-        if let Some(old) = remembered {
+        // Durable tokens can be evicted while the row is still visible.
+        // The live slot also covers saved sessions keyed by session ID.
+        let previous = remembered.or_else(|| {
+            let slot = slot?;
+            if slot.member == member
+                || machine.is_empty()
+                || name.is_empty()
+                || machine.contains('\n')
+                || name.contains('\n')
+                || slot.member.split_once('\n')?.0 != machine
+                || slot.run != run
+            {
+                return None;
+            }
+            let same_run = key
+                .strip_prefix("run:")
+                .is_some_and(|id| !id.is_empty() && Some(id) == run.as_deref());
+            let same_session = run.is_none()
+                && key
+                    .strip_prefix("id:")
+                    .is_some_and(crate::creation::canonical_uuid);
+            (same_run || same_session).then(|| slot.member.clone())
+        });
+        if let Some(old) = previous {
             self.renamed(old, &member);
         }
         let seq = seq.unwrap_or_else(|| {
@@ -1218,6 +1238,34 @@ mod tests {
             .place("alpha", &["workstation\nclaude/p/old".into()], None);
         assert!(grouping.take_layout().is_some());
         assert!(grouping.take_runs().is_none());
+    }
+
+    #[test]
+    fn visible_identity_preserves_membership_and_rank_even_without_a_saved_token() {
+        for key in ["run:live", "id:bf5bb700-588a-414e-8b2f-61252bc85d4d"] {
+            let mut grouping = Grouping::default();
+            let org = organization(&["workstation\nclaude/p/old"], &[]);
+            present(&mut grouping, &org, 1);
+            let observe = |grouping: &mut Grouping, name: &str| {
+                let mut row = row("workstation", name);
+                row.run_id = key.strip_prefix("run:").map(str::to_owned);
+                grouping.upsert(&ComputerId::local(), key, &row);
+            };
+            observe(&mut grouping, "claude/p/old");
+            let (before, _) = grouping.take();
+            assert_eq!(before[0].group, "alpha");
+            grouping.runs = Default::default();
+            observe(&mut grouping, "claude/p/new");
+            present(&mut grouping, &org, 2);
+            assert!(grouping.take().0.is_empty(), "unchanged place for {key}");
+            assert_eq!(
+                grouping.take_renames(),
+                [(
+                    "workstation\nclaude/p/old".into(),
+                    "workstation\nclaude/p/new".into()
+                )]
+            );
+        }
     }
 
     #[test]

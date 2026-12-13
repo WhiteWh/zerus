@@ -99,6 +99,20 @@ class NativeInterruptedClear(unittest.TestCase):
         self.assertNotIn('What should Claude do instead?', self.screen())
         self.assertFalse((self.root/'work/slept.txt').exists())
 
+def type_in_terminal(case, message):
+    """Type one tmux burst into the private pane, then submit it as a person's Enter.
+
+    Codex 0.174 keeps treating Enter as a newline for 120 ms after a typed burst
+    (its paste_burst.rs, PASTE_ENTER_SUPPRESS_WINDOW), so an immediate Enter only
+    splits the draft. The text is on screen once the burst is applied; its window
+    is over 150 ms later.
+    """
+    case.tmux('send-keys', '-t', case.pane, '-l', message)
+    case.wait_for(lambda: message in case.tmux('capture-pane', '-p', '-t', case.pane))
+    time.sleep(.15)
+    case.tmux('send-keys', '-t', case.pane, 'Enter')
+
+
 @unittest.skipUnless(os.environ.get('HGS_CODEX_TEST_BIN'), 'Set HGS_CODEX_TEST_BIN for the isolated native Codex clear test')
 class NativeCodexClear(unittest.TestCase):
     script = test_input.InputTransport.script
@@ -107,6 +121,7 @@ class NativeCodexClear(unittest.TestCase):
     wait_for = test_input.InputTransport.wait_for
     received = test_input.InputTransport.received
     tearDown = test_input.InputTransport.tearDown
+    type_in_terminal = type_in_terminal
 
     def fail(self, msg=None):
         # Only this credential-free fixture owns the captured terminal. Retain
@@ -156,7 +171,8 @@ wire_api="responses"
         metadata = json.loads(events[0])
         metadata.update(timestamp='2026-10-09T20:00:00Z')
         metadata['payload'].update(timestamp='2026-10-09T20:00:00Z', cwd=str(self.root), originator='codex_cli_rs',
-            cli_version=self.native_version, source='cli', model_provider='fixture', base_instructions={'text':'Fixture.'})
+            cli_version=self.native_version, source='cli', model_provider=getattr(self,'native_provider','fixture'),
+            base_instructions={'text':'Fixture.'})
         messages = [dict(type='response_item', timestamp='2026-10-09T20:00:01Z', payload=dict(
             type='message', role=role, content=[dict(type=kind, text=text)]))
             for role, kind, text in [('user', 'input_text', 'Previous fixture request'),
@@ -212,13 +228,21 @@ wire_api="responses"
             agent_home=str(self.native_home))
 
     def assert_reset_decoration(self):
-        logo = [row for row in (test_input.REPO / 'src/state/data/codex-empty-state-60x21.txt').read_text().splitlines()
-                if not row.startswith('#')]
+        # Each reviewed release settles on its own pose after /clear: 0.160.1 to
+        # 0.162.1, and the new artwork of 0.174.0. The reader confirms the reset
+        # on a complete known one, so the fixture must recognize both.
+        logos = [[row for row in (test_input.REPO / 'src/state/data' / name).read_text().splitlines()
+                  if row and not row.startswith('#')]
+                 for name in ('codex-empty-state-60x21.txt', 'codex-empty-state-settled-0174.txt')]
         def visible():
             rows = [row.strip() for row in self.tmux('capture-pane', '-p', '-t', self.pane).splitlines()
                     if row.strip()]
-            return any(rows[index:index + len(logo)] == logo for index in range(len(rows)))
-        if self.animations == 'true' and self.geometry == (95, 47):
+            return any(rows[index:index + len(logo)] == logo for logo in logos for index in range(len(rows)))
+        # A capture of 0.174 shows its settled stage at 110x35 as well, so from
+        # that release on the fixture waits for it there too.
+        release = tuple(map(int, self.native_version.split('.')[:3]))
+        tall = [(95, 47)] + ([(110, 35)] if release >= (0, 174, 0) else [])
+        if self.animations == 'true' and self.geometry in tall:
             self.wait_for(visible)
         elif self.animations == 'false':
             self.assertFalse(visible(), 'The reduced-motion fixture must not draw the native logo')
@@ -404,9 +428,7 @@ wire_api="responses"
                            turn_started=started, last_main_progress_at=started)
         self.write_record()
         message = 'Exercise one synthetic provider failure.'
-        self.tmux('send-keys', '-t', self.pane, '-l', message)
-        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        self.type_in_terminal(message)
         def failed():
             info = test_clear_context.ClearContext.inspect(self)
             return info if info['phase'] == 'error' and info['clear_context_supported'] else None
@@ -466,9 +488,7 @@ wire_api="responses"
         header = lambda screen: str(project) in [row.strip() for row in screen.splitlines()[:4]]
         wait(lambda screen, _: header(screen), 'Codex must print the folder outside its home in full')
         message, answer = 'First fixture message', 'Isolated review complete.'
-        self.tmux('send-keys', '-t', self.pane, '-l', message)
-        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        self.type_in_terminal(message)
         # The localhost provider answers at once; wait until Codex is idle.
         screen = wait(lambda screen, previous: answer in screen and screen == previous
                       and 'esc to interrupt' not in screen.lower(), 'The first message was not answered')
@@ -571,9 +591,7 @@ wire_api="responses"
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('Codex is changing context', refused.stderr)
         self.assertNotIn(message, self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, '-l', message)
-        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        self.type_in_terminal(message)
 
     def test_a_confirmed_clear_then_old_session_end_accepts_the_first_new_message(self):
         import test_clear_context
@@ -644,9 +662,7 @@ wire_api="responses"
                     'Codex did not clear the resumed conversation')
         # No inspection observes the reset panel before the message's own hook.
         message = 'First fixture message'
-        self.tmux('send-keys', '-t', self.pane, '-l', message)
-        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        self.type_in_terminal(message)
         self.assert_new_conversation(None)
 
     def test_resumed_terminal_clear_accepts_its_real_start_after_a_modeled_main_end(self):
@@ -682,9 +698,7 @@ raise SystemExit(deliver(event,data,'native'))
                     'Codex did not clear the resumed conversation')
         self.assertNotIn('clear_context_request', json.loads(self.record_path.read_text()))
         message = 'First fixture message after Terminal clear'
-        self.tmux('send-keys', '-t', self.pane, '-l', message)
-        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        self.type_in_terminal(message)
         self.settle(lambda: events.exists() and any(json.loads(line)['event'] == 'Stop'
                     for line in events.read_text().splitlines()), 'Codex did not finish the first cleared turn')
         order = [json.loads(line) for line in events.read_text().splitlines()]
@@ -737,9 +751,7 @@ else:
                            session_end=dict(run_id=self.run_id, conversation_id=self.conversation_id, at=time.time()))
         self.write_record()
         message = 'First fixture message after the rejected start'
-        self.tmux('send-keys', '-t', self.pane, '-l', message)
-        self.wait_for(lambda: message in self.tmux('capture-pane', '-p', '-t', self.pane))
-        self.tmux('send-keys', '-t', self.pane, 'Enter')
+        self.type_in_terminal(message)
         self.assert_new_conversation(None)
         current = json.loads(self.record_path.read_text())
         self.assertEqual(current['conversation_id'], json.loads(rejected.read_text())['session_id'])

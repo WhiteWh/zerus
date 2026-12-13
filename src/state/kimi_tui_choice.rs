@@ -80,7 +80,10 @@ pub(super) fn capture(record: &Value) -> Result<String> {
     }
     String::from_utf8(out).map_err(|_| "Invalid terminal text".into())
 }
-pub(super) fn identity(original: &Value) -> Result<Value> {
+/// The session's current record, once its run is still the one the caller
+/// read: the same process, pane, conversation and state. Whether the agent
+/// owns its terminal is `identity`'s to check; a panel can be shown without it.
+pub(super) fn identity_record(original: &Value) -> Result<Value> {
     let record = read_run(string(original, "name"), string(original, "run_id"))?
         .ok_or("Session run disappeared")?;
     terminating::check_mutation(&record)?;
@@ -101,8 +104,11 @@ pub(super) fn identity(original: &Value) -> Result<Value> {
     {
         return Err("Session identity changed; open Terminal".into());
     }
-    input::checked_terminal(&record, false)?;
     Ok(record)
+}
+
+pub(super) fn identity(original: &Value) -> Result<Value> {
+    identity_record(original).and_then(|record| input::checked_terminal(&record, false).map(|()| record))
 }
 // Claude Code 2.1.319's shared permission dialog and auto-default nudge
 // reject confirmation for 150 ms after first paint. Observe the SAME panel
@@ -123,7 +129,26 @@ pub(super) fn answer(
     acknowledged: fn(&str) -> bool,
     expect_exit: bool,
 ) -> Result<()> {
-    navigate(record, question, chosen, option_count, parse, acknowledged, expect_exit, false, Duration::ZERO, None, Duration::ZERO)
+    navigate(record, question, chosen, option_count, parse, acknowledged, expect_exit, false, Duration::ZERO, None, Duration::ZERO, false)
+        .map(drop)
+}
+
+// The frame of a universal card: Claude's confirmation guard applies, the
+// agent may exit after the one Enter (a choice such as Quit ends it), the
+// drivable state may be lost for a moment after it, and the next prompt
+// acknowledges the one that was answered. A frame lists every row printed
+// like an option; a label that wraps adds one the agent never highlights, so
+// the highlight may skip a row of the list. Enter still follows only an
+// observed highlight equal to the chosen index.
+pub(super) fn answer_frame(
+    record: &Value,
+    question: &Value,
+    chosen: usize,
+    option_count: usize,
+    parse: fn(&Value, &str) -> Option<(Value, usize)>,
+    acknowledged: fn(&str) -> bool,
+) -> Result<()> {
+    navigate(record, question, chosen, option_count, parse, acknowledged, true, true, Duration::ZERO, None, CLAUDE_CONFIRMATION_GUARD, true)
         .map(drop)
 }
 
@@ -151,6 +176,7 @@ pub(super) fn answer_after_observation(
         Duration::ZERO,
         None,
         guard,
+        false,
     )
     .map(drop)
 }
@@ -202,7 +228,7 @@ pub(super) fn answer_handoff(
     bound: Duration,
 ) -> Result<Handoff> {
     let handoff = Some((started, bound));
-    navigate(record, question, chosen, option_count, parse, |_| false, false, false, Duration::ZERO, handoff, Duration::ZERO)?
+    navigate(record, question, chosen, option_count, parse, |_| false, false, false, Duration::ZERO, handoff, Duration::ZERO, false)?
         .ok_or_else(|| "delivery uncertain: The agent's selection did not finish".into())
 }
 
@@ -219,7 +245,7 @@ pub(super) fn answer_queued(
     acknowledged: fn(&str) -> bool,
     navigation_settle: Duration,
 ) -> Result<()> {
-    navigate(record, question, chosen, option_count, parse, acknowledged, false, true, navigation_settle, None, CLAUDE_CONFIRMATION_GUARD)
+    navigate(record, question, chosen, option_count, parse, acknowledged, false, true, navigation_settle, None, CLAUDE_CONFIRMATION_GUARD, false)
         .map(drop)
 }
 
@@ -285,6 +311,8 @@ fn navigate(
     navigation_settle: Duration,
     handoff: Option<(Started<'_>, Duration)>,
     confirmation_guard: Duration,
+    // Whether the highlight may skip a row of the list on one arrow.
+    skips_rows: bool,
 ) -> Result<Option<Handoff>> {
     let mut touched = false;
     let mut first_observed = None;
@@ -399,7 +427,9 @@ fn navigate(
                     if next.0 != question["question_hash"] {
                         return Err("The agent's dialog changed after navigation".into());
                     }
-                    if next.1 == expected {
+                    let arrived = next.1 == expected
+                        || (skips_rows && match key { "Down" => next.1 > panel.1, _ => next.1 < panel.1 });
+                    if arrived {
                         // Claude's safety chooser ignores Enter arriving just
                         // after an arrow. Wait once, then the next iteration
                         // rechecks process, request and highlighted option

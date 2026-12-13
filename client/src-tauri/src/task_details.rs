@@ -674,8 +674,8 @@ pub async fn task_classify_review(
         };
         if saved["project"].as_str() != Some(project.as_str())
             || saved["uuid"].as_str() != Some(task.as_str())
-            || saved["stage"] != "review"
-            || saved["review_editable"] != true
+            || !(matches!(saved["stage"].as_str(), Some("backlog" | "todo" | "active"))
+                || saved["stage"] == "review" && saved["review_editable"] == true)
             || !matches
         {
             return Err("Review assignment could not be verified. Refresh the task.".into());

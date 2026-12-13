@@ -36,7 +36,12 @@ pub(super) fn native_kind(error: &Value) -> Option<&'static str> {
         else if ["quota", "authentication", "context_limit", "model_unavailable", "provider_policy"].contains(&kind)
             || structured_kind(&value).is_some() { return Some(kind); }
     }
-    reset
+    reset.or_else(|| {
+        let kind = string(error, "error_kind");
+        (["", "provider", "quota", "rate_limit", "session_limit"].contains(&kind)
+            && session_limits::zai_reset(error).is_some())
+        .then_some("session_limit")
+    })
 }
 
 pub(super) fn rolling_rate_limit(text: &str) -> bool {

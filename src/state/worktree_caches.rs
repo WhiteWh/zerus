@@ -1,4 +1,4 @@
-//! Recognize tool-declared generated caches for an explicit exit-cleanup choice.
+//! Recognize tool-declared generated caches for managed archive and exit cleanup.
 //! Unknown local data stays review-only. Names, age and size alone are not proof.
 use std::fs::{self, File};
 use std::io::Read;

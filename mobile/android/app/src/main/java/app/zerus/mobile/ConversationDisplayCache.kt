@@ -17,8 +17,9 @@ object ConversationDisplayCache {
         return value.put(FIELD, JSONObject().put("schema", 1).put("events", EventHistoryCodec.encode(retained.events))
             .put("truncated", truncated || retained.truncated))
     }
-    fun decode(raw: JSONObject): Decoded {
-        val value = JSONObject(raw.toString())
+    fun decode(raw: JSONObject): Decoded = decode(raw.toString())
+    internal fun decode(serialized: String): Decoded {
+        val value = JSONObject(serialized)
         val history = value.optJSONObject(FIELD)
         value.remove(FIELD)
         val rows = if (history?.optInt("schema") == 1) runCatching {

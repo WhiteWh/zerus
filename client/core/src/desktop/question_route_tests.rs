@@ -803,6 +803,7 @@ fn a_supervised_kimi_question_routes_with_its_exact_native_identity() {
         ("blocking", Value::Null),
         ("question_id", json!("kimi-cache:hash")),
         ("question_id", json!("kimi-trust:hash")),
+        ("question_id", json!("native-prompt:hash")),
         ("run_id", json!("replacement-run")),
         ("conversation_id", json!("replacement-conversation")),
     ] {

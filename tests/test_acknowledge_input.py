@@ -69,7 +69,8 @@ class AcknowledgeInput(unittest.TestCase):
             f"p=Path({str(slot)!r})\n"
             f"r=subprocess.run({[str(fixture.HGS), 'acknowledge-input', self.f.name, '--json']!r},"
             f"input=(p/'request.json').read_text(),text=True,capture_output=True,env={env!r},timeout=10)\n"
-            "(p/'result.json').write_text(json.dumps(dict(exit=r.returncode,stdout=r.stdout,stderr=r.stderr)))\n")
+            "(p/'result.tmp').write_text(json.dumps(dict(exit=r.returncode,stdout=r.stdout,stderr=r.stderr)))\n"
+            "(p/'result.tmp').replace(p/'result.json')\n")
         if person:
             self.f.tmux("new-session", "-d", "-s", "person-review-" + uuid.uuid4().hex, "python3", str(script))
         else:

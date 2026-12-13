@@ -274,6 +274,24 @@ fn reconnect_now_reaches_the_service_supervisor_of_the_exact_source() {
     });
 }
 #[test]
+fn catalog_workers_skip_busy_sources_and_keep_one_pending_successor() {
+    let mut dirty = Dirty::default();
+    for computer in ["a", "b", "c"] {
+        dirty.sources.insert(computer.into(), SourceVersion::default());
+        dirty.pending.insert(computer.into());
+    }
+    assert_eq!(dirty.take_next(None).unwrap().0, "a");
+    dirty.pending.insert("a".into());
+    assert_eq!(dirty.take_next(None).unwrap().0, "b");
+    dirty.running.remove("b");
+    assert_eq!(dirty.take_next(Some("b")).unwrap().0, "c");
+    assert!(dirty.take_next(None).is_none());
+    dirty.running.remove("a");
+    assert_eq!(dirty.take_next(Some("c")).unwrap().0, "a");
+    assert!(dirty.pending.is_empty());
+}
+
+#[test]
 fn dirty_walk_finishes_its_cursor_and_coalesces_one_refresh_without_deleting_rows() {
     let _process = crate::PROCESS_TREE.read().unwrap();
     tauri::async_runtime::block_on(async {
@@ -810,7 +828,7 @@ fn projection_replacement_after_cursor_exhaustion_needs_no_close() {
         let through = Revision::try_from("1".to_owned()).unwrap();
         eventually("old cursor consumed and walk finished before hint", || {
             let dirty = service.shared.dirty.lock().unwrap();
-            dirty.progress.get("") == Some(&through) && dirty.running.is_none()
+            dirty.progress.get("") == Some(&through) && dirty.running.is_empty()
         })
         .await;
         assert!(pump.row("", "obsolete").is_some());
@@ -908,7 +926,7 @@ fn retention_gap_and_unknown_cursor_outcome_restart_from_a_fresh_baseline() {
                 let settled = {
                     let dirty = service.shared.dirty.lock().unwrap();
                     dirty.progress.get("") == Some(&through)
-                        && dirty.running.is_none()
+                        && dirty.running.is_empty()
                         && dirty.pending.is_empty()
                 };
                 settled && pump.row("", "recovered").is_some() && pump.row("", "row").is_none()

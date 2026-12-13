@@ -95,7 +95,7 @@ function Card(props: { arrived: boolean }) {
   };
   // The owner's "needs attention" card: icon, heading and Asked on top; counters below when there are any.
   return (
-    <div class="cmp-col"><div class="qcard" classList={{ arrived: props.arrived }} ref={el} role="group" aria-label={trText(c().heading)} onKeyDown={guardKeys}>
+    <div class="cmp-col"><div class="qcard" data-optional={c().skip.visible || undefined} classList={{ arrived: props.arrived }} ref={el} role="group" aria-label={trText(c().heading)} onKeyDown={guardKeys}>
       <div class="qcard-head">
         <Icon name="circle-question-mark" size={16} class="warn" />
         <b class="qcard-title">{trText(c().heading)}</b><span class="grow" />

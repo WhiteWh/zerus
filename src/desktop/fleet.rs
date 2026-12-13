@@ -26,6 +26,7 @@ struct Computer {
     wire_generation: u64,
     generation: u64,
     accepting: bool,
+    capacity_blocked: bool,
     status: ComputerStatus,
     /// The supervisor's restart schedule, display only.
     retry: Retry,
@@ -145,6 +146,7 @@ impl Runtime {
                 wire_generation: 0,
                 generation: 0,
                 accepting: false,
+                capacity_blocked: false,
                 status: ComputerStatus::Probing,
                 retry: Retry::Idle,
                 seq: None,
@@ -230,6 +232,11 @@ impl Runtime {
         if wire < computer.wire_generation || (starting && wire == computer.wire_generation) {
             return None;
         }
+        if computer.capacity_blocked && wire == computer.wire_generation && !matches!(
+            event, source::Event::Status { .. } | source::Event::Retry { .. }
+        ) {
+            return None;
+        }
         let stale = match &event {
             source::Event::Frame { received_at, .. } => {
                 received_at.elapsed() >= self.timing.silence
@@ -261,6 +268,7 @@ impl Runtime {
             computer.wire_generation = wire;
             computer.generation = next;
             computer.accepting = true;
+            computer.capacity_blocked = false;
             computer.seq = None;
             if matches!(
                 self.error,
@@ -420,6 +428,7 @@ impl Runtime {
                     wire_generation: 0,
                     generation: 0,
                     accepting: false,
+                    capacity_blocked: false,
                     status: ComputerStatus::Probing,
                     retry: Retry::Idle,
                     seq: None,
@@ -431,7 +440,7 @@ impl Runtime {
 
     /// A failed actor apply retires only that exact source. Queued frames of
     /// its old generation cannot restore coverage while resnapshot reconnects.
-    pub fn reject(&mut self, event: &FleetEvent) {
+    pub fn reject(&mut self, event: &FleetEvent, capacity: bool) {
         let Some((alias, generation)) = event.packet.scope() else {
             return;
         };
@@ -450,12 +459,19 @@ impl Runtime {
             return;
         }
         computer.accepting = false;
-        computer.handle.resnapshot(computer.wire_generation);
+        computer.capacity_blocked = capacity;
+        // A byte-identical retry cannot free disk budget. Preserve the last
+        // visible generation as stale until reconnect or a new source.
+        if !capacity {
+            computer.handle.resnapshot(computer.wire_generation);
+        }
         self.queue_retirement(feed::Packet::Offline {
             computer: alias.into(),
             generation,
         });
-        self.error = Some("fleet_projection_refused");
+        if !capacity {
+            self.error = Some("fleet_projection_refused");
+        }
     }
 
     fn queue_retirement(&mut self, packet: feed::Packet) {
@@ -567,6 +583,9 @@ impl Runtime {
         if c.accepting && matches!(c.status, ComputerStatus::Live | ComputerStatus::Polled) {
             return "connected";
         }
+        if c.capacity_blocked && c.handle.resnapshot(c.wire_generation) {
+            return "requested";
+        }
         if c.handle.reconnect() {
             "requested"
         } else {
@@ -673,7 +692,8 @@ impl Runtime {
         json!({"epoch":self.epoch,"state":if drained {"drained"} else if self.stopping {"stopping"} else {"running"},
             "drained":drained,"transport_ready":ready,"all_sources_ready":all_sources_ready,
             "connections":self.connection_rows(Instant::now()),
-            "display_only":true,"authority":false,"error":self.error,
+            "display_only":true,"authority":false,
+            "error":self.error.or_else(|| self.computers.values().any(|c| c.capacity_blocked).then_some("catalog_capacity")),
             "workers":u.workers,"readers":u.readers,"connecting":u.connecting,
             "ingress_bytes":u.bytes,"ingress_items":u.items,"high_ingress_bytes":u.high_bytes,
             "control_batches":u.controls,"control_bytes":u.control_bytes,
@@ -681,7 +701,7 @@ impl Runtime {
             "legacy_spools":u.legacy_spools,"legacy_reserved_bytes":u.legacy_reserved_bytes,
             "computers":self.computers.iter().map(|(id,c)|json!({"computer":id.0,
                 "incarnation":c.handle.identity().incarnation,"generation":c.generation,"status":c.status.name(),
-                "attempt":c.status.attempt(),"accepting":c.accepting})).collect::<Vec<_>>(),
+                "attempt":c.status.attempt(),"accepting":c.accepting,"capacity_blocked":c.capacity_blocked})).collect::<Vec<_>>(),
             "limits":{"sources":source::SOURCES,"connecting":source::CONNECTIONS,
                 "ingress_bytes":source::INGRESS_BYTES,"ingress_items":source::INGRESS_ITEMS,
                 "control_batches":source::CONTROL_BATCHES,"control_bytes":source::CONTROL_BYTES,

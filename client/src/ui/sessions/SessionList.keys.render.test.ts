@@ -8,20 +8,26 @@ import type { Row } from "./model";
 // (SessionList.cpp:585-632 at f5a822649^) and its Enter (SessionsWindow.cpp:565,5499-5504).
 
 const fixture = vi.hoisted(() => ({
-  rows: () => [] as Row[], index: 0,
+  show: (_rows: Row[]) => {},
   collapse: vi.fn((_project: string, _collapsed: boolean) => Promise.resolve()),
 }));
 vi.mock("../../bridge", async (original) => ({ ...await original<object>(), gitRows: vi.fn().mockResolvedValue(undefined) }));
-vi.mock("./model", async (original) => ({ ...await original<object>(), listRows: () => fixture.rows() }));
+vi.mock("./model", async (original) => {
+  const { createSignal } = await import("solid-js");
+  const [listRows, setRows] = createSignal<Row[]>([]);
+  fixture.show = setRows;
+  return { ...await original<object>(), listRows };
+});
 vi.mock("../../store/organization", async (original) => ({
   ...await original<object>(), groupOf: (key: string) => (key.includes(":a") ? "alpha" : "beta"), setProjectCollapsed: fixture.collapse,
 }));
-vi.mock("@tanstack/solid-virtual", () => ({
-  createVirtualizer: (options: { count: number; getItemKey(n: number): string }) => ({
-    measure() {}, _willUpdate() {}, scrollToIndex() {}, getTotalSize: () => options.count * 94,
-    getVirtualItems: () => options.count ? [{ key: options.getItemKey(fixture.index), start: fixture.index * 94, index: fixture.index }] : [],
-  }),
-}));
+vi.mock("./list-viewport", async (original) => {
+  const view = await original<typeof import("./list-viewport")>();
+  return { ...view, listViewport: (layout: Parameters<typeof view.listViewport>[0]) => ({
+    ...view.listViewport(layout),
+    keys: () => layout().count ? [layout().keyAt(0)] : [],
+  }) };
+});
 import { SessionList } from "./SessionList";
 import { applyBatch, catalog } from "../../store/catalog";
 import { emptyBatch } from "../../types";
@@ -50,7 +56,7 @@ beforeEach(async () => {
     computer: "", key: `run:${name}`, row: { name: `codex/fixture/${name}`, agent: "codex", status: "ready", state: "running", cwd: `/fixture/${name}`, run_id: name },
   })) }] });
   // The rendered row is the alpha project's header: its button is focusable.
-  fixture.rows = () => open(); fixture.index = 0;
+  fixture.show(open());
   for (const name of KEYS) setMulti(key(name), false);
   setSelectedKey(key("a0")); setAnchor(key("a0")); setDetailTab("terminal");
   const host = document.createElement("div"); document.body.append(host);
@@ -107,7 +113,7 @@ describe("the session list's keys", () => {
     const box: Row = { type: "container", id: "container:alpha:s9", project: "alpha", collapseKey: "ended:\nm\ns9", depth: 0,
       container: { name: "codex/fixture/s9", title: "s9", agent: "codex", computer: "", machine: "workstation", state: "archived" } };
     const betaBox = { ...box, id: "container:beta:s9", project: "beta" };
-    fixture.rows = () => [header("alpha"), box, card("a0"), card("a1"), header("beta"), betaBox, card("b0")];
+    fixture.show([header("alpha"), box, card("a0"), card("a1"), header("beta"), betaBox, card("b0")]);
     setSelectedKey(key("a1"));
     press("ArrowUp"); expect(selectedKey()).toBe(key("a0"));
     press("ArrowUp"); expect(selectedKey()).toBe(key("a0"));
@@ -129,7 +135,7 @@ describe("the session list's keys", () => {
     expect(fixture.collapse).not.toHaveBeenCalled();
     press("ArrowLeft");
     expect(fixture.collapse).toHaveBeenCalledExactlyOnceWith("alpha", true);
-    fixture.rows = () => open(true);
+    fixture.show(open(true));
     // The open conversation's row is hidden now: Down goes to the next project, Right reopens it.
     press("ArrowRight");
     expect(fixture.collapse).toHaveBeenLastCalledWith("alpha", false);

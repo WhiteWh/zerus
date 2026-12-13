@@ -663,16 +663,17 @@ import androidx.compose.ui.unit.dp
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun VoiceSavedMessages(model: ZerusViewModel) {
     val speech = model.speech
     var remove by remember { mutableStateOf<VoiceOutgoing?>(null) }
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SpeechComposerStatus(model)
         speech.outgoing.filter { it.needsDraftReview }.sortedByDescending { it.createdAt }.forEach { entry ->
             Card { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(entry.target.session, style = MaterialTheme.typography.titleSmall)
                 VoiceMessageContent(model, entry.effectiveTarget, entry.displayed())
-                Row {
+                FlowRow {
                     model.sessions.find { entry.belongsTo(it.target) }?.let { session ->
                         TextButton(onClick = { model.open(session) }) { Text("Open conversation") }
                     }

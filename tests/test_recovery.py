@@ -447,6 +447,42 @@ class Recovery(unittest.TestCase):
         self.hook('UserPromptSubmit',prompt='Changed task');self.tick()
         self.assertEqual(self.inspect()['recovery']['state'],'cancelled');self.assertEqual(self.received(),b'')
 
+    def test_claude_zai_quota_continues_once_after_its_reset(self):
+        from datetime import datetime, timedelta, timezone
+
+        self.prepare('claude')
+        reset = int(time.time()) + 7
+        due = reset + 1  # Z.AI omits the fractional part of the reset time.
+        provider_date = datetime.fromtimestamp(reset, timezone(timedelta(hours=8)))
+        detail = (
+            'API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour. '
+            f'Your limit will reset at {provider_date:%Y-%m-%d %H:%M:%S}][fixture-request]'
+        )
+        self.hook('StopFailure', error_message=detail, error='rate_limit')
+        self.tick()
+        job = self.inspect()['recovery']
+        self.assertEqual((job['class'], job['state'], job['reset_at']), ('session_limit', 'waiting', reset))
+        self.assertEqual(job['due_at'], due)
+        self.command('recovery', 'action', payload=dict(name=self.name, id=job['id'], action='now'))
+        self.tick()
+        self.assertEqual(self.inspect()['recovery']['due_at'], due)
+        self.assertEqual(self.received(), b'')
+
+        time.sleep(max(0, due - time.time()))
+        self.tick()
+        sent = self.inspect()['recovery']
+        self.assertEqual((sent['state'], sent['attempt']), ('retrying', 1))
+        self.wait_for(lambda: self.received().endswith(b'\r'))
+        raw = self.received()
+        self.assertEqual(raw.count(b'\r'), 1)
+        self.hook('UserPromptSubmit', prompt=sent['receipt']['text'])
+        self.hook('Stop', last_assistant_message='Fixture answer')
+        self.tick()
+        final = self.inspect()
+        self.assertEqual(final['recovery']['state'], 'succeeded')
+        self.assertEqual((final['run_id'], final['conversation_id']), (self.run_id, self.conversation_id))
+        self.assertEqual(self.received(), raw)
+
     def test_session_limit_interval_can_retry_before_reset_with_native_acknowledgement(self):
         self.prepare('claude')
         policy=json.loads(self.policy.read_text());policy.update(version=3,session_limit=True,

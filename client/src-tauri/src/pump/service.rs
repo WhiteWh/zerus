@@ -26,6 +26,10 @@ impl Receipt {
 }
 
 impl Cached {
+    pub(super) fn fleet_ready(&self) -> bool {
+        self.snapshot.component_ready("fleet")
+    }
+
     pub(super) fn matches(&self, snapshot: &Snapshot) -> bool {
         self.snapshot == *snapshot
     }

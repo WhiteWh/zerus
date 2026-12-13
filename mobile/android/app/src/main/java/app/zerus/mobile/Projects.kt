@@ -20,6 +20,10 @@ object ProjectParser {
     fun parse(connection: Connection, computers: List<JSONObject>, sessions: List<Session>): ProjectCatalog {
         val groups = linkedMapOf<ProjectKey, ProjectSummary>()
         val catalogs = computers.associate { computer -> computer.getString("id") to computer.optJSONObject("snapshot")?.optJSONObject("mobile_projects") }
+        val local = sessions.groupBy { it.target.computerId }.mapValues { (_, rows) ->
+            val (live, archived) = rows.partition { it.target.archiveId.isBlank() }
+            live.mapTo(hashSetOf()) { it.target.session } to archived.mapTo(hashSetOf()) { it.target.archiveId }
+        }
         val assignments = mutableMapOf<Pair<String, String>, MutableSet<ProjectKey>>()
         val digests = linkedMapOf<ProjectKey, MutableMap<String, String>>()
         val unavailable = mutableListOf<String>()
@@ -49,8 +53,9 @@ object ProjectParser {
                 val existing = groups[key]
                 val memberNames = project.optJSONArray("sessions")?.let { names -> (0 until names.length()).map { names.optString(it) } }.orEmpty()
                 val archiveIds = project.optJSONArray("archives")?.let { ids -> (0 until ids.length()).map { ids.optString(it) } }.orEmpty()
-                val participates = folders.isNotEmpty() || sessions.any { it.target.computerId == computerId &&
-                    (if (it.target.archiveId.isNotBlank()) it.target.archiveId in archiveIds else it.target.session in memberNames) }
+                val members = local[computerId]
+                val participates = folders.isNotEmpty() || members != null &&
+                    (memberNames.any(members.first::contains) || archiveIds.any(members.second::contains))
                 groups[key] = ProjectSummary(key, project.string("name").ifBlank { "Project" }, project.string("color"),
                     (existing?.folders.orEmpty() + folders).distinctBy { it.computerId to it.id.ifBlank { it.path } },
                     existing?.computers.orEmpty() + if (participates) mapOf(computerId to computerName) else emptyMap(), existing?.stale == true || catalog.optBoolean("stale"))

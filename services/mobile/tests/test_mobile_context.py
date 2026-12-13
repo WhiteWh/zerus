@@ -290,7 +290,7 @@ class ContextFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertSetEqual(
             set(snapshot["mobile_capabilities"]["operations"]),
             OPERATIONS - SEND_OUTCOME_OPERATIONS - SPEECH_OPERATIONS - SPEECH_CONFIG_OPERATIONS
-            - VOICE_OPERATIONS - {"history_projection", "session_notifications", "directory_create",
+            - VOICE_OPERATIONS - {"history_projection", "session_favorite", "session_notifications", "directory_create",
                                   "file_read", "archive_list", "hooks_status", "analytics_read",
                                   "project_assignment", "project_assign"},
         )

@@ -33,6 +33,11 @@ export const logLatest = () => inTauri() ? invoke<string | null>("log_latest") :
 export const logWrite = (level: string, text: string) => inTauri() ? invoke<void>("log_write", { level, text }) : Promise.resolve();
 export const openLog = () => inTauri() ? invoke<void>("log_open") : Promise.resolve();
 
+/** Local loading labels only. Never published to the catalog or a selection. */
+export const sessionListPreview = () => inTauri()
+  ? invoke<string[]>("session_list_preview").catch(() => [])
+  : Promise.resolve<string[]>([]);
+
 function actionInvoke<T>(command: string, args: Record<string, unknown>): Promise<T> {
   return invoke<T>(command, args).catch((error: unknown) => { throw formatActionBusy(error, tr) ?? error; });
 }
@@ -81,6 +86,10 @@ export const cancelTaskAttempt = (project: string, task: string, attempt: string
 export const taskBoardAction = (project: string, task: string, expectedStage: string, action: import("./store/taskBoard").BoardAction) => desktop<void>("task_board_action", { project, task, expectedStage, action });
 export const taskFormOpen = (target: import("./store/taskEditor").TaskEditorTarget<import("./store/taskForms").FormKind>) => desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_open", { project: target.project, task: target.task, kind: target.mode });
 export const taskFormEdit = (kind: import("./store/taskForms").FormKind, input: Pick<import("./store/taskEditor").TaskEditorView, "handle" | "rev" | "text" | "position" | "anchor">) => desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_edit", { kind, input });
+export const taskFormFiles = (handle: number, rev: number, change: import("./store/taskEditor").TaskFileChange) =>
+  desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_files", { handle, rev, change });
+export const taskEditorFiles = (handle: number, rev: number, change: import("./store/taskEditor").TaskFileChange) =>
+  desktop<import("./store/taskEditor").TaskEditorView>("task_editor_files", { handle, rev, change });
 export const taskFormSubmit = (input: import("./store/taskForms").FormSubmit) => desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_submit", { input });
 export const taskFormCancel = (kind: import("./store/taskForms").FormKind, handle: number, rev: number) => desktop<import("./store/taskEditor").TaskEditorView<import("./store/taskForms").FormKind>>("task_form_cancel", { kind, handle, rev });
 export const assignTask = (project: string, task: string, target: { computer: string; name: string; run_id: string; conversation_id: string } | null, catalogKey: string | null, sessionId: string | null, mode?: "session" | "subagent" | "new_session") => desktop<void>("task_assign", { input: { project, task, target, catalog_key: catalogKey, session_id: sessionId, mode: mode ?? null } });
@@ -383,6 +392,11 @@ export async function setQuestionRouting(target: Target, sendToParent: boolean, 
   return actionInvoke<Record<string, unknown>>("set_question_routing", { target, sendToParent, expectedRevision });
 }
 
+export async function changeFavorite(target: Target, sessionId: string, favorite: boolean, expectedRevision: number): Promise<number> {
+  if (!inTauri()) throw new Error("Actions need the desktop app.");
+  return actionInvoke<number>("set_session_favorite", { target, sessionId, favorite, expectedRevision });
+}
+
 /** What the person chose for Keep cache warm (core `keep_warm::Choice`). */
 export type KeepWarmChoice = { kind: "off" } | { kind: "hours"; hours: number } | { kind: "always" };
 
@@ -534,9 +548,12 @@ export interface AdvisorBinding {
   advisor: AdvisorIdentity;
 }
 
-export async function advisorBinding(computer: string, requester: string): Promise<{ binding: AdvisorBinding | null }> {
+export interface AdvisorUsage { count: number; revision: string }
+export interface AdvisorSettings { binding: AdvisorBinding | null; usage?: AdvisorUsage | null }
+
+export async function advisorBinding(computer: string, requester: string): Promise<AdvisorSettings> {
   if (!inTauri()) return { binding: null };
-  return invoke<{ binding: AdvisorBinding | null }>("advisor_binding", { computer, requester });
+  return invoke<AdvisorSettings>("advisor_binding", { computer, requester });
 }
 
 /** One open wait of a waiter: the in-flight consultation evidence. */
@@ -592,6 +609,11 @@ export async function advisorConsulting(
 export async function selectAdvisor(computer: string, requester: string, reference: string): Promise<void> {
   if (!inTauri()) throw "Actions need the desktop app.";
   await invoke<void>("select_advisor", { computer, requester, reference });
+}
+
+export async function replaceAdvisor(computer: string, advisor: string, reference: string, revision: string): Promise<number> {
+  if (!inTauri()) throw "Actions need the desktop app.";
+  return invoke<number>("replace_advisor", { computer, advisor, reference, revision });
 }
 
 export async function clearAdvisor(computer: string, requester: string): Promise<void> {
@@ -1064,6 +1086,22 @@ export async function accountSetupApply(handle:string,values:AccountSetupValues)
   return invoke("account_setup_apply",{request:{handle,...values}});
 }
 export async function accountSetupClose(handle:string) {if(inTauri())await invoke("account_setup_close",{handle});}
+/** A usage-plan key dialog for one subscription row (`Subscription.key`); nothing changes until `usageKeyApply`. */
+export type UsageKeyAction="add"|"replace"|"remove"|"use";
+export interface UsageAccount {id:string;label:string;saved:boolean}
+export interface UsageKeyView {handle:string;action:UsageKeyAction;id:string;name:string;label:string;machine:string;accounts?:UsageAccount[];key_count?:number|null;opencode?:boolean}
+export interface UsageKeyValues {label?:string;api_key?:string;account?:string}
+/** Notices are the core's prose, translated in the webview. */
+export interface UsageKeyResult {notices:Text[];subscription?:string|null}
+export async function usageKeyOpen(subscription:string,action:UsageKeyAction):Promise<UsageKeyView> {
+  if(!inTauri())throw new Error(DESKTOP_ONLY);
+  return invoke("account_usage_key_open",{subscription,action});
+}
+export async function usageKeyApply(handle:string,values:UsageKeyValues):Promise<UsageKeyResult> {
+  if(!inTauri())throw new Error(DESKTOP_ONLY);
+  return invoke("account_usage_key_apply",{request:{handle,...values}});
+}
+export async function usageKeyClose(handle:string) {if(inTauri())await invoke("account_usage_key_close",{handle});}
 export interface AccountDistributionMachine {key:string;machine:string;platform:string;version:string;blocked:string|null;present:boolean;saved:boolean}
 export interface AccountDistributionForm {handle:string;label:string;provider:string;machines:AccountDistributionMachine[];sources:{key:string;label:string}[]}
 export type AccountDistributionState="pending"|"working"|"added"|"needs-signin"|"failed"|"unknown";

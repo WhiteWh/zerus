@@ -49,6 +49,12 @@ pub enum Request {
     DeferredSend {
         intent: Box<super::deferred_send::Intent>,
     },
+    PersonComposerInput {
+        intent: Box<super::advisor_input::Intent>,
+    },
+    AdvisorComposerInput {
+        intent: Box<super::advisor_input::Intent>,
+    },
     VerifiedSend {
         intent: Box<super::verified_send::Intent>,
     },
@@ -166,6 +172,9 @@ impl Request {
             Self::TaskMessage { intent } => &intent.request_id,
             Self::TaskMessageInputRelease { release } => &release.release_id,
             Self::DeferredSend { intent } => &intent.request_id,
+            Self::AdvisorComposerInput { intent } | Self::PersonComposerInput { intent } => {
+                &intent.request_id
+            }
             Self::VerifiedSend { intent } => &intent.send.request_id,
             Self::DeferredAnswer { intent } => &intent.request_id,
             Self::TeamPersonDecide { intent } => &intent.plan.request_id,
@@ -198,6 +207,8 @@ impl Request {
             Self::TaskMessage { .. } => "task_message",
             Self::TaskMessageInputRelease { .. } => "task_message_input_release",
             Self::DeferredSend { .. } => "deferred_send",
+            Self::AdvisorComposerInput { .. } => "advisor_composer_input",
+            Self::PersonComposerInput { .. } => "person_composer_input",
             Self::VerifiedSend { .. } => "verified_send",
             Self::DeferredAnswer { .. } => "deferred_answer",
             Self::TeamPersonDecide { .. } => "team_person_decide",
@@ -230,6 +241,8 @@ impl Request {
             Self::TaskMessage { intent } => intent.as_ref().clone().verify().is_ok(),
             Self::TaskMessageInputRelease { release } => release.valid(),
             Self::DeferredSend { intent } => intent.as_ref().clone().verify().is_ok(),
+            Self::AdvisorComposerInput { intent } => intent.valid(),
+            Self::PersonComposerInput { intent } => intent.valid_person_input(),
             Self::VerifiedSend { intent } => intent.valid(),
             Self::DeferredAnswer { intent } => intent.as_ref().clone().verify().is_ok(),
             Self::TeamPersonDecide { intent } => intent.valid(),
@@ -428,6 +441,8 @@ impl Cache {
                 | Request::TaskMessage { .. }
                 | Request::TaskMessageInputRelease { .. }
                 | Request::DeferredSend { .. }
+                | Request::AdvisorComposerInput { .. }
+                | Request::PersonComposerInput { .. }
                 | Request::VerifiedSend { .. }
                 | Request::DeferredAnswer { .. }
                 | Request::TeamPersonDecide { .. }
@@ -644,6 +659,14 @@ impl Responder {
                 Some(super::ownership::Mode::Service)
             }
             Request::DeferredSend { intent } => {
+                if self.ownership_mode.get() != Some(&super::ownership::Mode::Service)
+                    || self.configuration.get() != Some(&intent.scope.configuration)
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Some(super::ownership::Mode::Service)
+            }
+            Request::AdvisorComposerInput { intent } | Request::PersonComposerInput { intent } => {
                 if self.ownership_mode.get() != Some(&super::ownership::Mode::Service)
                     || self.configuration.get() != Some(&intent.scope.configuration)
                 {

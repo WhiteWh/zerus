@@ -187,9 +187,12 @@ class Monitor:
         member_ids = [identity(row, 'builds', 'group.member') for row in self.members]
         require(len(member_ids) == len(set(member_ids)), 'Duplicate group build identity')
         self.member = self.build in member_ids
-        detail = self.client.request('GET', f'/v1/builds/{self.build}/buildBetaDetail', {'include': 'build'}).get('data')
-        identity(detail, 'buildBetaDetails', 'detail.resource')
-        require(related(detail, 'build', 'builds', 'detail.build') == self.build, 'Beta detail belongs to another build')
+        detail = self.client.request('GET', f'/v1/builds/{self.build}/buildBetaDetail').get('data')
+        detail_id = identity(detail, 'buildBetaDetails', 'detail.resource')
+        # A relationship in the detail can contain links without inline linkage.
+        # Read the documented linkage resource directly to verify the exact build.
+        linkage = self.client.request('GET', f'/v1/buildBetaDetails/{detail_id}/relationships/build').get('data')
+        require(identity(linkage, 'builds', 'detail.build') == self.build, 'Beta detail belongs to another build')
         self.external = detail.get('attributes', {}).get('externalBuildState')
         require(self.external in EXTERNAL_STATES, 'Unknown external build state')
         reviews, _ = self.client.collection('/v1/betaAppReviewSubmissions',

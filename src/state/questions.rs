@@ -799,7 +799,7 @@ fn names_session(record: &Value, run: &str, conversation: &str) -> bool {
 }
 
 fn startup_question_id(id: &str) -> bool {
-    ["codex-sandbox:", "codex-hooks-trust:", "codex-update:", "codex-goal-resume:", "codex-trust:", "kimi-trust:", "claude-trust:", "claude-bypass:", "claude-permissions:", "claude-resume:", "claude-usage-limit:"].iter().any(|prefix| id.starts_with(prefix))
+    ["codex-sandbox:", "codex-hooks-trust:", "codex-update:", "codex-goal-resume:", "codex-trust:", "kimi-trust:", "claude-trust:", "claude-bypass:", "claude-permissions:", "claude-resume:", "claude-usage-limit:", "native-prompt:"].iter().any(|prefix| id.starts_with(prefix))
 }
 
 const ANSWER_TARGET_CHANGED: &str = "session identity changed; refresh before answering";
@@ -1020,7 +1020,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         if string(&question, "question_hash") != request.expected_question_hash {
             return Err("question changed; refresh before answering".into());
         }
-        if !(["codex_sandbox_setup", "codex_hooks_trust", "codex_update", "codex_goal_resume", "codex_rate_limit", "codex_folder_trust", "codex_async", codex_approval::SOURCE, "kimi_wire", kimi_plan::SOURCE, kimi_approval::SOURCE, "kimi_cache_hint", "kimi_folder_trust", "claude_folder_trust", "claude_bypass_warning", "claude_permission_mode", "claude_resume", "claude_usage_limit", "claude_tool_approval"]
+        if !(["codex_sandbox_setup", "codex_hooks_trust", "codex_update", "codex_goal_resume", "codex_rate_limit", "codex_folder_trust", "codex_async", codex_approval::SOURCE, "kimi_wire", kimi_plan::SOURCE, kimi_approval::SOURCE, "kimi_cache_hint", "kimi_folder_trust", "claude_folder_trust", "claude_bypass_warning", "claude_permission_mode", "claude_resume", "claude_usage_limit", "claude_tool_approval", native_prompt::SOURCE]
             .contains(&string(&question, "source"))
             || string(&record,"agent")=="claude" && string(&question,"source")=="hook")
         {
@@ -1072,6 +1072,8 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
             kimi_plan::available(&record, &question)?;
         } else if string(&question, "source") == kimi_approval::SOURCE {
             kimi_approval::available(&record, &question)?;
+        } else if string(&question, "source") == native_prompt::SOURCE {
+            native_prompt::available(&record, &question)?;
         } else {
             super::question_terminal::available(&record, &question)?;
         }
@@ -1092,7 +1094,7 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         (record, question, answers, receipt)
     };
     let tui_choice =
-        ["codex_sandbox_setup", "codex_hooks_trust", "codex_update", "codex_goal_resume", "codex_rate_limit", "codex_folder_trust", codex_approval::SOURCE, "kimi_cache_hint", "kimi_folder_trust", "claude_folder_trust", "claude_bypass_warning", "claude_permission_mode", "claude_resume", "claude_usage_limit", "claude_tool_approval"].contains(&string(&question, "source"));
+        ["codex_sandbox_setup", "codex_hooks_trust", "codex_update", "codex_goal_resume", "codex_rate_limit", "codex_folder_trust", codex_approval::SOURCE, "kimi_cache_hint", "kimi_folder_trust", "claude_folder_trust", "claude_bypass_warning", "claude_permission_mode", "claude_resume", "claude_usage_limit", "claude_tool_approval", native_prompt::SOURCE].contains(&string(&question, "source"));
     if string(&question,"source")=="codex_async" {
         let status = match codex_questions::answer(&record,&question,&answers,&request_id) {
             Ok(status) => status,
@@ -1159,6 +1161,8 @@ pub(super) fn dispatch(args: &[String]) -> Result<i32> {
         kimi_plan::answer(&record, &question, &answers)
     } else if string(&question, "source") == kimi_approval::SOURCE {
         kimi_approval::answer(&record, &question, &answers)
+    } else if string(&question, "source") == native_prompt::SOURCE {
+        native_prompt::answer(&record, &question, &answers)
     } else {
         super::question_terminal::answer(&record, &question, &answers)
     };
@@ -1335,6 +1339,7 @@ mod tests {
         };
         let uuid = "00000000-0000-4000-8000-000000000060";
         assert!(read_request(request(uuid, "claude-trust:abc", "").as_bytes()).is_ok());
+        assert!(read_request(request(uuid, "native-prompt:abc", "").as_bytes()).is_ok());
         assert!(read_request(request(uuid, "claude-approval:abc", "c-1").as_bytes()).is_ok());
         assert_eq!(
             read_request(request(uuid, "claude-approval:abc", "").as_bytes())

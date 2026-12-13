@@ -41,6 +41,8 @@ async function mount(rows: Row[]): Promise<HTMLElement[]> {
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  // The viewport renders only the rows its measured height shows.
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800);
   setPage("sessions"); setStripMode(false);
   applyBatch({ ...emptyBatch(), replaces: [{ computer: "", rows: KEYS.map((name) => ({
     computer: "", key: `run:${name}`, row: { name: `codex/fixture/${name}`, agent: "codex", status: "ready", state: "running", cwd: `/fixture/${name}`, run_id: name },
@@ -48,7 +50,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   dispose?.(); dispose = undefined; await settle();
-  document.body.replaceChildren(); vi.clearAllMocks(); vi.unstubAllGlobals();
+  document.body.replaceChildren(); vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals();
 });
 
 describe("a project's frame in the session list (task #457)", () => {

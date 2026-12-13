@@ -96,6 +96,7 @@ struct Job {
     lease: Arc<Lease>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    join_verified: bool,
     receive: mpsc::Receiver<Answer>,
 }
 struct Source {
@@ -527,23 +528,22 @@ impl Runtime {
         self.load(store)?;
         let mut index = 0;
         while index < self.jobs.len() {
-            if !self.jobs[index]
-                .thread
-                .as_ref()
-                .is_some_and(|t| t.is_finished())
-            {
+            let job = &mut self.jobs[index];
+            if job.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+                job.join_verified = job.thread.take().unwrap().join().is_ok();
+                if !job.join_verified || Arc::strong_count(&job.lease) != 1 {
+                    self.error = Some("maintenance_io_unknown");
+                    self.request_stop();
+                }
+            }
+            // A successful join and retirement of the original I/O are separate.
+            // A failed join stays pinned even if no pipe holds the lease.
+            let job = &self.jobs[index];
+            if !job.join_verified || Arc::strong_count(&job.lease) != 1 {
                 index += 1;
                 continue;
             }
-            let mut job = self.jobs.remove(index);
-            let joined = job.thread.take().unwrap().join().is_ok();
-            if !joined || Arc::strong_count(&job.lease) != 1 {
-                self.error = Some("maintenance_io_unknown");
-                // Retain the original lease. A pipe retaining it is not quiet.
-                self.jobs.push(job);
-                self.request_stop();
-                break;
-            }
+            let job = self.jobs.remove(index);
             let answer = job.receive.try_recv().ok();
             let current = !job.cancel.load(Ordering::Acquire)
                 && job.revision == self.stored.as_ref().unwrap().revision;
@@ -687,6 +687,7 @@ impl Runtime {
             lease,
             cancel,
             thread: Some(thread),
+            join_verified: false,
             receive,
         });
         Ok(())

@@ -471,7 +471,7 @@ pub fn permission_denials_complete(row: &Value) -> bool {
         })
 }
 
-/// Presentation/readiness for an already-confirmed native Remove origin only.
+/// Presentation and readiness for an exact managed archive or confirmed Remove.
 /// Keep the original row/proof for the separate Root revalidation at the effect.
 pub fn without_permission_denials(row: &Value) -> Value {
     let mut shown = row.clone();
@@ -513,8 +513,9 @@ pub fn discardable_with_processes(row: &Value) -> bool {
 }
 
 /// A Zerus-owned checkout that can go after its session ends without asking
-/// again: integrated code, nothing unsaved, measured, and no local data
-/// except generated files.
+/// again: committed code retained on its branch, nothing unsaved, measured,
+/// and no local data except verified generated files. Older hosts do not
+/// attest to a retained unmerged branch and stay conservative.
 pub fn exit_cleanup_ready(row: &Value) -> bool {
     let kind = text(&row["integration"], "kind");
     text(row, "kind") == "linked"
@@ -527,7 +528,8 @@ pub fn exit_cleanup_ready(row: &Value) -> bool {
         && row["untracked"].as_i64() == Some(0)
         && row["disk_complete"] == json!(true)
         && row["ignored_complete"] == json!(true)
-        && matches!(kind, "ancestor" | "same_tree" | "equivalent_patches")
+        && (matches!(kind, "ancestor" | "same_tree" | "equivalent_patches")
+            || (kind == "remaining" && row["branch_retained"] == true))
         && row["ignored_count"]
             .as_i64()
             .is_some_and(|count| count >= 0)
@@ -942,7 +944,7 @@ mod tests {
             Some("I reviewed the local files outside Git and want to delete them too")
         );
         assert_eq!(remove_confirm(&[&linked("ready")]).consent, None);
-        // Exit cleanup asks nothing only for a clean, integrated, owned checkout.
+        // An unmerged checkout also needs proof that its branch keeps the head.
         let mut owned = linked("ready");
         owned["zerus_owned"] = json!(true);
         owned["archive_restore_ready"] = json!(true);
@@ -954,6 +956,10 @@ mod tests {
         owned["generated_files_only"] = json!(true);
         assert!(exit_cleanup_ready(&owned));
         owned["integration"]["kind"] = json!("remaining");
+        assert!(!exit_cleanup_ready(&owned));
+        owned["branch_retained"] = json!(true);
+        assert!(exit_cleanup_ready(&owned));
+        owned["archive_restore_ready"] = json!(false);
         assert!(!exit_cleanup_ready(&owned));
     }
 

@@ -20,7 +20,7 @@ object RollingConversationHistory {
         val canonicalAliases = mutableMapOf<String, String>()
         incoming.filter { it.historyId.isNotBlank() }.forEach { canonical ->
             (canonical.originalIds + canonical.originalId).filter(String::isNotBlank).distinct().forEach { original ->
-                val legacy = rows.values.filter { it.id == original && it.id != canonical.id }.singleOrNull()
+                val legacy = rows[original]?.takeIf { it.id != canonical.id }
                 if (legacy != null) { rows.remove(legacy.id); canonicalAliases[legacy.id] = canonical.id }
             }
         }
@@ -40,10 +40,12 @@ object RollingConversationHistory {
         fun replaces(provider: Event, hook: Event) = hook.nativeType == "Stop" && hook.id.startsWith("journal:") && hook.text.isNotBlank() &&
             provider.nativeType == "AgentMessage" && provider.id.startsWith("provider:") && provider.at.isFinite() && hook.at.isFinite() &&
             NativeStopExcerpt.matches(provider.text, hook.text) && kotlin.math.abs(provider.at - hook.at) < 10
+        val hooks = rows.values.filter { it.nativeType == "Stop" && it.id.startsWith("journal:") }
+        val providers = rows.values.filter { it.nativeType == "AgentMessage" && it.id.startsWith("provider:") }
         reconciled.removeAll { hook ->
-            val candidates = rows.values.filter { provider -> replaces(provider, hook) }
-            val provider = candidates.singleOrNull()
-            val demonstrated = provider != null && rows.values.count { other -> replaces(provider, other) } == 1
+            if (hook.nativeType != "Stop") return@removeAll false
+            val provider = providers.singleOrNull { replaces(it, hook) }
+            val demonstrated = provider != null && hooks.count { other -> replaces(provider, other) } == 1
             if (demonstrated) superseded[hook.id] = provider!!.id
             demonstrated
         }

@@ -16,6 +16,30 @@ use std::time::Instant;
 use zerus_client_core::desktop::{deferred_send as wire, ui_requests::Request};
 use zerus_client_core::operation_recovery::deferred_input::Checkpoint;
 
+/// Register the immutable bytes that the local Composer is about to offer.
+/// Older or disconnected services leave the guarded send itself available.
+pub(crate) fn composer_input(service: Option<Arc<Service>>, target: &zerus_client_core::Target, id: &str, stdin: &[u8]) {
+    use sha2::{Digest, Sha256};
+    if !target.computer.is_empty() || !(target.name.starts_with("codex/") || target.name.starts_with("claude/")) {
+        return;
+    }
+    let Some(service) = service else { return; };
+    let Ok(read) = Read::new(Some(service)) else { return; };
+    let intent = zerus_client_core::desktop::advisor_input::Intent {
+        scope: read.scope.clone(), request_id: id.into(), session: target.name.clone(),
+        run_id: target.run_id.clone(), conversation_id: target.conversation_id.clone(),
+        input_sha256: format!("{:x}", Sha256::digest(stdin)),
+    };
+    // A separate closed request keeps older Advisor-only admissions from
+    // ever becoming person marks. Neither exchange delivers or retries input.
+    if intent.valid_person_input() {
+        let _ = read.exchange(Some(Request::PersonComposerInput { intent: Box::new(intent.clone()) }), Value::Null, false, None);
+    }
+    if intent.valid() {
+        let _ = read.exchange(Some(Request::AdvisorComposerInput { intent: Box::new(intent) }), Value::Null, false, None);
+    }
+}
+
 pub(crate) use super::task_message::{NOT_SENT, NOT_STARTED};
 /// A sent original whose result the service could not confirm: the whole
 /// uncertain line, shown as is. It stays uncertain and is never sent again.

@@ -11,6 +11,8 @@ import tempfile
 import unittest
 import uuid
 
+import helper_custody
+
 REPO = Path(__file__).resolve().parents[1]
 HGS = Path(os.environ.get("HGS_TEST_BIN", REPO / "target/debug/hgs")).resolve()
 
@@ -31,6 +33,13 @@ class ContentSearch(unittest.TestCase):
             # is installed or started, and the real Windows profile stays out.
             self.env.update(USERPROFILE=str(self.root), HGS_HOST_ALLOW_UNSTAGED="1")
 
+        # A partial transcript can keep the indexer working for two minutes.
+        # Retire only this private root after the assertions. The worker checks
+        # its original directory before each step and releases its handles.
+        self.run_fixture = helper_custody.fixture_runner(self, HGS)
+        if os.name == "posix":
+            self.addCleanup(self.state.rename, self.root / "finished-state")
+
     def binding(self, name, text, archive=False, agent="codex"):
         sid = str(uuid.uuid4())
         path = self.root / (sid + ".jsonl")
@@ -49,7 +58,7 @@ class ContentSearch(unittest.TestCase):
         return record, destination
 
     def run_search(self, *args, check=True):
-        result = subprocess.run([str(HGS), "__state", "search", *args], env=self.env,
+        result = self.run_fixture([str(HGS), "__state", "search", *args], env=self.env,
                                 capture_output=True, text=True, encoding="utf-8", timeout=8)
         if check:
             self.assertEqual(result.returncode, 0, result.stderr)

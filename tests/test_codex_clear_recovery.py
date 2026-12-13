@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
         self.tmux('send-keys', '-t', self.pane, 'Enter')
         result = self.root / 'hook-result'
         # open(O_CREAT) publishes the name before the native fixture writes its status.
-        self.wait_for(lambda: result.exists() and result.read_text())
+        test_input.InputTransport.wait_until(self, lambda: result.exists() and result.read_text(), 10)
         self.assertEqual((self.root / 'hook-result').read_text(), str(expected))
         return json.loads(self.record_path.read_text())
 

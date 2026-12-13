@@ -86,6 +86,12 @@ fn real_cli_person_turn_starts_only_at_the_persons_marked_message() {
 }
 
 #[test]
+#[ignore = "Explicit HGS_TEST_BIN and examples/fake_agent, isolated native Composer outbox and task assignment"]
+fn real_cli_person_outbox_can_file_for_another_session() {
+    run_case("outbox");
+}
+
+#[test]
 #[ignore = "Explicit HGS_TEST_BIN and examples/fake_agent; exercises real desktop admission and Teams CLI"]
 fn real_cli_teams_writers_recheck_the_person_request_at_commit() {
     run_case("teams");
@@ -955,6 +961,12 @@ fn private_case() {
     };
     let peer = w.launch("peer");
     tmux(&["set-option", "-g", "exit-empty", "off"]);
+    if case == "outbox" {
+        person_outbox(&mut w, &asked, &peer);
+        drop(server);
+        println!("PERSON_REQUEST_REAL_EXECUTED");
+        return;
+    }
     if case == "teams" {
         person_teams(&mut w, &asked, &peer);
         drop(server);
@@ -1273,6 +1285,77 @@ fn private_case() {
     println!("marks: {marks}, first: {first}");
     drop(server);
     println!("PERSON_REQUEST_REAL_EXECUTED");
+}
+
+/// The native FIFO sends directly, without a deferred-send ledger row.
+/// Exercise the original bytes, prompt hook and task writer across processes.
+fn person_outbox(w: &mut World, asked: &str, peer: &str) {
+    use sha2::{Digest, Sha256};
+    use zerus_client_core::{
+        actions::invocation,
+        desktop::{advisor_input::Intent, creation_clone::Scope, ui_requests::Request, Build},
+        Action, Target,
+    };
+
+    let record = w.record(asked);
+    let id = uuid::Uuid::new_v4().to_string();
+    let target = Target {
+        computer: String::new(),
+        name: asked.into(),
+        run_id: record["run_id"].as_str().unwrap().into(),
+        conversation_id: record["conversation_id"].as_str().unwrap().into(),
+    };
+    let action = Action::SendWhenNativeAccepts {
+        text: "File this task for the other session".into(),
+        attachments: vec![],
+    };
+    let inv = invocation(&target, &action, &id).unwrap();
+    let bytes = inv.stdin.unwrap();
+    let f = &mut w.f;
+    let mut input = Intent {
+        scope: Scope {
+            configuration: f.location.configuration.clone(),
+            service_epoch: f.epoch.clone(),
+        },
+        request_id: id.clone(),
+        session: target.name,
+        run_id: target.run_id,
+        conversation_id: target.conversation_id,
+        input_sha256: format!("{:x}", Sha256::digest(&bytes)),
+    };
+    let mark = |f: &mut Fixture, input: &Intent| {
+        let permit = ui_authority::Validated::fixture(&json!(Request::PersonComposerInput {
+            intent: Box::new(input.clone())
+        }));
+        crate::desktop::person_mark::register(&f.location, &mut f.store, &f.epoch, permit)["recorded"] == true
+    };
+    assert!(!mark(f, &input));
+    let origin = crate::desktop::ownership::Origin::capture(
+        &std::env::current_exe().unwrap(),
+        Build { version: "1.2.3".into(), source_commit: "a".repeat(40), source_dirty: Some(false) },
+    ).unwrap();
+    f.store.db.execute("UPDATE desktop_ownership SET state='service',owner_epoch=?1,origin=?2,rearm_required=0 WHERE id=1",
+        rusqlite::params![f.epoch, serde_json::to_string(&origin).unwrap()]).unwrap();
+    input.scope.service_epoch = uuid::Uuid::new_v4().to_string();
+    assert!(!mark(f, &input));
+    input.scope.service_epoch = f.epoch.clone();
+    assert!(mark(f, &input));
+    input.input_sha256 = "d".repeat(64);
+    assert!(!mark(f, &input));
+    assert!(w.person_request(asked).is_null());
+    let args: Vec<_> = inv.args.iter().map(String::as_str).collect();
+    person(&args, std::str::from_utf8(&bytes).unwrap());
+    w.idle(asked);
+    assert_eq!(w.person_request(asked)["request_id"], id);
+    let file = format!("printf 'For the peer' | hgs task add --project {PROJECT} --title 'For the peer' --target '{peer}' --json");
+    let (ran, filed) = w.agent_json(asked, &file);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert_eq!(filed["task"]["target"]["session"], peer);
+    let entry = w.log(filed["task"]["ref"].as_str().unwrap()).pop().unwrap();
+    assert_eq!(entry.person_request.unwrap().request_id, id);
+    w.agent_sends(peer, asked, "A new input from another session", "");
+    assert!(w.person_request(asked).is_null());
+    assert_ne!(w.agent(asked, &file).code, 0);
 }
 
 /// S3: use the real desktop producer and CLI on both sides of the state lock.
@@ -1648,6 +1731,13 @@ fn person_tasks(w: &mut World, asked: &str, peer: &str) -> usize {
     // A third session holds or receives the raced task, so the agent that
     // sends the other input is never the target of the writer's own effect.
     let holder = w.launch("holder");
+    // The fake composer draws the entire managed-task prompt at 36 cells
+    // per row. It cannot collapse a long paste or scroll like Claude does.
+    // Keep both task recipients' frames visible to the real Enter check.
+    for session in [holder.as_str(), asked] {
+        let resize = tmux(&["resize-window", "-t", &format!("={session}:"), "-y", "80"]);
+        assert!(resize.status.success(), "{}", String::from_utf8_lossy(&resize.stderr));
+    }
     // The cancel path (T8, and T7's same writer): a team task another
     // session holds.
     let held_task = w.held_team_task(&holder);

@@ -1,3 +1,4 @@
+import { listLayout } from "./list-layout";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as organization from "../../store/organization";
 import { applyBatch, catalog, rowId } from "../../store/catalog";
@@ -32,6 +33,8 @@ vi.mock("../../store/organization", () => ({
 vi.mock("../../store/archive", () => ({ archive: { row: (key: string) => state.archived[key] } }));
 // The bulk-selection half reads the list; the drops do not.
 vi.mock("./model", () => ({ listRows: () => [] }));
+// These geometries use upstream's 94 px card: the fork's compact rows (WhiteWh).
+vi.mock("./session-prefs", async (actual) => ({ ...(await actual<typeof import("./session-prefs")>()), compactSessionRows: () => true }));
 
 const mocked = vi.mocked(organization);
 const A = rowId("", "run:1"), B = rowId("", "run:2"), C = rowId("", "run:3");
@@ -45,12 +48,7 @@ const N7 = rowId("", "run:7"), N8 = rowId("", "run:8"), N9 = rowId("peer", "run:
 const header = (project: string): Row =>
   ({ type: "header", id: `h:${project}`, project, name: project, color: null, palette: 0, collapsed: false, total: 0, attention: 0, unread: 0, working: 0 });
 const card = (id: string): Row => ({ type: "card", id, session: catalog.rows[id], expandable: false, expanded: false, compactRow: false });
-/** Rows at the list's fixed heights: header 40, card 94. */
-const layout = (rows: Row[]) => {
-  const heights = rows.map((r) => (r.type === "header" ? 40 : 94));
-  let y = 0;
-  return { rows, heights, offsets: heights.map((h) => { const t = y; y += h; return t; }) };
-};
+const layout = (rows: Row[]) => ({ rows, geometry: listLayout(false)([rows]) });
 
 beforeEach(() => {
   mocked.moveProject.mockClear();
@@ -109,30 +107,30 @@ describe("session drops", () => {
 });
 
 describe("placement", () => {
-  const { rows, offsets, heights } = layout([header("alpha"), card(A), card(C), header("beta"), card(B)]);
+  const { rows, geometry } = layout([header("alpha"), card(A), card(C), header("beta"), card(B)]);
   const session = { kind: "session" as const, id: A };
 
   it("takes a card's project from its assignment, not from the row's folder project", () => {
     expect(catalog.rows[A].project).toBe("sample-project");
     // The upper half of the card at 40..134 places before it, in its assigned project.
-    expect(placement(rows, offsets, heights, C, 140, session)).toMatchObject({ group: "beta", before: C });
+    expect(placement(rows, geometry, C, 140, session)).toMatchObject({ group: "beta", before: C });
     state.assigned[C] = "gamma";
-    expect(placement(rows, offsets, heights, C, 140, session)).toMatchObject({ group: "gamma", before: C });
+    expect(placement(rows, geometry, C, 140, session)).toMatchObject({ group: "gamma", before: C });
   });
 
   it("puts the next card as the target only when it shares the project", () => {
     // The lower half of A (40..134): C follows, but C is in beta, so A's project ends there.
-    expect(placement(rows, offsets, heights, A, 120, session)).toMatchObject({ group: "alpha", before: undefined });
+    expect(placement(rows, geometry, A, 120, session)).toMatchObject({ group: "alpha", before: undefined });
     state.assigned[C] = "alpha";
-    expect(placement(rows, offsets, heights, A, 120, session)).toMatchObject({ group: "alpha", before: C });
+    expect(placement(rows, geometry, A, 120, session)).toMatchObject({ group: "alpha", before: C });
   });
 
   it("moves a session dropped on an ended parent's container into its project, never before it (zerus-sa9qn.17)", () => {
     const box: Row = { type: "container", id: "container:alpha:s1", project: "alpha", collapseKey: "ended:\nm\ns1",
       container: { name: "kimi/p/s1", title: "s1", agent: "kimi", computer: "", machine: "workstation", state: "archived" } };
     const boxed = layout([header("alpha"), box, card(C)]);
-    for (const y of [45, 120]) {
-      const drop = placement(boxed.rows, boxed.offsets, boxed.heights, box.id, y, session);
+    for (const y of [45, 75]) {
+      const drop = placement(boxed.rows, boxed.geometry, box.id, y, session);
       expect(drop).toMatchObject({ group: "alpha" });
       expect(drop.before).toBeUndefined();
       expect(drop.nest).toBeUndefined();
@@ -140,16 +138,16 @@ describe("placement", () => {
   });
 
   it("sends a drop on the blank area to the Inbox's end, not the default project", () => {
-    const blank = placement(rows, offsets, heights, undefined, 900, session);
+    const blank = placement(rows, geometry, undefined, 900, session);
     expect(blank).toMatchObject({ group: "ungrouped" });
     expect(blank.before).toBeUndefined();
-    expect(placement(rows, offsets, heights, undefined, 900, { kind: "group", id: "alpha" })).toMatchObject({ group: "" });
+    expect(placement(rows, geometry, undefined, 900, { kind: "group", id: "alpha" })).toMatchObject({ group: "" });
   });
 
   it("places a project before the next header from the lower half of its own", () => {
     const group = { kind: "group" as const, id: "alpha" };
-    expect(placement(rows, offsets, heights, "h:alpha", 5, group)).toMatchObject({ before: "alpha" });
-    expect(placement(rows, offsets, heights, "h:alpha", 35, group)).toMatchObject({ before: "beta" });
+    expect(placement(rows, geometry, "h:alpha", 5, group)).toMatchObject({ before: "alpha" });
+    expect(placement(rows, geometry, "h:alpha", 35, group)).toMatchObject({ before: "beta" });
   });
 });
 
@@ -166,21 +164,21 @@ it("drops loaded archive rows before archive identities and ignores an archive r
 });
 
 describe("drag to nest (zerus-sa9qn.9)", () => {
-  const { rows, offsets, heights } = layout([header("alpha"), card(N7), card(N8), card(N9)]);
+  const { rows, geometry } = layout([header("alpha"), card(N7), card(N8), card(N9)]);
   const dragging = { kind: "session" as const, id: N7 };
 
   it("frames an identified card on the same computer when the pointer is over its middle", () => {
     // N8 spans 134..228: its middle band (about 162..200) nests, the rest still reorders.
-    expect(placement(rows, offsets, heights, N8, 181, dragging)).toMatchObject({ nest: N8, box: { top: 138, height: 84 } });
-    expect(placement(rows, offsets, heights, N8, 140, dragging)).toMatchObject({ before: N8 });
-    expect(placement(rows, offsets, heights, N8, 220, dragging).nest).toBeUndefined();
+    expect(placement(rows, geometry, N8, 181, dragging)).toMatchObject({ nest: N8, box: { top: 138, height: 84 } });
+    expect(placement(rows, geometry, N8, 140, dragging)).toMatchObject({ before: N8 });
+    expect(placement(rows, geometry, N8, 220, dragging).nest).toBeUndefined();
   });
 
   it("never nests onto itself, another computer or an unidentified session", () => {
-    expect(placement(rows, offsets, heights, N7, 87, dragging).nest).toBeUndefined();
-    expect(placement(rows, offsets, heights, N9, 275, dragging).nest).toBeUndefined();
+    expect(placement(rows, geometry, N7, 87, dragging).nest).toBeUndefined();
+    expect(placement(rows, geometry, N9, 275, dragging).nest).toBeUndefined();
     const plain = layout([header("alpha"), card(A), card(C)]);
-    expect(placement(plain.rows, plain.offsets, plain.heights, C, 181, { kind: "session", id: A }).nest).toBeUndefined();
+    expect(placement(plain.rows, plain.geometry, C, 181, { kind: "session", id: A }).nest).toBeUndefined();
   });
 });
 
