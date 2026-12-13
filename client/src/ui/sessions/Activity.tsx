@@ -88,9 +88,8 @@ const [dragColumn, setDragColumn] = createSignal<number | undefined>();
 const columnWidth = () => dragColumn() ?? clamp(Math.round(num("workspace/activityWidth")), COLUMN.min, COLUMN.max);
 const fullWidth = () => flag("workspace/activityFullWidth");
 const setFullWidth = (full: boolean) => { if (full !== fullWidth()) void setSetting("workspace/activityFullWidth", full); };
-const activityDetailsKey = "workspace/activityDetailedOutput";
-export const activityDetails = () => flag(activityDetailsKey);
-export const setActivityDetails = (enabled: boolean) => { void setSetting(activityDetailsKey, enabled); };
+import { activityDetails, setActivityDetails } from "./activity-prefs";
+export { activityDetails, setActivityDetails };
 export { columnWidth, fullWidth };
 
 /** Stores a width once, and only when it differs from the stored one. */

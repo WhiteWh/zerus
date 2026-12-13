@@ -32,7 +32,7 @@ const STUBS: Record<string, string> = {
   "src/store/tasks": `export const tasks = { project: () => undefined, total: () => 0, loaded: () => false };`,
   "src/store/taskContext": `export const taskProject = () => undefined;`,
   "src/store/machines": `export const machineCards = {};`,
-  "src/store/settings": `export const flag = () => false; export const settings = {};`,
+  "src/store/settings": `export const flag = (key) => key === "workspace/activityDetailedOutput"; export const settings = {}; export const setSetting = async () => {};`,
   "src/ui/sessions/SocratiCodePanel": `export const SocratiCodePanel = () => null;`,
   "src/ui/sessions/SessionLeadPanel": `export const SessionLeadPanel = () => "Reports to";`,
   "src/ui/sessions/IronRulesPanel": `export const IronRulesPanel = () => "No iron rules";`,
@@ -134,9 +134,14 @@ describe("the side panel (task 206)", () => {
     const html = render();
     expect(html).not.toContain('role="tablist"');
     expect(html.match(/class="insp-scroll[^"]*"/g)).toEqual(['class="insp-scroll sections"']);
-    expect(shown(html)).toEqual(["sec-environment", "sec-context", "sec-team", "sec-tasks", "sec-rules", "sec-worktrees", "sec-changes", "sec-projecttasks"]);
+    expect(shown(html)).toEqual(["sec-environment", "sec-context", "sec-activity", "sec-team", "sec-tasks", "sec-rules", "sec-worktrees", "sec-changes", "sec-projecttasks"]);
     expect(folded(html)).toEqual(["sec-rules", "sec-worktrees", "sec-changes", "sec-projecttasks"]);
     const text = plain(html);
+    // WhiteWh fork: the Activity card holds the display choices, detailed by default.
+    expect(text).toContain("Detailed output");
+    expect(text).toContain("Full-width Activity");
+    const activityCard = /data-section="sec-activity"[\s\S]*?<\/section>/.exec(html)![0];
+    expect(activityCard.match(/<input[^>]*>/g)!.map((input) => /\bchecked\b/.test(input))).toEqual([true, false]);
     // Environment: the session ID with its copy button, machine, folder, branch, model and effort, last event.
     for (const row of ["Environment", "5f0c2a1e-7d3b-4c8e-9a61-2b7e4d9c0f13", "workstation", "/work/orbit", "feat/checkout-v2", "gpt-5.5 high", "27 Oct 01:40"]) expect(text).toContain(row);
     expect(html).toContain('aria-label="Copy Session ID: 5f0c2a1e-7d3b-4c8e-9a61-2b7e4d9c0f13"');
@@ -160,7 +165,7 @@ describe("the side panel (task 206)", () => {
 
   it("shows the Team section only for a team's session", () => {
     state({ skin: sections, team: undefined });
-    expect(shown(render())).toEqual(["sec-environment", "sec-context", "sec-tasks", "sec-rules", "sec-worktrees", "sec-changes", "sec-projecttasks"]);
+    expect(shown(render())).toEqual(["sec-environment", "sec-context", "sec-activity", "sec-tasks", "sec-rules", "sec-worktrees", "sec-changes", "sec-projecttasks"]);
   });
 
   it("folds finished subagents into a count in both variants, open per session (task 262)", () => {
@@ -218,7 +223,7 @@ describe("the side panel's frame and caption (task 354)", () => {
     expect(head).toContain('aria-label="Collapse side panel"');
     // Nothing but the button and its spacer: the caption row is gone.
     expect(head!.replace(/<[^>]+>/g, "").trim()).toBe("");
-    expect(shown(html)).toHaveLength(8);
+    expect(shown(html)).toHaveLength(9);
   });
 
   it("draws no caption in the tabbed skins either, and keeps one collapse button", () => {

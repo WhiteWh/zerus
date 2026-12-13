@@ -153,6 +153,8 @@
   .side-member { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 24px; padding-left: calc(var(--insp-row-ico) + var(--insp-row-gap)); font-size: var(--fs-xs); }
   .side-member .role-badge { max-width: 45%; }
   .side-actions { display: flex; align-items: center; gap: 8px; margin: 2px 0 4px; padding-left: calc(var(--insp-row-ico) + var(--insp-row-gap)); }
+  /* WhiteWh fork: the Activity card's display choices. */
+  .side-checks { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 4px; font-size: var(--fs-sm); }
   .side-finished { display: flex; align-items: center; gap: 6px; padding: 2px 0 2px calc(var(--insp-row-ico) + var(--insp-row-gap)); font-size: var(--fs-xs); }
   .side-tasks { height: 440px; display: flex; flex-direction: column; min-height: 0; }
   /* Qt parity (I3): the Changes card's files, each path elided in its middle (head shrinks, file name stays). */

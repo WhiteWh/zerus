@@ -27,7 +27,8 @@ import { advisorAvailability, advisorFieldOf, advisorOverdue, advisorStateLabel,
 import { AdvisorPicker, usageLabel } from "./AdvisorPicker";
 import { showInSessionList } from "./ShowInList";
 import { machineCards } from "../../store/machines";
-import { flag } from "../../store/settings";
+import { flag, setSetting } from "../../store/settings";
+import { activityDetails, setActivityDetails } from "./activity-prefs";
 import { SessionLeadPanel } from "./SessionLeadPanel";
 import { privateStoreNotices } from "../../store/privateStoreNotices";
 import { toast } from "../../store/notices";
@@ -686,6 +687,17 @@ function Sections() {
       <Row icon="user-round-cog" label={tr("account")} copy={accountCopy()}>{accountText()}</Row>
       <Row icon="hard-drive" label={tr("agent home")} mono title={home() || undefined} copy={home() || undefined}>{value(homeShort(home()))}</Row>
       <Show when={rows().length}><table class="usage"><tbody><For each={rows()}>{([label, val]) => <tr><td>{label}</td><td class="tabular">{val}</td></tr>}</For></tbody></table><Show when={usage().costNote}><div class="hint">{usage().costNote}</div></Show></Show>
+    </Card>
+    {/* WhiteWh fork: how Activity shows a session, beside the session itself. */}
+    <Card id="sec-activity" title={tr("Activity")}>
+      <div class="side-checks">
+        <label class="check" title={tr("Show tool activity and collapsed reasoning alongside messages.")}>
+          <input type="checkbox" checked={activityDetails()} onChange={(e) => setActivityDetails(e.currentTarget.checked)} /> {tr("Detailed output")}
+        </label>
+        <label class="check">
+          <input type="checkbox" checked={flag("workspace/activityFullWidth")} onChange={(e) => void setSetting("workspace/activityFullWidth", e.currentTarget.checked)} /> {tr("Full-width Activity")}
+        </label>
+      </div>
     </Card>
     <Show when={selectedTeam()}><Card id="sec-team" title={tr("Team")}><SideTeamCard /></Card></Show>
     <Card id="sec-tasks" title={tr("Tasks")} aside={<Show when={plan().length}><span class="dim">{tr("%1 of %2 completed (last recorded)", plan().filter((p) => p.status === "completed").length, plan().length)}</span></Show>}>
