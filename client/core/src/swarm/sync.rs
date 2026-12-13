@@ -340,6 +340,7 @@ impl Controller {
             status_error,
             conflicts: self.conflicts,
             notice: None,
+            drive_read_failed: false,
             layout_save_paused: false,
         }
     }

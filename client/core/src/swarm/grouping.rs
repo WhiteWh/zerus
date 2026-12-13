@@ -71,6 +71,9 @@ pub struct SyncView {
     /// the JSON when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The notice belongs to the current Drive read and clears on recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drive_read_failed: bool,
     /// Presentation-only status: the saved local layout was refused and is
     /// retained. This carries no service writer/drain authority.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -87,6 +90,7 @@ impl Default for SyncView {
             status_error: false,
             conflicts: 0,
             notice: None,
+            drive_read_failed: false,
             layout_save_paused: false,
         }
     }
@@ -975,8 +979,10 @@ mod tests {
         let json = serde_json::to_value(out.unwrap()).unwrap();
         assert!(json.get("notice").is_none(), "absent when there is none");
         assert!(json.get("layout_save_paused").is_none());
+        assert!(json.get("drive_read_failed").is_none());
         let legacy: GroupingOut = serde_json::from_value(json).unwrap();
         assert!(!legacy.sync.layout_save_paused);
+        assert!(!legacy.sync.drive_read_failed);
         grouping.set_sync(SyncView {
             notice: Some("The saved project changes were not applied.".into()),
             layout_save_paused: true,
@@ -995,6 +1001,22 @@ mod tests {
             back.sync.notice.as_deref(),
             Some("The saved project changes were not applied.")
         );
+    }
+
+    #[test]
+    fn drive_read_failure_clears_with_the_next_healthy_grouping() {
+        let mut grouping = Grouping::default();
+        grouping.set_sync(SyncView {
+            notice: Some("Drive read timed out".into()),
+            drive_read_failed: true,
+            ..SyncView::default()
+        });
+        let failed = serde_json::to_value(grouping.take().1.unwrap()).unwrap();
+        assert_eq!(failed["drive_read_failed"], true);
+        grouping.set_sync(SyncView::default());
+        let recovered = serde_json::to_value(grouping.take().1.unwrap()).unwrap();
+        assert!(recovered.get("drive_read_failed").is_none());
+        assert!(recovered.get("notice").is_none());
     }
 
     fn assigned(groups: &[GroupOut]) -> Vec<(&str, &str)> {

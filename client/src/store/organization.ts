@@ -19,6 +19,7 @@ import { trNoop, tr } from "../i18n";
 export const INBOX = "ungrouped";
 /** Project sync's notices replace each other and a success clears them, as Qt's one status line. */
 export const SYNC_NOTICE = "project-sync";
+const DRIVE_READ_NOTICE = "drive-folder-read";
 export const STARTING = trNoop("Project sync is starting.");
 export const GONE = trNoop("This project is no longer listed. Open the menu again.");
 export const conflictsText = (n: number) => `${n} project conflict(s) need review in Swarm.`;
@@ -42,8 +43,6 @@ export function createOrganization(say: Say, unsay: (key: string) => void = () =
   const [grouping, setGrouping] = createSignal<GroupingOut>(emptyGrouping());
   const [groups, setGroups] = createStore<Record<string, Assignment | undefined>>({});
   const defaultProject = createMemo(() => grouping().default_project);
-  /** The hub's notice last shown; a view without one clears it. */
-  let shownNotice: string | undefined;
   let layoutPauseShown = false;
 
   /**
@@ -54,7 +53,8 @@ export function createOrganization(say: Say, unsay: (key: string) => void = () =
   function applyGrouping(b: Batch) {
     if (b.grouping) {
       // The Rust side resends a kept edit; once its status is no error any more, the sync notice it raised is stale.
-      if (untrack(grouping).status_error && !b.grouping.status_error) unsay(SYNC_NOTICE);
+      const previous = untrack(grouping);
+      if (previous.status_error && !b.grouping.status_error) unsay(SYNC_NOTICE);
       setGrouping(b.grouping);
       // The window's existing notice bus renders this as a titled sticky
       // toast. Later batches and dismissals do not repeat it this startup.
@@ -62,10 +62,13 @@ export function createOrganization(say: Say, unsay: (key: string) => void = () =
         layoutPauseShown = true;
         say("warn", tr(LAYOUT_NOTICE_TEXT), true, undefined, tr(LAYOUT_NOTICE_TITLE));
       }
-      // The hub's one-time warning, shown once until it clears (a dropped draft's reason).
-      const notice = b.grouping.notice || undefined;
-      if (notice && notice !== shownNotice) say("warn", notice, true);
-      shownNotice = notice;
+      // Drive polling reports current availability. A dropped draft is a one-time warning.
+      const { notice, drive_read_failed } = b.grouping;
+      if (previous.drive_read_failed && !drive_read_failed) unsay(DRIVE_READ_NOTICE);
+      if (notice && (notice !== previous.notice || !!drive_read_failed !== !!previous.drive_read_failed)) {
+        if (drive_read_failed) say("warn", notice, true, DRIVE_READ_NOTICE);
+        else say("warn", notice, true);
+      }
     }
     const assigned = b.groups ?? [];
     if (!assigned.length && !b.removes.length && !b.replaces.length) return;

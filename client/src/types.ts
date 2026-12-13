@@ -248,6 +248,8 @@ export interface GroupingOut {
   conflicts: number;
   /** A one-time warning, such as saved project changes that could not be applied; absent when there is none. */
   notice?: string;
+  /** A temporary Drive read warning occupies the notice slot. */
+  drive_read_failed?: boolean;
   /** The saved layout is retained and layout changes cannot persist this startup. */
   layout_save_paused?: boolean;
 }

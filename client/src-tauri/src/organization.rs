@@ -537,6 +537,7 @@ impl Organization {
             .clone()
             .or_else(|| hub.drive_notice.clone())
             .or_else(|| hub.drive.status());
+        view.drive_read_failed = hub.notice.is_none() && hub.drive_notice.is_some();
         view.layout_save_paused = !self.0.layout_writable;
         if !self.0.allowed {
             view.ready = false;
@@ -1022,7 +1023,7 @@ impl Organization {
             (true, Ok(value)) => hub.drive.acknowledge_status(value).map(|_| ()),
             (false, Ok(value)) => DriveObservation::from_reply(&value)
                 .and_then(|observation| hub.drive.observe(observation)),
-            (_, Err(error)) => Err(format!("{error:?}")),
+            (_, Err(DriveError::Unknown(error) | DriveError::Refused(error))) => Err(error),
         };
         let notice = match outcome {
             Ok(()) => None,

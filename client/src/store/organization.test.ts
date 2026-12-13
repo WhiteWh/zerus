@@ -3,6 +3,7 @@ import { createRoot } from "solid-js";
 import * as bridge from "../bridge";
 import { createOrganization, memberOf, SYNC_NOTICE, LAYOUT_NOTICE_TITLE, LAYOUT_NOTICE_TEXT } from "./organization";
 import { toSession } from "./catalog";
+import { createNoticeBus } from "./notices";
 import { rowOut } from "./testing";
 import { emptyBatch, type Batch, type GroupingOut } from "../types";
 
@@ -210,6 +211,34 @@ describe("the organization store", () => {
     expect(say).toHaveBeenCalledTimes(1);
     org.applyGrouping(batchOf({ grouping: ready({ notice }) }));
     expect(say).toHaveBeenCalledTimes(2);
+    dispose();
+  }));
+
+  it("replaces Drive failures and clears only that warning on recovery", () => createRoot((dispose) => {
+    const bus = createNoticeBus();
+    const org = createOrganization(bus.notify, bus.clearNotice);
+    const show = (grouping: GroupingOut) => org.applyGrouping(batchOf({ grouping }));
+    const failed = (notice: string) => ready({ notice, drive_read_failed: true });
+    const draft = "Saved changes could not be applied";
+    const timeout = "Drive folders are unavailable: drive request timed out";
+    const texts = () => bus.notices().map((entry) => entry.text);
+    show(ready({ notice: draft }));
+    show(failed(timeout));
+    org.applyGrouping(batchOf({}));
+    expect(texts()).toEqual([draft, timeout]);
+    show(failed("Another read error"));
+    expect(texts()).toEqual([draft, "Another read error"]);
+    show(ready());
+    expect(texts()).toEqual([draft]);
+    show(failed(timeout));
+    bus.dismiss(bus.notices()[1].id);
+    show(failed(timeout));
+    expect(texts()).toEqual([draft]);
+    show(ready());
+    show(failed(timeout));
+    expect(texts()).toEqual([draft, timeout]);
+    show(ready());
+    expect(texts()).toEqual([draft]);
     dispose();
   }));
 
