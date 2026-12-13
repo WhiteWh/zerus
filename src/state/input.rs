@@ -1977,11 +1977,21 @@ fn terminal_gate_with_capture(
     if empty {
         // Kimi replaces its progress screen with the session while the launch
         // prompt waits, so its decision frame must be one read (zerus-vg4mm).
-        let (state, screen) = if string(record, "agent") == "kimi" {
-            stable_frame(terminal, &claim, state, capture)?
-        } else {
-            let screen = capture(pane)?;
-            (state, String::from_utf8_lossy(&screen).into_owned())
+        // Claude and Codex redraw their footer and status rows while idle
+        // (background shells, timers): a cursor read before the capture can
+        // belong to another frame and point at a row that is not the prompt.
+        // Read the cursor on both sides of the capture until they agree; a
+        // screen that keeps moving is judged as one unstable frame.
+        let (state, screen, settled) = match string(record, "agent") {
+            "kimi" => {
+                let (state, screen) = stable_frame(terminal, &claim, state, capture)?;
+                (state, screen, true)
+            }
+            "codex" | "claude" => settled_frame(terminal, &claim, state, capture)?,
+            _ => {
+                let screen = capture(pane)?;
+                (state, String::from_utf8_lossy(&screen).into_owned(), true)
+            }
         };
         let screen = screen.as_str();
         let cursor_y: usize = state
@@ -2004,10 +2014,7 @@ fn terminal_gate_with_capture(
         }
         // A native redraw may move the composer between cursor and screen
         // reads. Never type using coordinates from a different frame.
-        let stable = if sending && matches!(string(record, "agent"), "codex" | "claude") {
-            let after = terminal.input_state(&claim)?;
-            state.cursor_x == after.cursor_x && state.cursor_y == after.cursor_y
-        } else { true };
+        let stable = !sending || settled;
         if !stable || !empty_composer {
             if sending {
                 diagnostic::save(record, screen, cursor_x, cursor_y, stable);
@@ -2050,8 +2057,10 @@ fn terminal_gate_with_capture(
                     dialog: None,
                 });
             }
+            // A screen that kept moving was never read as one frame: say so
+            // instead of claiming a draft the person cannot find.
             return Err(Gate::Waiting {
-                reason: DRAFT.into(),
+                reason: if stable { DRAFT } else { REDRAWING }.into(),
                 dialog: None,
             });
         }
@@ -2096,22 +2105,39 @@ fn stable_frame(
     first: backend::InputState,
     capture: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<(backend::InputState, String)> {
-    const ATTEMPTS: usize = 5;
-    let mut before = first;
-    for attempt in 0..ATTEMPTS {
-        let screen = capture(claim.pane)?;
-        let after = terminal.input_state(claim)?;
-        if before.cursor_x == after.cursor_x && before.cursor_y == after.cursor_y {
-            return Ok((before, String::from_utf8_lossy(&screen).into_owned()));
-        }
-        before = after;
-        if attempt + 1 < ATTEMPTS {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+    match settled_frame(terminal, claim, first, capture)? {
+        (state, screen, true) => Ok((state, screen)),
+        _ => Err("the terminal redrew while its prompt was read; nothing was submitted".into()),
     }
-    Err("the terminal redrew while its prompt was read; nothing was submitted".into())
 }
 
+/// A frame whose cursor did not move across its capture (true), or the last
+/// read when the screen kept redrawing through every attempt (false).
+fn settled_frame(
+    terminal: &dyn backend::TerminalBackend,
+    claim: &backend::InputClaim,
+    first: backend::InputState,
+    capture: &dyn Fn(&str) -> Result<Vec<u8>>,
+) -> Result<(backend::InputState, String, bool)> {
+    const ATTEMPTS: usize = 5;
+    let mut before = first;
+    for attempt in 1..=ATTEMPTS {
+        let screen = String::from_utf8_lossy(&capture(claim.pane)?).into_owned();
+        let after = terminal.input_state(claim)?;
+        if before.cursor_x == after.cursor_x && before.cursor_y == after.cursor_y {
+            return Ok((before, screen, true));
+        }
+        if attempt == ATTEMPTS {
+            return Ok((after, screen, false));
+        }
+        before = after;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// The refusal when the agent kept redrawing its screen through every read.
+pub(crate) const REDRAWING: &str = "the terminal kept redrawing while its prompt was read; nothing was submitted; send again in a moment";
 pub(crate) const DRAFT: &str = "terminal has a draft, dialog, or unrecognized prompt; open Terminal and return to an empty agent prompt";
 /// The send-block reason while Codex's input holds exactly the follow-ups Stop returned.
 const RETURNED_FOLLOW_UPS: &str =
@@ -5426,6 +5452,51 @@ and then stop"));
         let refusal = terminal_check_on(&record, true, false, &frames).unwrap_err().to_string();
         assert!(refusal.contains("redrew"), "{refusal}");
         assert_eq!(frames.counts(), (6, 5));
+    }
+
+    /// An idle Claude redraws its footer (background shells, timers) and its
+    /// caret can move between the cursor read and the capture. One moved read
+    /// is retried instead of being reported as a draft; a real draft keeps the
+    /// draft reason, and a screen that never settles says it kept redrawing.
+    #[test]
+    fn claude_send_rereads_a_frame_whose_cursor_moved() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        struct Frames {
+            cursors: Mutex<VecDeque<(&'static str, &'static str)>>,
+            screens: Mutex<VecDeque<String>>,
+        }
+        impl backend::TerminalBackend for Frames {
+            fn input_state(&self, _claim: &backend::InputClaim) -> Result<backend::InputState> {
+                let (x, y) = self.cursors.lock().unwrap().pop_front().expect("extra cursor read");
+                Ok(backend::InputState { cursor_x: x.into(), cursor_y: y.into() })
+            }
+            fn capture(&self, _pane: &str, _mode: backend::Capture) -> Result<Vec<u8>> {
+                Ok(self.screens.lock().unwrap().pop_front().expect("extra capture").into_bytes())
+            }
+        }
+        let frames = |cursors: Vec<(&'static str, &'static str)>, screens: Vec<String>| Frames {
+            cursors: Mutex::new(VecDeque::from(cursors)),
+            screens: Mutex::new(VecDeque::from(screens)),
+        };
+        let rule = "─".repeat(40);
+        let empty = format!("done\n\n{rule}\n❯\u{a0}\n{rule}\n  ⏵⏵ bypass permissions on · 3 shells\n");
+        let draft = format!("done\n\n{rule}\n❯\u{a0}hello\n{rule}\n  ⏵⏵ bypass permissions on · 3 shells\n");
+        let record = json!({"name": "claude/p/idle", "agent": "claude", "run_id": "run-1",
+            "pane": "%1", "activity": "idle", "phase": "idle"});
+        // The first cursor belongs to the footer redraw (row 5), the next two
+        // agree on the prompt row (3): the send proceeds.
+        let moved = frames(vec![("2", "5"), ("2", "3"), ("2", "3")], vec![empty.clone(), empty.clone()]);
+        terminal_gate_on(&record, true, true, &moved).unwrap();
+        // A real draft read from one settled frame is still a draft.
+        let typed = frames(vec![("7", "3"), ("7", "3")], vec![draft]);
+        assert_eq!(terminal_gate_on(&record, true, true, &typed).unwrap_err().reason(), DRAFT);
+        // A caret that moves on every read is not reported as a draft.
+        let restless = frames(
+            vec![("2", "3"), ("2", "5"), ("2", "3"), ("2", "5"), ("2", "3"), ("2", "5")],
+            vec![empty; 5],
+        );
+        assert_eq!(terminal_gate_on(&record, true, true, &restless).unwrap_err().reason(), REDRAWING);
     }
 }
 
