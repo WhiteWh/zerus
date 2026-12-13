@@ -124,8 +124,10 @@
   /* Task 208, as Qt: the model's reply is plain text on the page, no card and no bar;
      left bars belong to system notices (team, member, Zerus), never to replies. */
   .act-msg.k-agent { background: transparent; border-left: 0; border-radius: 0; padding-left: 2px; padding-right: 2px; }
-  .act-msg.k-system { background: var(--z-color-tile); border-left: 3px solid var(--bar-dark, var(--z-color-border)); }
-  :root[data-appearance="light"] .act-msg.k-system { border-left-color: var(--bar-light, var(--z-color-border)); }
+  /* The column paints each left bar as a background stripe (below); a reply has none. */
+  .act-col .act-msg.k-agent { background-image: none; padding-inline-end: 2px; }
+  .act-msg.k-system { --act-stripe-color: var(--bar-dark, var(--z-color-border)); background-color: var(--z-color-tile); border-left: 3px solid var(--act-stripe-color); }
+  :root[data-appearance="light"] .act-msg.k-system { --act-stripe-color: var(--bar-light, var(--z-color-border)); }
   .act-msg.k-system header b { color: var(--z-color-text); }
   .act-plaque header { flex-wrap: wrap; row-gap: 4px; }
   .act-plaque-chip { padding: 0 7px; border-radius: 9px; background: var(--z-color-hover); color: var(--z-color-text-3); font-size: var(--fs-xs); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
