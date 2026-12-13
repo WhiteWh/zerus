@@ -138,7 +138,9 @@ pub const KEYS: &[Key] = &[
             max: 2400,
         },
     ),
-    key("workspace/activityDetailedOutput", Kind::Flag(false)),
+    // WhiteWh fork: Activity shows tools, thinking and every step of a turn
+    // unless the person turns Detailed output off (it always did before).
+    key("workspace/activityDetailedOutput", Kind::Flag(true)),
     key("workspace/activityFullWidth", Kind::Flag(false)),
     key("workspace/alwaysOnTop", Kind::Flag(false)),
     // Sessions (SettingsPage.h:97-107, QuestionNotificationSettings.h).

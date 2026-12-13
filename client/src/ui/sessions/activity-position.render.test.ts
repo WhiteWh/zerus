@@ -114,6 +114,8 @@ it("restores each session's reading row after switching, including new events wh
 
 it("keeps the reading position when showing or hiding Activity details", async ({ onTestFinished }) => {
   onTestFinished(restoreSettings);
+  // The fork shows details by default; this test starts from the concise view.
+  await setSetting("workspace/activityDetailedOutput", false, { persist: false });
   const view = mount();
   const rows = [{ seq: 1, type: "AgentThinking", detail: "Reasoning" }, ...events(2)];
   view.setRows(rows); await settle();

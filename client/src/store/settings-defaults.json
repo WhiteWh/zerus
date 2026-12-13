@@ -67,7 +67,7 @@
   "ui/catalogHideUnusedRoles": false,
   "updates/automatic": true,
   "updates/channel": "stable",
-  "workspace/activityDetailedOutput": false,
+  "workspace/activityDetailedOutput": true,
   "workspace/activityFullWidth": false,
   "workspace/activityWidth": 900,
   "workspace/allSwarmProjects": false,
