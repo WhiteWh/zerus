@@ -207,7 +207,7 @@ def key_log(case, existing=None):
     current = Path(case.bin) / 'tmux'
     current.rename(original)
     script = Path(case.root) / 'native-effort-tmux.py'
-    script.write_text('import json,os,pathlib,subprocess,sys\n'
+    script.write_text('import json,os,pathlib,sys\n'
                       'args=sys.argv[1:]\n'
                       "if args[:1]==['send-keys']:\n"
                       ' with pathlib.Path(' + repr(str(log)) + ").open('a') as file:\n"
@@ -218,13 +218,16 @@ def key_log(case, existing=None):
                       "  receipt={key:value.get(key) for key in ('status','request_id','digest')}\n"
                       '  with pathlib.Path(' + repr(str(Path(case.root) / 'native-pending-outer-receipts.jsonl')) + ").open('a') as file:\n"
                       "   file.write(json.dumps(dict(args=args,receipt=receipt))+'\\n')\n"
-                      'raise SystemExit(subprocess.call([' + repr(str(original)) + ']+args))\n')
+                      'original=' + repr(str(original)) + '\n'
+                      'os.execv(original, [original]+args)\n')
+    # Replace the observer after closing both logs. No extra child or
+    # interpreter shutdown should count against the native Send deadline.
     # Only keys need this Python observer. Starting another interpreter for
     # every capture/probe can consume the keeper's original finite budget on
     # macOS; preserve the retained wrapper's exact read path and any observer
     # it already supplies, including its argv and inherited streams.
     case.script('tmux', '#!/bin/sh\nif [ "$1" != send-keys ]; then exec ' +
-                shlex.quote(str(original)) + ' "$@"; fi\nexec ' + shlex.quote(sys.executable) + ' ' +
+                shlex.quote(str(original)) + ' "$@"; fi\nexec ' + shlex.quote(sys.executable) + ' -S ' +
                 shlex.quote(str(script)) + ' "$@"\n')
 
     return attempts

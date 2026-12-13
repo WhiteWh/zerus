@@ -1377,8 +1377,11 @@ mod actor {
             .unwrap()
         }
         fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            self.wait_for_state(what, Duration::from_secs(8), done);
+        }
+        fn wait_for_state(&mut self, what: &str, budget: Duration, done: impl Fn(&Self) -> bool) {
             let started = Instant::now();
-            let until = started + Duration::from_secs(8);
+            let until = started + budget;
             let mut polls = 0;
             let mut longest_poll = Duration::ZERO;
             let mut status = self.runtime.status();
@@ -2527,7 +2530,9 @@ os._exit(0)"#;
         for i in 0..601 {
             let original = f.original();
             assert!(f.admit(&original).accepted);
-            f.until("original physically drains", |f| {
+            // This loop tests all 601 charges and receipts. One durable
+            // SQLite poll on a loaded hosted volume took almost nine seconds.
+            f.wait_for_state("original physically drains", Duration::from_secs(30), |f| {
                 f.row(&original).receipt.drained
             });
             let receipt = f.row(&original).receipt;

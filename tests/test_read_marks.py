@@ -413,7 +413,9 @@ class ReadMarks(unittest.TestCase):
             self.assertLessEqual(len(body['sessions']), 1)
             self.assertFalse(body.get('partial', False))
             return True
-        self.wait_for(ready)
+        # A concurrent cold read can own the worker lock. Its replacement
+        # is coalesced for five seconds, longer than the ordinary UI wait.
+        fixtures.InputTransport.wait_until(self, ready, 15, lambda: 'archive catalog still incomplete')
 
     def listing_index_control(self, operation):
         result = self._run([str(HGS), 'listing-index', operation, '--json'], env=self.env,

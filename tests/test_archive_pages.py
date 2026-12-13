@@ -161,6 +161,9 @@ class ArchivePages(unittest.TestCase):
                     self.assertIn(current.get('reason'), (
                         'The session listing index is still being built. Try again shortly.',
                         'Listing metadata is still rebuilding',
+                        # The first publication may hold SQLite's write
+                        # lock. Still require ready before running strace.
+                        'The session listing is busy. Try again shortly.',
                     ), current)
                 else:self.assertEqual(current['state'],'building',current)
         complete=self.command([str(HGS),'ls','--json','--local'],env=self.env,

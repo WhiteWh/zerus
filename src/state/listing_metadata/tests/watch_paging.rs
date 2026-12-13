@@ -120,7 +120,15 @@ impl Fixture {
         storage::atomic(&path, &record.to_string()).unwrap();
     }
 
+    // These checks need the staged transaction, including its rollback
+    // hook. Host preemption during SQL reads must not turn them into a
+    // different case (the zero-budget rebuild is covered separately).
+    fn stage_next_point(&mut self) {
+        self.work.as_mut().unwrap().next_point_budget = Some(Duration::from_secs(2));
+    }
+
     fn publish_point(&mut self, before: &coverage::Cut) -> coverage::Cut {
+        self.stage_next_point();
         let step = repair::background_for(&self.state, store::Index::Certified, &mut self.work)
             .unwrap();
         assert_eq!(step.cloned_rows, 0);
@@ -717,8 +725,7 @@ fn saved_burst_keeps_a_complete_predecessor_and_checks_the_entire_interval() {
     for name in &fixture.names {
         fixture.replace_prompt(name, "A single burst");
     }
-    // Exercise the complete interval even when the debug runner is preempted.
-    fixture.work.as_mut().unwrap().next_point_budget = Some(Duration::from_secs(2));
+    fixture.stage_next_point();
     let step = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap();
     assert_eq!(step.cloned_rows, 0);
     let cut = step.published_cut.unwrap();
@@ -983,6 +990,7 @@ fn compaction_rolls_back_with_a_failed_publication() {
         cut = fixture.publish_point(&cut);
     }
     fixture.replace_prompt(&name, "Uncommitted");
+    fixture.stage_next_point();
     fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(|| anyhow::bail!("Rollback compacted proof")));
     let error = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap_err();
     assert!(error.to_string().contains("Rollback compacted proof"));
@@ -1046,6 +1054,7 @@ fn staged_point_rollback_preserves_cuts_and_reclamation_recovers_capacity() {
     drop(reader);
 
     fixture.replace_prompt(&other, "Never certified");
+    fixture.stage_next_point();
     fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(|| anyhow::bail!("Held point rollback")));
     let error = repair::background_for(&fixture.state, store::Index::Certified, &mut fixture.work).unwrap_err();
     assert!(error.to_string().contains("Held point rollback"));
@@ -1163,6 +1172,7 @@ fn a_second_source_or_disable_after_staging_prevents_point_commit() {
         let other = fixture.binding(fixture.names.iter().last().unwrap());
         let marker = fixture.state.join("listing-metadata/disabled");
         fixture.replace_prompt(&name, "First change under test");
+        fixture.stage_next_point();
         fixture.work.as_mut().unwrap().before_point_commit = Some(Box::new(move || {
             if disable {
                 checked(storage::atomic(&marker, "1"))?;

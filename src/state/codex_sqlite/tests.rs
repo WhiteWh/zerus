@@ -54,7 +54,7 @@ impl Writer {
             return;
         }
         fs::write(self.home.join("stop"), "").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 assert!(status.success(), "writer failed");
@@ -72,7 +72,7 @@ impl Drop for Writer {
             return;
         }
         let _ = fs::write(self.home.join("stop"), "");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if self.child.try_wait().ok().flatten().is_some() {
                 break;

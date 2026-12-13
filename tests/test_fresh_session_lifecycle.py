@@ -1,6 +1,7 @@
 """First-turn lifecycle with real hgs/tmux and private supervised fake agents."""
 import json
 import subprocess
+import sys
 import unittest
 import uuid
 
@@ -87,6 +88,11 @@ class FreshLifecycle(test_pause.Harness):
         self.assertEqual(self.binding(name)["completion_reason"], "exit_before_first_message")
         blocked.unlink()
         self.hgs("ls", "--local", "--json", "--no-archives")
+        if sys.platform == "darwin":
+            # Ordinary Mac ls is a display read. The canonical pass used
+            # by local status and Watch owns reconciliation on this host.
+            self.assertEqual(self.binding(name)["run_id"], original["run_id"])
+            self.hgs("status", "--local", "--json")
         rows = test_pause.Archive.rows(self, name)
         self.assertEqual([(row["state"], row["run_id"]) for row in rows],
                          [("archived", original["run_id"])])

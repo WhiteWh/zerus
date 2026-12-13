@@ -186,7 +186,9 @@ fn pause_reader(root: &Path, point: &str) {
     }
     std::fs::write(root.join(format!("reader-{point}")), []).unwrap();
     let release = root.join(format!("worker-{point}"));
-    let until = Instant::now() + Duration::from_secs(15);
+    // The test writer publishes hundreds of files and four repair rounds
+    // before it samples the WAL. Keep the fixture reader pinned throughout.
+    let until = Instant::now() + Duration::from_secs(90);
     while !release.exists() {
         assert!(Instant::now() < until, "reader pause {point} timed out");
         std::thread::sleep(Duration::from_millis(10));

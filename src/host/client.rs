@@ -930,8 +930,13 @@ mod tests {
         fn pieces(peer: &mut UnixStream, answer: &impl serde::Serialize, pace: Duration) -> bool {
             let mut bytes = Vec::new();
             super::super::protocol::write_json(&mut bytes, Kind::Json, answer).unwrap();
+            // Pace each frame on one timeline. A scheduler delay on a
+            // hosted Mac must not shift every later fragment by the same
+            // amount. Keep the original frame and round-trip deadlines.
+            let mut next = Instant::now();
             for part in [&bytes[..4], &bytes[4..5], &bytes[5..]] {
-                thread::sleep(pace);
+                next += pace;
+                thread::sleep(next.saturating_duration_since(Instant::now()));
                 if peer.write_all(part).is_err() {
                     return false;
                 }

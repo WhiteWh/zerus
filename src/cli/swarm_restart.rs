@@ -184,7 +184,14 @@ pub(super) fn dispatch(request: Request, entered: Instant) -> Result<i32> {
     let wait = WAIT;
     #[cfg(test)]
     let wait = if env::var("HGS_SWARM_ENTRY_PROBE").ok().as_deref() == Some("owned") {
-        Duration::from_millis(250)
+        // Give the worker time to reach the second configuration file
+        // before the synthetic FIFO expires. The caller still enforces a
+        // subsecond return and the writer remains stalled for 1.5 seconds.
+        if env::var("HGS_SWARM_ENTRY_MODE").as_deref() == Ok("timeout") {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(250)
+        }
     } else {
         wait
     };

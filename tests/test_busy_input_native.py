@@ -673,7 +673,7 @@ class NativeHookedImagesClaude(NativeBusyClaude):
         swallowed = self.root / 'swallowed-message-enter'
         observer = self.root / 'native-effort-tmux.py'
         source = observer.read_text()
-        needle = 'raise SystemExit(subprocess.call('
+        needle = 'os.execv('
         assert source.count(needle) == 1
         fault = ("if args[:1]==['send-keys'] and args[-1:]==['Enter'] and "
                  "json.loads(pathlib.Path(" + repr(str(path)) + ").read_bytes()).get('input_pending_request') == "
@@ -681,15 +681,27 @@ class NativeHookedImagesClaude(NativeBusyClaude):
         observer.write_text(source.replace(needle, fault + needle))
         command = [str(claude.fixtures.HGS), 'send', self.name, '--session-id', record['session_id'], '--json']
         calls = len(self.native_requests)
+        started = time.monotonic()
         child = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
         child.stdin.write(raw); child.stdin.close(); child.stdin = None
         try:
             self.wait_for(swallowed.exists)
+            entered = time.monotonic()
             # Root is free during proof, but the original SID and typing marker
             # still exclude another input to the same session.
             with (self.state / '.lock').open('rb') as writer:
-                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # The observer creates its marker *before* it exits. The
+                # sender must reap that helper before it can lend Root.
+                # Require the lock during proof, well before its 8 s end.
+                while True:
+                    self.assertIsNone(child.poll(), 'Send ended before lending Root')
+                    try:
+                        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic() - entered, 2, 'Root held during proof')
+                        time.sleep(.01)
                 fcntl.flock(writer, fcntl.LOCK_UN)
             competing = dict(payload, request_id=str(uuid.uuid4()), text='Do not enter this second message')
             refused = subprocess.run(command, env=self.env, input=json.dumps(competing),
@@ -728,7 +740,8 @@ class NativeHookedImagesClaude(NativeBusyClaude):
         self.assertNotEqual(child.returncode, 0, out)
         self.assertIn('delivery uncertain', err)
         receipt = json.loads(receipt_path.read_bytes())
-        self.assertEqual((receipt['status'], receipt['delivery']), ('in_progress', 'uncertain'))
+        self.assertEqual((receipt['status'], receipt.get('delivery')), ('in_progress', 'uncertain'),
+                         f'Enter after {entered - started:.2f}s, completed after {time.monotonic() - started:.2f}s: {err}')
         self.assertEqual(receipt['digest'], hashlib.sha256(raw.encode()).hexdigest())
         self.assertEqual(receipt['text'], text)
         self.assertTrue(receipt['composer'])
