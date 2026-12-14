@@ -58,6 +58,9 @@ pub(super) struct Subscription {
     pub backfill: Option<Backfill>,
     /// The `event` revision and digest of each message ID sent, oldest first.
     pub messages: VecDeque<(String, u64, Digest32)>,
+    /// The token of the summary refresh running on a thread; only its
+    /// result applies.
+    pub inspecting: Option<u64>,
 }
 
 impl Subscription {
@@ -85,6 +88,7 @@ impl Subscription {
             transcript_at: Instant::now(),
             backfill: None,
             messages: VecDeque::new(),
+            inspecting: None,
         }
     }
 
