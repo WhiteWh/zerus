@@ -450,6 +450,19 @@ impl Inner {
         }
         self.mirror.observe(&change);
         self.grouping.observe(&change);
+        #[cfg(windows)]
+        match &change {
+            Change::Replace { computer, .. } if computer.is_local() => {
+                crate::startup_proof::catalog(crate::startup_proof::Source::Native);
+            }
+            Change::Organization {
+                computer,
+                update: zerus_client_core::organization::OrganizationUpdate::State { value, .. },
+            } if computer.is_local() && value["organization"]["projects"].is_array() => {
+                crate::startup_proof::projects();
+            }
+            _ => {}
+        }
         self.coalescer.push(change);
         for change in remuted {
             self.publish(change);
@@ -1074,6 +1087,23 @@ impl Pump {
             source: row.catalog_source.clone(),
             path: zerus_client_core::git::path(row)?.to_owned(),
         })
+    }
+
+    /// Snapshot the exact displayed peer run under the live machine's identity.
+    pub(crate) fn project_tool_run(&self, alias: &str, key: &str, run: &str) -> Option<Value> {
+        let inner = self.lock();
+        let computer = inner.mirror.computers.get(alias)?;
+        let machine = computer.machine.as_ref()?;
+        let row = computer.rows.get(key)?;
+        if alias.is_empty() || computer.status != Some(ComputerStatus::Live)
+            || machine.ok != Some(true) || row.run_id.as_deref() != Some(run)
+            || row.archive_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            return None;
+        }
+        Some(serde_json::json!({
+            "peer":{"alias":alias,"machine_id":machine.machine_id.as_ref()?},
+            "name":row.name,"run_id":run,"session_id":row.session_id.as_ref()?,
+        }))
     }
 
     /// The last-known row of `(computer, catalog key)`.

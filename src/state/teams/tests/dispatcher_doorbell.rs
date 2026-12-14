@@ -60,6 +60,89 @@ fn a_hand_out_rings_a_doorbell_and_its_text_lives_in_the_working_tier() {
 }
 
 #[test]
+fn scoped_qwen_pulls_only_its_exact_handout_without_replay_or_injecting_other_messages() {
+    use crate::project_tool::team::{NativeRun, Selection, Worktree};
+    use crate::state::teams::{doorbell, project_workspace::RunReceipt};
+    for exit in [0, 2, 1] {
+        let root = tempfile::tempdir().unwrap();
+        crate::state::with_test_state_root(root.path(), || {
+            let mut team = team();
+            team.id = uuid::Uuid::new_v4().to_string();
+            let team_id = team.id.clone();
+            delivered(&mut team);
+            let task = team.task_mut(1).unwrap();
+            task.status = TaskStatus::Assigned;
+            let attempt = task.attempts.last_mut().unwrap();
+            attempt.state = AttemptState::Delivering;
+            attempt.delivered_at = None;
+            let request = attempt.id.clone();
+            let session = SessionRef {
+                host: "agent".into(), name: "qwen/project/dev".into(),
+                run_id: "r1".into(), conversation_id: "conv1".into(),
+            };
+            let member = team.members.iter_mut().find(|row| row.id == "dev").unwrap();
+            member.agent = "qwen".into();
+            member.computer = session.host.clone();
+            member.session = Some(session.clone());
+            member.project_tools = Some(Selection {
+                folder_id: "desktop-folder".into(), peer: uuid::Uuid::new_v4(),
+                worktree: Worktree::Existing { id: "checkout".into() },
+            });
+            member.project_tools_run = Some(RunReceipt::Granted { run: NativeRun {
+                session_id: uuid::Uuid::new_v4().to_string(), name: session.name.clone(),
+                run_id: session.run_id.clone(), conversation_id: session.conversation_id.clone(),
+            }});
+            let mut store = stored_store(root.path(), team);
+            let other = uuid::Uuid::new_v4().to_string();
+            doorbell::post_waiting(&mut store, &team_id, "dev", &other, "message", "lead",
+                working::Urgency::Urgent, "Unrelated urgent note").unwrap();
+            let sends = record_sends(exit, "fixture response");
+            let handout = "[Zerus team \u{b7} from: Lead \u{b7} task: #1]\nPrivate assignment\nRun the check.";
+            let post = |store: &mut Store, request: &str| {
+                doorbell::post_and_ring(store, &team_id, "dev", &session, request,
+                    "hand_out", "lead", working::Urgency::Normal, handout)
+            };
+            let wrong = uuid::Uuid::new_v4().to_string();
+            assert!(matches!(post(&mut store, &wrong), Sent::Refused(_)));
+            assert!(working::by_request(store.connection(), &wrong).unwrap().is_none());
+            let outcome = post(&mut store, &request);
+            let input = sends.borrow()[0].1.clone();
+            assert_eq!(input["request_id"], request);
+            assert_eq!(input["expected_run_id"], session.run_id);
+            assert_eq!(input["expected_conversation_id"], session.conversation_id);
+            let prompt = input["text"].as_str().unwrap();
+            assert!(prompt.starts_with("[Zerus team \u{b7} task: #1]"));
+            assert_eq!(prompt.lines().count(), 1);
+            assert!(prompt.chars().count() <= working::DOORBELL_CHARS);
+            assert!(!prompt.contains("Private assignment") && !prompt.contains("Unrelated urgent note"));
+            let query = prompt.strip_suffix("' | hgs team current --json").unwrap().split_once('\'').unwrap().1;
+            assert_eq!(serde_json::from_str::<Value>(query).unwrap(), json!({"team":team_id,"attempt":request}));
+            let note = working::by_request(store.connection(), &other).unwrap().unwrap();
+            assert_eq!((note.rings, note.injected_at, note.read_at), (0, None, None));
+            let stored = working::by_request(store.connection(), &request).unwrap();
+            if exit == 1 {
+                assert!(matches!(outcome, Sent::Refused(_)));
+                assert!(stored.is_none());
+            } else {
+                assert!(matches!((exit, outcome), (0, Sent::Delivered) | (2, Sent::Uncertain(_))));
+                let stored = stored.unwrap();
+                assert_eq!(stored.text, handout);
+                assert_eq!((stored.rings, stored.injected_at, stored.read_at), (1, None, None));
+                assert!(working::next_ring(&stored, None, 60.0).is_none());
+                assert!(matches!(post(&mut store, &request), Sent::Uncertain(_)));
+                assert_eq!(sends.borrow().len(), 1);
+                let saved = store.load(&team_id).unwrap().unwrap();
+                doorbell::ring(&mut store, &saved, "dev").unwrap();
+                let next = sends.borrow()[1].1["text"].as_str().unwrap().to_owned();
+                assert!(next.contains("Unrelated urgent note") && !next.contains("Private assignment"));
+                assert_eq!(working::by_request(store.connection(), &request).unwrap().unwrap(), stored);
+            }
+            set_fake_hgs(None);
+        });
+    }
+}
+
+#[test]
 fn a_doorbell_that_never_submits_loses_nothing_and_a_refused_one_withdraws_its_message() {
     let root = tempfile::tempdir().unwrap();
     crate::state::with_test_state_root(root.path(), || {

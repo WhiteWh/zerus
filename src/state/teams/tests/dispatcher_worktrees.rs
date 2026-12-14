@@ -357,7 +357,7 @@ fn a_clone_merges_the_leads_current_branch_not_its_old_copy() {
     };
     let team = folder_team(&repo, member.clone());
     let request = json!({"template":"git-merge-lead","args":{}});
-    let outcome = run_outcome(&team, &member, &clone, &request).unwrap();
+    let outcome = run_outcome(&team, &member, &clone, &request, None).unwrap();
     assert_eq!(outcome.exit, Some(0), "{outcome:?}");
     assert!(clone.join("lead.txt").exists(), "the lead's current branch was not merged: {}", outcome.tail);
 }

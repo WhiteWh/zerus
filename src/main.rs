@@ -34,6 +34,7 @@ mod peer_channel;
 mod platform;
 mod presence;
 mod private_stores;
+mod project_tool;
 mod remote_shell;
 mod project_launcher;
 mod screen;

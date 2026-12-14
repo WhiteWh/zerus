@@ -326,6 +326,9 @@ function Row(props: { item: TeamWaitingItem; compact?: boolean; newest?: boolean
             onClick={(event) => { event.stopPropagation(); void dismiss(item()); }}><Icon name="x" size={13} /></button>
         </Show>
       </div>
+      <Show when={item().kind === "project_confirmation" && typeof item().detail?.summary === "string"}>
+        <p class="team-waiting-line">{String(item().detail?.summary)}</p>
+      </Show>
       {/* Task 304 (hgs #286): the lead's changes as one grouped line: counts per kind, the newest few in each one's tooltip. */}
       <Show when={digestGroups(item()).length > 0}>
         <div class="team-waiting-groups" data-waiting-groups>

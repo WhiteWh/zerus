@@ -122,8 +122,28 @@ impl Capture {
     }
     pub(in crate::state) fn begin_records(&mut self) -> anyhow::Result<()> {
         self.dirs = repair::directories_at(&self.directory()?)?;
+        self.witnesses.clear();
         self.census_verified = false;
         Ok(())
+    }
+    // Discard the entire first cut on concurrent namespace changes. The
+    // second pass shares the root pin, deadline and diagnostic budgets.
+    pub(in crate::state) fn census<T>(
+        &mut self,
+        mut scan: impl FnMut(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.begin_records()?;
+        let first = scan(self)?;
+        match self.end_records() {
+            Ok(()) => return Ok(first),
+            Err(error) if canonical_publication_pending(&error) && Instant::now() < self.until => {}
+            Err(error) => return Err(error),
+        }
+        drop(first);
+        self.begin_records()?;
+        let second = scan(self)?;
+        self.end_records()?;
+        Ok(second)
     }
     pub(in crate::state) fn end_records(&mut self) -> anyhow::Result<()> {
         #[cfg(test)]
@@ -238,9 +258,37 @@ impl Capture {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_display_census_retries_one_change_and_discards_the_first_cut() {
+        let root = crate::host::staging::private_tempdir();
+        let mut capture = Capture::new(root.path(), Instant::now() + Duration::from_secs(3)).unwrap();
+        let mut calls = 0;
+        let result = capture.census(|cut| {
+            calls += 1;
+            if calls == 1 {
+                cut.witnesses.push((Key("old".into()), String::new(), Value::Null));
+                crate::platform::owner_only_dir(&root.path().join("bindings")).unwrap();
+            }
+            Ok(calls)
+        }).unwrap();
+        assert_eq!(result, 2);
+        assert!(capture.census_verified && capture.witnesses.is_empty());
+        let mut changes = 0;
+        let result = capture.census(|_| {
+            let folder = ["renames", "labels"][changes];
+            changes += 1;
+            crate::platform::owner_only_dir(&root.path().join(folder)).unwrap();
+            Ok(())
+        });
+        assert!(canonical_publication_pending(&result.unwrap_err()));
+        assert_eq!(changes, 2);
+        assert!(!capture.census_verified);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_route_arriving_after_the_first_of_two_final_checks_refuses_the_whole_cut() {
         let root = tempfile::tempdir().unwrap();

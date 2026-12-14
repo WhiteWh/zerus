@@ -5772,6 +5772,15 @@ Codex Send also check this conversation's native queue under the input
 lock. A manual Send appends behind an already accepted native item even
 after that item has left the Desktop queue. If the queue cannot be
 verified, the message waits. The owning host checks the terminal before input. A native draft or dialog stays intact on refusal.
+On Windows a host advertising terminal acceptance for a single Codex
+conversation can also deliver the oldest waiting message during a working
+turn or tool call. It checks the exact run, conversation, pending questions,
+earlier native input and empty composer before pasting. This works when a
+Node launcher owns the terminal. The desktop keeps the original request ID
+and checks the terminal receipt against the original payload. An uncertain
+submission blocks automatic replay. Separate native tasks still require
+their exact thread route.
+
 For other busy live Codex, Claude, Kimi, supported OpenCode or supported DeepSeek
 conversation, or one with earlier Zerus messages
 waiting, Send saves the message and its attachments in the local queue and
@@ -5803,6 +5812,13 @@ supported route. A confirmed refusal before input keeps the original request
 ID in the local queue. A ready session on an older computer still uses
 ordinary Send.
 After restarting, Desktop checks saved queues in the background.
+A message waiting in Zerus for 15 minutes requires individual confirmation
+in Activity before the desktop can offer it. The timer starts at the original
+enqueue time and survives restarts. A missing or invalid timestamp also
+requires review. Only the first message can be confirmed. Confirmation keeps
+the original text, attachments and request ID, and all readiness checks still
+apply. Restarting the desktop clears an unused confirmation. Messages already
+accepted by an agent and uncertain submissions keep their own delivery state.
 Messages can leave the queue while another session is selected or the editor is closed. The queue holds up to 16 messages, 80 KiB of text and
 20 MiB of files per session. The queue saves its messages and files separately
 from the editable draft so an older desktop can edit that draft during rollback.
@@ -6019,6 +6035,23 @@ forgets the paste before the Enter goes, so it never presses twice, and a
 draft the person typed or changed never matches ("The Terminal draft is not a
 paste Zerus delivered; nothing was sent"). A finished paste marks its own
 delivery's receipt `submitted` with `finished_by`.
+
+For an idle Windows Qwen session, an ordinary send can restore focus to a
+recognized empty, inactive composer. Zerus sends one End key, then verifies
+the run, conversation, process and focused prompt again before pasting.
+After the complete paste appears, Zerus waits for 650 ms of stable text
+before Enter. A lost acknowledgement never triggers another automatic Enter.
+
+For Qwen, an inline follow-up suggestion can be part of the focused empty
+composer. Guarded Send checks the complete composer before pasting, compares
+the pasted visual rows against Qwen's layout of the original text, and waits
+for the exact native `UserPromptSubmit` event before reporting the request
+submitted. An opaque `[Pasted Content … chars]` marker leaves the original
+request uncertain. It cannot identify the draft for automatic completion.
+When the full draft matches the original paste and terminal identity without
+inferring logical line breaks,
+`submit_own_paste` claims one completion attempt. Only native acceptance
+marks the original delivery submitted.
 
 In a team, a hand-out (or a stage hand-out) refused for a draft, dialog or
 unrecognized prompt first asks `submit_own_paste`. When the paste was Zerus's,
@@ -10597,6 +10630,546 @@ its checkboxes or changing the selection. Offline computers retain their last
 known session inventory; live-work filters still require current work evidence.
 
 <a id="accounts"></a>
+
+### Scoped project tools
+
+`hgs @host project-tool call --json` reads one v1 request on stdin with
+`schema` set to 1, a fresh `request_id` UUID, `session` (name, run,
+conversation and machine IDs), `project` (ID and executor root), `tool`,
+`arguments` and `limits` (`timeout_ms` and `max_bytes`). The session's
+adapter supplies the identities and uses logical project paths in its tool
+interface. Each call is limited to 16 KiB of request data, 5 seconds of tool
+execution and 32 KiB of result data. The read-only adapter enforces the tool
+deadline.
+
+Operators pair an origin and executor in owner-private
+`project-tools-v1.json` under each computer's hgs configuration directory.
+The document has `schema` set to 1 and `outbound` and `inbound` arrays. Each
+entry contains `peer_alias`, `peer_machine_id`, `project` (`id` and `root`),
+`tools` and `key`. Both ends use the same project ID, canonical executor
+directory and Base64-encoded 32-byte random key. Each end pins the other
+computer's native machine ID. On the executor, `peer_alias` is the configured
+agent peer. On the agent, it labels the executor for the explicit CLI command.
+The executor resolves the grant directory locally. Removing the inbound
+entry or tool revokes the grant for subsequent calls.
+
+The project computer opens the existing Windows Zerus peer broker with SSH
+host-key verification. Its connection carries ordinary session traffic and
+negotiates project-tool traffic. The agent verifies the executor's keyed
+offer against fresh challenges from both computers before opening a local
+user-only pipe for callers. This pipe accepts the same account's Medium
+client when the SSH broker runs at High integrity. The client verifies the
+connected pipe's owner SID, protected owner-only access list and Medium
+mandatory label before exchanging any data. Before signing a
+request, the caller verifies the indexed native session, its live process
+and run, and its exact project assignment. Actual tool calls also verify
+the conversation. Native process
+ancestry or verified Zerus session-host job membership proves the caller.
+The protocol trusts each owning OS account and its private Zerus state.
+
+Success exits 0. Refusal exits 2 and includes the original request ID if
+it could be parsed. A transport failure exits 3. An unavailable lane requires
+a project-side broker connection through normal session traffic. After proof
+transmission begins, a lost result leaves the request outcome unknown. The
+executor's request ledger prevents a duplicate ID from running twice.
+
+#### Native project context and registered tools
+
+Qwen and Claude Code receive a run-local `zerus_project` MCP entry for an
+explicitly assigned managed project with an outbound grant. An explicit
+native `--mcp-config` takes precedence. Discovery verifies the exact native
+run and project over the authenticated peer connection. A call also
+requires the current conversation. Qwen continues to support Phase 1 grants.
+[Qwen MCP configuration](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/)
+[Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+The MCP initialization guide points to `project_context` for logical roots
+and capabilities. `project_instructions` reads `QWEN.md` for Qwen or
+`CLAUDE.md` for Claude, with `AGENTS.md` as a fallback. This uses an existing
+file-read grant on the exact checkout. The agent can page through the
+instructions and open discovered skill folders with the registered file
+tools. The context also reports an enabled CodeLore atlas and configured
+SocratiCode tools where present. Executor connection settings remain local.
+
+Use SocratiCode for semantic discovery and `file_search` for a known symbol.
+Read the current source through `file_read` before using its revision with
+`file_edit`. Review `file_diff` and use `job_list`, `job_start` and
+`job_status` for the registered check. The root name and relative path refer
+to the executor's selected working copy.
+
+The first discovery page can be reused when the authenticated executor
+confirms its revision. A profile or catalog change refreshes discovery.
+Every invocation checks the current grant even when a client still displays
+an older listing. `project_context` also accepts `if_revision` and reports
+when the logical context is unchanged.
+
+For Phase 1 grants, put `project-tool-mcp-v1.json` in the owner-private
+hgs configuration directory. Its `schema` is 1 and its `registrations` array
+holds one entry per granted project. Each entry includes the following fields.
+
+- `project` carries the same logical ID and canonical root as the inbound grant.
+- `command` is an absolute executable and `args` holds its fixed arguments.
+  Zerus starts the stdio MCP process in the verified project root.
+- `provider_tool` names the existing read-only tool on that MCP process.
+- `tool` carries the granted logical `name`, the `description`, and the object
+  `inputSchema` Qwen sees.
+- `allowed_arguments` is the exact approved input object. `result_fields`
+  lists the scalar keys Zerus may return from the provider's
+  `structuredContent`.
+
+Discovery confirms the provider advertises the registered tool. Each call
+rechecks the current registration and grant before starting the provider.
+Removing the registration revokes subsequent calls. Provider startup,
+response size and execution time are bounded. The operator can use a local
+MCP wrapper for provider-specific routing and result projection.
+
+#### Managed project capability profiles
+
+In the desktop application, open **Projects**, select the exact checkout on
+its owning computer, and open **Project tools**. The panel verifies the
+catalog project, computer and directory before showing or changing the profile.
+Review a native JSON import before installing it. The editor shows logical
+capabilities and named folder permissions. Transport credentials and existing
+private arguments remain in the native registry.
+
+From **Session access**, pair an existing direct Windows peer over its Zerus
+connection. Review the checkout, capability scope and exact live run before
+granting access. The executor checks that run and project again on every
+invocation. Revoking a run removes access from the next invocation. Pairing
+alone never grants a run access.
+
+Use `hgs project-tool profile put --json` from an owner terminal on the project
+computer. The input is one profile. Its `project_id` is the existing logical
+project ID used by the catalog. The profile pins the local computer and the
+exact canonical checkout. The input names `checkout`, a `primary_root` inside
+it, and optional `extra_roots` as a map of logical names to absolute paths.
+The file identity of each directory is checked before use.
+
+The `mcp`, `cli`, and `applications` objects map registration names to
+configuration. Each entry selects a logical `root`, either `primary` or an
+extra root name. CLI jobs and registered application profiles are documented
+below. An MCP entry has a `transport` object with `kind` set to
+`stdio` and an absolute `command`, optional `args` and `env`, or `kind` set
+to `http` (also `streamable_http`) with `url` and optional `headers`. Keep
+headers, environment values and endpoints in the owner-private profile. An
+optional stdio `fixed_read` uses `provider_tool`, the logical `tool` descriptor,
+`allowed_arguments` and `result_fields` just as the Phase 1 runner does.
+
+Use **Project tools → Session access** to upgrade an existing fixed pairing.
+Choose the agent computer and select **Upgrade pairing**. The project
+computer's verified connection and the existing pair key authenticate the
+upgrade for those two computers and that project. Zerus updates its private
+pairing records and keeps the key.
+
+For a first pairing, open **Session access** on the computer that owns the
+registered checkout, choose the verified agent computer and select **Pair
+computer**. On the receiving desktop, open the same project in **Projects**
+and choose **Incoming Project tools pairings**. Review the project computer ID
+and the checkout. Enter the code displayed by the project desktop and approve.
+Return to the project desktop and select **Check pairing**. The code expires
+after five minutes or five incorrect entries. Either desktop can cancel a
+pending request. The confirmed pair uses the project computer's existing
+verified connection. The receiver needs the shared project and checkout in
+its catalog to review the request. Code display and approval require the
+active, unlocked Windows desktop on the corresponding computer.
+
+Select the session, review its exact current run and confirm access to grant
+that run the registered tools. Zerus keeps the canonical checkout on the
+project computer and the logical project ID on the agent computer. The
+separate session grant controls use of the managed profile. Existing grants
+for projects without a managed profile continue to use the Phase 1 registry.
+
+In **Session access**, **Find worktrees** lists existing checkouts from the
+registered Git repository. Choose a checkout and review the exact session run
+before confirming. **Project checkout** selects the registered default.
+The shared profile resolves checkout-local roots, executables, launch
+arguments, instructions and skills in the selected worktree. Job artifacts,
+file receipts, application launches and provider sessions are tracked for
+that worktree. The project computer verifies the Git common directory,
+checkout directory and Git metadata identities on each request.
+For a Zerus-owned checkout it also checks the recorded ownership. Requests
+to moved, missing or replaced checkouts are refused.
+Worktree grants are stored separately from default grants. An R6 rollback can
+still use default grants. Worktree-bound runs require the workspace-aware executor.
+
+On the Windows project computer, a Team draft can give a Qwen or Claude
+member on an already paired computer a **Worktree on the project
+computer**. Choose an existing verified worktree or explicitly choose
+**Create worktree**. The member's **Launch folder on the agent computer**
+is a separate ordinary folder. The Team creates new worktrees through
+Zerus on the project computer when its approved member starts.
+
+For an existing worktree, **Agent session** can attach an exact running
+session in the same catalog project whose own native startup installed
+Zerus Project Tools for this peer. Create team or the owner's Team plan
+approval authorizes the exact member run against the reviewed worktree.
+A started member receives tasks only after Zerus verifies its live run,
+native adapter, project membership and worktree grant. An uncertain
+launch keeps the original reservation so an exact late result can
+settle it. A busy catalog delays admission and Zerus retries the same run.
+If admission was interrupted, use **Session access** to review the original
+run and its assigned worktree. After confirming access there, retry the
+undelivered Team task to have Zerus verify the existing grant. The task remains
+queued until the exact run and grant are confirmed.
+
+On Windows, if a previous Team worker still holds the lock while exiting,
+desktop startup waits in the background for up to six minutes. It starts a
+worker only after the lock is released and a Team still needs one. A new
+Quit cancels the handover. The session host and its terminals stay running.
+
+Before the first hand-out, a stopped member can resume the same conversation.
+In **Session access**, select the resumed run and grant its original worktree,
+then retry the pending task. Zerus checks the native session ID, launch,
+conversation, project, peer and checkout again. A different conversation
+requires a new review. Recovery never grants access from the previous run.
+
+For a Qwen member with Project Tools access, the terminal receives a short
+Team instruction containing the team and attempt IDs. Run the supplied
+`hgs team current --json` command in that session. The project computer
+checks the peer, run, conversation, project, worktree, branch and open
+assignment. It returns the original handout in `messages[0].text`, its
+starting revision in `starting_commit` and the matching `report` template.
+Read that handout before working. Keep its IDs when submitting the report.
+
+The lookup marks only that assignment read. Add `"peek": true` to inspect it
+without a read receipt. A lost reply can be fetched again while the attempt
+is open and the original message is retained. A changed run or closed
+attempt cannot retrieve an earlier assignment through this command.
+
+If delivery is uncertain, Zerus checks for an exact native submission
+receipt a limited number of times. These checks never type or press Enter.
+The terminal accepting the message does not mean the task has finished.
+A matching member report is still required. Existing unbound receipts
+remain unconfirmed. Update both computers before using this workflow.
+
+The Team prepares branches and accepted predecessor revisions in the
+member's verified worktree on the project computer. The attempt keeps
+the checkout, branch and starting revision. A scoped member uses
+`hgs team run`, `hgs team commit`, and `hgs team report` from the native
+session over its existing Project Tools connection. Zerus runs
+authorized templates on the project computer. A run verifies its
+revision when the commit stays the same and tracked files are clean both
+before and after execution. Review and integration use the reported
+revision. A review return keeps the member's worktree and branch for
+rework. Dirty tracked files block branch preparation and reporting.
+Stale checkout or branch bindings block scoped work.
+
+If a scoped report reply is lost, keep the original request ID. A repeated
+request with the same ID and payload returns the stored receipt. To check
+without resubmitting, call `hgs team recover --json` with the team, attempt,
+a fresh `request_id` and the original report's `original_request_id`.
+A completed report returns `status: completed` and `operation: report`.
+An unknown outcome is not permission to send a replacement.
+
+After submission, `hgs team current --json` returns the report status and
+`report_revision` instead of a fresh report template. To deliberately edit
+an editable report, use a new request ID and pass that revision as
+`replace_report`. A stale revision is refused. For a busy project catalog
+Zerus waits briefly before admission and can return `catalog_busy`. It does
+not retry a dispatched operation on a lost reply.
+
+To recover an interrupted Team attempt, pause the member and stop its
+previous session. Open **Attach replacement session** from the member
+menu and choose an already running session on the paired agent computer.
+Zerus verifies the native run, project, original checkout and branch.
+Confirmation transfers the exact grant and preserves the open attempt and
+its delivery receipt. The original hand-out stays in Team's records.
+
+From the attached session, use `hgs team recover --json` with the Team
+and attempt IDs, a fresh `request_id` and the `original_request_id`.
+This reads the original file mutation, application start, registered job
+or Team template receipt. For a file mutation you can supply a stable
+`request_id` to the tool before the call. A result marked **unknown**
+means the original effect could not be confirmed. A previous run's
+unsettled template or registered job holds conflicting work in its
+checkout. Receipt lookup remains available. The original exact
+requester or the owner can request registered job cancellation. The
+checkout guard stays in place until the job has a terminal receipt.
+
+A scoped report records the exact commit and its starting revision. To
+attach a registered job, pass its UUID as `result_job` when reporting.
+The job must belong to the attempt and have completed on the reported
+revision. The Team report can open its bounded diff and job log and
+download a fresh declared artifact of up to 256 KiB. The owner, assigned
+reviewer and current QA stage can open the result from their authorized
+Team session. The original report keeps its receipt after rework. A
+changed artifact or checkout makes that download unavailable. The next
+report identifies its own job and artifacts.
+
+**Team ? Builds** shows registered project jobs and scoped Team templates
+with their participant, attempt, agent run, project computer, and checkout.
+Open **Details and log** for a bounded tail and the exit result. The owner can
+request cancellation of the exact registered job. Readiness failures appear
+under **Project blockers** with the reported reason.
+
+A registered lifecycle tool can signal a native dialog through
+MCP progress. It must echo the active progress token and set
+params._meta["zerus/native_confirmation"] to "waiting". Zerus uses the
+verified application, checkout, and request that received the signal.
+**Waiting for you** directs the owner to the native dialog on the project
+computer. Tool failures and readiness timeouts appear as blockers.
+
+Use **Share with worktrees** on a named external folder to make it available
+from alternate checkouts. Shared folders are checked against the project's
+worktrees. Registered Python scripts run in the selected checkout. Inline
+Python is available for the default checkout.
+
+For a Streamable HTTP registration, choose **Shared service** for a
+workspace-independent endpoint or **Checkout route** for worktree-specific
+routing. To discover an application endpoint, select its registered
+application. Its readiness probe reports `state`, `binding`, `pid`, and the
+numeric loopback `endpoint` when ready. On the Windows project computer,
+Zerus verifies the checkout, live process and TCP listener ownership before
+opening that endpoint directly. Explicit checkout routes can be included in a
+reviewed profile import under `workspace.http` and shared folder names under
+`workspace.shared_roots`. For example:
+
+```json
+{
+  "workspace": {
+    "shared_roots": ["sdk"],
+    "http": {
+      "logs": {"mode": "shared"},
+      "editor_api": {"mode": "checkout", "application": "editor"},
+      "reports": {"mode": "checkout", "routes": {"D:/example/checkout-a": "http://127.0.0.1:8800/mcp"}}
+    }
+  }
+}
+```
+
+An application route verifies any configured override against the endpoint
+from its readiness probe. Missing routes appear by registration name in tool
+discovery. Registration edits refresh the discovery revision.
+
+- `hgs project-tool profile show --json` reads an object with `project_id`.
+- `hgs project-tool profile grant --json` reads `project_id` and `session`
+  with `machine_id`, exact `name` and `run_id`. Grant the current run from
+  the paired peer. The authenticated connection still proves the live
+  session and its exact project at every request.
+- `hgs project-tool profile revoke --json` reads `project_id`, `kind`
+  (`mcp`, `cli`, `application`, `file` for a root's file permissions, or
+  `root` for a named extra root) and the
+  registration `name`. The next request uses the new profile revision.
+
+The owner can inspect the private profile on the project computer. Agent
+discovery exposes logical project and root names together with the allowed
+tool schemas. For example, a tool schema can use `primary:sample.txt` as a
+logical path. Distinct logical project IDs maintain distinct root identities
+and grants even when their display names match.
+
+#### Full registered MCP servers
+
+A managed MCP registration exposes the server's complete published tool
+catalog unless it specifies `fixed_read`. Set `disabled: true` to keep the entry
+in the profile while denying discovery and invocation. Optional
+`overrides.tools` maps an upstream tool name to `disabled`, `name`, `title`,
+or `description`. An optional `timeout_ms` sets the invocation budget for
+that named upstream tool, up to 180 seconds. Unlisted tools keep the
+25-second default. Zerus assigns stable names under the registration so two
+servers can publish the same upstream name. Schemas, annotations, arguments,
+structured content and errors travel through the proxy. Qwen applies its
+normal confirmation rules.
+
+A full registration negotiates MCP on the project computer and holds a
+provider session scoped to the peer, project and exact native run. With
+Streamable HTTP it uses the endpoint's HTTP session ID if supplied, accepts
+JSON and event-stream replies, and sends the negotiated protocol version.
+Discovery and ordinary reads use bounded requests and deadlines of at most
+25 seconds. Before calling a registered tool, the agent gets its current
+budget from the executor over the existing authenticated broker. Long calls
+get up to 25 seconds to prepare the provider and then the owner's full
+invocation budget. The generated Qwen configuration leaves room for the
+exchange and keeps native confirmation enabled. A disconnect after dispatch
+leaves the outcome unknown under the original request ID.
+Discovery accepts upstream cursors and pages the combined catalog. When the
+catalog changes, a caller can restart an expired page sequence. The native
+MCP bridge sends list-change notifications after checking the current
+registration and catalog. [MCP transport and session lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+
+The bridge forwards published prompts, resources and resource templates from
+servers that declare those capabilities. Resource URIs and links carry their
+registration in a `zerus-mcp://` URI and route back to the original provider
+URI. The provider keeps its configured process rights. File permissions
+restrict file tools separately.
+
+To register a locally installed SocratiCode server, use a normal stdio entry
+with `adapter: "socraticode"`. Put its local launcher, embedding and index
+configuration in the registration and select `primary` with the checkout as
+the primary root. Zerus pins the provider's project selector to that checkout
+and uses SocratiCode's path-derived index key for each worktree. [SocratiCode project and worktree indexing](https://github.com/giancarloerra/socraticode#shared-index-across-git-worktrees)
+
+Use
+`codebase_status` on that registration to see index readiness and `file_search`
+while the index is catching up or unavailable. With read permission,
+supported `codebase_search` results include logical `root`, `path`,
+`start_line` and `line_count` values ready for `file_read`.
+
+#### Registered CLI jobs
+
+The project owner can name jobs in the managed profile's `cli` object. A job
+selects `root` and either an absolute `executable` with fixed `args`, or a
+fixed Windows `script` path relative to that root. Windows batch recipes
+accept their registered filename with no caller arguments. Executable
+recipes can declare ordered `parameters` with a `name` and a `kind` object.
+Supported kinds are `{"type":"boolean"}`, `{"type":"string"}`,
+`{"type":"integer","min":1,"max":8}`, and
+`{"type":"choice","values":["debug","release"]}`. Each declared parameter
+gets one argv entry. Free strings are limited to 1,024 bytes and cannot start
+with a flag or response-file prefix. Use choices for owner-approved flags.
+Choose parameters suited to the executable's own
+argument handling. The process keeps its configured rights.
+
+A recipe can set an owner-local `env` map, a `timeout_seconds` value from 1
+to 14,400 seconds, and a list of declared `artifacts` relative to its root.
+The default time limit is 1,800 seconds. The worker checks the registered
+directory and program again before execution. Profiles and raw launch plans
+stay on the project computer.
+
+Use `job_list` for the logical names and typed argument schemas. If the reply has
+a non-null `next_after`, pass that value as `after` for the next page. Start a
+job with `job_start` using `job`, a canonical `request_id` UUID and an
+`args` object. The response carries the durable `job_id`. Reusing the same
+UUID and arguments returns the original job. A request with an uncertain
+outcome remains reserved. Use `job_status` with either `job_id` or the original
+`request_id` to recover its state.
+
+The job result includes elapsed time, a bounded log, the exit result and
+readiness. A job is ready when its command succeeds and the declared artifact
+files can be checked inside the registered root. Each checked artifact carries
+its logical root, relative path and whether its file identity, size or
+modification time changed during the job. A failed command keeps its exit
+status and diagnostic tail. Use `job_cancel` with the same lookup fields to
+ask the detached worker to stop its own process tree. The same peer, project,
+native run and conversation must own the job.
+
+#### Registered Python
+
+A CLI recipe can use a `python` object in place of its executable or batch
+script. In `script` mode, name an absolute `interpreter` and a `script`
+relative to the registered root. The worker opens the exact script inside
+that root and passes the recipe's fixed and typed arguments as argv.
+`job_list` reports the script's logical path.
+
+In `inline` mode, the owner selects an interpreter and may set
+`max_source_bytes`, from 1 to 65,536 bytes. The default is 16,384 bytes.
+The job schema then includes a required `source` argument. The worker
+passes the source through stdin and uses the same timeout, output,
+artifact checks and durable request receipt as a registered script.
+These modes run with the configured process account's existing rights.
+
+An enabled MCP server can bind one published Python tool to a registered
+application with `overrides.tools.<upstream_tool>.python_application`.
+The value is the logical application registration name. Before calling
+the tool, Zerus verifies the current readiness probe, live PID and birth
+identity, account, and exact project argument. Changing or revoking the
+application is enforced before every call. The application list shows
+the logical names of its bound MCP Python tools.
+
+For adapter authors, negotiate
+`capabilities.experimental["zerus/application-binding"] = {"version":1}`.
+A bound call carries a broker-supplied `_meta["zerus/application-binding"]`
+with `version`, the logical `application`, the OS `pid` and kernel `birth`
+identity, and `binding_sha256`. The digest uses the canonical binding
+path in UTF-8. Windows uses slashes and folds ASCII case. The adapter
+must check these against its own live in-app instance before executing
+code and return a protocol refusal for a mismatch. A successful result
+must echo that binding in the same private metadata field. Zerus checks
+the echo and returns only the logical verified application name in its
+place. An unverified reply after dispatch leaves the outcome unknown.
+The separately registered native editor close and save actions keep their
+existing MCP behavior.
+
+#### Registered project applications
+
+The owner can register an application with a fixed executable and argv, or on
+Windows a fixed batch script relative to its registered root. Set `binding`
+to a project file relative to that root, or `.` for the root itself. Set
+`process_name` to the application image basename. The live process must
+carry the exact binding as an absolute command argument. For executable
+registrations, enter the absolute binding as a separate **Launcher argument**.
+The owner edit form loads the saved arguments in order. Edit or remove each
+value separately, or choose **Clear arguments** before saving an empty list.
+Spaces and line breaks within a value stay in that argument. Zerus checks the
+binding argument when registering an application,
+importing a profile, or changing the application's launcher, arguments or
+effective binding. Other registry edits
+can preserve an older application until the owner corrects its launcher.
+If an application draft is refused, the saved registration remains in place.
+The owner supplies a
+bounded local `probe` command. Its stdout returns one JSON object with
+`state: "absent"` or `state: "ready"`. A ready probe also returns the live
+`pid` and the exact absolute `binding`. Zerus independently checks the
+process owner, birth identity, image and binding before accepting readiness.
+
+The `headless` mode launches in the broker's supported account context.
+On Windows, `interactive` requires the configured `desktop_sid` and the
+broker on that account's active input desktop. A mismatched account,
+inactive desktop or Session 0 produces `desktop_unavailable`.
+[Windows desktop input status](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw)
+
+Use `app_list` to get application names and their native MCP actions.
+`app_start` reuses a verified instance or coalesces concurrent starts into
+one recorded launch. Its optional `request_id` recovers the initial receipt.
+`app_status` checks current readiness. `app_wait_ready` waits up to eight
+seconds per request. Pass the original `launch_id` to wait on the exact
+launch. A starting response can be waited on again until the registered
+`startup_seconds` window expires. A wrong checkout, unavailable probe,
+startup failure, uncertain launch and readiness timeout have distinct
+statuses.
+
+An application can name `close` and `restart` in its `actions` object.
+Each action names the `server` registration and its upstream `tool`.
+Use those registered MCP tools for their native save and confirmation
+behavior.
+
+#### Working files in registered roots
+
+The owner can add a `file_access` object to a managed profile. Each key is
+`primary` or a registered extra root name, and its value contains independent
+`read`, `write` and `delete` booleans. Omitted permissions default to false.
+These grants apply to Zerus file tools. Registered MCP and application
+processes retain their own approved environment and rights.
+
+File tools take `root` and a slash-separated relative `path`. Use `.` as a
+folder path for a root listing or search. Zerus pins the selected directory
+identity on the project computer. It opens child entries without following
+links and refuses reparse points, path traversal and alternate data streams.
+Git metadata and temporary publication names are reserved.
+
+- `file_list` returns a bounded set of entries with logical paths and reports
+  when the scan was partial.
+- `file_search` accepts a `query`, optional `regex`, file `pattern` using
+  `*`, `?` or `**`, and up to three lines of `context`. It returns one-based
+  line numbers and byte columns. The reply reports partial scans.
+- `file_read` returns a UTF-8 line range and its file revision. Use
+  `start_line` and `line_count` to select the range.
+- `file_create` publishes `text` to a new name. `file_edit` replaces one
+  exact `old` occurrence with `new` against an observed `revision`.
+  `file_rename` takes `revision` and a relative `to` in the same root.
+  `file_delete` takes `revision` and requires the root's delete grant.
+- `file_diff` compares the checked working-file bytes with that path's
+  committed blob against Git HEAD. Git runs outside the checkout for the
+  text comparison so a working-tree filter cannot run through this tool.
+
+Mutation results carry the request ID, logical root and paths, and the
+established revision or deleted revision. For an uncertain submission,
+`file_receipt` reads its recorded outcome using `root` and `request_id` in
+the same granted run. An unconfirmed intent reports an unknown outcome.
+Reissuing its request ID can never run the mutation again.
+
+On Windows, an edit locks the checked file against concurrent writes and
+renames, then moves that exact version under a reserved recovery name. The
+next rename publishes the flushed replacement only when the working name is
+free. The working name can be briefly absent between the two renames. An
+editor that claims it during that interval keeps its save.
+
+A failed or interrupted edit can report `recovery` in its receipt. The
+`previous_path` and `proposed_path` are reserved, root-relative names for
+owner inspection. Either name can be absent depending on where the edit
+stopped. `previous_revision` identifies the checked original. Zerus keeps
+the retained files for review after a conflict or an uncertain outcome. It
+cleans up the retained original after recording a completed edit. Review the
+current working file and any retained files before making another edit.
 
 ### Accounts
 

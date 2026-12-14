@@ -669,7 +669,12 @@ pub(in crate::state) fn allows_hook(record: &Value, event: &Value) -> bool {
             string(event, "hook_event_name"),
             "UserPromptSubmit" | "UserPromptQueued" | "TurnStarted"
         )
-        && hook_text(string(record, "agent"), event) == receipt["submitted_text"].as_str()
+        && if record["agent"] == "qwen" && receipt["qwen_binding"].is_object() {
+            event["prompt"].as_str()
+                .is_some_and(|prompt| super::qwen::same_prompt(string(&receipt, "submitted_text"), prompt))
+        } else {
+            hook_text(string(record, "agent"), event) == receipt["submitted_text"].as_str()
+        }
 }
 
 /// The caller holds Root and the selected record. Only acceptance changes;

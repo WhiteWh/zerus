@@ -59,7 +59,7 @@ fn text<'a>(input: &'a Value, key: &str) -> &'a str {
 
 /// How many active teams a status or an adoption looks at (C1): the indexed
 /// Planning/Running/Paused query, bounded, never every stored team.
-const ACTIVE_TEAMS: i64 = 1000;
+pub(super) const ACTIVE_TEAMS: i64 = 1000;
 
 /// C6: whether this CLI runs in the session of the sub-team's parent lead.
 fn parent_lead_calls(store: &Store, team: &Team) -> anyhow::Result<bool> {
@@ -641,6 +641,7 @@ pub(crate) fn strip_stage_facts(value: &mut Value) {
             for attempt in attempts {
                 if let Some(attempt) = attempt.as_object_mut() {
                     attempt.remove("report_files");
+                    attempt.remove("qwen_handout");
                 }
             }
         }
@@ -773,6 +774,14 @@ pub(crate) fn bound_status_with(value: &mut Value, team: &Team, full_tasks: bool
                 object.remove("output");
                 object.remove("prepare");
             }
+            if value["attempts"].as_array().is_some_and(|attempts| attempts.iter().any(|attempt| {
+                let report = &attempt["report"];
+                report["result"].is_object() || report["replaced"].as_array().is_some_and(|old| {
+                    old.iter().any(|old| old["result"].is_object())
+                })
+            })) {
+                value["has_review_results"] = json!(true);
+            }
             let Some(attempts) = value.get_mut("attempts").and_then(|attempts| attempts.as_array_mut()) else { continue };
             // Task #57: the Team tab reads the attempt count and the last
             // attempt; an earlier one is its number, id and state. Its report,
@@ -796,6 +805,12 @@ pub(crate) fn bound_status_with(value: &mut Value, team: &Team, full_tasks: bool
             }
             for attempt in attempts {
                 if let Some(report) = attempt.get_mut("report").and_then(|report| report.as_object_mut()) {
+                    report.remove("result");
+                    if let Some(previous) = report.get_mut("replaced").and_then(Value::as_array_mut) {
+                        for old in previous.iter_mut().filter_map(Value::as_object_mut) {
+                            old.remove("result");
+                        }
+                    }
                     if let Some(text) = report.get("text").and_then(|text| text.as_str()) {
                         let clipped = clip(text, REPORT_TEXT);
                         report.insert("text".into(), json!(clipped));
@@ -1287,6 +1302,13 @@ pub(super) fn view_phased(
     // (A5, spec section 6).
     if let Some(members) = value["members"].as_array_mut() {
         for (member, value) in team.members.iter().zip(members) {
+            if let Some(entry) = value.as_object_mut() {
+                entry.remove("project_tools_approval");
+                entry.remove("project_tools_run");
+                if let Some(workspace) = super::project_workspace::status_view(member) {
+                    entry.insert("project_workspace".into(), workspace);
+                }
+            }
             value["host_shared"] = json!(shared.contains(&member.id));
             value["queue"] = json!(member_queue(team, &member.id));
             // Task 278: what it waits on, with each job's start (task #6 moved
@@ -1353,6 +1375,10 @@ pub(super) fn view_phased(
     // is flagged, not silently accepted. The team's `project` is the GUI's group
     // name (N36), so the folders themselves decide what is outside.
     if let Some(members) = value["members"].as_array_mut() {
+        let state_root = super::super::state_root();
+        let (project_builds, project_blockers) = if team.members.iter().any(|member| member.project_tools.is_some()) {
+            (crate::project_tool::activity::builds(&state_root, team), crate::project_tool::activity::blocker_view(&state_root, team))
+        } else { Default::default() };
         let team_facts = super::dispatcher::folder_facts(&team.folder);
         let mut cache: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
         cache.insert(team.folder.clone(), team_facts.clone());
@@ -1373,7 +1399,10 @@ pub(super) fn view_phased(
             // Task 115: the member's state from the session state contract, so
             // `hgs team status` and the member card say Waiting for you while
             // its approval or question is open, not busy.
-            let (state, reason) = crate::state::session_state::member_state(member);
+            let interaction = project_blockers.iter().find(|row| row["member_id"] == member.id && row["status"] == "owner");
+            let (state, reason) = if project_builds.contains_key(&member.id) || interaction.is_some() {
+                crate::state::session_state::member_state_with_project_activity(member, project_builds.get(&member.id), interaction)
+            } else { crate::state::session_state::member_state(member) };
             entry["session_state"] = json!(state);
             entry["state_reason"] = reason.unwrap_or(Value::Null);
             // Task 209: while its context is being compacted the member says so
@@ -2235,9 +2264,16 @@ fn owner_change(store: &mut Store, op: &str, value: &Value) -> anyhow::Result<Va
     let team = store.load(&team_id)?.context("Unknown team")?;
     let tree = tree_around(&team, &mut |id| store.load(id))?;
     ops::ensure_tree_sessions(&team, &tree, added_sessions(&team, op, &filled))?;
+    let reviews = if store.receipt(&request, value)?.is_none() {
+        super::project_workspace::review(&team, op, &filled, &Actor::Human)?
+    } else {
+        Default::default()
+    };
     super::plan::with_prerequisites_read(&team, op, &filled, || {
         store.mutate(Some((&request, value)), &team_id, None, |team, events| {
-            ops::apply(team, op, &filled, &Actor::Human, &BTreeSet::new(), events)
+            let result = ops::apply(team, op, &filled, &Actor::Human, &BTreeSet::new(), events)?;
+            super::project_workspace::apply_reviews(team, &reviews)?;
+            Ok(result)
         })
     })
 }
@@ -3509,7 +3545,18 @@ pub(crate) fn commit_in_team(team: &Team, member_id: &str, input: &Value) -> any
     let member = team.member(member_id).context("Unknown member")?;
     let message = text(input, "message").trim().to_owned();
     ensure!(!message.is_empty() && message.chars().count() <= 4000, "A commit message is required (at most 4000 characters)");
-    let folder = super::dispatcher::member_folder_path(team, member)?;
+    let attempt_id = text(input, "attempt");
+    let open_task = team.tasks.iter().find(|task| {
+        task.open_attempt().is_some_and(|attempt| attempt.member == member_id
+            && (attempt_id.is_empty() || attempt.id == attempt_id))
+    });
+    let open = open_task.and_then(|task| task.open_attempt());
+    let scoped = member.project_tools.is_some();
+    let folder = if scoped {
+        super::project_workspace::active_folder(team, member, open.context("The Team member has no open attempt")?)?
+    } else {
+        super::dispatcher::member_folder_path(team, member)?
+    };
     ensure!(
         !folder.is_empty() && folder != team.folder,
         "Zerus commits in the member's own folder, not the team's{}",
@@ -3521,16 +3568,15 @@ pub(crate) fn commit_in_team(team: &Team, member_id: &str, input: &Value) -> any
     );
     // U48: with a branch per task, the member's open task's branch is its team
     // branch while that attempt is open.
-    let attempt_id = text(input, "attempt");
-    let open_task = team.tasks.iter().find(|task| {
-        task.open_attempt().is_some_and(|attempt| attempt.member == member_id && (attempt_id.is_empty() || attempt.id == attempt_id))
-    });
-    let branch = open_task
-        .and_then(|task| super::dispatcher::task_branch(team, task.id, member_id))
+    let branch = open.and_then(|attempt| attempt.workspace.as_ref().map(|scope| scope.branch.clone()))
+        .or_else(|| open_task.and_then(|task| super::dispatcher::task_branch(team, task.id, member_id)))
         .unwrap_or_else(|| format!("team/{}/{}", &team.id[..8.min(team.id.len())], super::dispatcher::tag(&member.id)));
     let paths: Vec<String> = input["paths"].as_array().into_iter().flatten().filter_map(|path| path.as_str()).map(str::to_owned).collect();
     for path in &paths {
         ensure!(!path.is_empty() && !path.starts_with('/') && !path.split(['/', '\\']).any(|part| part == ".."), "A commit path must stay inside the member's folder");
+        if scoped {
+            ensure!(super::project_workspace::relative_file(&folder, path), "A commit path must stay inside the verified worktree");
+        }
     }
     let result = super::dispatcher::commit_in(&folder, &branch, &message, &paths)?;
     if result["status"] != "committed" {
@@ -4612,7 +4658,7 @@ fn status_lists_sessions(status: TeamStatus) -> bool {
 
 /// The live sessions of this computer and its peers, as the dispatcher reads
 /// them (F7, F8).
-fn live_sessions() -> anyhow::Result<Vec<super::dispatcher::Seen>> {
+pub(super) fn live_sessions() -> anyhow::Result<Vec<super::dispatcher::Seen>> {
     #[cfg(test)]
     if let Some(found) = LIVE_SESSIONS.with(|sessions| sessions.borrow().clone()) {
         return Ok(found);
@@ -4632,6 +4678,16 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn live_sessions_override(sessions: Option<Vec<super::dispatcher::Seen>>) {
     LIVE_SESSIONS.with(|slot| *slot.borrow_mut() = sessions);
+}
+
+#[cfg(test)]
+pub(crate) fn swap_member_fixture(input: &Value) -> anyhow::Result<Value> {
+    mutation_command("swap-member", input, false)
+}
+
+#[cfg(test)]
+pub(crate) fn review_result_fixture(input: &Value) -> anyhow::Result<Value> {
+    run("result", input, false)
 }
 
 #[cfg(test)]
@@ -4791,7 +4847,13 @@ fn adopted_session(team: &Team, member: &Member, teams: &[Team], sessions: &[sup
         run_id: if session.run_id.is_empty() { found.run_id.clone() } else { session.run_id.clone() },
         conversation_id: if session.conversation_id.is_empty() { found.conversation_id.clone() } else { session.conversation_id.clone() },
     };
-    let worktree = member.folder == MemberFolder::Worktree;
+    let scoped = member.project_tools.is_some();
+    if scoped {
+        ensure!(found.agent == member.agent && found.run_id == session.run_id
+            && !session.conversation_id.is_empty() && found.conversation_id == session.conversation_id,
+            "The selected Team session's native binding changed");
+    }
+    let worktree = !scoped && member.folder == MemberFolder::Worktree;
     if worktree {
         // Git runs on this computer; a session elsewhere cannot be checked, so
         // it is refused with that reason instead of a wrong "not a repository" (L5).
@@ -4803,7 +4865,22 @@ fn adopted_session(team: &Team, member: &Member, teams: &[Team], sessions: &[sup
         );
         ensure!(same_repository(&found.cwd, &team.folder), "{}'s folder {} is not the team's repository", session.name, found.cwd);
     }
-    Ok(Adopted { session, directory: found.cwd.clone(), worktree })
+    let directory = if scoped && !found.launch_dir.is_empty() { &found.launch_dir } else { &found.cwd };
+    Ok(Adopted { session, directory: directory.clone(), worktree })
+}
+
+pub(super) fn verify_replacement<'a>(
+    store: &Store, team: &Team, member: &Member, target: &SessionRef,
+    sessions: &'a [super::dispatcher::Seen],
+) -> anyhow::Result<&'a super::dispatcher::Seen> {
+    let mut selection = member.clone();
+    selection.session = Some(target.clone());
+    adopted_session(team, &selection, &store.active_teams(ACTIVE_TEAMS)?, sessions)?;
+    let mut matching = sessions.iter().filter(|seen| seen.host == target.host && seen.name == target.name
+        && seen.run_id == target.run_id && seen.conversation_id == target.conversation_id && seen.live);
+    let seen = matching.next().context("The replacement session is no longer live")?;
+    ensure!(matching.next().is_none(), "The exact replacement session is ambiguous");
+    Ok(seen)
 }
 
 /// Adopts the existing sessions a plan or a new member names (F8): the session
@@ -6018,15 +6095,7 @@ fn team_run_in(folder: &std::path::Path, input: &Value, wait: bool, wait_seconds
         "template":template,"args":input["args"].clone(),"task":task.id,"input":input});
     let path = super::outbox::push(folder, &request)?;
     if use_grant {
-        let mut store = Store::open(false)?;
-        let release = team.full_tests_grant.as_ref().map(|grant| grant.release.clone()).unwrap_or_default();
-        store.mutate(None, &team.id, None, |team, events| {
-            if team.full_tests_grant.is_some() {
-                team.full_tests_grant = None;
-                events.push(Event::new("full_tests_grant_used", json!({"release":release})));
-            }
-            Ok(Value::Null)
-        })?;
+        consume_full_run(&team)?;
     }
     // Task #23 of team c536f0e5 (owner, 2026-11-23): waiting for the run is a
     // park on it; Zerus gives the task back with its exit code.
@@ -6046,6 +6115,19 @@ fn team_run_in(folder: &std::path::Path, input: &Value, wait: bool, wait_seconds
     })))
 }
 
+pub(super) fn consume_full_run(team: &Team) -> anyhow::Result<()> {
+    let mut store = Store::open(false)?;
+    let release = team.full_tests_grant.as_ref().map(|grant| grant.release.clone()).unwrap_or_default();
+    store.mutate(None, &team.id, None, |team, events| {
+        if team.full_tests_grant.is_some() {
+            team.full_tests_grant = None;
+            events.push(Event::new("full_tests_grant_used", json!({"release":release})));
+        }
+        Ok(Value::Null)
+    })?;
+    Ok(())
+}
+
 /// N4: the answer while a runner still holds the claim.
 fn running_note(request_id: &str) -> Value {
     json!({"status":"running","request_id":request_id,
@@ -6055,7 +6137,7 @@ fn running_note(request_id: &str) -> Value {
 /// U62 (#715): the templates that run a whole suite when nothing narrows them.
 /// A QtTest binary is one suite, a piece the map names; cargo-test without a
 /// filter, binary or package and the Android unit tests run everything.
-fn full_test_run(template: &str, args: &Value) -> bool {
+pub(super) fn full_test_run(template: &str, args: &Value) -> bool {
     let empty = |key: &str| text(args, key).is_empty();
     // Task 53: the run hgs test affected prints for a crate names its tests in
     // `filters` (with skips and the crate's manifest), not in `filter`: a
@@ -6082,7 +6164,7 @@ fn full_estimate(folder: &std::path::Path, team: &Team) -> String {
 
 /// U62 (#715): whether a full run may start; true when it spends the owner's
 /// one-time grant. Pure, so the refusal is tested without a store.
-fn check_full_run(team: &Team, folder: &std::path::Path) -> anyhow::Result<bool> {
+pub(super) fn check_full_run(team: &Team, folder: &std::path::Path) -> anyhow::Result<bool> {
     use crate::state::teams::model::FullTests;
     let policy = team.settings.full_tests;
     if policy == FullTests::Allowed {
@@ -6225,6 +6307,50 @@ fn intake(input: &Value) -> anyhow::Result<Value> {
         let label = ops::intake_label(team, key).context("Unknown or revoked intake key for this team")?;
         ops::apply(team, "intake", input, &Actor::Intake(label), &BTreeSet::new(), events)
     })
+}
+
+// Keep the per-command Team and Store out of the shared debug dispatch frame.
+#[inline(never)]
+fn builds_command(input: &Value) -> anyhow::Result<Value> {
+    let team = Store::open(false)?.load(text(input, "team"))?.context("Unknown team")?;
+    let mut view = super::broker::builds_view(&team, super::super::now());
+    view["project_activity"] = crate::project_tool::activity::view(&super::super::state_root(), &team)?;
+    Ok(view)
+}
+
+#[inline(never)]
+fn project_job_cancel_command(input: &Value) -> anyhow::Result<Value> {
+    let (dsh, session, run) = caller_identities();
+    owner_caller(input, caller_record().is_some(), dsh.is_some(), session.is_some(), run.is_some())?;
+    let team = text(input, "team");
+    let attempt = text(input, "attempt");
+    ensure!(canonical_uuid(team) && canonical_uuid(attempt) && canonical_uuid(text(input, "job")),
+        "Cancellation names the exact Team, attempt and job");
+    crate::project_tool::activity::cancel(&super::super::state_root(), team, attempt,
+        uuid::Uuid::parse_str(text(input, "job"))?)
+}
+
+#[inline(never)]
+fn result_command(input: &Value) -> anyhow::Result<Value> {
+    let store = Store::open(false)?;
+    let team = store.load(text(input, "team"))?.context("Unknown Team")?;
+    let caller = actor(&team, "result", input)?;
+    super::review_results::read(&store, &team, &caller, input)
+}
+
+#[inline(never)]
+fn recover_command(input: &Value) -> anyhow::Result<Value> {
+    let store = Store::open(false)?;
+    let team = store.load(text(input, "team"))?.context("Unknown Team")?;
+    let id = text(input, "attempt");
+    ensure!(canonical_uuid(id), "The request needs an exact Team attempt");
+    let (task, attempt) = team.tasks.iter().find_map(|task| {
+        task.open_attempt().filter(|attempt| attempt.id == id).map(|attempt| (task, attempt))
+    }).context("The Team attempt is no longer open")?;
+    let caller = actor(&team, "recover", input)?;
+    ensure!(caller.reviews(&team, &attempt.member), "Only an authorized reviewer can read this attempt from the project computer");
+    let member = team.member(&attempt.member).context("Unknown Team member")?;
+    super::project_execution::recover(&super::project_workspace::config()?, &team, member, task, attempt, input)
 }
 
 fn run(op: &str, input: &Value, wait: bool) -> anyhow::Result<Value> {
@@ -6406,10 +6532,10 @@ fn run(op: &str, input: &Value, wait: bool) -> anyhow::Result<Value> {
         "spans" => spans_view(input),
         "profile" => profile_view(input),
         // #756: the build broker's state per shared folder, for the Builds tab.
-        "builds" => {
-            let team = Store::open(false)?.load(text(input, "team"))?.context("Unknown team")?;
-            Ok(super::broker::builds_view(&team, super::super::now()))
-        }
+        "builds" => builds_command(input),
+        "project-job-cancel" => project_job_cancel_command(input),
+        "result" => result_command(input),
+        "recover" => recover_command(input),
         "current" => current(input),
         "look" => look(input),
         // Task 133: a member's own pulse, and the team's pulses.
@@ -6455,6 +6581,14 @@ pub(crate) fn view(op: &str, input: &Value) -> anyhow::Result<Value> {
     run(op, input, false)
 }
 
+fn hide_handout_receipts(task: &mut Value) {
+    if let Some(attempts) = task.get_mut("attempts").and_then(Value::as_array_mut) {
+        for attempt in attempts.iter_mut().filter_map(Value::as_object_mut) {
+            attempt.remove("qwen_handout");
+        }
+    }
+}
+
 fn status_command(input: &Value) -> anyhow::Result<Value> {
     // Task #5 (team ede724c4): where a status's time goes; over SLOW_MS
     // it is one slow-calls line naming its phases.
@@ -6472,7 +6606,9 @@ fn status_command(input: &Value) -> anyhow::Result<Value> {
     }
     if let Some(task) = input.get("task") {
         let task = task.as_u64().and_then(|task| u32::try_from(task).ok()).filter(|task| *task > 0).context("A positive task id is required")?;
-        return store.task(text(input, "team"), task);
+        let mut detail = store.task(text(input, "team"), task)?;
+        hide_handout_receipts(&mut detail);
+        return Ok(detail);
     }
     let mut team = store.load(text(input, "team"))?.context("Unknown team")?;
     phases.mark("load");
@@ -6594,6 +6730,91 @@ fn status_command(input: &Value) -> anyhow::Result<Value> {
     Ok(value)
 }
 
+// A settings change needs none of these snapshots. In debug builds, keeping
+// them in mutation_command would still reserve stack for every change.
+#[inline(never)]
+fn scoped_replacement(store: &Store, team_id: &str, input: &Value) -> anyhow::Result<bool> {
+    let team = store.load(team_id)?;
+    Ok(team.as_ref().and_then(|team| team.member(text(input, "member")))
+        .is_some_and(|member| member.project_tools.is_some()))
+}
+
+// U54: one owner action moves every member whose session really
+// runs on from_account, of the requested agent, the lead included.
+// A same-provider move keeps the conversation through U53's switch;
+// a member whose switch does not confirm stays where it is and the
+// answer names why.
+#[inline(never)]
+fn prepare_bulk_swap(store: &Store, team_id: &str, filled: &mut Value) -> anyhow::Result<()> {
+    let team = store.load(team_id)?.context("Unknown team")?;
+    ensure!(!team.members.iter().any(|member| member.project_tools.is_some()
+        && (filled["members"].as_array().is_some_and(|ids| ids.iter().any(|id| *id == member.id))
+            || member.id == text(filled, "member"))),
+        "Use an approved Team Project Tools launch or attach for a replacement");
+    let from = text(filled, "from_account").to_owned();
+    let to = text(filled, "to_account").to_owned();
+    ensure!(!to.is_empty(), "A bulk swap needs to_account");
+    let provider = text(filled, "provider").to_owned();
+    let sessions = live_sessions()?;
+    let ids = bulk_swap_members(&team, &sessions, &from, &provider);
+    ensure!(!ids.is_empty(), format!("No member of team {} runs on account {from}", team.name));
+    let mut moved = Vec::new();
+    let mut fresh = Vec::new();
+    let mut notes = Vec::new();
+    let mut failed = Vec::new();
+    for id in &ids {
+        let member = team.member(id).context("Unknown member")?;
+        let Some(session) = member.session.as_ref().filter(|session| session.host.is_empty() && !session.name.is_empty()) else {
+            failed.push(json!({"member":id,"error":"the member has no local session to move"}));
+            continue;
+        };
+        // A deterministic request id makes a replayed bulk swap
+        // the same U53 request, never a second switch.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!("{}:{}:{}", text(filled, "request_id"), id, to).as_bytes());
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        let request = uuid::Uuid::from_bytes(bytes).to_string();
+        match switch_member_account(&session.name, &to, &request) {
+            Ok(receipt) if receipt["status"] == "switched" => moved.push(id.clone()),
+            Ok(receipt) => match retire_old_session(&session.name, &from) {
+                Ok(note) => {
+                    fresh.push(id.clone());
+                    notes.push(json!({"member":id,"note":format!("the account switch is {}; {note}", switch_status(&receipt))}));
+                }
+                Err(wait) => failed.push(json!({"member":id,"error":format!("the account switch is {}; {wait}", switch_status(&receipt))})),
+            },
+            Err(error) => match retire_old_session(&session.name, &from) {
+                Ok(note) => {
+                    fresh.push(id.clone());
+                    notes.push(json!({"member":id,"note":format!("{error}; {note}")}));
+                }
+                Err(wait) => failed.push(json!({"member":id,"error":format!("{error}; {wait}")})),
+            },
+        }
+    }
+    ensure!(!moved.is_empty() || !fresh.is_empty(), format!("No member of team {} could move to account {to}", team.name));
+    fill_bulk_swap(filled, &moved, &fresh, notes, failed, &to);
+    Ok(())
+}
+
+#[inline(never)]
+fn project_tool_reviews(
+    store: &Store,
+    op: &str,
+    input: &Value,
+    filled: &Value,
+    parent_lead: bool,
+) -> anyhow::Result<std::collections::BTreeMap<String, crate::project_tool::team::Approved>> {
+    let needs_review = matches!(op, "approve" | "add-member") || (op == "draft" && filled["action"] == "create");
+    if !needs_review || store.receipt(text(input, "request_id"), input)?.is_some() {
+        return Ok(Default::default());
+    }
+    let team = store.load(text(input, "team"))?.context("Unknown team")?;
+    let caller = if parent_lead { Actor::ParentLead } else { actor(&team, op, filled)? };
+    super::project_workspace::review(&team, op, filled, &caller)
+}
+
 /// A team change (`MUTATIONS`). Task #45 (team ede724c4): its own function,
 /// for the same reason as `status_command`.
 #[inline(never)]
@@ -6621,6 +6842,11 @@ fn mutation_command(op: &str, input: &Value, wait: bool) -> anyhow::Result<Value
     // U54: a renamed session's member keeps its team record in step, so
     // commands after the rename match it by name again.
     follow_session_rename(&mut store, team_id, caller_record().as_ref())?;
+    if op == "swap-member" && input["session"].is_object() && scoped_replacement(&store, team_id, input)? {
+        let (dsh, session, run) = caller_identities();
+        owner_caller(input, caller_record().is_some(), dsh.is_some(), session.is_some(), run.is_some())?;
+        return super::project_workspace::replace(&mut store, input);
+    }
     let mut filled = input.clone();
     // C1: a caller can never hand in a verified owner word; only the
     // check below fills it, from the lead's own session.
@@ -6643,57 +6869,8 @@ fn mutation_command(op: &str, input: &Value, wait: bool) -> anyhow::Result<Value
             object.remove("owner_word");
         }
     }
-    // U54: one owner action moves every member whose session really
-    // runs on from_account, of the requested agent, the lead included.
-    // A same-provider move keeps the conversation through U53's switch;
-    // a member whose switch does not confirm stays where it is and the
-    // answer names why.
     if op == "swap-member" && !text(&filled, "from_account").is_empty() {
-        let from = text(&filled, "from_account").to_owned();
-        let to = text(&filled, "to_account").to_owned();
-        ensure!(!to.is_empty(), "A bulk swap needs to_account");
-        let provider = text(&filled, "provider").to_owned();
-        let team = store.load(team_id)?.context("Unknown team")?;
-        let sessions = live_sessions()?;
-        let ids = bulk_swap_members(&team, &sessions, &from, &provider);
-        ensure!(!ids.is_empty(), format!("No member of team {} runs on account {from}", team.name));
-        let mut moved = Vec::new();
-        let mut fresh = Vec::new();
-        let mut notes = Vec::new();
-        let mut failed = Vec::new();
-        for id in &ids {
-            let member = team.member(id).context("Unknown member")?;
-            let Some(session) = member.session.as_ref().filter(|session| session.host.is_empty() && !session.name.is_empty()) else {
-                failed.push(json!({"member":id,"error":"the member has no local session to move"}));
-                continue;
-            };
-            // A deterministic request id makes a replayed bulk swap
-            // the same U53 request, never a second switch.
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(format!("{}:{}:{}", text(&filled, "request_id"), id, to).as_bytes());
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&digest[..16]);
-            let request = uuid::Uuid::from_bytes(bytes).to_string();
-            match switch_member_account(&session.name, &to, &request) {
-                Ok(receipt) if receipt["status"] == "switched" => moved.push(id.clone()),
-                Ok(receipt) => match retire_old_session(&session.name, &from) {
-                    Ok(note) => {
-                        fresh.push(id.clone());
-                        notes.push(json!({"member":id,"note":format!("the account switch is {}; {note}", switch_status(&receipt))}));
-                    }
-                    Err(wait) => failed.push(json!({"member":id,"error":format!("the account switch is {}; {wait}", switch_status(&receipt))})),
-                },
-                Err(error) => match retire_old_session(&session.name, &from) {
-                    Ok(note) => {
-                        fresh.push(id.clone());
-                        notes.push(json!({"member":id,"note":format!("{error}; {note}")}));
-                    }
-                    Err(wait) => failed.push(json!({"member":id,"error":format!("{error}; {wait}")})),
-                },
-            }
-        }
-        ensure!(!moved.is_empty() || !fresh.is_empty(), format!("No member of team {} could move to account {to}", team.name));
-        fill_bulk_swap(&mut filled, &moved, &fresh, notes, failed, &to);
+        prepare_bulk_swap(&store, team_id, &mut filled)?;
     }
     // Task 162: planning inside the approved goal is no card.
     if op == "propose" {
@@ -6850,10 +7027,12 @@ fn mutation_command(op: &str, input: &Value, wait: bool) -> anyhow::Result<Value
             }
         }
     };
+    let reviews = project_tool_reviews(&store, op, input, &filled, parent_lead)?;
     let mut receipt = match super::dispatcher::with_git_answers(prefetch, || store.mutate(Some((request, input)), team_id, revision, |team, events| {
         let actor = if parent_lead { Actor::ParentLead } else { actor(team, op, &filled)? };
         let before = team.clone();
         let result = ops::apply(team, op, &filled, &actor, &BTreeSet::new(), events)?;
+        super::project_workspace::apply_reviews(team, &reviews)?;
         if rules_changed(&before, team, op) {
             if let Some(word) = rules_word(&before, input, &actor)? {
                 team.record_owner_word(word.event, "the team's iron rules");
@@ -7115,6 +7294,8 @@ pub(crate) fn dispatch(args: &[String]) -> Result<i32> {
         // N4/N3: the catalog's owner path applies the same agent-session rule.
         let human = catalog_owner(&input).map_err(|error| error.to_string())?;
         super::catalog::run(&operation, &input, human)
+    } else if let Some(result) = super::project_execution::client(&operation, &input, wait) {
+        result
     } else {
         run(&operation, &input, wait)
     }

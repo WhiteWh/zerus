@@ -726,6 +726,12 @@ pub(crate) struct Member {
     /// The folder on the member's computer; empty for the team's folder.
     #[serde(default)]
     pub directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_tools: Option<crate::project_tool::team::Selection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_tools_approval: Option<crate::project_tool::team::Approved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_tools_run: Option<super::project_workspace::RunReceipt>,
     #[serde(default)]
     pub session: Option<SessionRef>,
     /// U32: how the member joined on the owner's verified word:
@@ -1294,6 +1300,8 @@ pub(crate) struct MergeEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
     pub folder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<super::project_workspace::Work>,
     pub at: f64,
     /// Who accepted it, and whether that was the owner.
     pub by: String,
@@ -2003,6 +2011,8 @@ pub(crate) struct Report {
     /// removes, read by Zerus from the member's folder (bloat guard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<super::review_results::ReportResult>,
 }
 
 /// A report text that a member's real report replaced (A6).
@@ -2010,6 +2020,8 @@ pub(crate) struct Report {
 pub(crate) struct ReplacedReport {
     pub text: String,
     pub at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<super::review_results::ReportResult>,
 }
 
 /// A member's question to the lead about its open attempt (A3): one message
@@ -2207,12 +2219,28 @@ pub(crate) struct PrepareStep {
     pub reason: String,
 }
 
+/// Private evidence for a compact Qwen hand-out. Only the original send's
+/// wire digest and exact recipient survive, never a second copy of its text.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct QwenHandout {
+    pub recipient: SessionRef,
+    pub machine_id: String,
+    pub session_id: String,
+    pub digest: String,
+    pub check_at: f64,
+    pub checks: u8,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Attempt {
     pub n: u32,
     /// The hand-off's request id.
     pub id: String,
     pub member: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<super::project_workspace::Work>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen_handout: Option<Box<QwenHandout>>,
     #[serde(default)]
     pub state: AttemptState,
     /// U46: what Zerus did to the member before this hand-out - the context
@@ -4272,7 +4300,7 @@ mod tests {
                         text: "Done".into(),
                         at: 1792939600.0,
                         captured: true,
-                        replaced: vec![ReplacedReport { text: "Building and running...".into(), at: 1792939550.0 }],
+                        replaced: vec![ReplacedReport { text: "Building and running...".into(), at: 1792939550.0, result: None }],
                         ..Default::default()
                     }),
                     ..Default::default()

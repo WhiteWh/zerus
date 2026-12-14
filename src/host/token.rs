@@ -6,7 +6,9 @@
 use super::protocol::Integrity;
 use std::{
     io,
+    mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr,
 };
 use windows_sys::Win32::{
     Foundation::{LocalFree, ERROR_NO_TOKEN, HANDLE},
@@ -17,10 +19,11 @@ use windows_sys::Win32::{
     },
     System::{
         JobObjects::IsProcessInJob,
-        RemoteDesktop::ProcessIdToSessionId,
+        RemoteDesktop::*,
+        StationsAndDesktops::*,
         Threading::{
-            GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcessToken,
-            OpenThreadToken,
+            GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId,
+            OpenProcessToken, OpenThreadToken,
         },
     },
 };
@@ -182,7 +185,9 @@ impl Token {
 /// process reads Zerus state but may not write it, and the session host keeps
 /// it out; an unreadable token counts as not sandboxed, so nothing changes.
 pub fn below_medium() -> bool {
-    Token::current().and_then(|token| token.integrity()).is_ok_and(|level| level.rid < Integrity::MEDIUM)
+    Token::current()
+        .and_then(|token| token.integrity())
+        .is_ok_and(|level| level.rid < Integrity::MEDIUM)
 }
 
 /// Task #28: lowers this process's own primary token to Low integrity, the
@@ -195,7 +200,14 @@ pub fn lower_current_to_low() -> io::Result<()> {
     };
     let mut token = std::ptr::null_mut();
     // SAFETY: the current-process pseudo handle; `token` receives a new handle.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT | TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_DEFAULT | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: OpenProcessToken returned a handle that nothing else owns.
@@ -207,13 +219,23 @@ pub fn lower_current_to_low() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // SE_GROUP_INTEGRITY
-    let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 } };
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0x20,
+        },
+    };
     // SAFETY: `sid` is the valid SID converted above.
     let size = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + unsafe { GetLengthSid(sid) };
     // SAFETY: `label` and the SID it points to outlive the call; the token has
     // TOKEN_ADJUST_DEFAULT.
     let done = unsafe {
-        SetTokenInformation(token.as_raw_handle() as HANDLE, TokenIntegrityLevel, (&label as *const TOKEN_MANDATORY_LABEL).cast(), size)
+        SetTokenInformation(
+            token.as_raw_handle() as HANDLE,
+            TokenIntegrityLevel,
+            (&label as *const TOKEN_MANDATORY_LABEL).cast(),
+            size,
+        )
     };
     let error = io::Error::last_os_error();
     // SAFETY: ConvertStringSidToSidW allocated `sid` with LocalAlloc.
@@ -248,6 +270,89 @@ pub fn windows_session() -> io::Result<u32> {
     let mut session = 0;
     // SAFETY: plain call with an out pointer to a local.
     if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(session)
+}
+
+/// Only the active interactive window station and its default desktop can
+/// start a GUI for this Windows logon. An SSH or service desktop cannot.
+fn object_name(handle: HANDLE) -> Option<String> {
+    let mut name = [0u16; 128];
+    let mut bytes = 0;
+    if handle.is_null()
+        || unsafe {
+            GetUserObjectInformationW(handle, UOI_NAME, name.as_mut_ptr().cast(), 256, &mut bytes)
+        } == 0
+        || !(2..=256).contains(&bytes)
+        || !bytes.is_multiple_of(2)
+    {
+        return None;
+    }
+    let name = &name[..bytes as usize / 2];
+    if name.last() != Some(&0) {
+        return None;
+    }
+    String::from_utf16(&name[..name.len() - 1]).ok()
+}
+pub(crate) fn interactive_desktop_session() -> Option<u32> {
+    let id = windows_session().ok()?;
+    if id == 0 {
+        return None;
+    }
+    let (mut data, mut bytes) = (ptr::null_mut(), 0);
+    if unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            id,
+            WTSConnectState,
+            &mut data,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let state = if !data.is_null() && bytes as usize == size_of::<WTS_CONNECTSTATE_CLASS>() {
+        Some(unsafe { ptr::read_unaligned(data.cast::<WTS_CONNECTSTATE_CLASS>()) })
+    } else {
+        None
+    };
+    if !data.is_null() {
+        unsafe { WTSFreeMemory(data.cast()) };
+    }
+    if state != Some(WTSActive)
+        || object_name(unsafe { GetProcessWindowStation() })?.as_str() != "WinSta0"
+        || object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) })?.as_str() != "Default"
+    {
+        return None;
+    }
+    Some(id)
+}
+/// The normal interactive desktop must also be receiving input. A locked
+/// session can still be reported as active by Remote Desktop Services.
+pub(crate) fn active_desktop_session() -> Option<u32> {
+    let session = interactive_desktop_session()?;
+    let mut input = 0i32;
+    let mut bytes = 0;
+    // SAFETY: the current thread desktop is borrowed. UOI_IO writes a BOOL
+    // into this four-byte buffer and returns its length separately.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            GetThreadDesktop(GetCurrentThreadId()),
+            UOI_IO,
+            (&mut input as *mut i32).cast(),
+            size_of::<i32>() as u32,
+            &mut bytes,
+        )
+    };
+    (ok != 0 && bytes as usize == size_of::<i32>() && input != 0).then_some(session)
+}
+
+pub(crate) fn process_session(pid: u32) -> io::Result<u32> {
+    let mut session = 0;
+    // SAFETY: the kernel writes the session ID into this local value.
+    if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(session)

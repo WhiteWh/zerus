@@ -538,6 +538,7 @@ export function waitingKindLabel(item: Pick<TeamWaitingItem, "kind" | "action">)
     case "plan_draft": return tr("Plan");
     case "report_escalated": return tr("Report");
     case "permission_escalated": return tr("Permission");
+    case "project_confirmation": return tr("Application confirmation");
     case "owner_word_asked": return tr("Your word");
     case "task_waits_owner": return tr("Held task");
     case "team_finished": return tr("All decided");

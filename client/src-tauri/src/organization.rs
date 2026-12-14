@@ -739,6 +739,10 @@ impl Organization {
     /// `m_organization`, which New session copies, SessionsWindow.cpp:2923):
     /// at most [`swarm::FOLDERS`], read under the hub's lock without `hgs`.
     /// An unknown project, or no state yet, has none.
+    pub(crate) fn project_tool_run(&self, alias: &str, key: &str, run: &str) -> Option<Value> {
+        self.0.pump.project_tool_run(alias, key, run)
+    }
+
     pub fn project_folders(&self, project: &str) -> Vec<Folder> {
         let hub = self.lock();
         hub.sync

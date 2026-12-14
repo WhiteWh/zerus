@@ -13,6 +13,38 @@ use zerus_client_core::send::{BlockFacts, block_reason};
 use zerus_client_core::{Action, Outcome, Target, ViewRow};
 
 const CHECK_INTERVAL: f64 = 3.0;
+const AUTO_OFFER_SECONDS: f64 = 15.0 * 60.0;
+const CONFIRM_UNAVAILABLE: &str = "Check the current session and the first waiting message before confirming.";
+
+pub(super) struct Confirmation {
+    request_id: String,
+    target: Target,
+    route_revision: u64,
+    confirmed_at: f64,
+    started: std::time::Instant,
+}
+
+fn recent(at: Option<f64>, now: f64) -> bool {
+    at.and_then(outbox::enqueue_time).is_some_and(|at| {
+        outbox::enqueue_time(now).is_some() && (0.0..AUTO_OFFER_SECONDS).contains(&(now - at))
+    })
+}
+
+impl Composer {
+    fn offer_in_time(&self, entry: &Entry, now: f64, route_revision: u64) -> bool {
+        recent(entry.queued_at, now) || self.outbox_confirmation.as_ref().is_some_and(|approval| {
+            approval.request_id == entry.request_id
+                && approval.route_revision == route_revision
+                && approval.target == entry.target
+                && recent(Some(approval.confirmed_at), now)
+                && approval.started.elapsed().as_secs_f64() < AUTO_OFFER_SECONDS
+        })
+    }
+
+    pub(super) fn needs_confirmation(&self, entry: &Entry, now: f64, route_revision: u64) -> bool {
+        entry.state == State::Waiting && !self.offer_in_time(entry, now, route_revision)
+    }
+}
 const BUSY: &str = "The draft could not be queued. Its text is still in the editor.";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const RESTORE_UNAVAILABLE: &str = "Restore requires native delivery checks on this platform. The original is still in the Zerus queue.";
@@ -48,6 +80,13 @@ impl OutboxAdmission {
         let hub = self.composers.lock();
         let started = (!hub.closed
             && hub.outbox_route_revision == self.revision
+            && hub.composers.get(&self.original.draft_key).is_some_and(|c| {
+                c.offer_in_time(&self.original, self.composers.now(), self.revision)
+                    && c.outbox.first().is_some_and(|head| {
+                        head.state == State::Reserved && head.request_id == self.original.request_id
+                            && head.target == self.original.target
+                    })
+            })
             && self
                 .composers
                 .listed_outbox_row(&self.original)
@@ -96,6 +135,7 @@ pub struct QueuePreview {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EntryView {
     pub request_id: String,
+    pub requires_confirmation: bool,
     pub run_id: String,
     pub conversation_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -269,15 +309,18 @@ fn preview(entry: &Entry) -> String {
 }
 
 pub(super) fn view(
-    entries: &[Entry],
+    composer: &Composer,
     key: &str,
     context: Option<&super::send::Context>,
+    now: f64,
+    route_revision: u64,
 ) -> Vec<EntryView> {
-    entries
+    composer.outbox
         .iter()
         .enumerate()
         .map(|(index, entry)| EntryView {
             request_id: entry.request_id.clone(),
+            requires_confirmation: composer.needs_confirmation(entry, now, route_revision),
             run_id: entry.target.run_id.clone(),
             conversation_id: entry.target.conversation_id.clone(),
             queued_at: entry.queued_at,
@@ -397,6 +440,14 @@ fn supported_agent(agent: &str) -> bool {
 
 fn codex_work_phase(phase: Option<&str>) -> bool {
     matches!(phase, Some("working" | "tool" | "compacting"))
+}
+
+// The owning Windows host advertises terminal admission only for a single
+// Codex task. A remote desktop must follow that proof, not its own platform.
+fn codex_terminal_offer(details: &Value) -> bool {
+    details["terminal_native_accept_supported"] == true
+        && details["codex_manual_turn_send"] == true
+        && details["codex_idle_outbox_supported"] == false
 }
 
 /// A Waiting entry came from the saved FIFO. An immediate ordinary send
@@ -590,7 +641,7 @@ impl Composers {
             && !ctx.ordinary_input_held(hub)
             && self.guarded_send_details(&ctx.row, &target, details)
         {
-            if details["codex_ordered_manual_turn_send"] == true {
+            if details["codex_ordered_manual_turn_send"] == true || codex_terminal_offer(details) {
                 return ManualSend::TryNow;
             }
             return ManualSend::Direct;
@@ -813,11 +864,13 @@ impl Composers {
         });
     }
 
-    pub(super) fn outbox_waiting(hub: &Hub) -> bool {
+    pub(super) fn outbox_waiting(&self, hub: &Hub) -> bool {
+        let now = std::cell::LazyCell::new(|| self.now());
         hub.outbox_scan.is_some() || hub.outbox_rescan_at.is_some() || hub.composers.iter().any(|(key, c)| {
             c.outbox
                 .first()
-                .is_some_and(|head| can_probe(head) && &head.draft_key == key)
+                .is_some_and(|head| can_probe(head) && &head.draft_key == key
+                    && !c.needs_confirmation(head, *now, hub.outbox_route_revision))
         })
     }
 
@@ -835,6 +888,7 @@ impl Composers {
         if hub.closed || hub.outbox_probe {
             return;
         }
+        let route_revision = hub.outbox_route_revision;
         let Some((key, c)) = hub
             .composers
             .iter_mut()
@@ -846,7 +900,8 @@ impl Composers {
                     && c.storage_error.is_none()
                     && c.outbox
                         .first()
-                        .is_some_and(|head| can_probe(head) && &head.draft_key == *key)
+                        .is_some_and(|head| can_probe(head) && &head.draft_key == *key
+                            && !c.needs_confirmation(head, now, route_revision))
             })
             .min_by(|(_, a), (_, b)| a.queue_check_at.total_cmp(&b.queue_check_at))
         else {
@@ -857,7 +912,6 @@ impl Composers {
         let entry = c.outbox[0].clone();
         let revision = c.outbox_revision;
         hub.outbox_probe = true;
-        let route_revision = hub.outbox_route_revision;
         drop(hub);
         let me = self.clone();
         (self.0.deps.spawn)(Box::new(move || {
@@ -1053,7 +1107,7 @@ impl Composers {
 
     fn entry_ready(&self, entry: &Entry, row: &ViewRow, details: &Value) -> bool {
         if row.agent == "codex" && !entry.delivery_in_composer
-            && !(details["codex_busy_outbox_supported"] == true
+            && !(details["codex_busy_outbox_supported"] == true && !codex_terminal_offer(details)
                     && codex_work_phase(row.phase.as_deref())
                 || idle_codex_queue(entry, row, details))
         {
@@ -1107,8 +1161,13 @@ impl Composers {
         let idle = phase == Some("idle") && details["phase"] == "idle" && details["activity"] == "idle";
         let questions_clear = details["pending_questions_complete"] == true
             && details["pending_questions"].as_array().is_some_and(Vec::is_empty);
-        let codex_queue = row.agent == "codex" && codex_work_phase(phase)
-            && codex_work_phase(details["phase"].as_str()) && details["activity"] == "busy"
+        let codex_phase = |phase| if codex_terminal_offer(details) {
+            matches!(phase, Some("working" | "tool"))
+        } else {
+            codex_work_phase(phase)
+        };
+        let codex_queue = row.agent == "codex" && codex_phase(phase)
+            && codex_phase(details["phase"].as_str()) && details["activity"] == "busy"
             && details["codex_busy_outbox_supported"] == true && questions_clear;
         let interrupted = row.agent == "codex" && phase == Some("interrupted")
             && details["phase"] == "interrupted" && details["activity"] == "unknown"
@@ -1144,7 +1203,8 @@ impl Composers {
         let Some(c) = hub.composers.get_mut(&key) else {
             return;
         };
-        if c.busy()
+        if c.needs_confirmation(&entry, self.now(), hub.outbox_route_revision)
+            || c.busy()
             || c.queue_writing
             || c.uncertain
             || c.outbox.first() != Some(&entry)
@@ -1215,7 +1275,12 @@ impl Composers {
         if !ready {
             return;
         }
-        if self.lock().outbox_route_revision != route_revision {
+        let permitted = {
+            let hub = self.lock();
+            hub.outbox_route_revision == route_revision && hub.composers.get(&key)
+                .is_some_and(|c| c.offer_in_time(&entry, self.now(), route_revision))
+        };
+        if !permitted {
             self.settle_head(key, entry, None);
             return;
         }
@@ -1226,7 +1291,11 @@ impl Composers {
                 self.settle_head(key, entry, None);
                 return;
             }
-            let action = if entry.state == State::Reserved && row.agent == "codex"
+            let action = if row.agent == "codex" && codex_terminal_offer(details)
+                && matches!(row.phase.as_deref(), Some("working" | "tool"))
+            {
+                Action::SendWhenNativeAccepts { text: entry.text.clone(), attachments: entry.attachments.clone() }
+            } else if entry.state == State::Reserved && row.agent == "codex"
                 && (row.phase.as_deref() == Some("idle") || codex_work_phase(row.phase.as_deref()))
                 && details["codex_ordered_manual_turn_send"] == true {
                 Action::SendToOrderedCodexTurn { text: entry.text.clone(), attachments: entry.attachments.clone() }
@@ -1421,6 +1490,15 @@ pub async fn composer_check_delivery(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn composer_confirm_waiting(
+    state: TauriState<'_, Composers>,
+    handle: u64,
+    request_id: String,
+) -> Result<super::ComposerView, String> {
+    state.confirm_waiting(handle, &request_id)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn composer_remove_waiting(
     state: TauriState<'_, Composers>,
     handle: u64,
@@ -1453,6 +1531,36 @@ impl Composers {
             selection_epoch: hub.selection_epoch, route_revision: hub.outbox_route_revision,
             queue_revision: c.outbox_revision, editor_revision: c.saves, clear,
         })
+    }
+
+    fn confirm_waiting(&self, handle: u64, request_id: &str) -> Result<super::ComposerView, String> {
+        let mut hub = self.lock();
+        let now = self.now();
+        let route_revision = hub.outbox_route_revision;
+        let ctx = self.context(&hub).ok_or(CONFIRM_UNAVAILABLE)?;
+        let c = Self::editable(&mut hub, handle).ok_or(CONFIRM_UNAVAILABLE)?;
+        let head = c.outbox.first().ok_or(CONFIRM_UNAVAILABLE)?;
+        if !ctx.online || !ctx.outbox_candidate() || ctx.awaiting_outbox_details
+            || c.key != ctx.key || c.queue_writing || c.outbox_damaged
+            || c.uncertain || c.storage_error.is_some() || head.draft_key != c.key
+            || head.request_id != request_id || !in_context(head, &ctx)
+            || !c.needs_confirmation(head, now, route_revision)
+            || self.listed_outbox_row(head).is_none() || outbox::enqueue_time(now).is_none()
+        {
+            return Err(CONFIRM_UNAVAILABLE.into());
+        }
+        c.outbox_confirmation = Some(Confirmation {
+            request_id: request_id.into(),
+            target: head.target.clone(),
+            confirmed_at: now,
+            route_revision,
+            started: std::time::Instant::now(),
+        });
+        c.queue_check_at = now;
+        let view = self.view_of(&hub, &ctx.key).ok_or(CONFIRM_UNAVAILABLE)?;
+        drop(hub);
+        self.outbox_changed();
+        Ok(view)
     }
 
     pub(super) fn skip_waiting_binding(&self, hub: &Hub) -> Option<QueueBinding> {

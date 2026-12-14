@@ -311,6 +311,11 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
     if allocation.is_some() && (resume_session_id.is_some() || expected.is_some() || replaces.is_some()) {
         return Err("A new launch identity cannot replace a saved resume identity".into());
     }
+    let team_project = nonempty_env("HGS_TEAM_PROJECT_TOOLS").map(|value| {
+        serde_json::from_str::<(String, uuid::Uuid)>(&value)
+            .map_err(|_| "Invalid Team Project Tools binding".to_owned())
+    }).transpose()?;
+    std::env::remove_var("HGS_TEAM_PROJECT_TOOLS");
     let requested_terminal = nonempty_env("HGS_TERMINAL_NAME");
     std::env::remove_var("HGS_TERMINAL_NAME");
     let fork_hint_revision = nonempty_env(agent_hint::FORK_REVISION_ENV);
@@ -325,7 +330,7 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
     let permission_override: Option<String>;
     // The launch's binding is written under the state lock; a fork's inherited
     // project waits until after it.
-    let (switch_project, fork_project, child_project, session_id) = {
+    let (switch_project, fork_project, child_project, session_id, id_layout) = {
         let _guard = lock(None)?;
         let (terminal, creation_terminal) = if let Some(layout) = creation {
             let config = creation_config
@@ -416,8 +421,14 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
         } else {
             "new"
         };
+        if team_project.is_some()
+            && (startup_kind != "new" || replaced.is_some() || allocation.is_none()
+                || nonempty_env("HGS_LAUNCH_ID").is_none())
+        {
+            return Err("Team Project Tools requires a fresh tracked launch".into());
+        }
         let switch_project = switch_project.filter(|_| replaced.is_none() && expected.is_none() && requested.is_none());
-        let infer_project = startup_kind == "new" && replaced.is_none() && switch_project.is_none()
+        let infer_project = team_project.is_none() && startup_kind == "new" && replaced.is_none() && switch_project.is_none()
             && nonempty_env("HGS_FORK_PARENT_ID").is_none();
         let mut record = started_record(Started {
             name: &name,
@@ -588,6 +599,13 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
         } else {
             write(&mut record)?;
         }
+        if let Some((project, executor)) = &team_project {
+            let config = crate::config::Config::load().map_err(|error| error.message)?;
+            crate::project_tool::check_team_peer(&config, project, *executor)
+                .map_err(|error| error.message)?;
+            crate::swarm::place_team_project_tools(&config, &name, string(&record, "session_id"), project)
+                .map_err(|error| error.to_string())?;
+        }
         // A launch that replaces a session in the ID layout without keeping
         // its ID (a retry, or a new session over a stopped one) is written at
         // the label's path. The replaced record goes once the new one is
@@ -621,6 +639,7 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
             fork_project,
             child_project,
             string(&record, "session_id").to_owned(),
+            storage::in_id_layout(&record),
         )
     };
     let by_id = creation == Some(launch_identity::Layout::Id);
@@ -700,8 +719,8 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
     std::env::set_var("HGS_SESSION_ID", &session_id);
     std::env::set_var("HGS_STATE_DIR", absolute_root()?);
     std::env::remove_var("HGS_EXPECTED_ID");
+    let config = crate::config::Config::load().map_err(|e| e.message)?;
     if !experimental {
-        let config = crate::config::Config::load().map_err(|e|e.message)?;
         let permission_mode = match permission_override.as_deref() {
             Some(mode) => mode.to_owned(),
             None => crate::accounts::permission_mode(&config,
@@ -747,6 +766,32 @@ pub(super) fn run(args: &[String], creation: Option<launch_identity::Layout>) ->
             }
         }
         eprintln!("hgs: tracking needs trusted hooks (review /hooks if prompted)");
+    }
+    // The native adapter reads this file during launch. Keep the original
+    // saved recipe and give a later run its own project-tool binding.
+    let _project_tools = match crate::project_tool::prepare_native(
+        &config, &agent, &name, &session_id, &token, id_layout, &mut base, &mut first,
+    ) {
+        Ok(launch) => launch,
+        Err(error) if team_project.is_some() => return Err(error.message),
+        Err(error) => {
+            eprintln!("hgs: project tools unavailable: {}", error.message);
+            None
+        }
+    };
+    let native_binding = _project_tools.as_ref().and_then(|launch| launch.managed_binding.as_ref());
+    if let Some((project, executor)) = &team_project {
+        if !native_binding.is_some_and(|binding| {
+            binding["project_id"] == *project && binding["executor"] == json!(executor)
+        }) {
+            return Err("The Team launch could not prepare its Zerus Project Tools adapter".into());
+        }
+    }
+    if let Some(binding) = native_binding {
+        let _guard = lock(None)?;
+        let mut record = read_own_run(&name, &token)?.ok_or("session changed while preparing project tools")?;
+        record["project_tools_native"] = binding.clone();
+        write(&mut record)?;
     }
     let theme = claude_theme::Ticket::new(&agent, &session_id, &token);
     #[cfg(any(target_os = "linux", target_os = "macos"))]

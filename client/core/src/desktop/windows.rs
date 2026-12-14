@@ -552,19 +552,121 @@ pub fn probe_ui_request_at(
     configuration: &str,
     until: Instant,
 ) -> Option<(Peer, ui_requests::Reply)> {
-    let request = ui_requests::query(attempt)?;
+    probe_ui_request_checked(name, attempt, configuration, until).ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiProbeRefusal {
+    Unavailable,
+    UnverifiedSource,
+}
+
+/// Diagnostic refinement only. The existing verified hello and retained peer
+/// are still required, and a dirty or unknown build never returns evidence.
+pub fn probe_ui_request_checked(
+    name: &str,
+    attempt: &str,
+    configuration: &str,
+    until: Instant,
+) -> Result<(Peer, ui_requests::Reply), UiProbeRefusal> {
+    let request = ui_requests::query(attempt).ok_or(UiProbeRefusal::Unavailable)?;
     let Raw::Live(Some(bytes), peer) = exchange(name, &request, until, true, None) else {
-        return None;
+        return Err(UiProbeRefusal::Unavailable);
     };
-    let reply: ui_requests::Reply = serde_json::from_slice(&bytes).ok()?;
-    (reply.hello.identity_matches(attempt, configuration) && reply.request.attempt == attempt)
-        .then_some((peer, reply))
+    let reply: ui_requests::Reply =
+        serde_json::from_slice(&bytes).map_err(|_| UiProbeRefusal::Unavailable)?;
+    if reply.request.attempt != attempt {
+        return Err(UiProbeRefusal::Unavailable);
+    }
+    if reply.hello.identity_matches(attempt, configuration) {
+        return Ok((peer, reply));
+    }
+    if reply.hello.matches_without_source_state(attempt, configuration) {
+        return Err(UiProbeRefusal::UnverifiedSource);
+    }
+    Err(UiProbeRefusal::Unavailable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+
+    #[test]
+    fn startup_frontend_proof_requires_clean_build_over_a_live_windows_pipe() {
+        let builds: [super::super::Build; 2] = match std::env::var_os("ZERUS_STARTUP_IMAGE_EVIDENCE") {
+            Some(path) => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
+            None => [
+                super::super::Build {
+                    version: "0.49.0".into(), source_commit: "a".repeat(40), source_dirty: Some(false),
+                },
+                super::super::Build {
+                    version: "0.49.0".into(), source_commit: "b".repeat(40), source_dirty: Some(true),
+                },
+            ],
+        };
+        for (index, build) in builds.into_iter().enumerate() {
+            assert_eq!(build.source_dirty, Some(index == 1));
+            let attempt = uuid::Uuid::new_v4().to_string();
+            let configuration = "a".repeat(64);
+            let name = format!("zerus-startup-wire-{}", uuid::Uuid::new_v4());
+            let wire_name: Vec<u16> = format!(r"\\.\pipe\{name}").encode_utf16().chain(Some(0)).collect();
+            let pipe = owned(unsafe {
+                CreateNamedPipeW(
+                    wire_name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+                    1, 4096, 64, 0, std::ptr::null(),
+                )
+            }).unwrap();
+            let hello = Hello {
+                abi: super::super::ABI.into(), version: 1, nonce: attempt.clone(),
+                application: "com.hgdev.hgs-tray".into(), gui: "tauri".into(), build,
+                instance_epoch: uuid::Uuid::new_v4().to_string(), writer_epoch: None,
+                configuration: Some(configuration.clone()), live: true, replay: false,
+            };
+            let evidence = ui_requests::Evidence {
+                attempt: attempt.clone(), request_id: uuid::Uuid::new_v4().to_string(),
+                fingerprint: "b".repeat(64), child_pid: std::process::id(), child_birth: "1".into(),
+                serial: 1, ownership_mode: Some(super::super::ownership::Mode::Native), notification: None,
+            };
+            let expect = ui_requests::query(&attempt).unwrap();
+            let server = std::thread::spawn(move || {
+                if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) } == 0 {
+                    assert_eq!(unsafe { GetLastError() }, ERROR_PIPE_CONNECTED);
+                }
+                let mut request = [0u8; 128];
+                let mut size = 0;
+                assert_ne!(unsafe {
+                    ReadFile(pipe.as_raw_handle(), request.as_mut_ptr(), request.len() as u32,
+                        &mut size, std::ptr::null_mut())
+                }, 0);
+                assert_eq!(&request[..size as usize], expect.as_slice());
+                let mut bytes = serde_json::to_vec(&ui_requests::Reply { hello, request: evidence }).unwrap();
+                bytes.push(b'\n');
+                assert_ne!(unsafe {
+                    WriteFile(pipe.as_raw_handle(), bytes.as_ptr(), bytes.len() as u32,
+                        &mut size, std::ptr::null_mut())
+                }, 0);
+                assert_eq!(size as usize, bytes.len());
+                std::thread::sleep(Duration::from_millis(150));
+            });
+            let result = probe_ui_request_checked(&name,&attempt,&configuration,Instant::now()+Duration::from_secs(2));
+            server.join().unwrap();
+            match result {
+                Ok((peer,_)) if index==0 => {
+                    assert_eq!(peer.pid,std::process::id());
+                    assert!(peer.current());
+                    println!("R2: verified clean hello from the retained Windows pipe server");
+                }
+                Err(UiProbeRefusal::UnverifiedSource) if index==1 => {
+                    println!("R3: live Windows hello refused at verified-clean-source check");
+                }
+                _ => panic!("unexpected startup hello result"),
+            }
+        }
+    }
 
     fn own_image() -> FileId {
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();

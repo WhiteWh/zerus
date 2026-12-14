@@ -21,6 +21,9 @@ import { folderButton, folderExists, folderLaunch, folderMenuEntry, newSessionIn
 import { copy } from "../../store/actions";
 import { countsText, nextSort, projectCounts, projectSessions, showAskedProject, shownProjects, sortFolders, type Sort, type SortColumn } from "./projects-ui";
 import { createProjectFolders } from "./project-folders";
+const ProjectToolsDialog = lazy(() => import("./ProjectToolsDialog"));
+const ProjectToolsPairingDialog = lazy(() => import("./ProjectToolsPairingDialog"));
+import type { ProjectToolsBinding } from "./project-tools";
 const ProjectSwarmDialog = lazy(() => import("./ProjectSwarmDialog"));
 const WorktreeOverviewDialog = lazy(() => import("./WorktreeOverviewDialog"));
 const ProjectWorktrees = lazy(() => import("./ProjectWorktrees"));
@@ -113,6 +116,8 @@ function RemoveFolderDialog(props: { target: Removal; enabled: boolean; close():
 
 export function ProjectsScreen() {
   const view = projectsPage;
+  const [tools, setTools] = createSignal<{ binding: ProjectToolsBinding; origin: HTMLElement }>();
+  const [pairings, setPairings] = createSignal<{ project: string; origin: HTMLElement }>();
   const [colorProject, setColorProject] = createSignal<{ project: Project; origin: HTMLElement }>();
   const [defaultBusy, setDefaultBusy] = createSignal(false);
   const chooseDefault = async (id: string) => { setDefaultBusy(true); try { await organization.setDefaultProject(id); } finally { if (!left) setDefaultBusy(false); } };
@@ -163,6 +168,17 @@ export function ProjectsScreen() {
   const [overviewOrigin, setOverviewOrigin] = createSignal<HTMLElement>();
   const [cloneOrigin, setCloneOrigin] = createSignal<HTMLElement>();
   const folderEdits = createProjectFolders(() => view().projects, setSelectedFolder);
+  const toolsBinding = (): ProjectToolsBinding | undefined => {
+    const p = project(), folder = selected();
+    const local = machineCards[""]?.host;
+    return p?.accessible && folder?.id && folder.machine_id && folder.machine === local
+      ? { project_id: p.id, folder_id: folder.id, machine_id: folder.machine_id }
+      : undefined;
+  };
+  const openTools = (origin: HTMLElement) => {
+    const binding = toolsBinding();
+    if (binding) setTools({ binding, origin });
+  };
   const folders = createMemo(() => sortFolders(project()?.folders ?? [], sort()));
   const selected = () => project()?.folders.find(f => f.key === selectedFolder()) ?? folders()[0]?.folder;
   const [removal, setRemoval] = createSignal<Removal>();
@@ -472,6 +488,11 @@ export function ProjectsScreen() {
                 </Show>
               </div>
               <div class="catalog-actions proj-factions">
+                <button class="btn small" disabled={!toolsBinding()}
+                  title={toolsBinding() ? undefined : tr("Open Project tools on the selected folder's computer.")}
+                  onClick={(event) => openTools(event.currentTarget)}>{tr("Project tools")}</button>
+                <button class="btn small" disabled={!p().accessible}
+                  onClick={(event) => setPairings({ project: p().id, origin: event.currentTarget })}>{tr("Incoming Project tools pairings")}</button>
                 <button class="btn small primary" disabled={launchButton().disabled} title={launchButton().tip} aria-describedby={launchReason() ? "project-folder-launch-reason" : undefined} onClick={launchSelected}><Icon name="plus" size={12} />{tr("New session…")}</button>
                 <button class="btn small" disabled={!folderEdits.enabled(p().id, selected()) || !selected() || selected()?.machine !== machineCards[""]?.host || launchButton().disabled} title={selected()?.machine !== machineCards[""]?.host ? tr("Only folders on this computer can be opened here.") : undefined} onClick={() => { const f = selected(); if (f) void folderEdits.openFolder(p().id, { ...f }); }}><Icon name="folder-open" size={12} />{tr("Open folder")}</button>
                 <span class="grow" />
@@ -517,6 +538,13 @@ export function ProjectsScreen() {
             void folderEdits.remove(target.project, target.folder);
           }} />
       )}</Show>
+      <Suspense><Show when={tools()} keyed>{(target) =>
+        <ProjectToolsDialog binding={target.binding} origin={target.origin}
+          sessions={() => projectSessions(target.binding.project_id, orderedRows(), groups)} close={closeCurrent(tools, target, () => setTools(undefined))} />
+      }</Show></Suspense>
+      <Suspense><Show when={pairings()} keyed>{(target) =>
+        <ProjectToolsPairingDialog project={target.project} origin={target.origin} close={closeCurrent(pairings, target, () => setPairings(undefined))} />
+      }</Show></Suspense>
       <Suspense><Show when={swarmOrigin()} keyed>{(origin) => <ProjectSwarmDialog projects={view().projects} connect={origin.connect} preferred={origin.preferred} origin={origin.element} close={closeCurrent(swarmOrigin, origin, () => setSwarmOrigin(undefined))} />}</Show></Suspense>
       <Suspense><Show when={overviewOrigin()} keyed>{(origin) => <WorktreeOverviewDialog projects={view().projects} all={allSwarm()} origin={origin} close={closeCurrent(overviewOrigin, origin, () => setOverviewOrigin(undefined))} />}</Show></Suspense>
       <Suspense><Show when={cloneOrigin()} keyed>{(origin) => <ProjectCloneDialog project={project()?.id ?? "ungrouped"} preferred={selected()?.machine} projects={view().projects} origin={origin} close={closeCurrent(cloneOrigin, origin, () => setCloneOrigin(undefined))} placed={(project, folder) => {setQuery(""); setSelectedProject(project); setSelectedFolder(folder);}} />}</Show></Suspense>

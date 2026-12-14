@@ -2548,13 +2548,24 @@ mod process {
         (ticks as f64 - UNIX_EPOCH_TICKS as f64) / 10_000_000.
     }
 
+    fn owned_creation_ticks(process: HANDLE) -> Option<u64> {
+        if exited(process) || token_user(process).as_deref() != current_user() {
+            return None;
+        }
+        creation_ticks(process)
+    }
+
+    /// A worker journal needs birth identity without a process-table snapshot.
+    pub(crate) fn process_birth(pid: u32) -> Option<String> {
+        let process =
+            open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).ok()?;
+        owned_creation_ticks(process.0).map(|ticks| ticks.to_string())
+    }
+
     pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
         let process =
             open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).ok()?;
-        if exited(process.0) || token_user(process.0).as_deref() != current_user() {
-            return None;
-        }
-        let created = creation_ticks(process.0)?;
+        let created = owned_creation_ticks(process.0)?;
         Some(ProcessIdentity {
             parent: verified_parent(listed_parent(pid)?, created),
             group: None,
@@ -2666,6 +2677,13 @@ mod process {
         }
         arguments
     }
+    /// Candidate PIDs for a configured image basename. Callers still verify
+    /// the owner, live birth identity, image and arguments before adoption.
+    pub(crate) fn named_processes(image: &str) -> io::Result<Vec<u32>> {
+        Ok(snapshot()?.into_iter().filter(|(_,_,name)| name.eq_ignore_ascii_case(image))
+            .map(|(pid,_,_)| pid).collect())
+    }
+
     /// Every process with its parent as Toolhelp lists it; Windows has no process
     /// groups. Parent links are raw here; `process_identity` verifies them.
     pub fn process_table() -> std::result::Result<BTreeMap<u32, ProcessRow>, String> {

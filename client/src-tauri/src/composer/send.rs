@@ -89,6 +89,8 @@ const CONTINUE: &str = zerus_client_core::source!("Send asks how to continue thi
 /// The session's state for the composer view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SessionView {
+    // The ticker must publish an age transition even on a quiet terminal.
+    confirmation_count: usize,
     pub(crate) subagent: Option<SubagentView>,
     pub(crate) available: bool,
     pub(crate) previous_message_pending: Option<bool>,
@@ -977,7 +979,7 @@ impl Composers {
                 let waiting = hub.open.is_none()
                     && hub.start.is_none()
                     && hub.compacts.is_empty()
-                    && !Self::outbox_waiting(hub)
+                    && !self.outbox_waiting(hub)
                     && !hub.closed;
                 #[cfg(test)]
                 self.0
@@ -1085,6 +1087,9 @@ pub(crate) fn session_view(composers: &Composers, hub: &Hub, composer: &Composer
             .filter(|pending| *pending || !earlier_input_held)
     };
     SessionView {
+        confirmation_count: composer.outbox.iter()
+            .filter(|entry| composer.needs_confirmation(entry, now, hub.outbox_route_revision))
+            .count(),
         subagent,
         available,
         previous_message_pending,

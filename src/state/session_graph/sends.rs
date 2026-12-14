@@ -228,6 +228,65 @@ fn token_record() -> Option<Value> {
     proven(record)
 }
 
+/// Prove a project-tool caller through its native launch ID and exact indexed
+/// route. Keep the Windows session-host job proof used by normal Qwen calls.
+pub(crate) fn project_tool_session() -> Option<Value> {
+    let label = nonempty_env("HGS_SESSION")?;
+    let id = nonempty_env("HGS_SESSION_ID")?;
+    let run = nonempty_env("HGS_RUN_ID")?;
+    indexed_project_tool_caller(&id, &label, &run)
+}
+
+fn indexed_project_tool_caller(id: &str, label: &str, run: &str) -> Option<Value> {
+    let record = indexed_project_tool_record(id, label, run)?;
+    if dsh::host_check() != dsh::HostCheck::Outside {
+        return None;
+    }
+    let record = proven(record)?;
+    process_alive(&record).then_some(record)
+}
+
+/// Owner-side liveness observation. This never conveys caller or execution authority.
+pub(crate) fn indexed_project_tool_record(id: &str, label: &str, run: &str) -> Option<Value> {
+    use session_index::Kind;
+    if !session_id::canonical(id) {
+        return None;
+    }
+    let (name, kind) = session_index::indexed(id)?;
+    if !matches!(kind, Kind::Record | Kind::IdRecord) {
+        return None;
+    }
+    let record = session_index::fixed_metadata(&name, kind, id).ok()?;
+    if record["session_id"] != id
+        || record["run_id"] != run
+        || (label != name && record["launch_label"] != label)
+        || record["rename_shadow"] == true
+        || !string(&record, "archive_id").is_empty()
+        || !process_alive(&record)
+    {
+        return None;
+    }
+    Some(record)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_project_tool_run(name: &str, id: &str, run: &str) {
+    fixture_project_tool_run_with(name, id, run, json!({}));
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn fixture_project_tool_run_with(name: &str, id: &str, run: &str, extra: Value) {
+    let pid = std::process::id();
+    let mut record = json!({"version":1,"agent":"qwen","session_id":id,"name":name,
+        "run_id":run,"conversation_id":"example-conversation","pid":pid,
+        "process_start":process_start(pid),"layout":"id"});
+    record.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let path = storage::id_record_path(id).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, record.to_string()).unwrap();
+    session_index::note(&record, session_index::Kind::IdRecord);
+}
+
 /// Upstream's guard: the session is not archived and this process belongs to it.
 fn bound_ancestor(record: &Value) -> Option<()> {
     proven(record.clone()).map(|_| ())
@@ -636,6 +695,41 @@ pub(super) fn coverage() -> anyhow::Result<Value> {
 mod caller_proof_tests {
     use super::*;
     use crate::host::protocol::CallerSession;
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn project_tool_pins_the_qwen_session_id_run_and_birth() {
+        let state = tempfile::tempdir().unwrap();
+        crate::state::with_test_state_root(state.path(), || {
+            use session_index::Kind;
+            let name = "qwen/example/main";
+            let pid = std::process::id();
+            for kind in [Kind::Record, Kind::IdRecord] {
+                let id = uuid::Uuid::new_v4().to_string();
+                let mut native = json!({
+                    "version": 1, "agent": "qwen", "session_id": id, "name": name,
+                    "run_id": "run-one", "conversation_id": "conversation-one", "pid": pid,
+                    "process_start": process_start(pid)
+                });
+                let by_id = kind == Kind::IdRecord;
+                let path = if by_id {
+                    native["layout"] = json!("id");
+                    storage::id_record_path(&id).unwrap()
+                } else {
+                    storage::label_record_path(name)
+                };
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, native.to_string()).unwrap();
+                session_index::note(&native, kind);
+                let verify = |run| indexed_project_tool_caller(&id, name, run);
+                assert_eq!(verify("run-one"), Some(native.clone()));
+                assert_eq!(verify("replacement"), None);
+                native["process_start"] = json!("stale-process");
+                std::fs::write(path, native.to_string()).unwrap();
+                assert_eq!(verify("run-one"), None);
+            }
+        });
+    }
 
     fn record(owner: u32) -> Value {
         json!({"name":"claude/p/core","run_id":"830f440e-c015-40cf-9779-a7afa1e46bba","pane":"%7","pid":owner})

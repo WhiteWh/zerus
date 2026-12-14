@@ -78,6 +78,7 @@ export interface ComposerPort {
   pasteImage(handle: number, png: Uint8Array, start: number, end: number): Promise<void>;
   send(handle: number, rev: number, epoch: number, text: string, position: number, anchor: number): Promise<SendReply>;
   removeWaiting(handle: number, requestId: string, intent?: import("../types").WaitingRemovalIntent): Promise<ComposerView>;
+  confirmWaiting(handle: number, requestId: string): Promise<ComposerView>;
   push(handle: number, rev: number, epoch: number, text: string, position: number, anchor: number): Promise<SendReply>;
   sendNow(queueId: string | null): Promise<boolean>;
   answer(token: number, answer: Answer): Promise<SendReply>;
@@ -495,6 +496,23 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
       && binding.request_id === requestId ? binding : undefined;
   };
 
+  async function confirmWaiting(h: number, requestId: string) {
+    const current = view(), head = waitingMessages()[0];
+    if (!current || h !== current.handle || current.subagent || retiredSession() || operationLocked()
+      || !requestId || head?.request_id !== requestId || head.state !== "waiting"
+      || !head.requires_confirmation || head.target_changed || !head.run_id || !head.conversation_id) return;
+    calling.add(h);
+    try {
+      const next = await port.confirmWaiting(h, requestId);
+      if (h === handle() && opening() === 0 && current.key === next.key && h === next.handle
+        && waitingMessages()[0] === head) apply(next);
+    } catch (e) {
+      if (h === handle() && opening() === 0) notices("error", coreText(e instanceof Error ? e.message : String(e)), true);
+    } finally {
+      calling.remove(h);
+    }
+  }
+
   async function removeWaiting(h: number, requestId: string, intent?: import("../types").WaitingRemovalIntent) {
     if (!intent || h !== handle() || operationLocked()) return;
     const key = view()?.key;
@@ -575,7 +593,7 @@ export function createComposer(port: ComposerPort, timers: Timers = realTimers, 
 
   return {
     view, text, selection, dialog, locked, operationLocked, ordinaryInputHeld, sendEnabled, sendAvailability, pushEnabled, queue, held: heldNow, hint, heldInputs, terminalDraft,
-    waitingMessages, removeWaiting, skipWaitingBinding, clearedWaitingBinding, removedWaiting, opening: () => opening() > 0,
+    waitingMessages, confirmWaiting, removeWaiting, skipWaitingBinding, clearedWaitingBinding, removedWaiting, opening: () => opening() > 0,
     queuedAnnouncement: () => queuedAnnouncement() !== undefined && queuedAnnouncement() === handle(),
     /** Cancel on a held row: Rust disables it until hgs answers. */
     cancelHeld: (requestId: string) => heldCall((h) => port.heldCancel?.(h, requestId)),
@@ -815,7 +833,8 @@ export type ComposerStore = ReturnType<typeof createComposer>;
 
 export const composer = createRoot(() => createComposer({
   open: bridge.composerOpen, edit: bridge.composerEdit, pick: bridge.composerPick, attach: (h, paths, start, end) => bridge.composerAttach(h, paths, start, end), pasteImage: bridge.composerPasteImage,
-  send: bridge.sendMessage, removeWaiting: bridge.composerRemoveWaiting, push: (...args) => bridge.sendPush(...args), sendNow: (id) => bridge.queueSendNow(id), answer: bridge.sendAnswer, remove: bridge.composerRemove, undo: bridge.composerUndoRemove,
+  send: bridge.sendMessage, removeWaiting: bridge.composerRemoveWaiting, confirmWaiting: (h, id) => bridge.composerConfirmWaiting(h, id),
+  push: (...args) => bridge.sendPush(...args), sendNow: (id) => bridge.queueSendNow(id), answer: bridge.sendAnswer, remove: bridge.composerRemove, undo: bridge.composerUndoRemove,
   dismissCompactionNotice: bridge.composerDismissCompactionNotice,
   allowRetry: bridge.composerAllowRetry, cancelSend: bridge.sendCancel, interrupted: bridge.sendInterrupted, interruptFailed: bridge.sendInterruptFailed, clear: bridge.clearContext,
   refresh: bridge.composerRefresh, openAttachment: (path) => bridge.attachmentOpenDraft(path), localRetry: bridge.localRetry, localDelete: bridge.localDelete, localInspect: bridge.localInspect,

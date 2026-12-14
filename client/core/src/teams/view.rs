@@ -2,7 +2,7 @@
 //! from the checked reply and serialized as it is to the webview, which never
 //! parses an `hgs` reply. Texts and lists are bounded; a view that left
 //! something out says so (`truncated`).
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// The longest name, title or short field kept.
@@ -107,7 +107,7 @@ fn bounded(value: Option<&Value>) -> Value {
 
 /// A member's session: the computer alias (empty: the team's computer) and
 /// its name, with the run and conversation it was bound to.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionView {
     pub host: String,
     pub name: String,
@@ -331,6 +331,8 @@ pub struct MemberView {
     pub account: String,
     pub computer: String,
     pub folder: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub project_workspace: Value,
     /// `not_created`, `active`, `paused`, `removed`...
     pub state: String,
     /// What its session does now (`busy`, `idle`...), and the hand-off phase.
@@ -552,6 +554,8 @@ pub struct TaskView {
     pub attempt_state: String,
     /// Task 11: the newest attempt's id, which Use last reply names.
     pub attempt_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_review_results: bool,
     /// Task 11: the newest attempt's member got no report in (`no_report`).
     pub no_report: bool,
     pub decided_by: String,
@@ -994,6 +998,7 @@ fn member(value: &Value, lead: &str) -> MemberView {
         account: name(value, "account"),
         computer: name(value, "computer"),
         folder: name(value, "folder"),
+        project_workspace: bounded(value.get("project_workspace")),
         state: name(value, "state"),
         activity: name(value, "activity"),
         phase: name(value, "phase"),
@@ -1107,6 +1112,7 @@ fn task(value: &Value) -> TaskView {
             .last()
             .map(|attempt| name(attempt, "id"))
             .unwrap_or_default(),
+        has_review_results: flag(value, "has_review_results"),
         no_report: attempts
             .last()
             .is_some_and(|attempt| flag(attempt, "no_report")),
@@ -1228,6 +1234,36 @@ pub struct TaskDetailView {
     pub task: TaskView,
     pub report: String,
     pub report_truncated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ReportResultView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ReportResultView {
+    pub attempt: String,
+    pub number: u64,
+    pub id: String,
+    pub revision: String,
+    pub base: String,
+    pub branch: String,
+    pub job: String,
+    pub root: String,
+    pub artifacts: Vec<String>,
+}
+
+fn result_view(attempt: &Value, evidence: &Value) -> Option<ReportResultView> {
+    let id = name(evidence, "id");
+    let number = count(attempt, "n");
+    let attempt = name(attempt, "id");
+    if !super::action::canonical_uuid(&id) || !super::action::canonical_uuid(&attempt) {
+        return None;
+    }
+    let job = &evidence["job"];
+    Some(ReportResultView {
+        attempt, number, id, revision: name(evidence, "revision"), base: name(evidence, "base"),
+        branch: name(evidence, "branch"), job: name(job, "id"), root: name(job, "root"),
+        artifacts: array(job, "artifacts").iter().take(4).map(|artifact| text(artifact, "path", 4096)).collect(),
+    })
 }
 
 pub fn task_detail(value: &Value) -> TaskDetailView {
@@ -1238,6 +1274,12 @@ pub fn task_detail(value: &Value) -> TaskDetailView {
         task: task(value),
         report: cut(report, REPORT_CHARS),
         report_truncated: report.chars().nth(REPORT_CHARS).is_some(),
+        results: array(value, "attempts").iter().rev().flat_map(|attempt| {
+            let report = &attempt["report"];
+            std::iter::once(&report["result"])
+                .chain(array(report, "replaced").iter().rev().take(3).map(|previous| &previous["result"]))
+                .filter_map(|evidence| result_view(attempt, evidence))
+        }).take(16).collect(),
     }
 }
 
@@ -1527,6 +1569,10 @@ pub struct DraftMember {
     pub permissions: String,
     pub computer: String,
     pub folder: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub directory: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub project_tools: Value,
     pub prompt: String,
     pub lead: bool,
     pub session: Option<SessionView>,
@@ -1536,6 +1582,8 @@ pub struct DraftMember {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct NewTeamView {
     pub team: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
     pub name: String,
     pub goal: String,
     /// The lead protocol addendum.
@@ -1567,6 +1615,7 @@ pub fn new_team(value: &Value, view: &TeamView) -> Option<NewTeamView> {
     }
     Some(NewTeamView {
         team: view.id.clone(),
+        project_id: name(value, "project_id"),
         name: view.name.clone(),
         goal: view.goal.clone(),
         addendum: text(value, "lead_protocol", TEXT_CHARS),
@@ -1597,6 +1646,8 @@ pub fn new_team(value: &Value, view: &TeamView) -> Option<NewTeamView> {
                 permissions: name(member, "permissions"),
                 computer: name(member, "computer"),
                 folder: name(member, "folder"),
+                directory: text(member, "directory", TEXT_CHARS),
+                project_tools: bounded(member.get("project_tools")),
                 prompt: text(member, "prompt", TEXT_CHARS),
                 lead: member.get("id").and_then(Value::as_str) == Some(view.lead.as_str()),
                 session: session(member),
@@ -2349,6 +2400,48 @@ pub struct BuildsView {
     pub enabled: bool,
     pub folders: Vec<BuildFolderView>,
     pub deliveries: Vec<ArtifactDeliveryView>,
+    pub project_activity: ProjectActivityView,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProjectActivityView {
+    pub jobs: Vec<ProjectActivityItem>,
+    pub blockers: Vec<ProjectActivityItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProjectActivityItem {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub task: u64,
+    pub attempt: String,
+    pub member: String,
+    pub project: String,
+    pub computer: String,
+    pub checkout: String,
+    pub run: String,
+    pub status: String,
+    pub exit: Option<i64>,
+    pub tail: String,
+    pub reason: String,
+    pub at: f64,
+    pub cancel_requested: bool,
+    pub cancellable: bool,
+    pub revision: String,
+}
+
+fn project_activity(value: &Value) -> ProjectActivityView {
+    let project_rows = |key| array(value, key).iter().take(32).map(|row| ProjectActivityItem {
+        id: name(row, "id"), kind: name(row, "kind"), label: name(row, "label"),
+        task: count(row, "task"), attempt: name(row, "attempt"), member: name(row, "member"),
+        project: name(row, "project"), computer: name(row, "computer"), checkout: text(row, "checkout", 2048),
+        run: name(row, "run"), status: name(row, "status"), exit: row["exit"].as_i64(),
+        tail: text(row, "tail", 4000), reason: text(row, "reason", 512), at: number(row, "at"),
+        cancel_requested: flag(row, "cancel_requested"), cancellable: flag(row, "cancellable"),
+        revision: name(row, "revision"),
+    }).collect();
+    ProjectActivityView { jobs: project_rows("jobs"), blockers: project_rows("blockers") }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -2418,6 +2511,7 @@ pub fn builds(team: &str, value: &Value) -> BuildsView {
     BuildsView {
         team: team.to_owned(),
         enabled: flag(value, "enabled"),
+        project_activity: project_activity(&value["project_activity"]),
         deliveries:array(value,"deliveries").iter().take(BUILD_ITEMS_KEPT).map(|row|ArtifactDeliveryView{job:name(row,"job"),profile:name(row,"profile"),executor:name(row,"executor"),device:name(row,"device"),phase:name(row,"phase"),instructions:text(row,"instructions",16384),updated:number(row,"updated")}).collect(),
         folders: array(value, "folders")
             .iter()

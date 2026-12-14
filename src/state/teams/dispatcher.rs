@@ -61,6 +61,8 @@ pub(crate) struct Seen {
     pub run_id: String,
     pub conversation_id: String,
     pub launch_id: String,
+    pub session_id: String,
+    pub launch_dir: String,
     /// Idle, with nothing waiting on the owner and no Background work.
     pub free: bool,
     pub idle: bool,
@@ -281,7 +283,7 @@ fn record_free(record: &Value) -> bool {
 pub(crate) fn seen(listing: &Value) -> Vec<Seen> {
     let mut sessions = Vec::new();
     for (index, machine) in listing.as_array().into_iter().flatten().enumerate() {
-        let host = if index == 0 { String::new() } else { machine["host"].as_str().unwrap_or_default().to_owned() };
+        let host = team_listing_host(index, machine);
         for record in machine["sessions"].as_array().into_iter().flatten() {
             let field = |key: &str| record[key].as_str().unwrap_or_default();
             // Terminal sessions report their process, DeepSeek ones a state.
@@ -347,11 +349,13 @@ pub(crate) fn seen(listing: &Value) -> Vec<Seen> {
                 .flatten();
             let failed = seen_failure(record, live, limited.is_some());
             sessions.push(Seen {
-                host: host.clone(),
+                host: host.to_owned(),
                 name: field("name").to_owned(),
                 run_id: field("run_id").to_owned(),
                 conversation_id: field("conversation_id").to_owned(),
                 launch_id: field("launch_id").to_owned(),
+                session_id: field("session_id").to_owned(),
+                launch_dir: field("launch_dir").to_owned(),
                 free,
                 idle,
                 reply_at: record["reply_at"].as_f64(),
@@ -413,8 +417,11 @@ pub(crate) enum Step {
     LeadBrief { reason: String },
     /// The member's started session appeared, or its identity changed.
     Adopt { member: String, session: SessionRef },
+    BindProjectTools { member: String, run: crate::project_tool::team::NativeRun },
     Launch { member: String },
     HandOut { task: u32, member: String },
+    /// One read of the existing native receipt, with no input authority.
+    CheckHandoutReceipt { task: u32, attempt: String },
     /// Task 160: a parked task whose condition held goes back to its member.
     Resume { task: u32, member: String },
     /// Task 161: look for a wait loop in a task's work (its runs, repeated
@@ -771,7 +778,8 @@ fn claim_outputs<'a>(claimed: &mut Vec<&'a Task>, task: &'a Task) {
 
 fn session_of<'a>(member: &Member, seen: &'a [Seen]) -> Option<&'a Seen> {
     let session = member.session.as_ref()?;
-    seen.iter().find(|s| s.host == session.host && s.name == session.name)
+    seen.iter().find(|s| s.host == session.host && s.name == session.name
+        && super::project_workspace::eligible(member, s))
 }
 
 /// Task #26: whether Zerus may start this member although no task is handed out
@@ -804,9 +812,20 @@ fn listed_hosts(listing: &Value) -> BTreeSet<String> {
         if machine["ok"] == false {
             continue;
         }
-        hosts.insert(if index == 0 { String::new() } else { machine["host"].as_str().unwrap_or_default().to_owned() });
+        hosts.insert(team_listing_host(index, machine).to_owned());
     }
     hosts
+}
+
+fn team_listing_host(index: usize, machine: &Value) -> &str {
+    if index == 0 {
+        return "";
+    }
+    machine["peer_alias"]
+        .as_str()
+        .filter(|alias| !alias.is_empty())
+        .or_else(|| machine["host"].as_str())
+        .unwrap_or_default()
 }
 
 /// U52: how many times one member's session is launched again in an hour, and
@@ -934,7 +953,22 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
         if member.state == MemberState::Removed {
             continue;
         }
-        if member.session.is_none() && !member.launch_id.is_empty() {
+        if member.project_tools.is_some() {
+            if team.status == TeamStatus::Running {
+                if let Some(run) = super::project_workspace::candidate(member, seen, now) {
+                    steps.push(Step::BindProjectTools { member: member.id.clone(), run });
+                }
+            }
+            // Only the exact run already admitted by Project Tools can
+            // receive a conversation refresh in the legacy adoption path.
+            if let (Some(session), Some(found)) = (&member.session, session_of(member, seen)) {
+                if session.conversation_id != found.conversation_id {
+                    steps.push(Step::Adopt { member: member.id.clone(), session: SessionRef {
+                        conversation_id: found.conversation_id.clone(), ..session.clone()
+                    }});
+                }
+            }
+        } else if member.session.is_none() && !member.launch_id.is_empty() {
             if let Some(found) = seen.iter().find(|s| s.host == member.computer && s.launch_id == member.launch_id) {
                 steps.push(Step::Adopt {
                     member: member.id.clone(),
@@ -1535,6 +1569,22 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
             steps.push(Step::ContinueFailed { member: member.id.clone() });
         }
     }
+    // At most one bounded receipt read per team and tick, in the rest pass.
+    if let Some(step) = team.tasks.iter().find_map(|task| {
+        let attempt = task.open_attempt()?;
+        let receipt = pending_handout(team, task, &attempt.id)?;
+        if receipt.checks >= RECEIPT_READS || receipt.check_at > now || !host_listed(team, attempt, listed) {
+            return None;
+        }
+        let member = team.member(&attempt.member)?;
+        let found = session_of(member, seen)?;
+        (found.live && found.run_id == receipt.recipient.run_id
+            && found.conversation_id == receipt.recipient.conversation_id
+            && found.session_id == receipt.session_id)
+            .then(|| Step::CheckHandoutReceipt { task: task.id, attempt: attempt.id.clone() })
+    }) {
+        steps.push(step);
+    }
     // Task #227 (owner, 2026-11-07): an attempt a restart left unconfirmed goes
     // back to its restarted session by itself, never to the lead: sent again
     // when the new run idles, bound to it when the run already works on the
@@ -1544,7 +1594,8 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
             .attempts
             .iter()
             .rev()
-            .find(|attempt| attempt.state == AttemptState::Unconfirmed && attempt.error.contains("the session crashed"))
+            .find(|attempt| attempt.state == AttemptState::Unconfirmed && attempt.qwen_handout.is_none()
+                && attempt.error.contains("the session crashed"))
         else {
             continue;
         };
@@ -2761,6 +2812,7 @@ fn relaunch_rights(store: &mut Store, team_id: &str, member_id: &str) -> anyhow:
 /// The launch that resumes the member's session with its rights: the same
 /// agent, folder and name, no `--new`.
 pub(crate) fn relaunch_args(team: &Team, member: &Member, session: &SessionRef) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(member.project_tools.is_none(), "A new Team Project Tools run needs its own approved launch or attach");
     let folder = member_folder_path(team, member)?;
     // A session name is agent/project/tag; the tag is what -n names.
     let parts: Vec<&str> = session.name.split('/').collect();
@@ -3257,7 +3309,11 @@ fn dependencies_text(team: &Team, task: &Task, local_host: &str) -> String {
             status.replace('_', " "),
             attempt.member,
             team.role_of(&attempt.member),
-            dependency_folder(team, &attempt.member, local_host)
+            if attempt.workspace.is_some() {
+                format!("verified project worktree at {}", attempt.folder_head)
+            } else {
+                dependency_folder(team, &attempt.member, local_host)
+            }
         );
         let total = report.text.chars().count();
         let room = DEPENDENCY_REPORTS_CHARS.saturating_sub(used);
@@ -3319,6 +3375,10 @@ pub(crate) fn code_map_in(folder: &str) -> bool {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(Path::new(folder).join("lore.toml")) else { return false };
+    code_map_configured(&text)
+}
+
+pub(crate) fn code_map_configured(text: &str) -> bool {
     let mut in_atlas = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -3457,6 +3517,19 @@ fn hand_off_text_rules(
         text += extra;
     }
     let at = if member_host.is_empty() || report_host.is_empty() { String::new() } else { format!("@{report_host} ") };
+    let report_at = if attempt.workspace.is_some() { "" } else { at.as_str() };
+    let scoped_qwen = team.member(&attempt.member)
+        .is_some_and(|member| member.agent == "qwen" && member.project_tools.is_some());
+    let current_at = if scoped_qwen { "" } else { at.as_str() };
+    let current = if scoped_qwen {
+        format!("'{}'", json!({"team":team.id, "attempt":attempt.id}))
+    } else {
+        json!({"attempt":attempt.id}).to_string()
+    };
+    if let Some(scope) = &attempt.workspace {
+        text += &format!("\nWork on this project's verified worktree using Zerus Project Tools. Branch {} starts at commit {}. Run the Team templates with hgs team run from this session.\n",
+            scope.branch, scope.starting_commit);
+    }
     let mut report = json!({"request_id":uuid::Uuid::new_v4().to_string(),"team":team.id,"task":task.id,"attempt":attempt.id,"text":"..."});
     if task.is_check() {
         report["text"] = json!("");
@@ -3466,17 +3539,16 @@ fn hand_off_text_rules(
     // and the report command.
     text += &format!(
         "\nQuestions for {boss}: {ask} | hgs {at}team ask --json\n\
-         Your task and attempt again: {current} | hgs {at}team current --json\n\
-         Report once at the end: hgs {at}team report --json, with JSON on stdin:\n  {report}\n\
+         Your task and attempt again: {current} | hgs {current_at}team current --json\n\
+         Report once at the end: hgs {report_at}team report --json, with JSON on stdin:\n  {report}\n\
          A progress line is not a report; a question is not a report.\n\
          Never repair file permissions or ACLs yourself; report the exact error to {boss} with the folder and the command.\n\
          Never install a tool yourself: a missing test or build tool is offered to the owner in Waiting for you \
          (hgs test tools); ask {boss} about it and work without it.\n\
-         Summarize what changed, where, and how you checked it. A report is an explicit `hgs {at}team report`: \
+         Summarize what changed, where, and how you checked it. A report is an explicit `hgs {report_at}team report`: \
          ending your turn without one leaves the task as No report, and {boss} reads your last reply and decides. \
          A blocker goes to {boss} too: ask it, not the owner.",
         ask = json!({"request_id":uuid::Uuid::new_v4().to_string(),"team":team.id,"task":task.id,"attempt":attempt.id,"text":"..."}),
-        current = json!({"attempt":attempt.id}),
         report = report
     );
     // U62 (#760): with the merge queue, a task starts from the lead's branch
@@ -4898,12 +4970,15 @@ fn tell_decision(store: &mut Store, team: &Team, task_id: u32, decision_id: &str
 fn added_text(team: &Team, task: &Task, attempt: &Attempt) -> String {
     let mut text = attempt.report.as_ref().map(|report| report.text.clone()).unwrap_or_default();
     let Some(member) = team.member(&attempt.member) else { return text };
-    let Ok(folder) = member_folder_path(team, member) else { return text };
+    let folder = match &attempt.workspace {
+        Some(scope) if super::project_workspace::revision(&attempt.folder_head) => scope.historical_folder(&team.folder),
+        None if member.computer.is_empty() && member.project_tools.is_none() => member_folder_path(team, member),
+        _ => return text,
+    };
+    let Ok(folder) = folder else { return text };
     let Ok(branch) = lead_branch(team) else { return text };
     let head = if attempt.folder_head.is_empty() { "HEAD".to_owned() } else { attempt.folder_head.clone() };
-    if folder.is_empty() || !member.computer.is_empty() {
-        return text;
-    }
+    if folder.is_empty() { return text }
     let deadline = Instant::now() + Duration::from_secs(30);
     let range = format!("{branch}...{head}");
     if let Ok(out) = super::super::worktrees::git(Path::new(&folder), &["diff", "--no-color", "--no-ext-diff", "-U0", &range], deadline) {
@@ -4985,6 +5060,147 @@ pub(crate) fn send(session: &SessionRef, request_id: &str, text: &str) -> Sent {
 fn send_input(session: &SessionRef, request_id: &str, text: &str) -> Value {
     json!({"request_id":request_id,"expected_run_id":session.run_id,
         "expected_conversation_id":session.conversation_id,"text":text})
+}
+
+// Reserve the digest in the same transaction as the brief. If the process
+// dies before the offer, no positive native receipt can exist.
+pub(super) fn reserve_handout_receipt(
+    team: &mut Team, member_id: &str, session: &SessionRef, request: &str, prompt: &str,
+) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let member = team.member(member_id).context("Unknown Team member")?;
+    let selection = member.project_tools.as_ref().context("Missing Project Tools selection")?;
+    let Some(super::project_workspace::RunReceipt::Granted { run }) = &member.project_tools_run else {
+        anyhow::bail!("Qwen hand-out requires an admitted run");
+    };
+    anyhow::ensure!(
+        member.agent == "qwen" && member.session.as_ref() == Some(session)
+            && !session.host.is_empty() && session.host == member.computer
+            && !selection.peer.is_nil() && super::store::canonical_uuid(&run.session_id)
+            && session.name == run.name && session.run_id == run.run_id
+            && !run.conversation_id.is_empty() && session.conversation_id == run.conversation_id,
+        "Qwen hand-out recipient changed"
+    );
+    let receipt = QwenHandout {
+        recipient: session.clone(),
+        machine_id: selection.peer.to_string(),
+        session_id: run.session_id.clone(),
+        digest: format!("{:x}", Sha256::digest(send_input(session, request, prompt).to_string().as_bytes())),
+        check_at: now() + 5.0,
+        checks: 0,
+    };
+    let attempt = team.tasks.iter_mut().filter(|task| task.assignee == member_id)
+        .filter_map(Task::open_attempt_mut)
+        .find(|a| a.member == member_id && a.id == request && a.state == AttemptState::Delivering)
+        .context("The original hand-out is no longer being sent")?;
+    anyhow::ensure!(attempt.qwen_handout.is_none(), "This hand-out already has a delivery reservation");
+    attempt.qwen_handout = Some(Box::new(receipt));
+    Ok(())
+}
+
+const RECEIPT_READS: u8 = 3;
+
+fn pending_handout<'a>(team: &'a Team, task: &'a Task, request: &str) -> Option<&'a QwenHandout> {
+    let attempt = task.open_attempt()?;
+    let receipt = attempt.qwen_handout.as_deref()?;
+    let member = team.member(&attempt.member)?;
+    let session = &receipt.recipient;
+    let Some(super::project_workspace::RunReceipt::Granted { run }) = &member.project_tools_run else {
+        return None;
+    };
+    (attempt.id == request && attempt.state == AttemptState::Unconfirmed
+        && attempt.delivered_at.is_none() && !attempt.error.contains("the session crashed")
+        && task.status == TaskStatus::Assigned && task.assignee == member.id
+        && member.state == MemberState::Active && member.agent == "qwen"
+        && member.session.as_ref() == Some(session) && member.computer == session.host
+        && member.project_tools.as_ref()?.peer.to_string() == receipt.machine_id
+        && run.session_id == receipt.session_id && run.name == session.name
+        && run.run_id == session.run_id && run.conversation_id == session.conversation_id
+        && crash_held(team, task, member).is_none())
+        .then_some(receipt)
+}
+
+fn handout_proof(receipt: &QwenHandout, query: &Value) -> Option<Value> {
+    let session = &receipt.recipient;
+    let args = ["--expect-machine", receipt.machine_id.as_str(), "delivery", "receipt", session.name.as_str(), "--json"];
+    #[cfg(test)]
+    if let Some(result) = FAKE_HGS.with(|fake| fake.borrow_mut().as_mut().map(|fake| fake(&session.host, &args, Some(query)))) {
+        let answer = result.ok()?;
+        return (answer.status.success() && answer.stdout.len() <= 8192)
+            .then(|| serde_json::from_slice(&answer.stdout).ok()).flatten();
+    }
+    // Project Tools uses the configured peer's authenticated broker only.
+    // Negotiate the read and issue it under one deadline, with no SSH fallback.
+    let config = super::project_workspace::config().ok()?;
+    let peers = crate::swarm::project_tool_peers(&config).ok()?;
+    if !peers.iter().any(|(alias, machine)| *alias == session.host && *machine == receipt.machine_id) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let read = |words: &[String], input| {
+        crate::peer_channel::request_until(&config, &session.host, words, input, deadline)?.ok()
+            .filter(|answer| answer.code == 0)
+    };
+    let help = read(&["--help".into()], None)?;
+    let markers = [("guarded-create-v1", false), ("delivery-receipt-v1", true)];
+    if !crate::remote_shell::lists(&String::from_utf8_lossy(&help.stdout), &markers) {
+        return None;
+    }
+    let proof = read(&args.map(str::to_owned), Some(serde_json::to_vec(query).ok()?))?;
+    if proof.stdout.len() > 8192 { return None }
+    serde_json::from_slice(&proof.stdout).ok()
+}
+
+fn qwen_submission(receipt: &QwenHandout, request: &str) -> bool {
+    let session = &receipt.recipient;
+    let query = json!({
+        "schema":1, "request_id":uuid::Uuid::new_v4().to_string(), "message_request_id":request,
+        "expected_machine_id":receipt.machine_id, "expected_session_id":receipt.session_id,
+        "expected_run_id":session.run_id, "expected_conversation_id":session.conversation_id,
+        "provider":"qwen", "native_digest":receipt.digest,
+    });
+    let Some(value) = handout_proof(receipt, &query) else { return false };
+    value["schema"] == 1 && value["status"] == "submitted" && value["proof"] == "original_receipt"
+        && value["native"] == "qwen_prompt_hook" && value["provider"] == "qwen" && value["agent_id"] == ""
+        && value["queued"] == false && value["submitted_at"].as_f64().is_some_and(|at| at.is_finite() && at > 0.0)
+        && value["name"] == session.name && value["machine_id"] == receipt.machine_id
+        && value["session_id"] == receipt.session_id && value["run_id"] == session.run_id
+        && value["conversation_id"] == session.conversation_id && value["native_digest"] == receipt.digest
+        && value["request_id"] == query["request_id"] && value["message_request_id"] == request
+}
+
+fn check_handout_receipt(store: &mut Store, team_id: &str, id: u32, request: &str) -> anyhow::Result<()> {
+    // Charge the bounded read before touching the peer, including on a
+    // worker restart. No store transaction is held during network I/O.
+    let pending = store.mutate_working(team_id, |_, team, _| {
+        let Some(task) = team.task(id) else { return Ok(None) };
+        let Some(receipt) = pending_handout(team, task, request) else { return Ok(None) };
+        if receipt.checks >= RECEIPT_READS || receipt.check_at > now() {
+            return Ok(None);
+        }
+        let attempt = team.task_mut(id).unwrap().open_attempt_mut().unwrap();
+        let receipt = attempt.qwen_handout.as_deref_mut().unwrap();
+        receipt.checks += 1;
+        receipt.check_at = now() + if receipt.checks == 1 { 30.0 } else { 120.0 };
+        Ok(Some(receipt.clone()))
+    })?;
+    let Some(pending) = pending else { return Ok(()) };
+    if !qwen_submission(&pending, request) { return Ok(()) }
+    store.mutate_working(team_id, |_, team, events| {
+        if team.task(id).and_then(|task| pending_handout(team, task, request)) != Some(&pending) {
+            return Ok(());
+        }
+        let task = team.task_mut(id).unwrap();
+        let attempt = task.open_attempt_mut().unwrap();
+        attempt.state = AttemptState::Delivered;
+        attempt.delivered_at = Some(now());
+        attempt.error.clear();
+        attempt.qwen_handout = None;
+        events.push(Event::new("delivered", json!({"task":id,"attempt":attempt.n,"proof":"qwen_prompt_hook"})));
+        task.status = TaskStatus::InProgress;
+        task.continuation = None;
+        Ok(())
+    })
 }
 
 pub(crate) fn tag(text: &str) -> String {
@@ -5083,6 +5299,9 @@ pub(crate) fn member_folder_path(team: &Team, member: &Member) -> anyhow::Result
     // F8/N13: an adopted session works in the folder it was adopted in. That
     // folder is the member's own; a worktree name computed from it is a folder
     // nobody writes to, so a report queued there never reaches the worker.
+    if member.project_tools.is_some() && !member.directory.is_empty() {
+        return Ok(member.directory.clone());
+    }
     if member.session.is_some() && !member.directory.is_empty() {
         return Ok(member.directory.clone());
     }
@@ -5172,7 +5391,7 @@ pub(crate) fn set_git_ceiling(ceiling: &str) {
 }
 
 /// Git answers read before the write lock, by folder and arguments.
-type GitMemo = std::collections::HashMap<(String, Vec<String>), Option<String>>;
+type GitMemo = std::collections::HashMap<(String, Vec<String>, Option<usize>), Option<String>>;
 
 thread_local! {
     /// Task 287: git answers gathered before a store transaction and served
@@ -5227,7 +5446,7 @@ pub(crate) fn git_cat_files(folder: &str, specs: &[String]) -> Option<Vec<Option
     }
     let mut key_args = vec!["cat-file".to_owned(), "--batch".to_owned()];
     key_args.extend(specs.iter().cloned());
-    let key = (folder.to_owned(), key_args);
+    let key = (folder.to_owned(), key_args, None);
     if let Some(answer) = GIT_MEMO.with(|memo| memo.borrow().as_ref().and_then(|memo| memo.get(&key).cloned())) {
         return answer.and_then(|text| serde_json::from_str(&text).ok());
     }
@@ -5294,13 +5513,14 @@ pub(crate) fn git_at(folder: &str, args: &[&str]) -> Option<String> {
         return None;
     }
     let key = (folder.to_owned(), args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<String>>());
-    if let Some(answer) = GIT_MEMO.with(|memo| memo.borrow().as_ref().and_then(|memo| memo.get(&key).cloned())) {
+    let memo_key = (key.0.clone(), key.1.clone(), None);
+    if let Some(answer) = GIT_MEMO.with(|memo| memo.borrow().as_ref().and_then(|memo| memo.get(&memo_key).cloned())) {
         return answer;
     }
     // Task #393: the answer stays for this process's next tick while the
     // repository's HEAD (its ref, or its commit) is the same, so a worker
     // tick reads one project's folder once instead of every body reading it.
-    let head = head_key(folder);
+    let head = if args.first() == Some(&"status") { String::new() } else { head_key(folder) };
     if !head.is_empty() {
         if let Some(answer) = git_cache_get(&key, &head) {
             return answer;
@@ -5316,12 +5536,31 @@ pub(crate) fn git_at(folder: &str, args: &[&str]) -> Option<String> {
     })();
     GIT_MEMO.with(|memo| {
         if let Some(memo) = memo.borrow_mut().as_mut() {
-            memo.insert(key.clone(), answer.clone());
+            memo.insert(memo_key, answer.clone());
         }
     });
     if !head.is_empty() {
         git_cache_put(key, head, answer.clone());
     }
+    answer
+}
+
+pub(super) fn bounded_git_text(folder: &str, args: &[&str], limit: usize) -> Option<String> {
+    let key = (folder.to_owned(), args.iter().map(|arg| (*arg).into()).collect(), Some(limit));
+    if let Some(answer) = GIT_MEMO.with(|memo| memo.borrow().as_ref().and_then(|memo| memo.get(&key).cloned())) {
+        return answer;
+    }
+    let answer = (|| {
+        let (status, bytes, _) = crate::platform::run_bounded_git(
+            git_command(folder).args(args), [limit, 4096], std::time::Instant::now() + Duration::from_secs(5), &|| false,
+        ).ok()?;
+        status.success().then(|| String::from_utf8_lossy(&bytes).into_owned())
+    })();
+    GIT_MEMO.with(|memo| {
+        if let Some(memo) = memo.borrow_mut().as_mut() {
+            memo.insert(key, answer.clone());
+        }
+    });
     answer
 }
 
@@ -5765,7 +6004,7 @@ fn file_in_project(team: &Team, computer: &str, session: &SessionRef) {
 
 /// The folder the member works in: the team's (or its own) folder, or a new
 /// worktree or clone of it, created now.
-fn member_folder(team: &Team, member: &Member) -> anyhow::Result<String> {
+pub(super) fn member_folder(team: &Team, member: &Member) -> anyhow::Result<String> {
     member_folder_with(team, member, &|host, args| {
         // Task 20: `worktrees create --clone` of a large repository takes
         // minutes on Windows (its clone step alone may take 25); the
@@ -5850,6 +6089,10 @@ fn member_folder_with(team: &Team, member: &Member, run: &dyn Fn(&str, &[&str]) 
             }
         }
     } else if Path::new(&destination).exists() {
+        // A Project Tools creation is a one-shot effect. Existing folders
+        // require the owner's separate existing-worktree review.
+        anyhow::ensure!(member.project_tools_approval.is_none(),
+            "The proposed Team worktree already exists. Review the existing worktree.");
         // A failed create may leave its empty reservation: it goes.
         let empty = std::fs::read_dir(&destination).map(|mut entries| entries.next().is_none()).unwrap_or(false);
         if empty {
@@ -5911,6 +6154,10 @@ fn member_folder_with(team: &Team, member: &Member, run: &dyn Fn(&str, &[&str]) 
     let mut pause = Duration::from_secs(1);
     let output = loop {
         let output = run(&member.computer, &args)?;
+        if member.project_tools_approval.is_some() {
+            // The durable Team reservation cannot be replayed based on stderr.
+            break output;
+        }
         let busy = !output.status.success() && worktree_busy(&String::from_utf8_lossy(&output.stderr));
         if !busy || started.elapsed() >= WORKTREE_BUSY_WAIT {
             break output;
@@ -5923,7 +6170,7 @@ fn member_folder_with(team: &Team, member: &Member, run: &dyn Fn(&str, &[&str]) 
         output.status.success(),
         "{}{}",
         stderr.trim(),
-        if worktree_busy(&stderr) { "; Zerus starts the member again on its next tick (hgs team relaunch starts it now)" } else { "" }
+        if member.project_tools_approval.is_none() && worktree_busy(&stderr) { "; Zerus starts the member again on its next tick (hgs team relaunch starts it now)" } else { "" }
     );
     // F1.4: the new folder is the repository's (a clone by its origin), on the
     // member's branch. `worktrees create` confirmed this where it ran; a
@@ -5999,6 +6246,11 @@ pub(crate) fn launch_args(team: &Team, member: &Member, folder: &str) -> Vec<Str
         let rules = super::super::iron_rules::for_team(team, member).unwrap_or_else(|error| {
             format!("Iron rules unavailable: {error}. Ask the lead before working.\n")
         });
+        // Qwen treats a positional prompt as a one-shot turn. Keep the
+        // native session open so Team can deliver its first assignment.
+        if member.agent == "qwen" {
+            args.push("--prompt-interactive".into());
+        }
         args.push(if rules.is_empty() {
             intro} else {
             format!("[Zerus team startup]\n{rules}\n{intro}")
@@ -7653,6 +7905,7 @@ pub(crate) fn prepare_branch(team: &Team, task_id: u32, member_id: &str) -> Opti
         return None;
     }
     let member = team.member(member_id)?;
+    let scoped = member.project_tools.is_some();
     let step = |from: &str, result: &str, reason: String| PrepareStep {
         step: "branch".into(),
         member: String::new(),
@@ -7665,13 +7918,13 @@ pub(crate) fn prepare_branch(team: &Team, task_id: u32, member_id: &str) -> Opti
     if super::templates::check_branch(&branch).is_err() {
         return Some(step("", "refused", format!("{branch} is not a valid branch name")));
     }
-    if member.folder == MemberFolder::Shared {
+    if !scoped && member.folder == MemberFolder::Shared {
         return Some(step("", "skipped", "the member works in the team's shared folder, whose branch stays".into()));
     }
-    if !member.computer.is_empty() {
+    if !scoped && !member.computer.is_empty() {
         return Some(step("", "refused", format!("a task branch is made only in a folder on this computer, not on {}", member.computer)));
     }
-    let folder = match member_folder_path(team, member) {
+    let folder = match super::project_workspace::task_folder(team, member) {
         Ok(folder) if !folder.is_empty() => folder,
         Ok(_) => return Some(step("", "refused", "the member has no folder".into())),
         Err(error) => return Some(step("", "refused", format!("{error:#}"))),
@@ -7790,14 +8043,15 @@ pub(crate) fn prepare_integration_base(team: &Team, task_id: u32, member_id: &st
         return None;
     }
     let member = team.member(member_id)?;
-    if member.folder == MemberFolder::Shared || !member.computer.is_empty() {
+    let scoped = member.project_tools.is_some();
+    if !scoped && (member.folder == MemberFolder::Shared || !member.computer.is_empty()) {
         return None;
     }
     let task = team.task(task_id)?;
     if !task.attempts.is_empty() {
         return None;
     }
-    let folder = match member_folder_path(team, member) {
+    let folder = match super::project_workspace::task_folder(team, member) {
         Ok(folder) if !folder.is_empty() => folder,
         Ok(_) => return None,
         Err(_) => return None,
@@ -7845,6 +8099,7 @@ pub(crate) fn prepare_integration_base(team: &Team, task_id: u32, member_id: &st
         Err((_, error)) => return Some(step(&current, "refused", format!("the folder's changes were not read: {error}"))),
     };
     if !changes.is_empty() {
+        if scoped { return Some(step(&current, "refused", "the verified worktree has uncommitted changes".into())); }
         if let Err((_, error)) = git_bounded(&folder, &["add", "-u"]) {
             return Some(step(&current, "refused", format!("the folder's changes were not staged: {error}")));
         }
@@ -7908,6 +8163,7 @@ pub(crate) fn prepare_integration_base(team: &Team, task_id: u32, member_id: &st
 /// the member. None when nothing is accepted yet, for the lead's own task and
 /// for a member working in the team's own folder (the lead merges there).
 pub(crate) fn prepare_dependencies(team: &Team, task_id: u32, member_id: &str) -> Option<PrepareStep> {
+    let scoped = team.member(member_id).is_some_and(|member| member.project_tools.is_some());
     // Task #267: with an integration folder the accepted work is already on
     // the line every hand-out starts from, so no member branch ever merges
     // another member's commit; the step says so for the lead's status.
@@ -7940,15 +8196,17 @@ pub(crate) fn prepare_dependencies(team: &Team, task_id: u32, member_id: &str) -
                     reason: format!("#{}'s accepted work ({}) is not on the integration line yet: {state}", missing.task, missing.commit.chars().take(9).collect::<String>()),
                 });
             }
-            return Some(PrepareStep {
-                step: "dependencies".into(),
-                member: String::new(),
-                from: String::new(),
-                to: names,
-                at: now(),
-                result: "skipped".into(),
-                reason: "the accepted work lands on the integration line; the folder starts from its head".into(),
-            });
+            if !scoped {
+                return Some(PrepareStep {
+                    step: "dependencies".into(),
+                    member: String::new(),
+                    from: String::new(),
+                    to: names,
+                    at: now(),
+                    result: "skipped".into(),
+                    reason: "the accepted work lands on the integration line; the folder starts from its head".into(),
+                });
+            }
         }
     }
     let wanted = accepted_predecessors(team, task_id);
@@ -7956,7 +8214,7 @@ pub(crate) fn prepare_dependencies(team: &Team, task_id: u32, member_id: &str) -
         return None;
     }
     let member = team.member(member_id)?;
-    if member.folder == MemberFolder::Shared {
+    if !scoped && member.folder == MemberFolder::Shared {
         return None;
     }
     let names = wanted.iter().map(|work| format!("#{}", work.task)).collect::<Vec<_>>().join(", ");
@@ -7969,10 +8227,10 @@ pub(crate) fn prepare_dependencies(team: &Team, task_id: u32, member_id: &str) -
         result: result.into(),
         reason,
     };
-    if !member.computer.is_empty() {
+    if !scoped && !member.computer.is_empty() {
         return Some(step("", "skipped", format!("the accepted work of {names} is merged only in a folder on this computer, not on {}", member.computer)));
     }
-    let folder = match member_folder_path(team, member) {
+    let folder = match super::project_workspace::task_folder(team, member) {
         Ok(folder) if !folder.is_empty() => folder,
         Ok(_) => return Some(step("", "refused", "the member has no folder".into())),
         Err(error) => return Some(step("", "refused", format!("{error:#}"))),
@@ -8038,11 +8296,14 @@ pub(crate) fn prepare_dependencies(team: &Team, task_id: u32, member_id: &str) -
     for work in &wanted {
         let object = format!("{}^{{commit}}", work.commit);
         if git_bounded(&folder, &["cat-file", "-e", &object]).is_err() {
-            let source = team
-                .member(&work.author)
-                .filter(|author| author.computer.is_empty())
-                .and_then(|author| member_folder_path(team, author).ok())
-                .filter(|source| !source.is_empty());
+            let receipt = team.task(work.task).and_then(|task| {
+                task.attempts.iter().rev().find(|attempt| attempt.folder_head == work.commit)
+            }).and_then(|attempt| attempt.workspace.as_ref());
+            let source = match receipt {
+                Some(receipt) => receipt.historical_folder(&team.folder).ok(),
+                None => team.member(&work.author).filter(|author| author.computer.is_empty()
+                    && author.project_tools.is_none()).and_then(|author| member_folder_path(team, author).ok()),
+            }.filter(|source| !source.is_empty());
             let Some(source) = source else {
                 return Some(step(&head, "refused", format!(
                     "#{}'s accepted commit {} is not in this folder and its author's folder is not on this computer",
@@ -8229,7 +8490,7 @@ fn start_stage_command(store: &mut Store, team: &Team, task_id: u32, run_id: &st
     let task = team.task(task_id).context("unknown task")?;
     let author = task.attempts.iter().find(|attempt| attempt.n == open.attempt).map_or_else(|| task.assignee.clone(), |attempt| attempt.member.clone());
     let Some(member) = team.member(&author) else { return not_run(store, "the attempt's member left the team".into()) };
-    if !member.computer.is_empty() {
+    if !member.computer.is_empty() && member.project_tools.is_none() {
         return not_run(store, format!("the stage's folder is on {}; Zerus runs a command stage on this computer only", member.computer));
     }
     // #635 L1: no command or land stage of this task starts while an earlier
@@ -8365,6 +8626,14 @@ fn hand_out(store: &mut Store, team_id: &str, task_id: u32, member_id: &str, fro
     // call and no extra event.
     let team = store.load(team_id)?.with_context(|| format!("Unknown team {team_id}"))?;
     let member = team.member(member_id).cloned().with_context(|| format!("Unknown member {member_id}"))?;
+    super::project_workspace::check_handout(&member)?;
+    let _workspace = super::project_workspace::reserve_idle_workspace(&member)?;
+    if let Some(previous) = team.task(task_id).and_then(|task| task.attempts.last())
+        .filter(|attempt| attempt.member == member_id).and_then(|attempt| attempt.workspace.as_ref())
+    {
+        anyhow::ensure!(member.project_tools_approval.as_ref().and_then(|scope| scope.checkout.as_ref()) == Some(&previous.checkout),
+            "Rework needs the original verified worktree");
+    }
     anyhow::ensure!(!team.reserved_for_rework(member_id, Some(task_id)), "member reserved for rework");
     if let Some(task) = team.task(task_id).filter(|task| task.assignee != member_id && !task.assignee.is_empty()) {
         anyhow::ensure!(!team.rebalance_blocked(task), "task must stay with its member");
@@ -8517,10 +8786,9 @@ fn hand_out_now(
             }
         }
     }
-    let rules = super::super::iron_rules::for_team(
-        &rules_team,
-        rules_team.member(member_id).context("Unknown member")?,
-    )?;
+    let member = rules_team.member(member_id).context("Unknown member")?;
+    let workspace = super::project_workspace::pin(&rules_team, member, task_id)?;
+    let rules = super::super::iron_rules::for_team(&rules_team, member)?;
     sample_member_usage(&rules_team, member_id);
     // Record the attempt before sending; a crash leaves it Unconfirmed.
     let attempt_id = uuid::Uuid::new_v4().to_string();
@@ -8599,7 +8867,7 @@ fn hand_out_now(
             member: member_id.to_owned(),
             sent_at: now(),
             rebalanced_from: rebalanced.clone(),
-
+            workspace: workspace.clone(),
             ..Default::default()
         });
         // Spec 1: the steps taken for this hand-out go with its attempt, in
@@ -8624,11 +8892,14 @@ fn hand_out_now(
         task.status = TaskStatus::Assigned;
         let task = team.task(task_id).unwrap();
         extra = continuation_extra(task);
-        if member_host.is_empty() {
-            if let (Some(continuation), Some(member)) = (task.continuation.as_ref(), team.member(member_id)) {
-                if let Ok(folder) = member_folder_path(team, member) {
-                    git_job = Some((folder, continuation.since));
-                }
+        if let Some(continuation) = task.continuation.as_ref() {
+            let folder = match &workspace {
+                Some(scope) => scope.checkout.path().to_str().map(str::to_owned),
+                None if member_host.is_empty() => team.member(member_id).and_then(|member| member_folder_path(team, member).ok()),
+                None => None,
+            };
+            if let Some(folder) = folder {
+                git_job = Some((folder, continuation.since));
             }
         }
         message = Some((session, hand_off_text_rules(team, task, task.attempts.last().unwrap(), host, &member_host, &extra,
@@ -8672,6 +8943,9 @@ fn hand_out_now(
         let Some(attempt) = task.attempts.iter_mut().find(|a| a.id == attempt_id && a.state == AttemptState::Delivering) else {
             return Ok(());
         };
+        if !matches!(outcome, Sent::Uncertain(_)) {
+            attempt.qwen_handout = None;
+        }
         let n = attempt.n;
         match &outcome {
             Sent::Delivered => {
@@ -10705,6 +10979,16 @@ fn resume_for_team(store: &mut Store, team: &Team, member_id: &str) -> anyhow::R
 }
 
 fn restart_crashed(store: &mut Store, team: &Team, member_id: &str) -> anyhow::Result<()> {
+    if team.member(member_id).is_some_and(|row| row.project_tools.is_some()) {
+        return change(store, &team.id, |team, events| {
+            let member = team.members.iter_mut().find(|row| row.id == member_id).context("Unknown member")?;
+            member.state = MemberState::Paused;
+            member.relaunch_exited = false;
+            member.error = "The approved Project Tools run ended. A replacement requires a reviewed Team launch or attach.".into();
+            events.push(Event::new("restart_failed", json!({"member":member_id,"error":member.error})));
+            Ok(())
+        });
+    }
     let session = team.member(member_id).and_then(|member| member.session.clone()).context("the member has no session")?;
     let at = now();
     let resumed = team.member(member_id).is_some_and(|member| member.relaunch_exited);
@@ -10746,7 +11030,7 @@ fn restart_crashed(store: &mut Store, team: &Team, member_id: &str) -> anyhow::R
 /// Task #227: the task a member's folder branch names: a per-task branch, or
 /// the fork's task branch ending in `-<id>`. None when the folder shows none.
 fn task_evidence(team: &Team, member: &Member) -> Option<u32> {
-    let folder = member_folder_path(team, member).ok().filter(|folder| !folder.is_empty())?;
+    let folder = super::project_workspace::task_folder(team, member).ok().filter(|folder| !folder.is_empty())?;
     let branch = git_bounded(&folder, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     team.tasks
         .iter()
@@ -10797,7 +11081,8 @@ fn recover_crash(store: &mut Store, team: &Team, task_id: u32, member_id: &str, 
         .attempts
         .iter()
         .rev()
-        .find(|attempt| attempt.member == member_id && attempt.state == AttemptState::Unconfirmed && attempt.error.contains("the session crashed"))
+        .find(|attempt| attempt.member == member_id && attempt.state == AttemptState::Unconfirmed
+            && attempt.qwen_handout.is_none() && attempt.error.contains("the session crashed"))
     else {
         return Ok(None);
     };
@@ -10904,7 +11189,8 @@ pub(crate) fn recover_crashed(store: &mut Store, seen: &[Seen], _now: f64) -> an
                 .attempts
                 .iter()
                 .rev()
-                .find(|attempt| attempt.state == AttemptState::Unconfirmed && attempt.error.contains("the session crashed"))
+                .find(|attempt| attempt.state == AttemptState::Unconfirmed && attempt.qwen_handout.is_none()
+                    && attempt.error.contains("the session crashed"))
             else {
                 continue;
             };
@@ -11456,6 +11742,11 @@ pub(crate) fn test_run_step(store: &mut Store, team: &Team, step: &Step) -> anyh
     run_step(store, team, step, "")
 }
 
+#[cfg(test)]
+pub(crate) fn run_step_fixture(store: &mut Store, team: &Team, step: &Step) -> anyhow::Result<()> {
+    run_step(store, team, step, "")
+}
+
 fn run_step(store: &mut Store, team: &Team, step: &Step, host: &str) -> anyhow::Result<()> {
     if matches!(step, Step::Brief | Step::SubBrief{..} | Step::Launch{..} | Step::HandOut{..} | Step::StageOut{..}) {
         match super::super::iron_rules::project_identity(team) {
@@ -11536,6 +11827,7 @@ fn run_step(store: &mut Store, team: &Team, step: &Step, host: &str) -> anyhow::
         Step::RecoverCrash { task, member, busy } => {
             recover_crash(store, team, *task, member, *busy).map(drop)
         }
+        Step::CheckHandoutReceipt { task, attempt } => check_handout_receipt(store, &team.id, *task, attempt),
         Step::Continues => tell_continues(store, team),
         Step::Starving { member } => change(store, &team.id, |team, _| {
             if let Some(found) = team.members.iter_mut().find(|found| found.id == *member) {
@@ -11686,7 +11978,11 @@ fn run_step(store: &mut Store, team: &Team, step: &Step, host: &str) -> anyhow::
             }
             Ok(())
         }
+        Step::BindProjectTools { member, run } => super::project_workspace::bind(store, team, member, run),
         Step::Launch { member } => {
+            if team.member(member).is_some_and(|row| row.project_tools.is_some()) {
+                return super::project_workspace::launch(store, team, member);
+            }
             let (team, found) = reserve_launch(store, team, member)?;
             let outcome = start_member(&team, &found);
             finish_launch(store, &team, member, &found, outcome)
@@ -12332,6 +12628,7 @@ pub(crate) fn urgent(step: &Step) -> bool {
         Step::HandOut { .. }
             | Step::Resume { .. }
             | Step::Adopt { .. }
+            | Step::BindProjectTools { .. }
             | Step::Started { .. }
             | Step::TellDecision { .. }
             | Step::RingMessages { .. }
@@ -12351,13 +12648,16 @@ pub(crate) fn pass_steps(steps: Vec<Step>, pass: Pass) -> Vec<Step> {
 /// so a tick starts all its members at once: the launch id is reserved in the
 /// store, the folder and the session are made without it (in parallel), and
 /// the outcome is recorded in the store again.
-fn reserve_launch(store: &mut Store, team: &Team, member: &str) -> anyhow::Result<(Team, Member)> {
+pub(super) fn reserve_launch(store: &mut Store, team: &Team, member: &str) -> anyhow::Result<(Team, Member)> {
         let launch_id = uuid::Uuid::new_v4().to_string();
         let mut planned = None;
         change(store, &team.id, |team, _| {
             let found = team.members.iter_mut().find(|m| m.id == member).context("unknown member")?;
             anyhow::ensure!(found.session.is_none() && found.launch_id.is_empty(), "already started");
             found.launch_id = launch_id.clone();
+            if found.project_tools.is_some() {
+                found.error = "Waiting for the Team worktree and native launch receipts".into();
+            }
             let found = found.clone();
             planned = Some((team.clone(), found));
             Ok(())
@@ -12547,12 +12847,15 @@ fn run_team_steps(store: &mut Store, team: &Team, sessions: &[Seen], listed: &BT
     let sessions = &with_outbox_runs(team, sessions);
     let steps = pass_steps(steps_with(team, sessions, now(), Some(listed)), pass);
     // Owner, 2026-11-09: two or more member starts of this tick run together.
-    let launches: Vec<String> = steps.iter().filter_map(|step| match step { Step::Launch { member } => Some(member.clone()), _ => None }).collect();
+    let launches: Vec<String> = steps.iter().filter_map(|step| match step {
+        Step::Launch { member } if team.member(member).is_some_and(|row| row.project_tools.is_none()) => Some(member.clone()),
+        _ => None,
+    }).collect();
     let steps = if launches.len() > 1 && super::super::iron_rules::project_identity(team).is_ok() {
         let at = Instant::now();
         run_launches(store, team, &launches);
         super::tick_clock::note(&format!("{}: Launch x{}", team.name, launches.len()), at.elapsed());
-        steps.into_iter().filter(|step| !matches!(step, Step::Launch { .. })).collect()
+        steps.into_iter().filter(|step| !matches!(step, Step::Launch { member } if launches.contains(member))).collect()
     } else {
         steps
     };
@@ -12656,8 +12959,11 @@ pub(crate) fn waits_for_own_job(attempt: &Attempt, found: Option<&Seen>) -> bool
 /// in a folder of its own.
 fn with_outbox_runs(team: &Team, seen: &[Seen]) -> Vec<Seen> {
     let mut sessions = seen.to_vec();
+    let activity = if team.members.iter().any(|member| member.project_tools.is_some()) {
+        crate::project_tool::activity::builds(&super::super::state_root(), team)
+    } else { Default::default() };
     for member in team.members.iter().filter(|member| member.id != team.lead && member.state != MemberState::Removed) {
-        let Some(found) = session_of(member, seen).filter(|found| found.live && found.host.is_empty() && !found.cwd.is_empty()) else { continue };
+        let Some(found) = session_of(member, seen).filter(|found| found.live && (member.project_tools.is_some() || found.host.is_empty() && !found.cwd.is_empty())) else { continue };
         let Some(index) = seen.iter().position(|other| std::ptr::eq(other, found)) else { continue };
         let folder = outbox_folder(team, member, &found.cwd);
         let mut jobs: Vec<SeenJob> = super::outbox::queued_runs(&folder, &member.id)
@@ -12683,6 +12989,21 @@ fn with_outbox_runs(team: &Team, seen: &[Seen]) -> Vec<Seen> {
                     what: format!("its own Zerus run ({})", short(label, 80)),
                     command: marker["command"].as_str().unwrap_or_default().to_owned(),
                     since: marker["started"].as_f64().unwrap_or(0.0),
+                });
+            }
+        }
+        if let Some(build) = activity.get(&member.id) {
+            let row = &mut sessions[index];
+            row.free = false;
+            if !row.building {
+                row.building = true;
+                row.build_run = build["request_id"].as_str().unwrap_or_default().into();
+                row.build_label = build["label"].as_str().unwrap_or_default().into();
+            }
+            if build["kind"] == "registered" {
+                jobs.push(SeenJob {
+                    kind: "build".into(), what: row.build_label.clone(), command: row.build_run.clone(),
+                    since: build["since"].as_f64().unwrap_or_default(),
                 });
             }
         }
@@ -12712,6 +13033,9 @@ pub(crate) fn claim_of(claim: &Value, member: &str, shared: bool) -> bool {
 }
 
 fn outbox_folder(team: &Team, member: &Member, cwd: &str) -> PathBuf {
+    if let Some(queue) = super::project_execution::queue_for(team, member) {
+        return queue;
+    }
     match member_folder_path(team, member) {
         Ok(folder) if !folder.is_empty() && same_path(&folder, cwd) => PathBuf::from(folder),
         _ => PathBuf::from(cwd),
@@ -12736,6 +13060,18 @@ fn take_outbox(store: &mut Store, team: &Team, seen: &[Seen]) -> anyhow::Result<
     take_outbox_with(store, team, seen, &spawn_runner)
 }
 
+#[cfg(test)]
+pub(crate) fn execute_team_requests_fixture(store: &mut Store, team: &Team, seen: &[Seen]) -> anyhow::Result<()> {
+    let mut runner = Store::open(true)?;
+    let runner = std::cell::RefCell::new(&mut runner);
+    take_outbox_with(store, team, seen, &|folder, request| {
+        let id = request["request_id"].as_str().unwrap();
+        mark_template_runner(folder, id);
+        run_request(&mut runner.borrow_mut(), folder, request);
+        Ok(())
+    })
+}
+
 fn take_outbox_with(
     store: &mut Store,
     team: &Team,
@@ -12746,8 +13082,11 @@ fn take_outbox_with(
         return Ok(());
     }
     for member in team.members.iter().filter(|member| member.id != team.lead && member.state != MemberState::Removed) {
-        let Some(found) = session_of(member, seen).filter(|found| !found.cwd.is_empty() && found.host.is_empty()) else { continue };
-        let folder = outbox_folder(team, member, &found.cwd);
+        let scoped = member.project_tools.is_some();
+        let found = session_of(member, seen).filter(|found| !found.cwd.is_empty() && found.host.is_empty());
+        if !scoped && found.is_none() { continue; }
+        let cwd = found.map_or("", |found| found.cwd.as_str());
+        let folder = outbox_folder(team, member, cwd);
         let folder = folder.as_path();
         // C1: a runner that died leaves its claim behind; the member then hears
         // that the run stopped instead of waiting for a result that never comes.
@@ -12758,7 +13097,8 @@ fn take_outbox_with(
             // outbox. A request another member of this folder queued there is
             // theirs to apply, never this member's to refuse and settle; only a
             // name nobody here answers to is refused below.
-            if request["member"].as_str() != Some(member.id.as_str()) && shares_folder(team, &request, seen, &found.cwd) {
+            if scoped && request["op"] != "run" { continue; }
+            if !scoped && request["member"].as_str() != Some(member.id.as_str()) && shares_folder(team, &request, seen, cwd) {
                 continue;
             }
             // Task #28: a sandboxed member's own `hgs run` and its host reads.
@@ -12785,6 +13125,13 @@ fn take_outbox_with(
                     Ok(Some(outcome)) => {
                         if let Err(error) = super::outbox::settle(folder, &request, &outcome) {
                             eprintln!("hgs team worker: {}: outbox {}: {error}", team.name, path.display());
+                        }
+                        if scoped {
+                            crate::project_tool::activity::settle_template(
+                                &super::super::state_root(), &team.id, &member.id,
+                                request["attempt"].as_str().unwrap_or_default(),
+                                request["request_id"].as_str().unwrap_or_default(), &outcome,
+                            );
                         }
                         announce_outbox(store, team, member, folder, &request, &outcome);
                     }
@@ -12914,13 +13261,17 @@ fn attempt_of(team: &Team, attempt: &str, member: &str) -> bool {
 
 /// U21/C1: one queued run, executed outside the member's sandbox. N1: the merge
 /// runs in the member's own folder and only when that is not the team's.
-fn run_outcome(team: &Team, member: &Member, folder: &Path, request: &Value) -> anyhow::Result<super::templates::Outcome> {
+fn run_outcome(
+    team: &Team, member: &Member, folder: &Path, request: &Value, observe: Option<&mut dyn FnMut(&str)>,
+) -> anyhow::Result<super::templates::Outcome> {
     let template = request["template"].as_str().unwrap_or_default();
     let args = request["args"].clone();
     // Task 108: the build folder this run builds in is recorded for the
     // cleanup; it is Zerus's when Zerus created the member's folder or the run
     // creates it.
-    let zerus_folder = matches!(member.folder, MemberFolder::Worktree | MemberFolder::Clone)
+    let zerus_folder = member.project_tools_approval.as_ref().and_then(|scope| scope.checkout.as_ref())
+        .is_some_and(|worktree| worktree.owned() && worktree.path() == folder)
+        || matches!(member.folder, MemberFolder::Worktree | MemberFolder::Clone)
         && member_folder_path(team, member).is_ok_and(|mine| !mine.is_empty() && same_path(&mine, &folder.display().to_string()) && !same_path(&mine, &team.folder));
     for (path, kind) in crate::state::build_dirs::template_folders(template, &args, folder) {
         crate::state::build_dirs::note(crate::state::build_dirs::Use {
@@ -12947,13 +13298,13 @@ fn run_outcome(team: &Team, member: &Member, folder: &Path, request: &Value) -> 
     }
     // #752: with the owner's build_broker a build runs in the member's own
     // snapshot of the shared folder, one at a time per build folder.
-    if let Some(config) = super::broker::applies(team, template, folder) {
+    if let Some(config) = super::broker::applies(team, template, folder).filter(|_| member.project_tools.is_none()) {
         let shared = member_folder_path(team, member)?;
         return super::broker::run(team, member, Path::new(&shared), template, &args, &config, timeout);
     }
     let plan = super::templates::plan(template, &args, folder)?;
     if template == "git-merge-lead" {
-        let mine = member_folder_path(team, member)?;
+        let mine = folder.to_str().context("The execution folder is unavailable")?.to_owned();
         anyhow::ensure!(
             !mine.is_empty() && !same_path(&mine, &team.folder) && !inside(&mine, &team.folder),
             "This team works in one shared folder; Zerus does not merge the lead's branch into it"
@@ -12975,7 +13326,7 @@ fn run_outcome(team: &Team, member: &Member, folder: &Path, request: &Value) -> 
             Err(error) => super::templates::Outcome { exit: Some(1), tail: format!("{error:#}"), ..Default::default() },
         });
     }
-    Ok(super::templates::execute(&plan, folder, timeout, &[]))
+    Ok(super::templates::execute_observed(&plan, folder, timeout, &[], observe))
 }
 
 /// U21/C1: records one run on its attempt - even when the attempt ended while
@@ -13035,6 +13386,19 @@ fn record_run(store: &mut Store, team: &Team, member: &Member, request: &Value, 
 
 /// C1: claims a queued run and starts the detached runner. None means claimed
 /// (the runner settles it); Some is a refusal to answer now.
+fn run_folder(team: &Team, member: &Member, queue: &Path, request: &Value) -> anyhow::Result<PathBuf> {
+    let Some(expected_queue) = super::project_execution::queue_for(team, member) else { return Ok(queue.to_owned()) };
+    anyhow::ensure!(super::dispatcher::same_path(&queue.to_string_lossy(), &expected_queue.to_string_lossy()),
+        "This request is outside the member's scoped Team queue");
+    let attempt = team.tasks.iter().find_map(|task| task.open_attempt().filter(|attempt| {
+        attempt.member == member.id && request["attempt"] == attempt.id
+    })).context("This worktree has no matching open Team attempt")?;
+    anyhow::ensure!(attempt.workspace.as_ref().and_then(|scope| scope.checkout.review_id()).is_some_and(|id| request["workspace"] == id)
+        && member.session.as_ref().is_some_and(|session| request["run"] == session.run_id),
+        "The queued request no longer matches its approved worktree and run");
+    super::project_workspace::active_folder(team, member, attempt).map(PathBuf::from)
+}
+
 fn start_run(
     store: &mut Store,
     team: &Team,
@@ -13109,7 +13473,14 @@ fn start_run(
     if let Err(error) = super::stages::run_folder(team, &member.id, attempt, template) {
         return refuse(format!("{error:#}"));
     }
-    let plan = match super::templates::plan(template, &request["args"], folder) {
+    let execution = match run_folder(team, member, folder, request) {
+        Ok(path) => path,
+        Err(error) => return refuse(format!("{error:#}")),
+    };
+    if execution != folder && super::super::builds::running_in(&execution, now()).iter().any(|claim| claim["source"] == "team_stage") {
+        return Ok(None);
+    }
+    let plan = match super::templates::plan(template, &request["args"], &execution) {
         Ok(plan) => plan,
         Err(error) => return refuse(format!("{error:#}")),
     };
@@ -13181,15 +13552,27 @@ fn settle_stale_runs(folder: &Path, team: &Team) {
         let bound = marker["timeout_secs"].as_u64().unwrap_or(1800) as f64;
         // Task #239: the runner records its own pid; a pid that is gone is a
         // crash now, not after the bound.
+        let scoped = team.member(marker["member"].as_str().unwrap_or_default())
+            .is_some_and(|member| member.project_tools.is_some());
         let runner_gone = marker["pid"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
-            .is_some_and(|pid| crate::platform::process_identity(pid).is_none());
+            .is_some_and(|pid| crate::platform::process_identity(pid).is_none_or(|identity| {
+                marker["birth"].as_str().is_some_and(|birth| birth != identity.birth)
+            }));
         if !id.is_empty() && (runner_gone || now() > started + bound + GRACE_SECONDS) {
             let log = worker_log_tail();
-            let outcome = json!({"status":"refused","request_id":id,
+            let outcome = json!({"status":if scoped { "unknown" } else { "refused" },"request_id":id,
                 "error":format!("the run stopped without a result (its runner ended, this computer restarted, or the command outlived its bound); Zerus's worker log{}", if log.is_empty() { " is empty".to_owned() } else { format!(" ends with:\n{log}") })});
-            let _ = super::outbox::settle_running(folder, id, &outcome);
+            if super::outbox::settle_running(folder, id, &outcome).is_ok() {
+                if let Some(member) = marker["member"].as_str() {
+                    if team.member(member).is_some_and(|member| member.project_tools.is_some()) {
+                        let _ = std::fs::remove_file(super::project_execution::live_tail(folder, id));
+                        crate::project_tool::activity::settle_template(&super::super::state_root(), &team.id,
+                            member, marker["attempt"].as_str().unwrap_or_default(), id, &outcome);
+                    }
+                }
+            }
             eprintln!("hgs team worker: {}: run {id} stopped without a result", team.name);
         }
     }
@@ -13210,6 +13593,20 @@ fn ensure_the_workers_run(folder: &Path, request_id: &str, caller: bool, markers
         .is_some_and(|marker| marker["request_id"].as_str() == Some(request_id));
     anyhow::ensure!(claimed, "This run has no claim: the team worker starts it, never a session");
     Ok(())
+}
+
+fn mark_template_runner(folder: &Path, id: &str) {
+    if super::outbox::result(folder, id).is_some() {
+        return;
+    }
+    if let Some(mut marker) = super::outbox::running(folder, id) {
+        let pid = std::process::id();
+        marker["pid"] = json!(pid);
+        if let Some(identity) = crate::platform::process_identity(pid) {
+            marker["birth"] = json!(identity.birth);
+        }
+        let _ = super::outbox::write_running(folder, id, &marker);
+    }
 }
 
 /// C1: the detached runner for one claimed request, read from its standard
@@ -13242,18 +13639,17 @@ pub(crate) fn worker_run() -> Result<i32> {
     // recognized as one by the worker's own poll, and a panic below is still an
     // outcome with the worker log's tail.
     let id = request["request_id"].as_str().unwrap_or_default().to_owned();
-    if super::outbox::result(&folder, &id).is_none() {
-        if let Some(mut marker) = super::outbox::running(&folder, &id) {
-            marker["pid"] = json!(std::process::id());
-            let _ = super::outbox::write_running(&folder, &id, &marker);
-        }
-    }
+    mark_template_runner(&folder, &id);
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_request(&mut store, &folder, &request)));
     if ran.is_err() {
         let log = worker_log_tail();
-        let outcome = json!({"status":"refused","request_id":id,
+        let outcome = json!({"status":if request.get("workspace").is_some() { "unknown" } else { "refused" },"request_id":id,
             "error":format!("the run stopped without a result: its worker panicked. Zerus's worker log{}", if log.is_empty() { " is empty".to_owned() } else { format!(" ends with:\n{log}") })});
-        let _ = super::outbox::settle_running(&folder, &id, &outcome);
+        if super::outbox::settle_running(&folder, &id, &outcome).is_ok() && request.get("workspace").is_some() {
+            crate::project_tool::activity::settle_template(&super::super::state_root(),
+                request["team"].as_str().unwrap_or_default(), request["member"].as_str().unwrap_or_default(),
+                request["attempt"].as_str().unwrap_or_default(), &id, &outcome);
+        }
     }
     Ok(0)
 }
@@ -13267,7 +13663,8 @@ fn run_request(store: &mut Store, folder: &Path, request: &Value) {
         anyhow::ensure!(matches!(team.status, TeamStatus::Running | TeamStatus::Paused), "The team is not running");
         let member = team.member(request["member"].as_str().unwrap_or_default()).context("Unknown member")?.clone();
         // The folder still proves the member: it is the one Zerus gives it.
-        let mine = member_folder_path(&team, &member)?;
+        let mine = super::project_execution::queue_for(&team, &member).map(|queue| queue.to_string_lossy().into_owned())
+            .map(Ok).unwrap_or_else(|| member_folder_path(&team, &member))?;
         let here = folder.display().to_string();
         anyhow::ensure!(
             !mine.is_empty() && (same_path(&here, &mine) || inside(&here, &mine)),
@@ -13279,13 +13676,52 @@ fn run_request(store: &mut Store, folder: &Path, request: &Value) {
         // still its own, so the claim is not refused for that. U36/#538: a
         // stage run given to the member is its attempt too.
         anyhow::ensure!(attempt_of(&team, attempt, &member.id), "attempt {attempt} is not this member's");
-        let outcome = run_outcome(&team, &member, folder, request)?;
+        let execution = run_folder(&team, &member, folder, request)?;
+        let scoped = member.project_tools.is_some();
+        let revision = || -> anyhow::Result<(String, bool)> {
+            let path = execution.to_str().context("The worktree path is unavailable")?;
+            let head = git_at(path, &["rev-parse", "HEAD"]).filter(|sha| super::project_workspace::revision(sha))
+                .context("The worktree revision could not be verified")?;
+            let clean = git_at(path, &["status", "--porcelain", "--untracked-files=no"]).as_deref() == Some("");
+            Ok((head, clean))
+        };
+        let before = scoped.then(&revision).transpose()?;
+        let mut last = String::new();
+        let mut publish = |text: &str| {
+            let tail = super::templates::last_chars(text, 4000);
+            if last != tail {
+                let path = super::project_execution::live_tail(folder, &id);
+                if super::super::storage::atomic_private(&path, &json!({"tail":tail}).to_string()).is_ok() {
+                    last = tail;
+                }
+            }
+        };
+        let observe = scoped.then_some(&mut publish as &mut dyn FnMut(&str));
+        let outcome = run_outcome(&team, &member, &execution, request, observe)?;
         // Task 261: the run restarted the shared sccache server: the lead hears.
         if outcome.tail.contains(super::super::build_cache_server::RESTART_NOTE) {
             let task = team.tasks.iter().find(|task| task.attempts.iter().any(|found| found.id == attempt)).map_or(0, |task| task.id);
             tell_lead(store, &team, "build_cache", &cache_restarted_text(&team, &member.id, task, request["template"].as_str().unwrap_or_default(), outcome.exit));
         }
-        Ok(record_run(store, &team, &member, request, &outcome))
+        let mut result = record_run(store, &team, &member, request, &outcome);
+        if let Some((head, clean)) = before {
+            let after = run_folder(&team, &member, folder, request).and_then(|path| {
+                anyhow::ensure!(path == execution, "The Team execution worktree changed");
+                revision()
+            });
+            match after {
+                Ok((after, still_clean)) if clean && still_clean && head == after => {
+                    result["workspace_revision"] = json!(head);
+                }
+                Ok((after, still_clean)) => {
+                    result["workspace_revision_before"] = json!(head);
+                    result["workspace_revision_after"] = json!(after);
+                    result["workspace_dirty"] = json!(!clean || !still_clean);
+                }
+                Err(_) => result["workspace_revision_unconfirmed"] = json!(true),
+            }
+        }
+        Ok(result)
     })();
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -13293,6 +13729,11 @@ fn run_request(store: &mut Store, folder: &Path, request: &Value) {
     };
     if let Err(error) = super::outbox::settle_running(folder, &id, &outcome) {
         eprintln!("hgs team worker: run {id}: {error}");
+    } else if request.get("workspace").is_some() {
+        let _ = std::fs::remove_file(super::project_execution::live_tail(folder, &id));
+        crate::project_tool::activity::settle_template(&super::super::state_root(),
+            request["team"].as_str().unwrap_or_default(), request["member"].as_str().unwrap_or_default(),
+            request["attempt"].as_str().unwrap_or_default(), &id, &outcome);
     }
 }
 
@@ -13521,11 +13962,28 @@ impl WorkerFiles {
     /// A stop request that names this process; a request for another pid is
     /// stale and ignored (U2).
     fn stop_requested(&self) -> bool {
+        self.stopping(std::process::id())
+    }
+
+    fn stopping(&self, worker: u32) -> bool {
         let Ok(bytes) = fs::read(self.stop_file()) else { return false };
         serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|value| value["pid"].as_u64())
-            .is_some_and(|pid| pid == u64::from(std::process::id()))
+            .is_some_and(|pid| pid == u64::from(worker))
+    }
+
+    #[cfg(any(windows, test))]
+    fn serving(&self) -> bool {
+        let Some(pid) = self.pid() else { return false };
+        let Some(beat) = fs::read(self.heartbeat_file()).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
+            return false;
+        };
+        beat["pid"].as_u64() == Some(u64::from(pid))
+            && !self.stopping(pid)
+            && crate::platform::process_alive(pid)
+            && self.pid() == Some(pid)
     }
 
     fn request_stop(&self, pid: u32) {
@@ -14021,9 +14479,10 @@ fn note_outbox_folders(teams: &[Team]) {
         .flat_map(|team| {
             team.members
                 .iter()
-                .filter(|member| member.state != MemberState::Removed && member.computer.is_empty())
-                .filter_map(|member| member_folder_path(team, member).ok().filter(|folder| !folder.is_empty()))
-                .map(PathBuf::from)
+                .filter(|member| member.state != MemberState::Removed && (member.computer.is_empty() || member.project_tools.is_some()))
+                .filter_map(|member| super::project_execution::queue_for(team, member).or_else(|| {
+                    member_folder_path(team, member).ok().filter(|folder| !folder.is_empty()).map(PathBuf::from)
+                }))
         })
         .collect();
     *OUTBOX_FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = folders;
@@ -14124,6 +14583,12 @@ pub(crate) fn worker() -> Result<i32> {
         return Ok(0);
     };
     files.start();
+    // A concurrent desktop Quit may have found the lock before the PID was
+    // published. Never start dispatching after the desktop has closed.
+    if app_closed() {
+        files.finish("app closed during startup");
+        return Ok(0);
+    }
     // Task #406: a stop request ends the worker within 5 s, even in a tick.
     let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     stop_watchdog(worker_dir(), ended.clone());
@@ -14270,14 +14735,65 @@ pub(crate) fn app_open() -> Result<i32> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string().into()),
     }
-    let store = if super::store::path().exists() { Some(Store::open(false).map_err(|error| error.to_string())?) } else { None };
-    if let Some(store) = store {
-        if worker_needed(&store).map_err(|error| error.to_string())? {
-            ensure_worker().map_err(|error| error.to_string())?;
+    if app_needs_worker().map_err(|error| error.to_string())? {
+        #[cfg(windows)]
+        {
+            let files = WorkerFiles::new(worker_dir());
+            if let Err(error) = handover_on_open(&files, Instant::now() + Duration::from_secs(360),
+                std::thread::sleep, app_needs_worker, ensure_worker)
+            {
+                files.log(&format!("app-open: {error:#}"));
+                return Err(error.to_string().into());
+            }
         }
+        #[cfg(not(windows))]
+        ensure_worker().map_err(|error| error.to_string())?;
     }
     println!("hgs: the Zerus app is open");
     Ok(0)
+}
+
+fn app_needs_worker() -> anyhow::Result<bool> {
+    if !super::store::path().exists() {
+        return Ok(false);
+    }
+    worker_needed(&Store::open(false)?)
+}
+
+/// Windows can keep the old worker's exclusive lock for minutes after the
+/// watchdog removed its PID, heartbeat and stop request. The hidden app-open
+/// caller waits here without holding the Team store or starting probe children.
+/// A healthy worker, a subsequent Quit or the deadline ends the wait.
+#[cfg(any(windows, test))]
+fn handover_on_open(
+    files: &WorkerFiles,
+    deadline: Instant,
+    mut wait: impl FnMut(Duration),
+    needed: impl FnOnce() -> anyhow::Result<bool>,
+    start: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let closed = files.dir.join("app-closed");
+    let lock = files.dir.join("worker.lock");
+    let mut waiting = false;
+    while !closed.exists() {
+        if !crate::status::locked(&lock) {
+            if (!waiting || needed()?) && !closed.exists() {
+                start()?;
+            }
+            return Ok(());
+        }
+        if files.serving() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "timed out waiting for the retiring Team worker lock");
+        if !waiting {
+            files.log("app-open: waiting for the retiring Team worker lock");
+            waiting = true;
+        }
+        wait(remaining.min(Duration::from_secs(1)));
+    }
+    Ok(())
 }
 
 /// Owner, 2026-12-01: whether any team needs the worker: an active team other

@@ -51,6 +51,9 @@ impl Composers {
             }
             let Some(checkpoint) = composer.checkpoint.as_ref().filter(|checkpoint| {
                 checkpoint.kind == Kind::Send
+                    // The first send after Clear has a separate witness binding
+                    // the successor conversation to the original request.
+                    && checkpoint.fresh_clear_id.is_none()
                     && !checkpoint.run_id.is_empty()
                     && !checkpoint.conversation_id.is_empty()
             }) else {

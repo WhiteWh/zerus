@@ -30,6 +30,13 @@
 .nt-hint { color: var(--z-color-muted); font-size: var(--fs-xs); }
 .nt-row { display: grid; grid-template-columns: minmax(120px, 1.4fr) 130px 180px; gap: 6px; align-items: center; }
 .nt-row .nt-error { grid-column: 1 / -1; }
+.nt-project-workspace {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+.nt-project-workspace select { width: 100%; }
 .nt-error { color: var(--z-color-danger); font-size: var(--fs-xs); }
 .nt-block-error { margin: 0; }
 .nt-created { margin: 0; color: var(--z-color-status-ready); font-size: var(--fs-sm); }

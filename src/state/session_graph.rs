@@ -11,7 +11,7 @@ pub(crate) use sends::has_proven_send_origin;
 pub(crate) use sends::{
     caller_agent_for, caller_hosted_backend, caller_opencode_host, caller_machine, caller_record,
     caller_record_for, forward_send, hosted_agent_call, hosted_claim, hosted_proof_refusal,
-    send_origin, Registered, HOSTED_LIMIT,
+    indexed_project_tool_record, project_tool_session, send_origin, Registered, HOSTED_LIMIT,
 };
 // The host check of the Teams member launch (zerus-63rru.28).
 #[cfg(unix)]
@@ -19,7 +19,7 @@ pub(crate) use sends::caller_host_for_home;
 #[cfg(all(test, unix))]
 pub(crate) use sends::{caller_host_folder, written_boot, Named};
 #[cfg(test)]
-pub(crate) use sends::{caller_binding_reads, caller_host_reads};
+pub(crate) use sends::{caller_binding_reads, caller_host_reads, fixture_project_tool_run, fixture_project_tool_run_with};
 // The hosted DeepSeek caller proof (zerus-ppd26 Part B), which the Teams
 // caller proof calls for a DeepSeek claim (zerus-63rru.28); main's send and
 // task attribution reach it through `caller_record`.

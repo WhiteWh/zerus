@@ -80,4 +80,22 @@ describe("the Swap member dialog's choices", () => {
     } as unknown as Parameters<typeof swapSessions>[1];
     expect(swapSessions(team(), rows, Object.keys(rows))).toEqual([{ host: "", name: "claude/p/spare", run_id: "r9", conversation_id: "c9" }]);
   });
+
+  it("pins both runs for a scoped member and offers a relaunched session with the same name", () => {
+    const original = member({
+      agent: "qwen", computer: "agent", state: "paused",
+      session: { host: "agent", name: "qwen/p/backend", run_id: "old", conversation_id: "c1" },
+      project_workspace: { checkout: "D:/fixture/remote-worktree", launch_folder: "D:/fixture/agent" },
+    });
+    const candidate = { name: "qwen/p/backend", agent: "qwen", computer: "agent", state: "ready", runId: "new", conversationId: "c2" };
+    const rows = {
+      old: { ...candidate, runId: "old", state: "stopped" },
+      new: candidate,
+      foreign: { ...candidate, name: "qwen/p/foreign", computer: "other" },
+    } as unknown as Parameters<typeof swapSessions>[1];
+    const available = swapSessions(team({ members: [original] }), rows, Object.keys(rows), original);
+    expect(available).toEqual([{ host: "agent", name: "qwen/p/backend", run_id: "new", conversation_id: "c2" }]);
+    expect(swapAction(where, original, { agent: "", model: "", effort: "", account: "", session: available[0] }).action)
+      .toEqual({ kind: "swap-member", member: "backend", session: available[0], previous_run_id: "old" });
+  });
 });

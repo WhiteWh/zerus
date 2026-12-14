@@ -331,8 +331,7 @@ pub(super) fn find_metadata(id: &str) -> Option<Found> {
     carries(&record, id, &name).then_some(Found { name, kind, record })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn fixed_metadata(name: &str, kind: Kind, id: &str) -> Result<Value> {
+pub(super) fn fixed_metadata(name: &str, kind: Kind, id: &str) -> Result<Value> {
     use provider_binding::Provider;
     match kind {
         Kind::Record | Kind::IdRecord => {

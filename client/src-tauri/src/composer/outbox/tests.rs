@@ -248,7 +248,10 @@ fn queued_views_carry_complete_russian_and_english_text_beside_the_preview() {
             state: State::Waiting,
         };
         let expected_preview = format!("{}…", text.chars().take(240).collect::<String>());
-        let rows = view(std::slice::from_ref(&entry), "draft", None);
+        let mut composer = Composer::new(1, "draft".into());
+        composer.outbox.push(entry.clone());
+        let rows = view(&composer, "draft", None, 100.0, 0);
+        assert!(rows[0].requires_confirmation);
         assert_eq!(rows[0].text, text);
         assert_eq!(rows[0].preview, expected_preview);
         let receipt = TerminalReceiptView::from_original(&entry, 100.0);
@@ -833,6 +836,83 @@ fn manual_turn_route(ordered: bool) {
     assert_eq!(target.conversation_id, "conv-1");
     assert!(uuid::Uuid::parse_str(request).is_ok());
     if !ordered { assert!(c.current().unwrap().waiting_in_zerus.is_empty()); }
+}
+
+#[test]
+fn busy_single_codex_uses_guarded_terminal_and_recovers_the_exact_fifo_head() {
+    let root = dir("busy-codex-terminal-admission");
+    let store = drafts(&root);
+    let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    let session = target_session("codex");
+    let view = present(&c, &fake, &session, "codex");
+    let file = root.join("context.txt");
+    std::fs::write(&file, b"busy turn attachment").unwrap();
+    c.attach_paths(view.handle, vec![file], Default::default());
+    let attached = until(&c, |v| v.attachments.len() == 1);
+    let mut busy = details(&session, "codex", true, Some(false));
+    busy["codex_busy_outbox_supported"] = json!(true);
+    busy["codex_manual_turn_send"] = json!(true);
+    busy["codex_idle_outbox_supported"] = json!(false);
+    busy["terminal_native_accept_supported"] = json!(true);
+    busy["pending_questions_complete"] = json!(true);
+    busy["pending_questions"] = json!([]);
+    busy["phase"] = json!("working");
+    c.observe(&state(busy.clone()));
+    let name = session.name.clone();
+    *lock(&fake.outcome) = Box::new(move |_, id| Outcome::Done {
+        receipt: json!({"status":"waiting_for_idle","proof":"native_input_lock",
+            "request_id":id,"name":name,"run_id":"run-1","conversation_id":"conv-1"}),
+        cleanup: None,
+    });
+    let SendReply::Accepted { view, waiting: false } = c.send_message(
+        attached.handle, attached.rev + 1, attached.text_epoch, attached.text.clone(), 0, 0,
+    ) else {
+        panic!("a busy single Codex session should receive a guarded terminal offer");
+    };
+    let first = view.waiting_in_zerus[0].request_id.clone();
+    until(&c, |v| v.waiting_in_zerus.first().is_some_and(|row| row.state == State::Waiting));
+    let second = enqueue(&c, "next").waiting_in_zerus[1].request_id.clone();
+    assert_ne!(first, second);
+    for (field, value) in [
+        ("phase", json!("compacting")),
+        ("activity", json!("unknown")),
+        ("pending_questions_complete", Value::Null),
+        ("pending_questions", json!([{"question_id":"pending"}])),
+        ("previous_message_pending", json!(true)),
+        ("input_queue", json!({"id":"other"})),
+        ("run_id", json!("other-run")),
+        ("conversation_id", json!("other-conversation")),
+    ] {
+        let mut blocked = busy.clone();
+        blocked[field] = value;
+        settle_next(&c, &fake, &store, blocked);
+        assert_eq!(lock(&fake.calls).len(), 1, "{field}");
+    }
+    *lock(&fake.outcome) = Box::new(|_, _| Outcome::Uncertain { detail: "lost receipt".into() });
+    settle_next(&c, &fake, &store, busy.clone());
+    until(&c, |v| v.waiting_in_zerus[0].state == State::Unknown);
+    let response = std::sync::Arc::new(std::sync::Mutex::new(json!({
+        "status":"submitted","transport":"terminal","request_id":first,"name":session.name,
+        "run_id":"other-run","conversation_id":"conv-1"
+    })));
+    let status = response.clone();
+    c.set_outbox_status(std::sync::Arc::new(move |_, _, _| Some(lock(&status).clone())));
+    settle_next(&c, &fake, &store, busy.clone());
+    assert_eq!(c.current().unwrap().waiting_in_zerus.len(), 2);
+    lock(&response)["run_id"] = json!("run-1");
+    settle_next(&c, &fake, &store, busy.clone());
+    until(&c, |v| v.waiting_in_zerus.len() == 1);
+    assert_eq!(lock(&fake.calls).len(), 2);
+    settle_next(&c, &fake, &store, busy);
+    crate::composer::send::tests::eventually(|| lock(&fake.calls).len() == 3);
+    let calls = lock(&fake.calls);
+    assert_eq!(calls.iter().map(|call| &call.2).collect::<Vec<_>>(), [&first, &first, &second]);
+    for call in &calls[..2] {
+        assert!(matches!(&call.1, Action::SendWhenNativeAccepts { text, attachments }
+            if text == &attached.text && attachments.len() == 1
+                && attachments[0].bytes.as_ref() == b"busy turn attachment"));
+    }
+    assert!(matches!(&calls[2].1, Action::SendWhenNativeAccepts { text, .. } if text == "next"));
 }
 
 #[test]
@@ -1808,6 +1888,108 @@ fn acknowledgement_loss_on_enqueue_cannot_duplicate_a_saved_message_or_its_files
 }
 
 #[test]
+fn waiting_messages_require_individual_confirmation_at_fifteen_minutes_for_every_agent() {
+    for agent in ["codex", "claude", "kimi", "opencode", "dsh"] {
+        let root = dir("outbox-confirmation-age");
+        let store = drafts(&root);
+        let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+        let target = target_session(agent);
+        let editor = present(&c, &fake, &target, agent);
+        let original = enqueue(&c, "first").waiting_in_zerus[0].clone();
+        let second = enqueue(&c, "second").waiting_in_zerus[1].clone();
+        let at = original.queued_at.unwrap();
+        *lock(&fake.now) = at + 899.99;
+        assert!(!c.current().unwrap().waiting_in_zerus[0].requires_confirmation);
+        assert!(c.confirm_waiting(editor.handle, &original.request_id).is_err());
+        *lock(&fake.now) = at + 900.0;
+        c.tick_outbox(at + 900.0);
+        assert!(c.current().unwrap().waiting_in_zerus.iter().all(|row| row.requires_confirmation));
+        assert_eq!(fake.inspects.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(c.confirm_waiting(editor.handle, &second.request_id).is_err());
+        assert!(c.confirm_waiting(editor.handle + 1, &original.request_id).is_err());
+        let approved = c.confirm_waiting(editor.handle, &original.request_id).unwrap();
+        assert!(!approved.waiting_in_zerus[0].requires_confirmation);
+        assert!(approved.waiting_in_zerus[1].requires_confirmation);
+        assert_eq!(approved.waiting_in_zerus[0].queued_at, original.queued_at);
+        assert!(c.confirm_waiting(editor.handle, &original.request_id).is_err());
+        *lock(&fake.now) = at + 1800.0;
+        assert!(c.current().unwrap().waiting_in_zerus[0].requires_confirmation);
+        c.confirm_waiting(editor.handle, &original.request_id).unwrap();
+        c.flush();
+        drop(c);
+        let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+        *lock(&fake.now) = at + 1801.0;
+        let restored = present(&c, &fake, &target, agent);
+        assert!(restored.waiting_in_zerus[0].requires_confirmation);
+        assert_eq!(restored.waiting_in_zerus[0].queued_at, original.queued_at);
+        lock(&fake.row).phase = Some("idle".into());
+        let idle = details(&target, agent, false, Some(false));
+        settle_next(&c, &fake, &store, idle.clone());
+        assert!(lock(&fake.calls).is_empty());
+        let name = target.name.clone();
+        *lock(&fake.outcome) = Box::new(move |_, request| Outcome::Done {
+            receipt: json!({"status":"submitted","request_id":request,"name":name,
+                "run_id":"run-1","conversation_id":"conv-1"}),
+            cleanup: None,
+        });
+        c.confirm_waiting(restored.handle, &original.request_id).unwrap();
+        settle_next(&c, &fake, &store, idle.clone());
+        let held = until(&c, |view| view.waiting_in_zerus.len() == 1);
+        assert_eq!(held.waiting_in_zerus[0].request_id, second.request_id);
+        assert!(held.waiting_in_zerus[0].requires_confirmation);
+        settle_next(&c, &fake, &store, idle);
+        let calls = lock(&fake.calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].2, original.request_id);
+    }
+}
+
+#[test]
+fn an_expired_head_cannot_start_a_child_after_dispatch_preparation() {
+    let root = dir("outbox-expiry-before-spawn");
+    let store = drafts(&root);
+    let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    let session = target_session("codex");
+    present(&c, &fake, &session, "codex");
+    let first = enqueue(&c, "original").waiting_in_zerus[0].clone();
+    lock(&fake.row).phase = Some("idle".into());
+    let clock = fake.clone();
+    c.set_outbox_dispatch(std::sync::Arc::new(move |_, _, _, admission| {
+        *lock(&clock.now) += 900.0;
+        Ok(admission.spawn(|| panic!("an expired offer must never reach the terminal")))
+    }));
+    settle_next(&c, &fake, &store, details(&session, "codex", false, Some(false)));
+    let view = until(&c, |v| v.waiting_in_zerus[0].requires_confirmation);
+    let held = &view.waiting_in_zerus[0];
+    assert_eq!(held.state, State::Waiting);
+    assert_eq!(held.request_id, first.request_id);
+    assert_eq!(held.queued_at, first.queued_at);
+    assert!(lock(&fake.calls).is_empty());
+}
+
+#[test]
+fn invalid_timestamps_do_not_auto_offer_or_allow_confirming_uncertain_delivery() {
+    let root = dir("outbox-invalid-enqueue-clock");
+    let store = drafts(&root);
+    let (c, fake) = send_hub_with(&store, std::sync::Arc::new(|job| job()));
+    let session = target_session("codex");
+    let editor = present(&c, &fake, &session, "codex");
+    let first = enqueue(&c, "original").waiting_in_zerus[0].clone();
+    let now = first.queued_at.unwrap();
+    for at in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY), Some(now + 60.0)] {
+        c.lock().composers.get_mut(&editor.key).unwrap().outbox[0].queued_at = at;
+        c.tick_outbox(now);
+        assert!(c.current().unwrap().waiting_in_zerus[0].requires_confirmation);
+    }
+    assert_eq!(fake.inspects.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for state in [State::Reserved, State::Unknown, State::Failed] {
+        c.lock().composers.get_mut(&editor.key).unwrap().outbox[0].state = state;
+        assert!(!c.current().unwrap().waiting_in_zerus[0].requires_confirmation);
+        assert!(c.confirm_waiting(editor.handle, &first.request_id).is_err());
+    }
+}
+
+#[test]
 fn enqueue_time_is_saved_with_the_request_and_survives_queue_edits_and_reopen() {
     use sha2::{Digest, Sha256};
 
@@ -1851,11 +2033,12 @@ fn enqueue_time_is_saved_with_the_request_and_survives_queue_edits_and_reopen() 
     c.remove_waiting_intent(view.handle, &second.request_id,
         Some(WaitingRemovalIntent::Change { binding, action: QueueAction::Remove }), tx);
     let shortened = rx.blocking_recv().unwrap().unwrap();
-    assert_eq!(shortened.waiting_in_zerus, vec![first, third]);
+    assert_eq!(shortened.waiting_in_zerus, vec![EntryView { requires_confirmation: true, ..first }, third]);
     c.flush();
     drop(c);
 
     let (c, fake) = send_hub_on(&store);
+    *lock(&fake.now) = ENQUEUED - 3.0;
     let reopened = present(&c, &fake, &target, "codex");
     assert_eq!(reopened.waiting_in_zerus, shortened.waiting_in_zerus);
     c.flush();
@@ -1875,8 +2058,10 @@ fn enqueue_time_is_saved_with_the_request_and_survives_queue_edits_and_reopen() 
     std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
     let (c, fake) = send_hub_on(&store);
+    *lock(&fake.now) = ENQUEUED - 3.0;
     let legacy = present(&c, &fake, &target, "codex");
     assert_eq!(legacy.waiting_in_zerus[0].queued_at, None);
+    assert!(legacy.waiting_in_zerus[0].requires_confirmation);
     assert_eq!(
         legacy.waiting_in_zerus[0].request_id,
         reopened.waiting_in_zerus[0].request_id

@@ -61,6 +61,9 @@ pub(crate) mod wake;
 pub(crate) mod remote_catalog;
 pub(crate) mod working;
 pub(crate) mod working_mode;
+pub(crate) mod project_workspace;
+pub(crate) mod project_execution;
+mod review_results;
 pub(crate) mod playbook;
 pub(crate) mod doorbell;
 

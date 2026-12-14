@@ -333,6 +333,12 @@ pub(crate) fn valid_until(session: &Value, at: f64) -> Option<f64> {
 /// and its other permissions reach the lead. Otherwise the stored phase and
 /// activity decide, so an idle member reads Cooling/Cold rather than busy.
 pub(crate) fn member_state(member: &teams::model::Member) -> (&'static str, Option<Value>) {
+    member_state_with_project_activity(member, None, None)
+}
+
+pub(crate) fn member_state_with_project_activity(
+    member: &teams::model::Member, build: Option<&Value>, interaction: Option<&Value>,
+) -> (&'static str, Option<Value>) {
     let live = member.seen.is_some_and(|seen| seen.live);
     let last = member.seen_event_at.or(member.seen.map(|seen| seen.at)).unwrap_or(0.0);
     let mut session = json!({
@@ -347,6 +353,16 @@ pub(crate) fn member_state(member: &teams::model::Member) -> (&'static str, Opti
         session["activity"] = json!("busy");
         session["phase"] = json!(if asked.approval { "approval" } else { "input" });
         return compute(&session, None, now());
+    }
+    if live {
+        if let Some(interaction) = interaction {
+            if !matches!(member.seen_phase.as_str(), "approval" | "input" | "question" | "error") {
+                return ("user", Some(json!({"kind":"input","text":interaction["reason"]})));
+            }
+        }
+        if let Some(build) = build {
+            session["build"] = build.clone();
+        }
     }
     // A native question phase is Waiting for you; the contract names it input.
     if member.seen_phase == "question" {

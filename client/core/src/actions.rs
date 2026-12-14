@@ -707,7 +707,9 @@ pub fn invocation(
                     return Err("The native queue needs a Codex session.".into())
                 }
                 Action::SendWhenNativeAccepts { .. }
-                    if target.name.starts_with("claude/") || target.name.starts_with("kimi/") =>
+                    if target.name.starts_with("claude/")
+                        || target.name.starts_with("kimi/")
+                        || target.name.starts_with("codex/") =>
                 {
                     "--when-native-accepts"
                 }
@@ -1566,12 +1568,7 @@ pub fn classify(target: &Target, action: &Action, invocation: &Invocation, exit:
         | Action::SendToCodexQueue { .. }
         | Action::SendToOrderedCodexTurn { .. }
         | Action::SendWhenNativeAccepts { .. }
-        | Action::SendToNativeQueue { .. } => classify_idle_send(
-            target,
-            invocation,
-            exit,
-            matches!(action, Action::SendToCodexQueue { .. }),
-        ),
+        | Action::SendToNativeQueue { .. } => classify_idle_send(target, invocation, exit, action),
         Action::StopProcess { process_id, .. } => classify_stop(target, process_id, exit),
         Action::SendNow { queue_id } => classify_send_now(target, invocation, queue_id, exit),
         Action::RemoveQueued { .. } => classify_remove_queued(target, invocation, exit),
@@ -2242,13 +2239,16 @@ fn classify_idle_send(
     target: &Target,
     invocation: &Invocation,
     exit: Exit,
-    codex_queue: bool,
+    action: &Action,
 ) -> Outcome {
     use sha2::{Digest, Sha256};
 
     let opencode = target.name.starts_with("opencode/");
     let claude = target.name.starts_with("claude/");
     let dsh = target.name.starts_with("dsh/");
+    let codex_queue = matches!(action, Action::SendToCodexQueue { .. });
+    let codex_terminal = matches!(action, Action::SendWhenNativeAccepts { .. })
+        && target.name.starts_with("codex/");
     let ordered = invocation
         .args
         .iter()
@@ -2284,7 +2284,8 @@ fn classify_idle_send(
             });
         if exact_pre_offer
             && receipt["status"] == "waiting_for_idle"
-            && (!(codex_queue || ordered) || terminal_outbox_refusal(target, &receipt))
+            && (!(codex_queue || codex_terminal || ordered)
+                || terminal_outbox_refusal(target, &receipt))
         {
             return done(receipt, None);
         }
@@ -2310,6 +2311,26 @@ fn classify_idle_send(
                         })))
         {
             return uncertain("The original OpenCode Send is unconfirmed.");
+        }
+        // The same envelope can also be offered to Codex's native queue.
+        // A queue receipt cannot acknowledge this terminal-only attempt.
+        if codex_terminal
+            && !(invocation
+                .args
+                .iter()
+                .any(|arg| arg == "--when-native-accepts")
+                && receipt["status"] == "submitted"
+                && receipt["transport"] == "terminal"
+                && receipt["first_message"] != true
+                && receipt["delivery"] != "uncertain"
+                && receipt["codex_outbox"].is_null()
+                && receipt["native_queued_message_id"].is_null()
+                && receipt["proof"].is_null()
+                && invocation.stdin.as_deref().is_some_and(|input| {
+                    receipt["digest"] == format!("{:x}", Sha256::digest(input))
+                }))
+        {
+            return uncertain("The original Codex terminal Send is unconfirmed.");
         }
         if ordered
             && (!matches!(
@@ -2934,6 +2955,73 @@ mod tests {
         assert!(matches!(result(&refusal), Outcome::Failed { .. }));
         refusal["input_sha256"] = json!("b".repeat(64));
         assert!(matches!(result(&refusal), Outcome::Uncertain { .. }));
+    }
+
+    #[test]
+    fn codex_native_terminal_offer_requires_its_exact_terminal_receipt() {
+        use sha2::{Digest, Sha256};
+
+        let mut target = target("fixture-peer");
+        target.name = "codex/sample/terminal".into();
+        let action = Action::SendWhenNativeAccepts {
+            text: "terminal input".into(),
+            attachments: vec![],
+        };
+        let request = "99b76a8f-a69b-4fd4-ba38-062ae5dd1bb1";
+        let offer = invocation(&target, &action, request).unwrap();
+        let queue = Action::SendToCodexQueue {
+            text: "terminal input".into(),
+            attachments: vec![],
+        };
+        let queued = invocation(&target, &queue, request).unwrap();
+        assert_eq!(offer.stdin, queued.stdin);
+        assert_eq!(
+            offer.args,
+            ["@fixture-peer", "send", "codex/sample/terminal", "--when-native-accepts", "--json"]
+        );
+        let digest = format!("{:x}", Sha256::digest(offer.stdin.as_deref().unwrap()));
+        let terminal = json!({"status":"submitted","transport":"terminal","request_id":request,
+            "name":target.name,"run_id":target.run_id,"conversation_id":target.conversation_id,
+            "digest":digest,"first_message":false});
+        let reply = |value: &Value| exit(0, value.to_string().as_bytes(), "");
+        let outcome = |value: &Value| classify(&target, &action, &offer, reply(value));
+        assert!(matches!(outcome(&terminal), Outcome::Done { .. }));
+        assert!(matches!(
+            classify(&target, &queue, &queued, reply(&terminal)),
+            Outcome::Uncertain { .. }
+        ));
+        let query = outbox_status(&target, &action, request).unwrap();
+        assert!(outbox_receipt(&target, &query, reply(&terminal)).is_none());
+        for (field, value) in [
+            ("status", json!("in_progress")),
+            ("transport", json!("codex_queue")),
+            ("codex_outbox", json!(true)),
+            ("native_queued_message_id", json!("99999999-9999-4999-8999-999999999999")),
+            ("proof", json!("native_codex_receipt")),
+            ("delivery", json!("uncertain")),
+            ("first_message", json!(true)),
+            ("name", json!("codex/other/session")),
+            ("run_id", json!("other")),
+            ("conversation_id", json!("other")),
+            ("request_id", json!("other")),
+            ("agent_id", json!("subagent")),
+            ("digest", Value::Null),
+            ("digest", json!("0".repeat(64))),
+        ] {
+            let mut wrong = terminal.clone();
+            wrong[field] = value;
+            assert!(matches!(outcome(&wrong), Outcome::Uncertain { .. }), "{field}");
+        }
+        let mut refusal = json!({"schema":1,"proof":"native_input_lock","transport":"terminal",
+            "status":"waiting_for_idle","request_id":request,"input_sha256":digest,
+            "name":target.name,"run_id":target.run_id,"conversation_id":target.conversation_id});
+        assert!(matches!(outcome(&refusal), Outcome::Done { .. }));
+        refusal["transport"] = json!("codex_queue");
+        assert!(matches!(outcome(&refusal), Outcome::Uncertain { .. }));
+        assert!(matches!(
+            classify(&target, &action, &offer, Exit::TimedOut),
+            Outcome::Uncertain { .. }
+        ));
     }
 
     #[test]

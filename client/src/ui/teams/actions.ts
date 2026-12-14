@@ -804,6 +804,10 @@ export class TeamActions {
       answers: [{ question_id: native.question_id, selected_option_ids: [allow ? native.allow : native.deny], text: allow ? "" : text.trim() }] });
   }
   /** #719: Force run queues the suite as forced. */
+  cancelProjectJob(job: string, attempt: string, label: string) {
+    return this.run(job, { kind: "project_job_cancel", job, attempt, label });
+  }
+
   forceTest(suite: string) { return this.run(`force:${suite}`, { kind: "force_test", suite }); }
   /** U51: a new intake key; hgs answers its secret once in the receipt. */
   createIntake(label: string) { return this.run(`intake`, { kind: "intake_key", label: label.trim() }); }

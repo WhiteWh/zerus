@@ -18,18 +18,22 @@ import { TextInput } from "../lib/TextField";
 
 export function SwapMemberDialog(props: { computer: ComputerId; team: TeamView; member: TeamMemberView; close: () => void }) {
   let dialog!: HTMLDialogElement;
-  const initial = swapChoice(props.member);
-  const [fresh, setFresh] = createSignal(true);
+  const original = props.member;
+  const initial = swapChoice(original);
+  const scoped = !!original.project_workspace;
+  const [fresh, setFresh] = createSignal(!scoped);
   const [agent, setAgent] = createSignal(initial.agent);
   const [model, setModel] = createSignal(initial.model);
   const [effort, setEffort] = createSignal(initial.effort);
   const [account, setAccount] = createSignal(initial.account);
   const [session, setSession] = createSignal("");
   const [error, setError] = createSignal("");
+  const [uncertain, setUncertain] = createSignal<{ id: string; choice: SwapChoice }>();
+  const [sending, setSending] = createSignal(false);
   const [tick, setTick] = createSignal(0);
   const catalogs = createModelCatalogs((computer, agentId, accountId) => teamRoleModels(computer, agentId, accountId), () => setTick((n) => n + 1));
   const role = () => props.member.role || props.member.id;
-  const sessions = () => swapSessions(props.team, catalog.rows, catalog.order);
+  const sessions = () => swapSessions(props.team, catalog.rows, catalog.order, props.member);
   const accounts = () => accountChoices(accountsPage(), props.computer);
   const catalogOf = () => catalogs.get({ computer: props.computer, agent: agent(), account: account() });
   const options = () => (tick(), swapOptions(agent(), model(), account(), catalogOf(), accounts(), effort()));
@@ -38,11 +42,11 @@ export function SwapMemberDialog(props: { computer: ComputerId; team: TeamView; 
   const accountOptions = () => options().accounts;
 
   createEffect(() => {
-    catalogs.request({ computer: props.computer, agent: agent(), account: account() });
+    if (!scoped) catalogs.request({ computer: props.computer, agent: agent(), account: account() });
   });
   onMount(() => {
     dialog.showModal();
-    void loadAccounts();
+    if (!scoped) void loadAccounts();
     if (sessions().length) setSession(sessions()[0].name);
     queueMicrotask(() => dialog.querySelector<HTMLSelectElement>("#swap-agent")?.focus());
   });
@@ -71,18 +75,23 @@ export function SwapMemberDialog(props: { computer: ComputerId; team: TeamView; 
     }
     return { agent: agent(), model: model(), effort: effort(), account: account() };
   };
-  const canSubmit = () => fresh() ? !!agent() : !!session();
+  const canSubmit = () => !sending() && (!!uncertain() || (fresh() ? !!agent() : !!session()));
   const submit = async () => {
-    const picked = choice();
+    const retry = uncertain();
+    const picked = retry?.choice ?? choice();
     if (!picked || !canSubmit()) return;
     setError("");
+    setSending(true);
     try {
-      const outcome = await swapMemberCall(windowPort, { computer: props.computer, team: props.team.id, teamName: props.team.name }, props.member, picked);
+      const outcome = await swapMemberCall(windowPort, { computer: props.computer, team: props.team.id, teamName: props.team.name }, original, picked, retry?.id);
       if (outcome === "cancelled") return;
+      setUncertain(outcome.outcome === "uncertain" ? { id: outcome.request_id, choice: picked } : undefined);
       if (outcome.outcome === "failed" || outcome.outcome === "uncertain") { setError(outcome.detail); return; }
       props.close();
     } catch (cause) {
       setError(String(cause instanceof Error ? cause.message : cause));
+    } finally {
+      setSending(false);
     }
   };
 
@@ -90,9 +99,12 @@ export function SwapMemberDialog(props: { computer: ComputerId; team: TeamView; 
     <dialog ref={dialog} class="dlg team-swap-dialog" aria-labelledby="team-swap-title" onCancel={(event) => { event.preventDefault(); props.close(); }}>
       <div class="dlg-head"><h2 id="team-swap-title">{tr("Swap %1", role())}</h2></div>
       <div class="dlg-body">
-        <p class="team-confirm-text">{props.member.lead
+        <p class="team-confirm-text">{scoped
+          ? tr("Attach a live session to the open attempt in %1. The previous session must have stopped.", props.member.project_workspace?.checkout ?? "")
+          : props.member.lead
           ? tr("The lead keeps its role and the team's plan; its open items stay in the inbox and the new session gets one brief.")
           : tr("%1 keeps its id, role, tasks, folder and branch. An open task goes to the new session with what was done so far.", role())}</p>
+        <Show when={!scoped}>
         <label class="team-swap-mode"><input type="radio" name="swap-mode" checked={fresh()} onChange={() => setFresh(true)} />{tr("A new session")}</label>
         <div class="team-swap-fields" classList={{ disabled: !fresh() }}>
           <label class="team-swap-field">{tr("Agent")}
@@ -121,7 +133,8 @@ export function SwapMemberDialog(props: { computer: ComputerId; team: TeamView; 
         </div>
         <label class="team-swap-mode"><input type="radio" name="swap-mode" checked={!fresh()} disabled={!sessions().length}
           onChange={() => setFresh(false)} />{tr("An existing session")}</label>
-        <select class="field team-swap-session" aria-label={tr("An existing session")} disabled={fresh() || !sessions().length}
+        </Show>
+        <select class="field team-swap-session" aria-label={tr("An existing session")} disabled={fresh() || !sessions().length || sending() || !!uncertain()}
           value={session()} onChange={(event) => setSession(event.currentTarget.value)}>
           <For each={sessions()}>{(found) => <option value={found.name}>{found.name}</option>}</For>
         </select>

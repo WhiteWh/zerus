@@ -126,6 +126,13 @@ pub(crate) fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+#[cfg(all(windows, feature = "live"))]
+pub(crate) fn qualified_catalog(nonce: &str) -> bool {
+    path().is_some_and(|path| {
+        append(&path, &line("qualified", "owned_live_catalog", Some(nonce))).is_ok()
+    })
+}
+
 /// Task 235: when this process entered the GUI, so each phase names its time
 /// since then.
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();

@@ -1,37 +1,36 @@
 Work in an agent team (hgs guide team)
 
-A lead plans tasks and Zerus hands each ready task to a free member, on any agent and
-computer. Requests are JSON on stdin with a lowercase UUID "request_id"; reuse one to retry.
-A doorbell in your terminal means unread messages: {} | hgs team inbox --json.
-Work only on what hgs team current shows, else ask the lead. A #N in a lead message
-for a task you do not hold is a reference, not work.
+Zerus assigns ready tasks to free members. Read notices with {} | hgs team inbox --json.
+Work only on your hgs team current task. Other task numbers are references.
+Send JSON on stdin. Use a fresh lowercase UUID as request_id and reuse it on retry.
 
-Report once, when the task is done:
+Report once when done. Describe changes and checks. A progress line is interim.
   {"request_id":"UUID","team":"ID","task":N,"attempt":"ATTEMPT","text":"..."} |
     hgs @LEAD team report --json
-Say what changed and how you checked it. A progress line is interim; only hgs team
-report reports, and a report on a task you did not take is refused.
 
-Remove the builds, extra CARGO_TARGET_DIRs, worktrees and package folders you made for
-a task when you report (keep your target); never another's; rmdir a node_modules junction.
+With Project Tools, run hgs team current --json with team and attempt. Read
+messages[0].text and use the report template with hgs team report --json (no @LEAD).
+After a lost reply, check current before resending. For hgs team recover --json
+give team, attempt, a fresh request_id and original_request_id.
+Attach a job from the reported revision with result_job. Owners, reviewers and QA
+use hgs team result --json with team, task, attempt, request_id, result (the report
+request ID) and kind (diff, log or artifact). Include the relative path for an
+artifact. Its bytes are in data_base64.
 
-Blocked: ask the lead. The attempt stays open:
+Clean up only your own temporary builds, extra CARGO_TARGET_DIRs, worktrees and
+packages. Keep your target. Use rmdir for a node_modules junction.
+
+A question goes through hgs team ask, never a report. Your attempt stays open.
   {"request_id":"UUID","team":"ID","attempt":"ATTEMPT","text":"..."} | hgs team ask --json
-A question goes through hgs team ask, never a report. Anything else for the lead:
   {"request_id":"UUID","to":"lead","text":"...","urgent":true} | hgs team message --json
-A task that can go on only after CI, an install or a card: never poll or sleep, park it
-(hgs guide team-park). A job past its estimate: {"label":"x","minutes":15} | hgs team
-expect --json. Your pulse for the lead, each part at most 500 characters:
+Park for CI, installs or cards (hgs guide team-park). Never poll or sleep.
+  {"label":"x","minutes":15} | hgs team expect --json
+Report a job past its estimate with expect. Pulse for the lead (500 characters per part):
   {"attempt":"ATTEMPT","done":"...","next":"...","blocked":"..."} | hgs team note --json
 
-First: hgs team lore find; code and docs: hgs guide code. Builds and tests: hgs guide
-team-run, team-tests (Codex on Windows: team-run too). Leading a team: hgs guide team-lead.
-
-Scratch teams (the QA right). With the operate profile you run live checks in your own
-scratch teams: hgs team create --json from your session with a folder under the team's
-scratch root (its scratch_root, or <team folder>/.qa-scratch). You lead it, its plan needs
-no card, the parent's caps apply. Outside the root, without the right, or before the
-owner's standing rule, a create is refused. Zerus stops it when that task is decided.
-
-A performance run checks the machine first; a comparison alternates binaries in rounds
-(hgs guide team-tests). Tauri shows archive stubs; open a report to read that task only.
+Start with hgs team lore find and hgs guide code. See hgs guide team-run and team-tests
+for builds and tests, hgs guide team-lead for planning.
+With QA operate rights and an owner rule, use hgs team create --json under scratch_root
+(default <team folder>/.qa-scratch). You lead under parent caps without a plan card.
+Zerus stops the scratch team when the task is decided.
+Performance comparisons alternate binaries. Open an archive stub to read one report.

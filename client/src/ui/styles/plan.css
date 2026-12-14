@@ -558,3 +558,23 @@
 /* Owner, 2026-11-09: a task in progress turns the Zerus mark (the working agent's spin). */
 .pt-working-mark { display: inline-grid; place-items: center; color: var(--z-color-accent); }
 .pt-working-mark > svg { will-change: transform; animation: zl-spin 3s infinite; }
+
+.pm-project-activity {
+  display: grid;
+  align-items: start;
+}
+.pm-project-activity dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+}
+.pm-project-activity dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.pm-project-log {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

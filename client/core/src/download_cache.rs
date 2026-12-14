@@ -553,6 +553,20 @@ fn fresh_file(root: &Path, prefix: &str) -> io::Result<(PathBuf, File)> {
     Err(io::Error::other("no unused name"))
 }
 
+/// Publish verified download bytes beside the destination in one step.
+pub fn save_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("Choose a destination folder"))?;
+    let (temporary, mut file) = fresh_file(folder, ".zerus-copy-")?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| rename_new(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 /// Pure Qt-compatible index decoder shared by the live cache and read-only
 /// migration. It opens no folder, lock or downloaded content; unknown header
 /// and entry fields remain in the returned original document.

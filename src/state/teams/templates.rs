@@ -1945,6 +1945,19 @@ pub(crate) fn execute(plan: &Plan, folder: &Path, timeout: Duration, env: &[(&st
 
 /// `execute` with the person's own folders given, as a test gives synthetic ones.
 pub(crate) fn execute_as(plan: &Plan, folder: &Path, timeout: Duration, env: &[(&str, String)], person: &super::isolation::Person) -> Outcome {
+    execute_as_observed(plan, folder, timeout, env, person, None)
+}
+
+pub(crate) fn execute_observed(
+    plan: &Plan, folder: &Path, timeout: Duration, env: &[(&str, String)], tail: Option<&mut dyn FnMut(&str)>,
+) -> Outcome {
+    execute_as_observed(plan, folder, timeout, env, &super::isolation::Person::current(), tail)
+}
+
+fn execute_as_observed(
+    plan: &Plan, folder: &Path, timeout: Duration, env: &[(&str, String)],
+    person: &super::isolation::Person, mut tail: Option<&mut dyn FnMut(&str)>,
+) -> Outcome {
     if plan.template=="artifact-test" && plan.argv.first().is_some_and(|value|value=="zerus-profile") {
         return match super::artifacts::standalone(&plan.argv[1],&plan.argv[2],folder,timeout){Ok(outcome)=>outcome,Err(error)=>Outcome{error:error.to_string(),..Default::default()}};
     }
@@ -2003,15 +2016,26 @@ pub(crate) fn execute_as(plan: &Plan, folder: &Path, timeout: Duration, env: &[(
     }
     let stdin = plan.commit.as_ref().map(|payload| serde_json::to_vec(payload).unwrap_or_default());
     let before = isolated.as_ref().map(super::isolation::Run::fingerprint);
-    let attempt = |command: &mut Command| {
-        let mut outcome = run_tree(command, timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1)), stdin.clone());
+    let mut launch = |command: &mut Command, left, input| {
+        if let Some(tail) = tail.as_mut() {
+            let mut publish = |preview: &str| {
+                tail(preview);
+                false
+            };
+            run_tree_controlled(command, left, input, Some(&mut publish)).0
+        } else {
+            run_tree(command, left, input)
+        }
+    };
+    let mut attempt = |command: &mut Command| {
+        let mut outcome = launch(command, timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1)), stdin.clone());
         for (program, argv) in &plan.more {
             let left = timeout.saturating_sub(started.elapsed());
             if outcome.timed_out || left.is_zero() {
                 outcome.timed_out = true;
                 break;
             }
-            let step = run_tree(&mut build(program, argv), left, None);
+            let step = launch(&mut build(program, argv), left, None);
             outcome = joined(outcome, step, program);
         }
         outcome
@@ -2197,6 +2221,16 @@ const JOIN_BOUND: Duration = Duration::from_secs(5);
 /// worker waiting nor outlive the run. The joins are bounded too, for a process
 /// that escaped the tree.
 pub(crate) fn run_tree(command: &mut Command, timeout: Duration, stdin: Option<Vec<u8>>) -> Outcome {
+    run_tree_controlled(command, timeout, stdin, None).0
+}
+
+pub(crate) fn run_tree_controlled(
+    command: &mut Command, timeout: Duration, stdin: Option<Vec<u8>>,
+    mut poll: Option<&mut dyn FnMut(&str) -> bool>,
+) -> (Outcome, bool) {
+    if poll.as_mut().is_some_and(|poll| poll("")) {
+        return (Outcome { error: "The job was cancelled before launch".into(), ..Default::default() }, true);
+    }
     let started = Instant::now();
     let program = command.get_program().to_string_lossy().into_owned();
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2209,16 +2243,24 @@ pub(crate) fn run_tree(command: &mut Command, timeout: Duration, stdin: Option<V
     let spawned = crate::platform::spawn_group(command);
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => return Outcome { error: format!("could not start {program}: {error}"), ..Default::default() },
+        Err(error) => return (Outcome { error: format!("could not start {program}: {error}"), ..Default::default() }, false),
     };
+    // A configured process can block before it reads stdin. Keep input
+    // off the worker's deadline/cancellation loop and drain its outputs.
     if let (Some(payload), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        use std::io::Write;
-        let _ = pipe.write_all(&payload);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&payload);
+        });
     }
     // Drain both streams without holding the child: a full pipe would stop it.
-    let mut out = child.stdout.take().map(bounded);
-    let mut err = child.stderr.take().map(bounded);
+    let out_tail = poll.as_ref().map(|_| Preview::default());
+    let err_tail = poll.as_ref().map(|_| Preview::default());
+    let mut out = child.stdout.take().map(|pipe| bounded(pipe, out_tail.clone()));
+    let mut err = child.stderr.take().map(|pipe| bounded(pipe, err_tail.clone()));
     let mut timed_out = false;
+    let mut cancelled = false;
+    let mut next_poll = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -2226,7 +2268,19 @@ pub(crate) fn run_tree(command: &mut Command, timeout: Duration, stdin: Option<V
                 timed_out = true;
                 break None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                if Instant::now() >= next_poll {
+                    if let Some(poll) = poll.as_mut() {
+                        let text = format!("{}\n{}", preview(&out_tail), preview(&err_tail));
+                        if poll(&last_chars(&text, TAIL_BYTES)) {
+                            cancelled = true;
+                            break None;
+                        }
+                    }
+                    next_poll = Instant::now() + Duration::from_millis(250);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            },
             Err(_) => break None,
         }
     };
@@ -2249,7 +2303,9 @@ pub(crate) fn run_tree(command: &mut Command, timeout: Duration, stdin: Option<V
     }
     let (failures, excerpt) = failures_in(&tail);
     let mut exit = status.and_then(|status| status.code()).filter(|_| !timed_out);
-    let mut error = if timed_out { format!("the command did not finish in {} s and was stopped", timeout.as_secs()) } else { String::new() };
+    let mut error = if cancelled { "The owned job was cancelled".to_owned() }
+        else if timed_out { format!("the command did not finish in {} s and was stopped", timeout.as_secs()) }
+        else { String::new() };
     // Task #34 (team ede724c4): a cargo test run is read whole, before the
     // tail cuts it (stdout, where cargo prints the results, comes before
     // stderr's warnings and "Running" lines, so a long build left only those).
@@ -2272,7 +2328,7 @@ pub(crate) fn run_tree(command: &mut Command, timeout: Duration, stdin: Option<V
             tail.push_str(&error);
         }
     }
-    Outcome {
+    (Outcome {
         exit,
         tail: last_chars(&tail, TAIL_BYTES),
         failures,
@@ -2282,7 +2338,7 @@ pub(crate) fn run_tree(command: &mut Command, timeout: Duration, stdin: Option<V
         error,
         report: None,
         tests,
-    }
+    }, cancelled)
 }
 
 /// #717: a suite's next time bound from its recorded duration: no record keeps
@@ -2310,7 +2366,14 @@ fn join_bounded(handle: Option<std::thread::JoinHandle<String>>) -> String {
     handle.join().ok().unwrap_or_default()
 }
 
-fn bounded(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+type Preview = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+fn preview(value: &Option<Preview>) -> String {
+    value.as_ref().and_then(|tail| tail.lock().ok())
+        .map_or_else(String::new, |tail| String::from_utf8_lossy(&tail).into_owned())
+}
+
+fn bounded(mut stream: impl Read + Send + 'static, preview: Option<Preview>) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut kept: Vec<u8> = Vec::new();
         let mut buffer = [0u8; 8192];
@@ -2322,6 +2385,10 @@ fn bounded(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<St
                     if kept.len() > OUTPUT_BYTES {
                         let excess = kept.len() - OUTPUT_BYTES;
                         kept.drain(..excess);
+                    }
+                    if let Some(mut tail) = preview.as_ref().and_then(|tail| tail.lock().ok()) {
+                        tail.clear();
+                        tail.extend_from_slice(&kept[kept.len().saturating_sub(TAIL_BYTES)..]);
                     }
                 }
             }

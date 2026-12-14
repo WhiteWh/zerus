@@ -1116,6 +1116,8 @@ export interface WaitingMessage {
   /** Metadata only. Images use a scoped zerus-file request. */
   attachments?: Pick<AttachmentView, "name" | "mime" | "reference" | "bytes">[];
   state: "waiting" | "reserved" | "unknown" | "failed";
+  /** Native queue age check. Only the original FIFO head can be confirmed. */
+  requires_confirmation?: boolean;
   target_changed?: boolean;
   can_check_terminal?: boolean;
   can_check_delivery?: boolean;
@@ -1438,6 +1440,15 @@ export interface TeamPermissionAnswer {
 
 export interface TeamMemberView {
   id: string; role: string; agent: string; model: string; effort: string; account: string; computer: string; folder: string;
+  project_workspace?: {
+    checkout: string | null;
+    launch_folder: string;
+    /** Task #41: the core's readiness projection; absent from an older daemon. */
+    stage?: "paused" | "stopped" | "catalog" | "setup" | "worktree" | "launch" | "access" | "ready" | "unknown";
+    action_text?: string;
+    /** A worktree or native launch receipt exists; another launch is unsafe. */
+    reserved?: boolean;
+  };
   /** `not_created`, `active`, `paused`, `removed`... */
   state: string;
   /** What its session does now (`busy`, `idle`...), and the hand-off phase (`working`, `asking`...). */
@@ -1481,8 +1492,15 @@ export interface TeamBuildItem {
   member: string; template: string; at: number; seconds: number; usual_ms: number; snapshot: boolean; hit: boolean; by: string;
   ms: number; exit: number | null; timed_out: boolean; error: string; coalesced_with: string; waiting_for: string[];
 }
+export interface TeamProjectActivityItem {
+  id: string; kind: string; label: string; task: number; attempt: string; member: string;
+  project: string; computer: string; checkout: string; run: string; status: string;
+  exit: number | null; tail: string; reason: string; at: number;
+  cancel_requested: boolean; cancellable: boolean; revision: string;
+}
 export interface TeamBuildsView {
   team: string; enabled: boolean;
+  project_activity?: { jobs: TeamProjectActivityItem[]; blockers: TeamProjectActivityItem[] };
   deliveries?: {job: string; profile: string; executor: string; device: string; phase: string; instructions?: string; updated: number}[];
   folders: { folder: string; members: string[]; build_folders: { name: string; usual_ms: number; hit_rate: number | null; running: TeamBuildItem[]; queue: TeamBuildItem[]; recent: TeamBuildItem[] }[] }[];
 }
@@ -1509,6 +1527,7 @@ export interface TeamTaskView {
   attempt_state: string; decided_by: string; pinned: boolean; output: string[]; waits: string;
   /** Task 11: the newest attempt's id, and whether its member got no report in. */
   attempt_id?: string; no_report?: boolean;
+  has_review_results?: boolean;
   /** Task 40: held by the owner, its pipeline and the run's stages and open stage, a sub-team. */
   held?: boolean; pipeline?: string; pipeline_run?: TeamPipelineRun | null; subteam?: boolean;
   /** Task 52: the delegated sub-team's id, named by Cancel's and Reassign's question. */
@@ -1548,8 +1567,13 @@ export type TeamPlanChange =
 /** One task read on demand; only the newest available report crosses IPC. */
 export interface TeamTaskDetailView {
   task: TeamTaskView; report: string; report_truncated: boolean;
+  results?: TeamReportResult[];
 }
 
+export interface TeamReportResult {
+  attempt: string; number: number; id: string; revision: string; base: string; branch: string;
+  job: string; root: string; artifacts: string[];
+}
 /** A task's pipeline run (core PipelineRunView). */
 export interface TeamPipelineRun {
   name: string; accept: string; round: number; max_rounds: number; stages: string[];
@@ -1728,6 +1752,7 @@ export interface TeamChoice { name: string; title: string; text: string; choices
  * the catalog (task 47).
  */
 export type TeamAction =
+  | { kind: "project_job_cancel"; job: string; attempt: string; label: string }
   | { kind: "approve"; phase?: number | null; plan_mode?: string | null; confirm_widening?: boolean; alongside?: boolean }
   | { kind: "accept"; task: number; reason?: string; manual?: boolean }
   | { kind: "reject"; task: number; reason: string; hold?: boolean; fresh?: boolean }
@@ -1797,7 +1822,7 @@ export type TeamAction =
   /** Task #337: the owner keeps the team's settings for the project's profile. */
   | { kind: "keep_working_mode" }
   /** Task #218: a member moves to another agent/account/model or to an existing session. */
-  | { kind: "swap-member"; member: string; agent?: string; model?: string; effort?: string; account?: string; session?: TeamSessionView }
+  | { kind: "swap-member"; member: string; agent?: string; model?: string; effort?: string; account?: string; session?: TeamSessionView; previous_run_id?: string }
   | { kind: "take_over"; task: number }
   | { kind: "cancel"; task: number; subteam?: string | null }
   | { kind: "pause" }

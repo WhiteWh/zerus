@@ -1105,10 +1105,7 @@ pub(super) fn records() -> Result<Vec<Value>> {
 
 pub(super) fn records_display(issues: &mut super::listing_metadata::DisplayIssueCapture) -> anyhow::Result<Vec<Value>> {
     scan_cache::prepare_for_census();
-    issues.begin_records()?;
-    let records = records_inner(Some(issues)).map_err(anyhow::Error::msg)?;
-    issues.end_records()?;
-    Ok(records)
+    issues.census(|capture| records_inner(Some(capture)).map_err(anyhow::Error::msg))
 }
 
 fn records_inner(mut issues: Option<&mut super::listing_metadata::DisplayIssueCapture>) -> Result<Vec<Value>> {

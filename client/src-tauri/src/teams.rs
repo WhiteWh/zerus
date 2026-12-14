@@ -525,6 +525,55 @@ pub async fn team_task_read(
     .await
     .map_err(|error| error.to_string())?
 }
+
+#[tauri::command]
+pub async fn team_result_read(
+    teams: State<'_, Teams>, computer: String, team: String, task: u32,
+    attempt: String, result: String, kind: String,
+) -> Result<String, String> {
+    if teams.replay {
+        return Err(REPLAY.into());
+    }
+    let target = self::computer(&computer)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let read = TeamRead::ReviewResult { team, task, attempt, result, kind, artifact: None };
+        let reply = zerus_client_core::teams::read::read(&default_hgs(), &target, &read)
+            .map_err(|error| error.to_string())?;
+        reply["text"].as_str().map(str::to_owned)
+            .ok_or_else(|| "The Team result has no readable text.".into())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn team_result_download(
+    app: tauri::AppHandle, teams: State<'_, Teams>, computer: String,
+    team: String, task: u32, attempt: String, result: String, artifact: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if teams.replay {
+        return Err(REPLAY.into());
+    }
+    let target = self::computer(&computer)?;
+    let name = zerus_client_core::download_cache::filename(&artifact);
+    tauri::async_runtime::spawn_blocking(move || {
+        let read = TeamRead::ReviewResult {
+            team, task, attempt, result, kind: "artifact".into(), artifact: Some(artifact),
+        };
+        let value = zerus_client_core::teams::read::read(&default_hgs(), &target, &read)
+            .map_err(|error| error.to_string())?;
+        let bytes = zerus_client_core::teams::read::review_artifact(&value).map_err(|error| error.to_string())?;
+        let window = crate::main_window(&app);
+        let mut dialog = app.dialog().file().set_title("Save local copy").set_file_name(name);
+        if let Some(window) = &window {
+            dialog = dialog.set_parent(window);
+        }
+        let Some(path) = dialog.blocking_save_file().and_then(|file| file.into_path().ok()) else {
+            return Ok(None);
+        };
+        zerus_client_core::download_cache::save_copy(&path, &bytes).map_err(|error| error.to_string())?;
+        Ok(Some(path.display().to_string()))
+    }).await.map_err(|error| error.to_string())?
+}
 const NOT_OPEN: &str = "Open the catalog editor first.";
 
 type Editors = Arc<Mutex<BTreeMap<ComputerId, CatalogEditor>>>;

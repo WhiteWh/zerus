@@ -3,7 +3,7 @@ import type { JSX } from "solid-js";
 import { tr } from "../../i18n";
 import { Icon } from "../lib/icons";
 import { Spinner } from "../components/Status";
-import { pickLocalFolder, projectMemory } from "../../bridge";
+import { pickLocalFolder, projectFolders, projectMemory } from "../../bridge";
 import { memberRow, showTeam, teams } from "../../store/teams";
 import { followDraft } from "../../store/newTeamFollow";
 import { memberRowErrors, type ComputerChoice, type NewTeamStore } from "../../store/teamsNew";
@@ -25,6 +25,10 @@ import type { DraftMember } from "./types";
 import type { ComputerId } from "../../types";
 import "../styles/newteam.css";
 import { TextInput, TextArea } from "../lib/TextField";
+import { projectTools, projectToolsError, type WorktreeChoice } from "../screens/project-tools";
+import { catalog as sessions, computerFresh } from "../../store/catalog";
+import { groupOf } from "../../store/organization";
+import { machineCards } from "../../store/machines";
 
 // New team (Qt TeamNewDialog/TeamNewTab, task 42). Opening it creates
 // nothing; Start planning creates only the draft and its lead; Create team
@@ -178,6 +182,31 @@ export function NewTeam(props: NewTeamProps): JSX.Element {
   });
   const chooseMemory = (mode: MemoryMode) => { setMemoryChosen(true); store.edit("settings", withMemory(settings(), mode)); };
   const members = () => fields().members;
+  const projectId = () => store.view()?.project_id || props.projectId || "";
+  const workspaceProject = createMemo(() => !computer() && props.git && members().some((member) =>
+    !!member.computer && ["qwen", "claude"].includes(member.agent)) ? projectId() || undefined : undefined);
+  const [projectFoldersView] = createResource(workspaceProject, (project) =>
+    projectFolders(project).catch(() => []));
+  const comparable = (path: string) => path.trim().replaceAll("\\", "/").replace(/\/$/u, "").toLowerCase();
+  const workspaceAnchor = createMemo(() => projectFoldersView()?.find((folder) => folder.id && folder.machine_id
+    && (!folder.machine || folder.machine === machineCards[""]?.host)
+    && comparable(folder.path) === comparable(fields().folder)));
+  const [workspaces] = createResource(() => {
+    const folder = workspaceAnchor();
+    const project = workspaceProject();
+    return folder && project ? { project_id: project, folder_id: folder.id, machine_id: folder.machine_id } : undefined;
+  }, async (binding) => {
+    try {
+      const view = await projectTools.request(binding, { operation: "show" });
+      if (!view.revision || !view.profile) return undefined;
+      const receipt = await projectTools.request<{ worktrees: WorktreeChoice[] }>(binding, {
+        operation: "worktrees", revision: view.revision,
+      });
+      return { status: "ready" as const, binding, peers: view.peers.filter((peer) => peer.paired && !peer.legacy_pair), worktrees: receipt.worktrees };
+    } catch (error) {
+      return { status: "error" as const, error: projectToolsError(error).message };
+    }
+  });
   const unseen = (field: string) => store.unseen().includes(field);
   const mark = (field: string) => (
     <Show when={unseen(field)}>
@@ -201,6 +230,16 @@ export function NewTeam(props: NewTeamProps): JSX.Element {
     store.edit("settings", next);
   };
   const setMembers = (next: DraftMember[]) => store.edit("members", next);
+  const peerChoice = (alias: string) => {
+    const available = workspaces();
+    return available?.status === "ready" ? available.peers.find((peer) => peer.alias === alias) : undefined;
+  };
+  const attachChoices = (member: DraftMember) => {
+    if (!computerFresh(member.computer)) return [];
+    return Object.values(sessions.rows).filter((row) => row.computer === member.computer
+      && row.cmd === member.agent && row.state === "running" && row.sessionId && row.runId && row.conversationId
+      && groupOf(row.key) === projectId()).slice(0, 100);
+  };
   const setMember = (index: number, patch: Partial<DraftMember>) => setMembers(members().map((member, at) => (at === index ? { ...member, ...patch } : member)));
   const choosePolicy = (value: FolderPolicy) => {
     store.editMany({ settings: { ...settings(), folder_policy: value }, members: applyPolicy(members(), value, props.git) });
@@ -479,10 +518,14 @@ export function NewTeam(props: NewTeamProps): JSX.Element {
           <Show when={members().length === 0}>
             <p class="nt-hint">{draft() ? tr("No members yet. The lead drafts them with you, or add them by role.") : tr("No members yet. Pick a template, add members by role, or let the lead draft them.")}</p>
           </Show>
+          <Show when={(() => { const available = workspaces(); return available?.status === "error" ? available.error : ""; })()}>
+            {(message) => <p class="nt-error">{message()}</p>}
+          </Show>
           <For each={members()}>{(member, index) => (
             <div class="nt-row nt-member">
               <TextInput class="nt-role" placeholder={tr("Role")} value={member.role} onInput={(event) => setMember(index(), { role: event.currentTarget.value })} />
-              <select class="nt-agent" value={member.agent} onChange={(event) => setMember(index(), { agent: event.currentTarget.value, account: "", model: "", effort: "" })}>
+              <select class="nt-agent" value={member.agent} onChange={(event) => setMember(index(), { agent: event.currentTarget.value, account: "", model: "", effort: "",
+                ...(member.project_tools ? { project_tools: undefined, directory: undefined, session: null } : {}) })}>
                 <For each={AGENTS}>{(agent) => <option value={agent}>{agent}</option>}</For>
               </select>
               <TextInput class="nt-model" placeholder={tr("default model")} value={member.model} list={`nt-models-${index()}`} onInput={(event) => memberModelInput(index(), event.currentTarget.value)} />
@@ -493,7 +536,8 @@ export function NewTeam(props: NewTeamProps): JSX.Element {
               <select class="nt-permissions" value={member.permissions} aria-label={tr("Permissions")} onChange={(event) => setMember(index(), { permissions: event.currentTarget.value })}>
                 <For each={PERMISSIONS}>{([value, label]) => <option value={value}>{label()}</option>}</For>
               </select>
-              <select class="nt-computer" value={member.computer} aria-label={tr("Computer")} onChange={(event) => setMember(index(), { computer: event.currentTarget.value, account: "", model: "", effort: "" })}>
+              <select class="nt-computer" value={member.computer} aria-label={tr("Computer")} onChange={(event) => setMember(index(), { computer: event.currentTarget.value, account: "", model: "", effort: "",
+                ...(member.project_tools ? { project_tools: undefined, directory: undefined, session: null } : {}) })}>
                 <option value="">{computer() ? props.computers.find((choice) => choice.alias === computer())?.label || computer() : tr("this computer")}</option>
                 {/* A team on another computer names its members' computers by that computer's aliases, which this one does not know. */}
                 <For each={computer() ? (member.computer ? [{ alias: member.computer, label: member.computer }] : []) : props.computers.filter((choice) => choice.alias)}>{(choice) => <option value={choice.alias}>{choice.label}</option>}</For>
@@ -502,10 +546,58 @@ export function NewTeam(props: NewTeamProps): JSX.Element {
                 <option value="" selected={!member.account}>{tr("Default account")}</option>
                 <For each={accountsFor(member.agent, member.computer)}>{(account) => <option value={account.id} selected={account.id === member.account}>{account.signedIn ? account.label || account.id : tr("%1 (signed out)", account.label || account.id)}</option>}</For>
               </select>
-              <label class="nt-check" title={tr("Own worktree")}>
-                <input type="checkbox" checked={member.folder === "worktree"} disabled={!props.git || policy().policy === "shared"}
-                  onChange={(event) => setMember(index(), { folder: event.currentTarget.checked ? "worktree" : "shared" })} />{tr("Own worktree")}
-              </label>
+              <Show when={!member.project_tools}>
+                <label class="nt-check" title={tr("Own worktree")}>
+                  <input type="checkbox" checked={member.folder === "worktree"} disabled={!props.git || policy().policy === "shared"}
+                    onChange={(event) => setMember(index(), { folder: event.currentTarget.checked ? "worktree" : "shared" })} />{tr("Own worktree")}
+                </label>
+              </Show>
+              <Show when={member.project_tools || (["qwen", "claude"].includes(member.agent) && peerChoice(member.computer))}>
+                <div class="nt-project-workspace">
+                  <label class="nt-field">
+                    <span>{tr("Worktree on the project computer")}</span>
+                    <select value={member.project_tools?.worktree.mode === "existing" ? member.project_tools.worktree.id
+                      : member.project_tools ? "create" : ""} onChange={(event) => {
+                      const choice = event.currentTarget.value;
+                      const available = workspaces();
+                      const peer = peerChoice(member.computer);
+                      if (!choice) {
+                        setMember(index(), { project_tools: undefined, directory: undefined, session: null });
+                      } else if (peer && available?.status === "ready") {
+                        setMember(index(), { folder: "shared", session: choice === "create" ? null : member.session,
+                          project_tools: { folder_id: available.binding.folder_id, peer: peer.machine_id,
+                            worktree: choice === "create" ? { mode: "create" } : { mode: "existing", id: choice } } });
+                      }
+                    }}>
+                      <option value="">{tr("Use agent computer folder")}</option>
+                      <For each={(() => { const available = workspaces(); return available?.status === "ready" ? available.worktrees : []; })()}>
+                        {(worktree) => <option value={worktree.id}>{worktree.branch || worktree.checkout} ({worktree.checkout})</option>}
+                      </For>
+                      <option value="create" disabled={!props.git || settings().worktrees_forbidden === true}>{tr("Create worktree")}</option>
+                    </select>
+                  </label>
+                  <Show when={member.project_tools}>
+                    <Show when={member.project_tools?.worktree.mode === "existing"}>
+                      <label class="nt-field">
+                        <span>{tr("Agent session")}</span>
+                        <select value={member.session?.run_id ?? ""} onChange={(event) => {
+                          const chosen = attachChoices(member).find((row) => row.runId === event.currentTarget.value);
+                          setMember(index(), chosen ? { directory: chosen.cwdPath, session: { host: chosen.computer,
+                            name: chosen.name, run_id: chosen.runId!, conversation_id: chosen.conversationId! } } : { session: null });
+                        }}>
+                          <option value="">{tr("Start a new session")}</option>
+                          <For each={attachChoices(member)}>{(row) => <option value={row.runId}>{row.name}</option>}</For>
+                        </select>
+                      </label>
+                    </Show>
+                    <label class="nt-field">
+                      <span>{tr("Launch folder on the agent computer")}</span>
+                      <TextInput value={member.directory ?? ""} disabled={!!member.session}
+                        onInput={(event) => setMember(index(), { directory: event.currentTarget.value })} />
+                    </label>
+                  </Show>
+                </div>
+              </Show>
               <button type="button" class="icon-btn small" aria-label={tr("Duplicate")} title={tr("Duplicate")} disabled={!canAdd(members(), settings())}
                 onClick={() => setMembers([...members().slice(0, index() + 1), { ...member, id: "" }, ...members().slice(index() + 1)])}><Icon name="copy" size={13} /></button>
               <button type="button" class="icon-btn small" aria-label={tr("Remove member")} title={tr("Remove member")}

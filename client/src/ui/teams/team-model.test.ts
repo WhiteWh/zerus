@@ -95,6 +95,30 @@ describe("member states", () => {
     expect(memberStatus(open, { ...dev, state: "paused" })).toMatchObject({ kind: "paused", problem: false });
   });
 
+  it("reads the project readiness stage before the generic failure word", () => {
+    const open = team();
+    const dev = of(open, "dev");
+    const workspace = (stage: NonNullable<TeamMemberView["project_workspace"]>["stage"]): TeamMemberView["project_workspace"] =>
+      ({ checkout: "D:/worktree", launch_folder: "D:/agent", stage, action_text: `next:${stage}`, reserved: true });
+    expect(memberStatus(open, { ...dev, state: "paused", error: "catalog busy", project_workspace: workspace("paused") }))
+      .toMatchObject({ kind: "paused", text: "Paused" });
+    // A plain paused member keeps the pre-#41 Failed word when an old error is present.
+    expect(memberStatus(open, { ...dev, state: "paused", error: "catalog busy" }).kind).toBe("failed");
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("stopped") }))
+      .toMatchObject({ kind: "stopped", text: "Stopped", tone: "warn", problem: true });
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("catalog") }))
+      .toMatchObject({ kind: "catalog_busy", text: "Catalog busy", problem: true });
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("setup") }).kind).toBe("project_setup");
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("worktree") }).kind).toBe("worktree_conflict");
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("access") }).kind).toBe("access_missing");
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("launch") }).kind).toBe("launch_pending");
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("unknown") }).kind).toBe("project_unknown");
+    // Ready adds no failure word; the ordinary live state still decides the row.
+    expect(memberStatus(open, { ...dev, project_workspace: workspace("ready") }).kind).toBe("idle");
+    // A plain member keeps its old error path.
+    expect(memberStatus(open, { ...dev, error: "hgs: DeepSeek host is still starting" }).kind).toBe("failed");
+  });
+
   it("Done: every member reads done; removed members leave the list, the lead comes first", () => {
     const done = team({ status: "done", members: [member({ id: "dev" }), member({ id: "lead", role: "Lead", lead: true }), member({ id: "old", state: "removed" })] });
     expect(memberStatus(done, of(done, "dev"))).toMatchObject({ kind: "done", tone: "done" });

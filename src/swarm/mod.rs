@@ -204,12 +204,59 @@ pub(crate) fn organization(config: &Config, first: bool) -> Result<Value> {
     Ok(snapshot)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn fixture_project(config: &Config, machine: &str, project: &str) {
     let mut store = LockedStore::load_bootstrap(config).unwrap();
     store.data.node_id = machine.into();
     store.data.import_missing(&json!({"projects":[{"id":project,"name":"example","color":"#123456","sessions":[],"folders":[]}]})).unwrap();
     store.data.imported = true;
+    store.save().unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_project_binding(config: &Config, name: &str, session_id: &str, project: &str) {
+    let mut store = LockedStore::try_load_scoped(config).unwrap();
+    let key = catalog::Key::Session {
+        machine: store.data.node_id.clone(),
+        session: name.into(),
+    };
+    session_project::assign_project(&mut store.data, &key, name, Some(session_id), project).unwrap();
+    store.save().unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_tool_desktop(
+    config: &Config, project: &str, local: &str, peer: &str, folder: &std::path::Path,
+) {
+    let mut store = LockedStore::try_load_scoped(config).unwrap();
+    let alias = config.peers.first().unwrap().clone();
+    store.data.peers.insert(alias.clone(), store::Peer { node: peer.into(), ..Default::default() });
+    store.data.bindings.insert(alias, store::Binding { id:peer.into(), verified:true });
+    fixture_tool_folders(&mut store, project, local, folder);
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_tool_remote_checkout(config: &Config, project: &str, owner: &str, folder: &std::path::Path) {
+    fixture_tool_remote_checkout_id(config, project, owner, "desktop-folder", folder);
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_tool_remote_checkout_id(config: &Config, project: &str, owner: &str, folder_id: &str, folder: &std::path::Path) {
+    let mut store = LockedStore::try_load_scoped(config).unwrap();
+    let actor = store.data.node_id.clone();
+    store.data.catalog.set(
+        &actor,
+        catalog::Key::Folder { id: folder_id.into() },
+        json!({"project":project,"machine":owner,"path":folder,"name":""}),
+    ).unwrap();
+    store.save().unwrap();
+}
+
+#[cfg(test)]
+fn fixture_tool_folders(store: &mut LockedStore, project: &str, local: &str, folder: &std::path::Path) {
+    store.data.import_missing(&json!({"projects":[{"id":project,"name":"Fixture",
+        "folders":[{"id":"desktop-folder","machine_id":local,"path":folder},
+                   {"id":"different-checkout","machine_id":local,"path":folder.parent().unwrap()}]}]})).unwrap();
     store.save().unwrap();
 }
 
@@ -298,6 +345,11 @@ pub(crate) fn projects(config: &Config) -> Result<Vec<(String, String)>> {
 /// primary bytes. It takes no catalog writer lock, creates no catalog/lock
 /// file, and supplies no caller, membership or absence authority.
 pub(crate) fn existing_project_name(config: &Config, id: &str) -> Result<String> {
+    existing_project_identity(config, id).map(|(_, name)| name)
+}
+
+/// Machine ID and logical project name from the same committed catalog read.
+pub(crate) fn existing_project_identity(config: &Config, id: &str) -> Result<(String, String)> {
     use anyhow::Context as _;
     adoption::guard_load(config)?;
     ensure!(
@@ -316,11 +368,88 @@ pub(crate) fn existing_project_name(config: &Config, id: &str) -> Result<String>
         values.get(&catalog::Key::project(id, "alive")) == Some(&json!(true)),
         "no project {id:?} in the catalog"
     );
-    Ok(values
+    let name = values
         .get(&catalog::Key::project(id, "name"))
         .and_then(Value::as_str)
         .unwrap_or_default()
-        .to_owned())
+        .to_owned();
+    Ok((data.node_id, name))
+}
+
+/// The exact local folder and configured direct peers of a live desktop project.
+pub(crate) fn project_tool_desktop_folder(
+    config: &Config,
+    project_id: &str,
+    folder_id: &str,
+    machine: &str,
+) -> Result<(String, std::path::PathBuf)> {
+    project_tool_folder(config, project_id, folder_id, machine, true)
+}
+
+/// Committed checkout scope on the receiving computer. This is project
+/// context for owner confirmation, not authentication of the sender.
+pub(crate) fn project_tool_enrollment_folder(
+    config: &Config,
+    project_id: &str,
+    folder_id: &str,
+    machine: &str,
+) -> Result<(String, std::path::PathBuf)> {
+    project_tool_folder(config, project_id, folder_id, machine, false)
+}
+
+fn project_tool_folder(
+    config: &Config,
+    project_id: &str,
+    folder_id: &str,
+    machine: &str,
+    local_only: bool,
+) -> Result<(String, std::path::PathBuf)> {
+    let store = LockedStore::try_load_scoped(config)?;
+    let snapshot = store.snapshot(config);
+    ensure!(
+        !local_only || store.data.node_id == machine,
+        "Open Project tools on the project computer"
+    );
+    let project = snapshot["organization"]["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["id"] == project_id)
+        .ok_or_else(|| anyhow::anyhow!("Project is no longer in the catalog"))?;
+    let label = project["name"].as_str().unwrap_or_default().to_owned();
+    if let Some(folder) = project["folders"].as_array().into_iter().flatten()
+        .find(|entry| entry["id"] == folder_id && entry["machine_id"] == machine)
+    {
+        let path = folder["path"].as_str().filter(|path| !path.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("The checkout folder is invalid"))?;
+        return Ok((label, path.into()));
+    }
+    // The Projects page may also show a committed Windows drive observation.
+    // Only the matching, conflict-free record on this computer can be used.
+    let drives = drive_folders::get_locked(&store, None)?;
+    ensure!(drives["status"] == "ready" && drives["complete"] == true,
+        "The selected checkout is no longer in the project");
+    let path = drives["records"].as_array().into_iter().flatten().find(|folder| {
+        folder["id"] == folder_id && folder["project"] == project_id && folder["machine"] == machine
+    }).and_then(|folder| folder["path"].as_str())
+      .filter(|path| !path.is_empty())
+      .ok_or_else(|| anyhow::anyhow!("The selected checkout is no longer in the project"))?;
+    Ok((label, path.into()))
+}
+
+/// Direct configured aliases only. Select machines by their committed Swarm identities.
+pub(crate) fn project_tool_peers(config: &Config) -> Result<Vec<(String, String)>> {
+    let store = LockedStore::try_load_scoped(config)?;
+    Ok(store.data.peers.iter()
+        .filter(|(alias, peer)| config.peers.contains(alias) && !config.is_self(alias)
+            && peer.node != store.data.node_id
+            && store.data.bindings.get(*alias).is_some_and(|binding| binding.verified && binding.id == peer.node))
+        .map(|(alias, peer)| (alias.clone(), peer.node.clone()))
+        .collect())
+}
+
+pub(crate) fn catalog_busy(error: &anyhow::Error) -> bool {
+    error.is::<store::CatalogBusy>()
 }
 
 /// The catalog lock, held for a test until dropped.
@@ -363,6 +492,95 @@ pub(crate) fn identity_and_projects_until(
 /// belongs to, if any.
 pub(crate) fn session_project(config: &Config, name: &str) -> Result<Option<(String, String)>> {
     session_project_in(&LockedStore::load(config)?.snapshot(config), config, name)
+}
+
+/// The project authorized by one live, proved native binding. An ID-layout
+/// session uses its primary ID membership even if other sessions share its label.
+pub(crate) fn project_tool_membership(
+    config: &Config,
+    machine: &str,
+    name: &str,
+    session_id: &str,
+    id_layout: bool,
+    project: &str,
+) -> Result<Option<bool>> {
+    // A catalog sync can overlap either of the native caller's pre-proof
+    // checks. Wait only for admission, never repeat a dispatched operation.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let store = LockedStore::load_scoped_until(config, deadline)?.ok_or(store::CatalogBusy)?;
+    if store.data.node_id != machine {
+        return Ok(None);
+    }
+    Ok(Some(exact_project_tool_assignment(&store.data, name, session_id, id_layout)?
+        .is_some_and(|assigned| assigned == project)))
+}
+
+/// The Team supervisor calls this with the fresh native record under its writer lock.
+pub(crate) fn place_team_project_tools(
+    config: &Config, name: &str, session_id: &str, project: &str,
+) -> Result<()> {
+    let mut locked = LockedStore::try_load_scoped(config)?;
+    let data = &mut locked.data;
+    ensure!(data.imported, "The launch computer has no shared project catalog");
+    let active = catalog::Key::project(project, "alive");
+    let heads = data.catalog.heads();
+    ensure!(heads.get(&active).is_some_and(|ops| {
+        !ops.is_empty() && ops.iter().all(|op| op.value == true)
+    }), "The Team project is unavailable or conflicted");
+    let key = catalog::Key::Session {
+        machine: data.catalog.resolve_machine_checked(&data.node_id)?,
+        session: name.into(),
+    };
+    session_project::assign_project(data, &key, name, Some(session_id), project)?;
+    locked.save()
+}
+
+pub(crate) fn project_tool_launch_project(
+    config: &Config,
+    name: &str,
+    session_id: &str,
+    id_layout: bool,
+) -> Result<Option<String>> {
+    let store = LockedStore::try_load_scoped(config)?;
+    exact_project_tool_assignment(&store.data, name, session_id, id_layout)
+}
+
+fn exact_project_tool_assignment(
+    store: &store::Store,
+    name: &str,
+    session_id: &str,
+    id_layout: bool,
+) -> Result<Option<String>> {
+    if !store.imported {
+        return Ok(None);
+    }
+    let machine = &store.node_id;
+    let catalog = &store.catalog;
+    let heads = catalog.heads();
+    let live = |project: &str| {
+        let alive = catalog::Key::project(project, "alive");
+        heads.get(&alive)
+            .and_then(|ops| catalog::Catalog::selected(&alive, ops))
+            .is_some_and(|op| op.value == true)
+    };
+
+    let primary = store.id_memberships.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("ID project membership is unavailable"))?;
+    if let Some(membership) = primary.resolve(catalog, machine, session_id)? {
+        return Ok(membership.value.as_str()
+            .filter(|project| !membership.conflict && live(project)
+                && membership.variants.iter().all(|op| op.value == *project))
+            .map(str::to_owned));
+    }
+    let key = catalog::Key::Session {
+        machine: catalog.resolve_machine_checked(machine)?,
+        session: name.into(),
+    };
+    Ok(heads.get(&key).and_then(|ops| {
+        ops.first()?.value.as_str()
+            .filter(|project| !id_layout && live(project) && ops.iter().all(|op| op.value == *project))
+            .map(str::to_owned)
+    }))
 }
 
 /// `session_project`, waiting for the catalog no later than `deadline`

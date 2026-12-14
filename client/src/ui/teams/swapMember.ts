@@ -65,15 +65,21 @@ export function swapChoice(member: TeamMemberView): SwapChoice {
 }
 
 /** The other live local sessions a member may adopt; this team's own are not offered. */
-export function swapSessions(team: TeamView, rows: Record<string, Session>, order: readonly string[]): TeamSessionView[] {
+export function swapSessions(team: TeamView, rows: Record<string, Session>, order: readonly string[], replacing?: TeamMemberView): TeamSessionView[] {
+  const scoped = replacing?.project_workspace ? replacing : undefined;
   const taken = new Set(team.members.map((member) => member.session?.name).filter((name): name is string => !!name));
   const out: TeamSessionView[] = [];
   const seen = new Set<string>();
   for (const id of order) {
     const row = rows[id];
-    if (!row || row.computer !== "" || row.state === "archived" || !row.name || taken.has(row.name) || seen.has(row.name)) continue;
+    if (!row || row.computer !== (scoped?.computer ?? "") || row.state === "archived" || !row.name || seen.has(row.name)) continue;
+    if (scoped) {
+      if (row.agent !== scoped.agent || row.state === "stopped" || row.status === "offline" || !row.runId || !row.conversationId ||
+          team.members.some((member) => member.session?.host === row.computer && member.session?.name === row.name
+            && (member.id !== scoped.id || member.session.run_id === row.runId))) continue;
+    } else if (taken.has(row.name)) continue;
     seen.add(row.name);
-    out.push({ host: "", name: row.name, run_id: row.runId ?? "", conversation_id: row.conversationId ?? "" });
+    out.push({ host: row.computer, name: row.name, run_id: row.runId ?? "", conversation_id: row.conversationId ?? "" });
   }
   return out;
 }
@@ -81,7 +87,8 @@ export function swapSessions(team: TeamView, rows: Record<string, Session>, orde
 /** The core's `swap-member` call: a new session carries its fields; an existing one names the session. */
 export function swapAction(where: SwapWhere, member: TeamMemberView, choice: SwapChoice): Omit<TeamCall, "confirmed"> {
   const action: TeamAction = choice.session
-    ? { kind: "swap-member", member: member.id, session: choice.session }
+    ? { kind: "swap-member", member: member.id, session: choice.session,
+        ...(member.project_workspace && member.session ? { previous_run_id: member.session.run_id } : {}) }
     : {
         kind: "swap-member",
         member: member.id,
@@ -99,6 +106,7 @@ export function swapMemberCall(
   where: SwapWhere,
   member: TeamMemberView,
   choice: SwapChoice,
+  requestId?: string,
 ): Promise<TeamOutcome | "cancelled"> {
-  return act(port, swapAction(where, member, choice));
+  return act(port, swapAction(where, member, choice), requestId);
 }

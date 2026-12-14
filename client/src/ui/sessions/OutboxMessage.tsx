@@ -16,7 +16,7 @@ const queuedDate = (at?: number) =>
 
 export const outboxStamp = (item: OutboxItem) => {
   switch (item.state) {
-    case "waiting": return tr("Queued in Zerus");
+    case "waiting": return item.requires_confirmation && !item.target_changed ? tr("Confirmation required") : tr("Queued in Zerus");
     case "reserved": return tr("Checking delivery");
     case "unknown": return tr("Delivery not confirmed");
     case "failed": return tr("Not sent");
@@ -34,7 +34,7 @@ export function DeliveryHeader(props: { item: ActivityItem } | { outbox: OutboxI
     const transport = it.local ? it.local.stampHint ?? it.local.stamp : it.receiptHint;
     if (match) return [transport, tr("Codex input at %1", match.at), tr("The match does not confirm delivery of the Zerus send.")]
       .filter(Boolean).join("\n");
-    return it.outbox?.state === "waiting" && !it.outbox.target_changed && !it.outbox.blockedBy
+    return it.outbox?.state === "waiting" && !it.outbox.requires_confirmation && !it.outbox.target_changed && !it.outbox.blockedBy
       ? tr("Waiting for the agent to become ready") : transport;
   };
   const delivery = () => {
@@ -81,6 +81,12 @@ export function OutboxActions(props: { item: OutboxItem }) {
     return row?.can_check_delivery && row.state === "unknown" ? row : undefined;
   };
   const deliveryScope = (row: OutboxItem) => JSON.stringify([row.handle, row.request_id, row.run_id, row.conversation_id]);
+  const confirmationScope = () => {
+    const row = current();
+    return row && row === scope?.rows()[0] && row.state === "waiting" && row.requires_confirmation
+      && !row.target_changed && row.request_id && row.run_id && row.conversation_id
+      && deliveryScope(row) === deliveryScope(props.item) ? deliveryScope(row) : undefined;
+  };
   const activeCheck = () => {
     const row = checkable(), attempt = check();
     return row && attempt?.scope === deliveryScope(row) ? attempt : undefined;
@@ -156,8 +162,12 @@ export function OutboxActions(props: { item: OutboxItem }) {
       <p class="act-inbox-hint">{tr("This message belongs to the cleared context. Restore it as a draft or remove it.")}</p>
     </Show>
     <Show when={props.item.blockedBy}>{(head) => (
-      <p class="act-inbox-hint">{tr("Waiting on the first queued message (delivery not confirmed): %1", head().preview || tr("Message with files"))}</p>
+      <p class="act-inbox-hint">{head().confirmation ? tr("Confirm the first message to continue this queue.")
+        : tr("Waiting on the first queued message (delivery not confirmed): %1", head().preview || tr("Message with files"))}</p>
     )}</Show>
+    <Show when={confirmationScope()}>
+      <p class="act-inbox-hint" role="status">{tr("This message has waited 15 minutes. Confirm to send it when the agent is ready.")}</p>
+    </Show>
     <Show when={props.item.state === "unknown" && current()?.can_check_terminal}>
       <p class="act-error">{tr("Delivery unknown. Check Terminal before removing this message.")}</p>
     </Show>
@@ -176,6 +186,14 @@ export function OutboxActions(props: { item: OutboxItem }) {
     </Show>
     <Show when={current()}>
       <div class="act-local-actions act-outbox-actions">
+        <Show when={confirmationScope()} keyed>{(expected) =>
+          <button type="button" class="btn small primary" data-confirm-waiting={props.item.request_id}
+            disabled={composer.operationLocked() || !!confirming()} onClick={() => {
+              const item = current();
+              if (!item || expected !== confirmationScope() || composer.operationLocked() || confirming()) return;
+              void composer.confirmWaiting(item.handle, item.request_id);
+            }}>{tr("Confirm send")}</button>
+        }</Show>
         <Show when={checkable()}>
           <button type="button" class="btn small" disabled={checking()}
             onClick={() => void checkDelivery()}>{tr("Check delivery")}</button>

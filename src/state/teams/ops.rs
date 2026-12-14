@@ -388,6 +388,11 @@ fn parse_member_as(value: &Value, what: &str, example: &str) -> anyhow::Result<M
     // cannot store one the agent cannot run.
     check_after_task(&member.agent, &member.after_task, &member.after_task_on, member.after_task_at)
         .map_err(|error| anyhow::anyhow!("{who}: {error}"))?;
+    member.project_tools_approval = None;
+    member.project_tools_run = None;
+    if member.project_tools.is_some() {
+        member.folder = MemberFolder::Shared;
+    }
     member.launch_id.clear();
     member.error.clear();
     member.host_waits = 0;
@@ -412,9 +417,10 @@ fn parse_member_as(value: &Value, what: &str, example: &str) -> anyhow::Result<M
     }
     super::models::check_choices(&member.models).map_err(field("models"))?;
     super::dispatcher::sandbox_folder(&mut member);
-    member.state = match member.session {
-        Some(_) => MemberState::Active,
-        None => MemberState::NotCreated,
+    member.state = if member.session.is_some() && member.project_tools.is_none() {
+        MemberState::Active
+    } else {
+        MemberState::NotCreated
     };
     Ok(member)
 }
@@ -4604,18 +4610,32 @@ fn use_last_reply(team: &mut Team, input: &Value, actor: &Actor, events: &mut Ve
 /// commit (the project's test globs say what a test file is).
 /// Task 287: every one of these is a git read; `prefetch_git` makes them
 /// before the store's transaction and the report reads the answers.
-fn report_git(team: &Team, id: u32, by_member: &str) -> (String, String, Option<Value>) {
-    if by_member.is_empty() {
-        return (String::new(), String::new(), None);
-    }
-    let folder = team.member(by_member).and_then(|member| super::dispatcher::member_folder_path(team, member).ok()).unwrap_or_default();
-    if folder.is_empty() || !std::path::Path::new(&folder).is_dir() || !super::stages::is_git(&folder) {
-        return (String::new(), String::new(), None);
+fn report_git(team: &Team, id: u32, by_member: &str, attempt_id: &str) -> anyhow::Result<(String, String, Option<Value>)> {
+    let Some(member) = team.member(by_member) else { return Ok((String::new(), String::new(), None)) };
+    let attempt = team.task(id).and_then(|task| task.attempts.iter().find(|attempt| attempt.id == attempt_id));
+    let scoped = member.project_tools.is_some() || attempt.is_some_and(|attempt| attempt.workspace.is_some());
+    let folder = if scoped {
+        super::project_workspace::active_folder(team, member, attempt.context("The workspace attempt is unavailable")?)?
+    } else {
+        super::dispatcher::member_folder_path(team, member).unwrap_or_default()
+    };
+    if !scoped && (folder.is_empty() || !std::path::Path::new(&folder).is_dir() || !super::stages::is_git(&folder)) {
+        return Ok((String::new(), String::new(), None));
     }
     let head = super::dispatcher::git_at(&folder, &["rev-parse", "HEAD"]).unwrap_or_default();
-    let branch = super::dispatcher::task_branch(team, id, by_member)
-        .or_else(|| super::dispatcher::git_at(&folder, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|branch| branch != "HEAD"))
-        .unwrap_or_default();
+    let branch = if scoped {
+        ensure!(super::project_workspace::revision(&head), "The worktree revision could not be verified");
+        ensure!(super::dispatcher::git_at(&folder, &["status", "--porcelain", "--untracked-files=no"]).as_deref() == Some(""),
+            "Commit the worktree's changes before reporting its revision");
+        let receipt = attempt.and_then(|attempt| attempt.workspace.as_ref()).context("The workspace receipt is unavailable")?;
+        ensure!(super::dispatcher::git_at(&folder, &["merge-base", "--is-ancestor", &receipt.starting_commit, &head]).is_some(),
+            "The reported revision does not contain the attempt's starting commit");
+        receipt.branch.clone()
+    } else {
+        super::dispatcher::task_branch(team, id, by_member)
+            .or_else(|| super::dispatcher::git_at(&folder, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|branch| branch != "HEAD"))
+            .unwrap_or_default()
+    };
     let test_delta = if head.is_empty() || team.folder.is_empty() {
         None
     } else {
@@ -4625,7 +4645,7 @@ fn report_git(team: &Team, id: u32, by_member: &str) -> (String, String, Option<
             _ => None,
         }
     };
-    (head, branch, test_delta)
+    Ok((head, branch, test_delta))
 }
 
 /// Task #401: where a report's change starts: the nearest merge-base of the
@@ -4678,7 +4698,10 @@ pub(crate) fn prefetch_git(team: &Team, op: &str, input: &Value, actor: &Actor) 
         named
     };
     if !member.is_empty() {
-        let _ = report_git(team, id, &member);
+        let attempt = text(input, "attempt");
+        if let Ok((head, _, _)) = report_git(team, id, &member, attempt) {
+            super::review_results::prefetch_diff(team, id, attempt, &head);
+        }
     }
 }
 
@@ -4778,7 +4801,8 @@ fn report_with(team: &mut Team, input: &Value, actor: &Actor, captured: bool, fr
     // The report is the attempt's: its folder's HEAD, branch and test delta are
     // the member's, whoever takes the last reply.
     let git_member = if target.is_empty() { by_member.as_str() } else { target.as_str() };
-    let (folder_head, folder_branch, test_delta) = report_git(team, id, git_member);
+    let (folder_head, folder_branch, test_delta) = report_git(team, id, git_member, attempt_id)?;
+    let result = super::review_results::attach(team, id, attempt_id, &folder_head, input)?;
     // Task #362: the owner also sees the lead's action in the lead-changes
     // digest, with the reply quoted. It is recorded before the task borrow
     // below; a stale attempt records nothing.
@@ -4818,7 +4842,7 @@ fn report_with(team: &mut Team, input: &Value, actor: &Actor, captured: bool, fr
         let attempt = task.attempts.iter_mut().find(|a| a.id == open_id).unwrap();
         attempt.state = AttemptState::Reported;
         let quote = if delegated { Some(quoted(&body, 400)) } else { None };
-        attempt.report = Some(Report { text: body, at: now(), structured: structured.clone(), unstructured: structured.is_none(), captured, tests: test_delta.clone(), ..Default::default() });
+        attempt.report = Some(Report { text: body, at: now(), structured: structured.clone(), unstructured: structured.is_none(), captured, tests: test_delta.clone(), result, ..Default::default() });
         attempt.interim = None;
         attempt.folder_head = folder_head.clone();
         attempt.folder_branch = folder_branch.clone();
@@ -4883,7 +4907,11 @@ fn report_with(team: &mut Team, input: &Value, actor: &Actor, captured: bool, fr
         let member = attempt.member.clone();
         let Some(report) = attempt.report.as_mut() else { bail!("This attempt has no report to replace") };
         let replaced = std::mem::take(&mut report.text);
-        report.replaced.push(ReplacedReport { text: replaced, at: report.at });
+        let previous = result.as_ref().and_then(|_| report.result.take());
+        report.replaced.push(ReplacedReport { text: replaced, at: report.at, result: previous });
+        if let Some(result) = result {
+            report.result = Some(result);
+        }
         // At most the newest three kept; a longer record would grow without bound.
         if report.replaced.len() > 3 {
             report.replaced.remove(0);
@@ -5084,7 +5112,9 @@ fn swap_member(team: &mut Team, input: &Value, actor: &Actor, events: &mut Vec<E
 }
 
 fn swap_one(team: &mut Team, input: &Value, id: &str, keep_session: bool, actor: &Actor, events: &mut Vec<Event>) -> anyhow::Result<Value> {
-    let state = team.member(id).map(|member| member.state).with_context(|| format!("Unknown member {id}"))?;
+    let existing = team.member(id).with_context(|| format!("Unknown member {id}"))?;
+    ensure!(existing.project_tools.is_none(), "The Team Project Tools binding needs its own approved launch or attach");
+    let state = existing.state;
     // N31: a removed member stays removed (and outside max_members); a
     // paused one is resumed first, so a swap never lifts its pause.
     ensure!(state != MemberState::Removed, "This member was removed");
@@ -5252,6 +5282,9 @@ pub(crate) fn fresh_session(team: &mut Team, id: &str, why: &str, events: &mut V
     let role = team.role_of(id);
     let member = team.members.iter_mut().find(|member| member.id == id).context("Unknown member")?;
     ensure!(member.state != MemberState::Removed, "This member was removed");
+    ensure!(member.project_tools.is_none()
+        || (member.launch_id.is_empty() && member.session.is_none() && member.project_tools_run.is_none()),
+        "The original Team Project Tools launch is still reserved. Its exact run can settle without a second launch.");
     let from = member.session.take();
     let from_name = from.as_ref().map(|session| session.name.clone()).unwrap_or_default();
     if let Some(old) = from {
@@ -6262,6 +6295,7 @@ pub(crate) fn next_team(team: &Team, goal: &str, name: &str, live: &[super::disp
         name: if name.is_empty() { team.name.clone() } else { name.to_owned() },
         goal: goal.to_owned(),
         folder: team.folder.clone(),
+        project_id: team.project_id.clone(),
         settings: team.settings.clone(),
         working_mode: team.working_mode.clone(),
         lead: team.lead.clone(),
@@ -6288,6 +6322,8 @@ pub(crate) fn next_team(team: &Team, goal: &str, name: &str, live: &[super::disp
         member.session = adopted;
         member.state = if member.session.is_some() { MemberState::Active } else { MemberState::NotCreated };
         // N8: none of the session-bound state of the old team follows.
+        member.project_tools_approval = None;
+        member.project_tools_run = None;
         member.launch_id.clear();
         member.error.clear();
         member.host_waits = 0;
@@ -7562,10 +7598,12 @@ fn land(team: &mut Team, input: &Value, actor: &Actor, events: &mut Vec<Event>) 
             let attempt = attempt.context("Task #{id} has no reported commit to land")?;
             task.merge = Some(MergeEntry {
                 state: "queued".into(),
-                author: assignee.clone(),
+                author: attempt.member.clone(),
                 commit: attempt.folder_head.clone(),
                 branch: attempt.folder_branch.clone(),
-                folder: folder.clone(),
+                folder: attempt.workspace.as_ref().and_then(|scope| scope.checkout.path().to_str())
+                    .unwrap_or(&folder).to_owned(),
+                workspace: attempt.workspace.clone(),
                 at: now(),
                 by: label.clone(),
                 by_owner: matches!(actor, Actor::Human),
@@ -7601,12 +7639,19 @@ fn retry(team: &mut Team, input: &Value, actor: &Actor, events: &mut Vec<Event>)
     let assignee = team.task(id).map(|task| task.assignee.clone()).unwrap_or_default();
     ensure!(actor.reviews(team, &assignee), "Only the lead or you retry tasks");
     let label = actor.label(team);
+    let fresh = input["fresh"].as_bool() == Some(true);
+    if !fresh
+        && team.task(id).is_some_and(|task| task.status == TaskStatus::Pending && task.attempts.is_empty())
+        && super::project_workspace::review_existing_grant(team, &assignee)
+    {
+        events.push(Event::new("project_tools_recheck", json!({"by":label,"task":id,"member":assignee})));
+        return Ok(json!({"status":"project_tools_recheck","task":id}));
+    }
     let reachable = super::merge_queue::merge_still_reachable(team, id);
     // Task #227 (owner, 2026-11-07): a retry while the member works on that very
     // task never revokes the attempt it is working under - core lost its task
     // that way. It becomes a "continue": the attempt stays, the member hears it
     // at its turn's safe point, and only "fresh":true starts the task over.
-    let fresh = input["fresh"].as_bool() == Some(true);
     let working = team.task(id).is_some_and(|task| {
         // A waiting task is retried for its refused step, not continued.
         task.waits.is_none()
@@ -8141,10 +8186,18 @@ fn apply_with_checks(team: &mut Team, op: &str, input: &Value, actor: &Actor, of
             // the way restart_crashed does for a crash; the hourly restart
             // bound still applies. A pause withdraws the request.
             let relaunch = !pause
+                && member.project_tools.is_none()
                 && member.session.is_some()
                 && member.limited.is_none()
                 && member.seen.is_none_or(|seen| !seen.live);
             member.relaunch_exited = relaunch;
+            if !pause && member.project_tools.is_some()
+                && team.tasks.iter().any(|task| task.assignee == id
+                    && task.status == TaskStatus::Pending && task.attempts.is_empty())
+                && super::project_workspace::review_existing_grant(team, &id)
+            {
+                events.push(Event::new("project_tools_recheck", json!({"by":label,"member":id})));
+            }
             let role = team.role_of(&id);
             if pause {
                 // #630 N7: a paused member's stage goes back to the pool.

@@ -164,3 +164,43 @@ describe("the member row's state and its session (task 355)", () => {
     expect(other).not.toContain("data-you");
   });
 });
+
+describe("project readiness (task 41)", () => {
+  const plain = (html: string) => html.replace(/<!--\$-->|<!--\/-->/g, "");
+  const session = (name: string) => ({ host: "", name, run_id: "r", conversation_id: "c" });
+  const workspace = (
+    stage: NonNullable<TeamMemberView["project_workspace"]>["stage"],
+    action = `Next: ${stage}`,
+  ): TeamMemberView["project_workspace"] =>
+    ({ checkout: "D:/worktree", launch_folder: "D:/agent", stage, action_text: action, reserved: true });
+
+  it("shows the stage, the exact session state and the supported action", () => {
+    const cases: [NonNullable<TeamMemberView["project_workspace"]>["stage"], string, string][] = [
+      ["paused", "Paused", "Session paused"],
+      ["stopped", "Stopped", "Session stopped"],
+      ["catalog", "Catalog busy", "Not started"],
+      ["setup", "Project setup", "Not started"],
+      ["worktree", "Worktree conflict", "Not started"],
+      ["launch", "Launch pending", "Not started"],
+      ["access", "Access missing", "Not started"],
+      ["unknown", "State unknown", "Not started"],
+    ];
+    for (const [stage, word, sessionWord] of cases) {
+      const html = plain(render(member({ project_workspace: workspace(stage) }), status("failed")));
+      expect(html, stage).toContain(`data-project-stage="${stage}"`);
+      expect(html, stage).toContain(`>${word}<`);
+      expect(html, stage).toContain(`>${sessionWord}<`);
+      expect(html, stage).toContain(`Next: ${stage}`);
+    }
+  });
+
+  it("shows Ready only from the stage and never for a plain roster member", () => {
+    const ready = plain(render(member({ session: session("claude/p/dev"), live: true, project_workspace: workspace("ready", "") }), status("idle")));
+    expect(ready).toContain('data-project-stage="ready"');
+    expect(ready).toContain(">Ready<");
+    expect(ready).not.toContain("Next:");
+    const plainMember = render(member(), status("idle"));
+    expect(plainMember).not.toContain("team-workspace-action");
+    expect(plainMember).not.toContain("data-project-stage");
+  });
+});

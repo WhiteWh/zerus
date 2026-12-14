@@ -179,16 +179,17 @@ fn a_followed_stream_wakes_the_worker_at_a_turn_end() {
     let woken = Arc::new(AtomicUsize::new(0));
     let counter = woken.clone();
     let spawn: Spawn = Arc::new(move |_| fake_watch(&path, 5));
-    let follower = Follower::start("msi-old".into(), spawn, Arc::new(move |_| {
+    let follower = Follower::start("example-peer".into(), spawn, Arc::new(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
     }));
     // The snapshot made it ready, the turn end changed a session.
     wait_until("the turn end", || woken.load(Ordering::SeqCst) >= 2);
     let catalog = follower.catalog.lock().unwrap();
     assert!(catalog.following(Instant::now()));
-    let listing = catalog.listing("msi-old");
+    let listing = catalog.listing("example-peer");
     assert_eq!(listing["sessions"][0]["activity"], "idle");
     assert_eq!(listing["host"], "MSI-OLD");
+    assert_eq!(listing["peer_alias"], "example-peer");
 }
 
 #[test]

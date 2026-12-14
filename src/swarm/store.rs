@@ -300,6 +300,17 @@ enum Wait {
     Until(std::time::Instant),
 }
 
+#[derive(Debug)]
+pub(super) struct CatalogBusy;
+
+impl std::fmt::Display for CatalogBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The shared project catalog is busy")
+    }
+}
+
+impl std::error::Error for CatalogBusy {}
+
 impl LockedStore {
     pub fn load(config: &Config) -> Result<Self> {
         Self::load_with(config, false, Wait::Blocking, true).map(Self::taken)
@@ -359,7 +370,12 @@ impl LockedStore {
         let lock = match wait {
             Wait::Blocking => platform::FileLock::exclusive(lock)?,
             Wait::Now => {
-                fs2::FileExt::try_lock_exclusive(&lock)?;
+                if let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+                    if platform::lock_contended(&error) {
+                        return Err(CatalogBusy.into());
+                    }
+                    return Err(error.into());
+                }
                 platform::FileLock::held(lock)
             }
             Wait::Until(deadline) => loop {

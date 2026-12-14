@@ -16,7 +16,7 @@ import { TeamActions } from "./actions";
 import { QuestionAnswer, TextDialog } from "./TeamActions";
 import { SwapMemberDialog } from "./SwapMemberDialog";
 import { roleStyle } from "./roles";
-import { memberProgress, memberStateColor, unreadBadge, type MemberStatus } from "./team-model";
+import { memberProgress, memberStateColor, projectSessionLabel, projectSessionState, projectStageLabel, unreadBadge, type MemberStatus } from "./team-model";
 import { answerRow, newestAnswers, permissionSummary } from "./permissionAnswers";
 import { now } from "../../store/ui";
 import { accountLabel, limitText, memberMenu, memberAccount, moveAffected, reportsOf, scaleRoom, waitingForTask, type MemberMenuId } from "./members";
@@ -133,7 +133,7 @@ export function MemberCard(props: {
   const taskNumber = () => props.status.task || props.member.queue[0] || 0;
   const taskTitle = () => props.team.tasks.find((task) => task.id === taskNumber())?.title ?? "";
   const detail = () => {
-    if (props.member.error) return props.member.error;
+    if (props.member.error) return props.member.project_workspace && detailsOpen() ? "" : props.member.error;
     if (taskTitle() && ["working", "sent", "submitted", "in_review", "in_test"].includes(props.status.kind)) return taskTitle();
     return props.status.text === props.status.short ? "" : props.status.text;
   };
@@ -215,7 +215,28 @@ export function MemberCard(props: {
             <span class="ell team-member-text">{tr("Waiting for a task")}</span>
           </div>
         </Show>
+        <Show when={props.member.project_workspace}>{(workspace) => (
+          <Show when={workspace().stage}>
+            <div class="team-workspace-action" classList={{ ready: workspace().stage === "ready" }}
+              data-project-stage={workspace().stage} data-session-state={projectSessionState(props.member, workspace().stage)} role="status">
+              <span class="team-chip" classList={{ warn: workspace().stage !== "ready", accent: workspace().stage === "ready" }}>{projectStageLabel(workspace().stage)}</span>
+              <span class="ell">{projectSessionLabel(props.member, workspace().stage)}</span>
+              <Show when={workspace().action_text}><span class="dim team-workspace-next">{workspace().action_text}</span></Show>
+            </div>
+          </Show>
+        )}</Show>
         <Show when={detailsOpen()}>
+        <Show when={props.member.project_workspace && props.member.error}>
+          <div class="team-workspace-refusal" role="status">{props.member.error}</div>
+        </Show>
+        <Show when={props.member.project_workspace}>{(workspace) => (
+          <Show when={workspace().checkout || workspace().launch_folder}>
+            <div class="team-member-line sub">
+              <Show when={workspace().checkout}><span class="ell" title={workspace().checkout || undefined}>{tr("Project worktree %1", workspace().checkout!)}</span></Show>
+              <Show when={workspace().launch_folder}><span class="ell" title={workspace().launch_folder}>{tr("Launch folder %1", workspace().launch_folder)}</span></Show>
+            </div>
+          </Show>
+        )}</Show>
         <Show when={props.member.draining || props.member.limited || props.member.host_shared || (props.member.services?.length ?? 0) > 0 || props.member.budget}>
           <div class="team-member-marks">
             <Show when={props.member.draining}>

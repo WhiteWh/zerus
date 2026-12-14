@@ -4,7 +4,7 @@ import { Icon, ZerusMark } from "../lib/icons";
 import { Dropdown } from "../lib/Dropdown";
 import { tr, trc } from "../../i18n";
 import type { PlanGraph, TeamView } from "./types";
-import type { TeamBuildsView, TeamProfileView, TeamTaskView, TeamTestsView, TeamTimelineView } from "../../types";
+import type { TeamBuildsView, TeamProfileView, TeamProjectActivityItem, TeamTaskView, TeamTestsView, TeamTimelineView } from "../../types";
 import { BuildsPanel, HeatLegend, HeatLine, PlanModeBar, TestsPanel, runStatusLabel, stageLabel } from "./plan-panels";
 import { ProfilePage } from "./profile-page";
 import { LanesView, type LaneEdit } from "./LanesView";
@@ -69,6 +69,7 @@ export interface PlanViewProps {
   builds?: TeamBuildsView | null;
   buildsError?: string;
   onLoadBuilds?: () => void;
+  onCancelProjectJob?: (job: TeamProjectActivityItem) => Promise<string>;
   onForceTest?: (suite: string) => Promise<string>;
   /** Task 197: whether the task's member works on it now (its session is busy). */
   working?: (task: TeamTaskView) => boolean;
@@ -206,7 +207,12 @@ export function PlanView(props: PlanViewProps): JSX.Element {
   createEffect(() => {
     if (mode() === "tests") props.onLoadTests?.(null);
     // Task #462: the Builds mode is its own tab and reads the broker when opened.
-    if (mode() === "builds") props.onLoadBuilds?.();
+    if (mode() === "builds" && props.onLoadBuilds) {
+      const read = props.onLoadBuilds;
+      read();
+      const timer = setInterval(read, 3000);
+      onCleanup(() => clearInterval(timer));
+    }
     if (mode() === "profile" || heatView()) props.onLoadProfile?.();
   });
   const [collapsed, setCollapsed] = createSignal<Set<number>>(
@@ -782,8 +788,10 @@ export function PlanView(props: PlanViewProps): JSX.Element {
           </Show>
         </div>
         <Show when={problems().get(task.id)}>{(problem) => <p class="pt-detail-note pt-problem">{problem().text}</p>}</Show>
-        <Show when={task.archived}>
-          <button class="btn small" onClick={() => props.onOpenReport?.(task.id)}>{tr("Open archived report")}</button>
+        <Show when={props.onOpenReport && (task.archived || task.has_review_results)}>
+          <button class="btn small" onClick={() => props.onOpenReport?.(task.id)}>
+            {task.archived ? tr("Open archived report") : tr("Open report results")}
+          </button>
         </Show>
         <Show when={taskHeat(heatProfile(), task.id)}>
           {(found) => (
@@ -1034,7 +1042,7 @@ export function PlanView(props: PlanViewProps): JSX.Element {
         {detail()}
       </Show>
       <Show when={mode() === "builds"}>
-        <BuildsPanel builds={props.builds} error={props.buildsError} />
+        <BuildsPanel builds={props.builds} error={props.buildsError} onTask={open} onCancelProjectJob={props.onCancelProjectJob} />
         {detail()}
       </Show>
     </section>

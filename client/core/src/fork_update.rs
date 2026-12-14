@@ -273,7 +273,7 @@ pub fn receive(mut reader: impl Read, file: &mut impl Write, size: u64) -> Resul
     Ok((received, hash.finalize().into()))
 }
 
-/// The helper's text: the Qt updater's own script for this layout.
+/// The maintained portable updater with the live startup qualification gate.
 pub fn helper_script(versioned: bool) -> String {
     let text = if versioned {
         format!("{VERSIONED_HEAD}{BANNER}{VERSIONED_BODY}")

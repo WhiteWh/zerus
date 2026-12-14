@@ -176,6 +176,56 @@ pub(super) fn diff(path: &Path) -> Value {
     data
 }
 
+/// Compare the checked working snapshot against the committed blob. The Git
+/// diff runs outside the checkout so attributes and worktree filters cannot
+/// turn a scoped read into an application launch.
+pub(crate) fn project_file_diff(
+    checkout: &Path,
+    relative: &str,
+    working: &[u8],
+    deadline: Instant,
+    limit: usize,
+) -> Option<(String, bool)> {
+    let reported = text(checkout, &["rev-parse", "--show-toplevel"], deadline)?;
+    if crate::platform::canonical(reported).ok()?.as_path() != checkout {
+        return None;
+    }
+    let object = format!("HEAD:{relative}");
+    let original = git(checkout, &["cat-file", "blob", &object], deadline).ok()?;
+    let directory = tempfile::tempdir().ok()?;
+    fs::write(directory.path().join("before"), original).ok()?;
+    fs::write(directory.path().join("after"), working).ok()?;
+    let mut command = crate::platform::git_command();
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    command.current_dir(directory.path())
+        .env("GIT_CEILING_DIRECTORIES", directory.path().parent()?)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", directory.path().join("unused-config"))
+        .args(["--no-pager", "--no-optional-locks", "diff", "--no-index", "--no-color",
+               "--no-ext-diff", "--no-textconv", "--text", "--", "before", "after"]);
+    let (status, output, _) = crate::platform::run_bounded_git(&mut command, [DIFF_BYTES, 8192], deadline, &|| false).ok()?;
+    if status.success() {
+        return Some((String::new(), false));
+    }
+    if status.code() != Some(1) {
+        return None;
+    }
+    // Recreate the headers with the logical working path, never a staging name.
+    let hunk = output.windows(4).position(|bytes| bytes == b"\n@@ ")? + 1;
+    let header = format!("diff --git a/{relative} b/{relative}\n--- a/{relative}\n+++ b/{relative}\n");
+    let mut bytes = header.into_bytes();
+    bytes.extend_from_slice(&output[hunk..]);
+    let mut end = bytes.len().min(limit).min(DIFF_BYTES);
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
+        end -= 1;
+    }
+    Some((String::from_utf8_lossy(&bytes[..end]).into_owned(), end < bytes.len()))
+}
+
 struct Remote {
     cache: PathBuf,
     tracking: String,

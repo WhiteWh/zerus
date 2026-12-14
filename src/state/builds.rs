@@ -14,6 +14,9 @@ use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+mod registered;
+pub(crate) use registered::{fixed_batch, start as start_registered};
+
 const USAGE: &str = "usage: hgs run --json [--wait] (JSON stdin: request_id, label, command, cwd?, timeout_minutes?) \
     | hgs run --list --json";
 /// The refusal for a process that is no session's (task #28 kept its words).
@@ -651,6 +654,9 @@ fn worker(id: &str) -> Result<i32> {
         return Err(USAGE.into());
     }
     let Some(mut claim) = read(&running_path(id)) else { return Ok(1) };
+    if claim["source"] == "project_tool" {
+        return registered::worker(id, claim);
+    }
     claim["pid"] = json!(std::process::id());
     let _ = storage::atomic(&running_path(id), &claim.to_string());
     // Task #28: a sandboxed member's run starts through `low_exec`, which
@@ -918,13 +924,18 @@ pub(super) fn records(limit: usize) -> Vec<Value> {
 }
 
 fn prune() {
-    let Ok(entries) = fs::read_dir(dir()) else { return };
+    prune_in(&dir());
+}
+
+fn prune_in(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else { return };
     let at = now();
+    let settle = folder == dir();
     let mut finished = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(id) = name.strip_suffix(".running.json") {
-            if let Some(claim) = read(&entry.path()).filter(|claim| !live(claim, at)) {
+            if let Some(claim) = read(&entry.path()).filter(|claim| settle && !live(claim, at)) {
                 // Task #239: the same answer a waiting member gets, with the log.
                 let _ = settle_dead(id, &claim);
             }

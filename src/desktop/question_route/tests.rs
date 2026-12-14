@@ -132,6 +132,8 @@ mod inventory {
         ("zerus_advisor", NotACard),
         ("zerus_child_policy", NotACard),
         ("process_tree", NotACard),
+        // An admitted registered job identifies its source in the build journal.
+        ("project_tool", NotACard),
         ("provider_hook", NotACard),
         ("read-marks.json", NotACard),
         ("refusal_fallback_preference", NotACard),

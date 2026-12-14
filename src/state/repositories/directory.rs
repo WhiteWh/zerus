@@ -50,7 +50,7 @@ impl Directory {
     }
     /// Namespace durability, rather than the platform's compatibility no-op.
     /// A caller requiring this proof must retain Unknown when unavailable.
-    pub(in crate::state) fn sync(&self) -> Result<()> {
+    pub(crate) fn sync(&self) -> Result<()> {
         self.verify()?;
         #[cfg(unix)]
         {
@@ -165,8 +165,8 @@ impl Directory {
             .map(|id| (id.device, id.inode)).map_err(|e| e.to_string())
     }
 
-    #[cfg(target_os = "macos")]
-    pub(in crate::state) fn identity_file(&self) -> &File {
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn identity_file(&self) -> &File {
         &self.file
     }
 
@@ -661,16 +661,29 @@ impl Directory {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        Self::open_windows(path, FILE_SHARE_READ)
+    }
+
+    /// A cross-directory file rename reopens the retained destination for
+    /// write access. Keep every ancestor delete-locked, then use the original
+    /// directory handles, rather than paths, for all rename I/O.
+    pub(crate) fn open_for_project_rename(path: &Path) -> Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        Self::open_windows(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    }
+
+    fn open_windows(path: &Path, sharing: u32) -> Result<Self> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::*;
         let mut files = Vec::new();
-        // Retain every ancestor without delete/write sharing. Besides renames,
-        // refuse concurrent write handles that can change reparse data.
+        // Retain every ancestor without delete sharing and reject reparse
+        // points. Ordinary opens also refuse concurrent write handles.
         for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .share_mode(FILE_SHARE_READ)
+                .share_mode(sharing)
                 .open(ancestor)
                 .map_err(|e| format!("Cannot pin clone directory: {e}"))?;
             let meta = file.metadata().map_err(|e| e.to_string())?;

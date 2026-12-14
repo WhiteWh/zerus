@@ -48,6 +48,7 @@ export const QT_ALIAS: Record<string, string> = {
   zap: "active",
   archive: "archived",
   monitor: "machines",
+  wrench: "settings",
   "folder-open": "folder",
   "user-round-cog": "accounts",
   users: "agents",

@@ -378,7 +378,7 @@ impl Catalog {
         heads
     }
 
-    fn resolve_machine_checked(&self, id: &str) -> Result<String> {
+    pub(super) fn resolve_machine_checked(&self, id: &str) -> Result<String> {
         let mut current = id.to_owned();
         let mut seen = BTreeSet::new();
         loop {
