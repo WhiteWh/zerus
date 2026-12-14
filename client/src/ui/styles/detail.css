@@ -218,6 +218,28 @@
   .act-tools-head[aria-expanded="true"] .chev { rotate: 90deg; }
   .act-tools-head .act-time { flex: none; }
   .act-tool-cmd { padding: 4px 0 0 18px; color: var(--z-color-muted); font-size: var(--fs-xs); }
+  /* Media tiles: 320 x 180, rounded, the name on a dark strip, a play mark on a video. */
+  .media-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .media-tile { position: relative; flex: none; max-width: 100%; border-radius: 8px; overflow: hidden; background: #1b1f26; border: 1px solid #39404a; padding: 0; cursor: pointer; }
+  .media-tile img, .media-tile video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  .media-tile:hover { border-color: var(--z-color-accent); }
+  .media-tile:focus-visible { outline: 2px solid var(--z-color-accent); outline-offset: 2px; }
+  .media-name { position: absolute; left: 0; right: 0; bottom: 0; height: 24px; line-height: 24px; padding: 0 9px; text-align: left; font-size: 11px; color: #e6e8eb; background: rgba(0, 0, 0, .59); }
+  .media-tile.empty .media-name { background: transparent; }
+  .media-note { position: absolute; left: 9px; right: 9px; top: 0; bottom: 24px; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 11px; color: #9aa3ad; }
+  .media-tile.video .media-note { top: auto; bottom: 30px; height: 20px; }
+  .media-play { position: absolute; left: 50%; top: calc(50% - 7px); translate: -50% -50%; width: 44px; height: 44px; border-radius: 50%; background: rgba(0, 0, 0, .59); display: grid; place-items: center; }
+  .media-play svg { fill: #f2f4f6; }
+  /* The media viewer: a picture up to 1280 x 860, or a player. */
+  dialog.media-viewer { width: auto; max-width: min(1320px, 96vw); max-height: 96vh; }
+  .media-body { display: flex; align-items: center; justify-content: center; min-width: min(640px, 90vw); }
+  .media-picture { max-width: min(1280px, 92vw); max-height: min(860px, 76vh); object-fit: contain; image-rendering: auto; }
+  .media-broken { padding: 48px 24px; color: var(--z-color-text-3); }
+  .media-player { display: flex; flex-direction: column; gap: 10px; width: min(960px, 90vw); }
+  .media-video { width: 100%; min-height: 360px; max-height: 70vh; background: #000; border-radius: 6px; }
+  .media-controls { display: flex; align-items: center; gap: 10px; }
+  .media-position { flex: 1; min-width: 0; accent-color: var(--z-color-accent); }
+  .media-time { color: var(--z-color-text-3); font-size: var(--fs-xs); white-space: nowrap; }
   .act-tool-lines { padding: 6px 0 2px 18px; color: var(--z-color-text-3); font-size: var(--fs-xs); display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; animation: fadeIn var(--z-motion-base) both; }
   /* Each event of an expanded tool row and its output (ActivityView.cpp:1122-1140, zerus-5wmh.13.8.1). */
   .act-tool-events { padding: 4px 0 2px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; animation: fadeIn var(--z-motion-base) both; }

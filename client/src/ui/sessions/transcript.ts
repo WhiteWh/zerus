@@ -3,6 +3,7 @@ import { eventKey, inheritedEvent, opencodePromptId } from "../../store/activity
 import type { ActivityItem, InboxItem, LocalItem, MediaMessage, OutboxItem, RouteLine, ToolEvent, TranscriptItem, VoiceState } from "./types";
 import type { RouteActivity } from "../../store/questionRouteActivity";
 import { imageSize } from "./attachment-image";
+import { toolMedia } from "./media";
 import { messageTimeOf } from "../lib/dates";
 import { tr, trNoop } from "../../i18n";
 import { ownMessageText, ownMessageTruncated, restoreOwnMessages } from "./full-own-text";
@@ -1099,15 +1100,18 @@ function transcriptItems(events: readonly ActivityEvent[], summary?: Record<stri
     }
     const last = group[group.length - 1];
     const toolEvents = group.map(toolEvent);
+    // The pictures the group's finished tools worked with, previewed under it.
+    const pictures = toolMedia(group.filter((g) => g.type === "PostToolUse").map((g) => ({ tool: g.tool ?? "", detail: g.detail ?? "" })));
+    const shown = pictures.length ? pictures : undefined;
     const shownTools = tools.slice(0, 3).join(", ") + (tools.length > 3 ? " …" : "");
     if (group.length === 1) {
-      items.push({ id, kind: "tool", at: timeText(last.at), title: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}`, body: preview(e.detail), events: toolEvents, warn: attention(e), tone: e.type === "PermissionRequest" ? "review" : e.type === "PostToolUseFailure" || e.type === "StopFailure" ? "error" : "quiet" });
+      items.push({ id, kind: "tool", at: timeText(last.at), title: `${eventTitle(e.type)}${e.tool ? ` / ${e.tool}` : ""}`, body: preview(e.detail), events: toolEvents, warn: attention(e), media: shown, tone: e.type === "PermissionRequest" ? "review" : e.type === "PostToolUseFailure" || e.type === "StopFailure" ? "error" : "quiet" });
     } else {
       const running = group.filter(event => event.type === "ToolProgress").length;
       const count = calls === 1 ? tr("1 tool call") : tr("%1 tool calls", calls);
       const title = running > 0 && calls > 0 ? tr("%1, %2 running", count, running)
         : calls > 0 ? tr("%1, %2 events", count, group.length) : tr("%1 activity events", group.length);
-      items.push({ id, kind: "tools", at: timeText(last.at), title, body: shownTools || preview(last.detail), events: toolEvents, warn: group.some(attention) });
+      items.push({ id, kind: "tools", at: timeText(last.at), title, body: shownTools || preview(last.detail), events: toolEvents, warn: group.some(attention), media: shown });
     }
   }
   inherit();

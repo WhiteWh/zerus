@@ -332,6 +332,8 @@ export interface ActivityItem {
   receiptUnconfirmed?: boolean;
   /** Operational group that contains an attention event (approval, failure). */
   warn?: boolean;
+  /** The pictures a tool group worked with, previewed under it. */
+  media?: string[];
   /** A header other than "You" or "Agent" (recorded context, answers). */
   label?: string;
   /** A local message row (this app's send) and its buttons. */

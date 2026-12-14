@@ -49,8 +49,11 @@ import { NOT_DELIVERED_HINT } from "./inbox-actions";
 import { createInboxRemoveScope, InboxRemove, RemoveQueuedDialog, type InboxRemovePorts, type InboxRemoveScope } from "./InboxRemove";
 import { emptyActivity } from "./activity-empty";
 import { inspectionRouteActivity, refreshRouteActivity, routeActivityOf, routeSessionOf } from "../../store/questionRouteActivity";
-import { markdownReady } from "./markdown";
+import { markdownReady, markdownTree } from "./markdown";
 import { ActivitySession, Body, HighlightQuery } from "./MarkdownBody";
+import { MediaStrip, MediaViewerDialog } from "./MediaViewer";
+import { mediaReferences } from "./media";
+import { onMediaNotice, type MediaScope } from "../../store/media";
 import { searchHitItems } from "./search-hit";
 import { ActivityPending } from "./ActivityPending";
 import { createOwnMessageNavigation, setOwnMessageNavigation } from "./own-message-navigation";
@@ -258,6 +261,31 @@ function Waveform(props: { values: number[] }) {
     </span>
   );
   return <>{layer("rest")}{layer("played")}</>;
+}
+
+// A media file that cannot be opened, or that loads from a peer, is told in a toast.
+onMediaNotice((text) => toast(tr("Media"), text, "info", false));
+
+/** Where the Activity's session resolves the media its agent names. */
+function useMediaScope(): () => MediaScope | undefined {
+  const session = useContext(ActivitySession);
+  return () => {
+    const current = session?.();
+    return current ? { sessionKey: current.key, computer: current.computer, cwd: current.cwdPath || current.cwdCanonical || "", machine: current.machine } : undefined;
+  };
+}
+
+/** The pictures, animations and videos a reply names, previewed under it. */
+function ReplyMedia(props: { text: string }) {
+  const scope = useMediaScope();
+  const refs = createMemo(() => { markdownReady(); return mediaReferences(markdownTree(props.text)); }, [], { equals: (a, b) => a.join("\n") === b.join("\n") });
+  return <MediaStrip scope={scope()} refs={refs()} />;
+}
+
+/** The pictures a tool group worked with, under the group. */
+function ToolMedia(props: { refs: readonly string[] }) {
+  const scope = useMediaScope();
+  return <MediaStrip scope={scope()} refs={props.refs} quiet />;
 }
 
 function MediaCard(props: { item: MediaMessage; scope?: AttachmentScope; sourceId?: string; postersEnabled?: boolean; expanded?: boolean; onExpanded?: (open: boolean) => void }) {
@@ -791,8 +819,11 @@ function Item(props: {
   );
   return (
     <Show when={it.kind !== "tools" && it.kind !== "tool" && it.kind !== "warm"} fallback={
-      <ToolRow item={it} open={open()} onToggle={toggleOpen} shown={(index) => props.shown?.(index)}
-        onMore={(index) => props.onMore?.(index)} process={props.process} />
+      <>
+        <ToolRow item={it} open={open()} onToggle={toggleOpen} shown={(index) => props.shown?.(index)}
+          onMore={(index) => props.onMore?.(index)} process={props.process} />
+        <Show when={it.media?.length}><ToolMedia refs={it.media!} /></Show>
+      </>
     }>
       <Show when={ownMessage && (it.compactTerminalReceipt || it.compactNativeInput)} fallback={
         <article data-tone={it.tone} class={`act-msg k-${it.kind}`} id={`item-${it.id}`} data-blocked-by-request={it.outbox?.blockedBy?.requestId}
@@ -801,6 +832,7 @@ function Item(props: {
           {metadata()}
           {/* A fork's inherited row belongs to its source: never this session's attachments. */}
           <EchoBody item={it} scope={rowScope(it, props.scope)} />
+          <Show when={reply && !it.inherited && it.body}><ReplyMedia text={it.body!} /></Show>
         </article>
       }>
         <article class="act-transport-receipt" id={`item-${it.id}`}>
@@ -1603,6 +1635,7 @@ export function ActivityView(props: { source?: ActivitySource; children?: JSX.El
       <LocalDeleteDialog />
       <RemoveQueuedDialog scope={inboxScope} />
       <LazyBoundary floating><SessionFileDialog /></LazyBoundary>
+      <MediaViewerDialog />
       <ActivityTasks />
       <div class="act-scroll" ref={scroller} tabindex="-1" aria-busy={!placed()} onContextMenu={activityMenu} onScroll={onScroll} style={{ "overflow-anchor": "none" }}
         onWheel={scrollIntent}
