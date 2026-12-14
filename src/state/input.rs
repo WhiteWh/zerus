@@ -211,6 +211,11 @@ fn checked_record_gate(
         {
             return Err(Gate::NotIdle);
         }
+        // Owner, 2026-12-14: a person's queued message drops a Claude settings
+        // change the agent never confirmed, instead of waiting for Terminal.
+        if mode == SendMode::DesktopNativeAccept {
+            record = effort::drop_interrupted_pending(record).map_err(Gate::Other)?;
+        }
         if effort::pending_applies(&record) {
             if mode == SendMode::DesktopNativeAccept {
                 return Err("Apply the pending model or effort settings before sending a queued message".into());

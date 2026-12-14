@@ -2962,7 +2962,60 @@ pub(super) fn pending_applies(record: &Value) -> bool {
 }
 
 pub(super) fn apply_pending(name: &str, record: Value) -> Result<Value> {
-    apply_pending_settings(name, record, true)
+    apply_pending_settings(name, drop_interrupted_pending(record)?, true)
+}
+
+/// Owner, 2026-12-14: a Claude settings change that Zerus started but the
+/// agent never confirmed leaves its receipt "in_progress". Refusing it as not
+/// safe to retry kept every later message, the Zerus queue included, from an
+/// idle agent until the person typed in Terminal. When no settings key is
+/// known to be unread there (no `settings_unconfirmed_at`), a new message
+/// drops those pending settings instead: they are never typed again and the
+/// person chooses them again, as for an interrupted attempt's receipt (owner,
+/// 2026-11-10). The send's own terminal checks still refuse a composer that
+/// holds text. Anything else is returned unchanged.
+pub(super) fn drop_interrupted_pending(record: Value) -> Result<Value> {
+    if string(&record, "agent") != "claude" || !pending_applies(&record) {
+        return Ok(record);
+    }
+    let Ok(id) = uuid::Uuid::parse_str(string(&record["pending_settings"], "request_id")) else {
+        return Ok(record);
+    };
+    let path = absolute_root()?
+        .join("settings_receipts")
+        .join(format!("{id}.json"));
+    let Some(mut receipt) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return Ok(record);
+    };
+    if !interrupted_pending(&record, &receipt) {
+        return Ok(record);
+    }
+    let mut record = record;
+    retire_pending_settings(&mut record);
+    write(&mut record)?;
+    receipt["status"] = json!("abandoned");
+    receipt["note"] = json!("not confirmed by the agent: dropped so input is not blocked");
+    let _ = atomic(&path, &receipt.to_string());
+    Ok(record)
+}
+
+/// Whether `receipt` is the record's own pending settings change, left
+/// "in_progress" with no settings key known to be unread in Terminal.
+fn interrupted_pending(record: &Value, receipt: &Value) -> bool {
+    let pending = &record["pending_settings"];
+    pending.is_object()
+        && record.get("settings_unconfirmed_at").is_none()
+        && receipt["status"] == "in_progress"
+        && !string(pending, "request_id").is_empty()
+        && string(receipt, "request_id") == string(pending, "request_id")
+        && string(pending, "run_id") == string(record, "run_id")
+        && string(pending, "conversation_id") == string(record, "conversation_id")
+        && string(receipt, "name") == string(pending, "receipt_name")
+        && string(receipt, "run_id") == string(pending, "receipt_run_id")
+        && string(receipt, "conversation_id") == string(record, "conversation_id")
 }
 
 fn retire_pending_settings(record: &mut Value) {
@@ -3417,6 +3470,39 @@ mod tests {
             json!({"model":"claude-sonnet-5-5","effort":"high"})
         );
         assert!(confirmation_summary(&record, false).is_null());
+    }
+
+    #[test]
+    fn an_unconfirmed_claude_change_is_dropped_only_when_nothing_was_typed() {
+        // Owner, 2026-12-14: a change left "in_progress" no longer holds every
+        // later message (the Zerus queue included) until Terminal is used.
+        let record = json!({"agent":"claude","run_id":"run","conversation_id":"conv",
+            "pending_settings":{"request_id":"caf42d7f-8c6a-4c4c-a151-23aa28355eb9","model":"claude-opus-5-5",
+                "effort":"xhigh","run_id":"run","conversation_id":"conv","receipt_name":"claude/P/s","receipt_run_id":"run"}});
+        let receipt = json!({"request_id":"caf42d7f-8c6a-4c4c-a151-23aa28355eb9","name":"claude/P/s","run_id":"run",
+            "conversation_id":"conv","status":"in_progress"});
+        assert!(interrupted_pending(&record, &receipt));
+        // Keys may be unread in Terminal: the send keeps refusing.
+        let mut typed = record.clone();
+        typed["settings_unconfirmed_at"] = json!(10.0);
+        assert!(!interrupted_pending(&typed, &receipt));
+        // A change still scheduled for Ready, or already applied, stays.
+        for status in ["scheduled", "applied", ""] {
+            let mut other = receipt.clone();
+            other["status"] = json!(status);
+            assert!(!interrupted_pending(&record, &other), "{status}");
+        }
+        // Another request, run or conversation is not this change.
+        for (key, value) in [("request_id", "00000000-0000-0000-0000-000000000000"), ("run_id", "old"),
+            ("conversation_id", "other"), ("name", "claude/P/t")] {
+            let mut other = receipt.clone();
+            other[key] = json!(value);
+            assert!(!interrupted_pending(&record, &other), "{key}");
+        }
+        let mut moved = record.clone();
+        moved["run_id"] = json!("new");
+        assert!(!interrupted_pending(&moved, &receipt));
+        assert!(!interrupted_pending(&json!({"agent":"claude"}), &receipt));
     }
 
     #[test]
