@@ -257,7 +257,7 @@ export interface LocalItem {
 export type OutboxItem = import("../../types").WaitingMessage & {
   handle: number;
   binding?: import("../../types").QueueBinding;
-  blockedBy?: { requestId: string; preview: string; confirmation?: boolean };
+  blockedBy?: { requestId: string; preview: string; confirmation?: boolean; failed?: boolean };
 };
 
 export interface InboxItem {

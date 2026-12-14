@@ -1104,9 +1104,12 @@ export function ActivityView(props: { source?: ActivitySource; session?: () => S
         && item.run_id === row.runId && item.conversation_id === row.conversationId,
       can_check_terminal: item.can_check_terminal === true && !item.target_changed && !!item.run_id && !!item.conversation_id
         && item.run_id === row.runId && item.conversation_id === row.conversationId,
-      blockedBy: index > 0 && item.state === "waiting" && (head?.state === "unknown"
+      // A head that was not sent holds the rest too: say so on every message
+      // behind it, instead of "waiting for the agent" with the blocker far up.
+      blockedBy: index > 0 && item.state === "waiting" && (head?.state === "unknown" || head?.state === "failed"
         || (head?.state === "waiting" && head.requires_confirmation && !head.target_changed))
-        ? { requestId: head.request_id, preview: head.preview, confirmation: head.state === "waiting" } : undefined,
+        ? { requestId: head.request_id, preview: head.preview, confirmation: head.state === "waiting",
+          failed: head.state === "failed" } : undefined,
     }));
   });
   const project = createActivityProjections();

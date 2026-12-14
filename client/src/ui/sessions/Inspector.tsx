@@ -695,6 +695,9 @@ function Sections() {
   const online = () => !computerOffline(s().computer);
   const window = createMemo(() => contextUsage(raw()));
   return <div class="insp-body insp-sections">
+    {/* The queue's index, as in the tabbed layout: a message that was not
+        sent holds every later one, and this card jumps to it in Activity. */}
+    <InspectorQueue />
     <Card id="sec-environment" title={tr("Environment")}>
       <Row icon="key-round" mono title={tr(identity().title)} copy={identity().value || undefined} copyName={tr("Copy %1: %2", tr(identity().title), identity().value)} onCopy={() => void copyIdentity(snapshotOf(s()), details())}>{value(identity().value)}</Row>
       <Row icon="monitor" label={tr("machine")} copy={s().machine}>{s().machine}</Row>

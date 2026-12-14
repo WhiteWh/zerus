@@ -3607,6 +3607,7 @@
   "The file reference is invalid.": "Ссылка на файл недействительна.",
   "The final local file identity could not be verified.": "Не удалось проверить итоговую идентичность локального файла.",
   "The first %1 of %2": "Первые %1 из %2",
+  "The first queued message was not sent and holds this queue. Remove it or send it again: %1": "Первое сообщение в очереди не отправлено и держит её. Удалите его или отправьте снова: %1",
   "The first rule whose conditions all hold gives the outcome. A missing or non-numeric field never holds. Inside a list, read its current item as field item.name of the list.": "Исход даёт первое правило, все условия которого выполнены. Отсутствующее или нечисловое поле никогда не выполняется. Внутри списка текущий элемент читается как поле item.имя этого списка.",
   "The folder filter was cleared": "Фильтр по папке сброшен",
   "The folder rights were not changed: %1": "Права на папку не изменены: %1",

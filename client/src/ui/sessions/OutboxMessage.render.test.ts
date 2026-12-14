@@ -56,6 +56,21 @@ it("shows the Unknown blocking original and safe recovery without blaming follow
   expect(composer.removeWaiting).not.toHaveBeenCalled();
 });
 
+it("says a head that was not sent holds the queue, on the messages behind it", () => {
+  const head: OutboxItem = { handle: 7, request_id: "original", run_id: "run", conversation_id: "conversation",
+    state: "failed", preview: "Editor crashed" };
+  const follower: OutboxItem = { ...head, request_id: "follower", preview: "Follower text", state: "waiting",
+    blockedBy: { requestId: head.request_id, preview: head.preview, failed: true } };
+  vi.spyOn(composer, "waitingMessages").mockImplementation(() => [head, follower]);
+  const host = document.createElement("div"); document.body.append(host);
+  dispose = render(() => createComponent(OutboxScope.Provider, {
+    value: { rows: () => [head, follower], done: vi.fn() },
+    get children() { return createComponent(OutboxActions, { item: follower }); },
+  }), host);
+  expect(host.textContent).toContain("The first queued message was not sent and holds this queue. Remove it or send it again: Editor crashed");
+  expect(host.textContent).not.toContain("delivery not confirmed");
+});
+
 it("checks only the original Unknown Activity head and discards an observation after a scope change", async () => {
   const head: OutboxItem = { handle: 7, request_id: "00000000-0000-4000-8000-000000000001",
     run_id: "run", conversation_id: "conversation", state: "unknown", preview: "same", can_check_delivery: true };

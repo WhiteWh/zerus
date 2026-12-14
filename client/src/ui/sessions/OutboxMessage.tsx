@@ -163,6 +163,7 @@ export function OutboxActions(props: { item: OutboxItem }) {
     </Show>
     <Show when={props.item.blockedBy}>{(head) => (
       <p class="act-inbox-hint">{head().confirmation ? tr("Confirm the first message to continue this queue.")
+        : head().failed ? tr("The first queued message was not sent and holds this queue. Remove it or send it again: %1", head().preview || tr("Message with files"))
         : tr("Waiting on the first queued message (delivery not confirmed): %1", head().preview || tr("Message with files"))}</p>
     )}</Show>
     <Show when={confirmationScope()}>
