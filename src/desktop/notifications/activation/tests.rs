@@ -240,7 +240,13 @@ fn revoked_native_takeover_configuration_and_image_change_keep_known_unsent_clic
                     .unwrap();
             }
             "configuration" => router.configuration = "b".repeat(64),
-            "image" => std::fs::write(image, b"a replacement native image").unwrap(),
+            "image" => {
+                // Preserve the file ID but make the change observable even
+                // when consecutive writes share the Windows runner's clock tick.
+                std::fs::write(&image, b"a replacement native image").unwrap();
+                std::fs::File::options().write(true).open(&image).unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
+            }
             _ => unreachable!(),
         }
         assert!(
