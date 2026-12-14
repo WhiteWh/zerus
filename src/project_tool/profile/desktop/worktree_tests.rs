@@ -3,6 +3,11 @@ use crate::{peer_channel, project_tool::files::tests::Fixture};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 
+/// Listing worktrees runs git for each checkout. A parallel test run on a
+/// loaded Windows computer took longer than the desktop's 3 s, which left
+/// the fixture's checkout out and failed the tests that select it.
+const CHOICES_DEADLINE: Duration = Duration::from_secs(30);
+
 #[path = "workspace_tests.rs"]
 mod runtime;
 
@@ -157,7 +162,7 @@ fn exercise_worktree_grants(archive: Option<&Path>, resolve_runtime: bool) {
         "fixture-foreign",
     );
     let foreign_choice =
-        state::project_worktrees::choices(&foreign, Instant::now() + Duration::from_secs(3))
+        state::project_worktrees::choices(&foreign, Instant::now() + CHOICES_DEADLINE)
             .into_iter()
             .find(|choice| choice.checkout == foreign_link)
             .unwrap();

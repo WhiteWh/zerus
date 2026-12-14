@@ -183,7 +183,7 @@ fn exercise_team_workspace(case: Qualification) {
     });
 
     let choices =
-        state::project_worktrees::choices(&fixture.root, Instant::now() + Duration::from_secs(3));
+        state::project_worktrees::choices(&fixture.root, Instant::now() + CHOICES_DEADLINE);
     let selected = choices
         .iter()
         .find(|entry| entry.checkout == prior)
@@ -293,7 +293,8 @@ fn exercise_team_workspace(case: Qualification) {
         assert!(
             refused
                 .to_string()
-                .contains("no verified live Zerus Project Tools binding")
+                .contains("no verified live Zerus Project Tools binding"),
+            "{refused:#}"
         );
         let reviews =
             project_workspace::review(&original, "approve", &json!({}), &Actor::Human).unwrap();
