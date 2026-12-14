@@ -557,9 +557,10 @@ stops an idle session host without disabling anything.
   voice/speech are unavailable. Stop drains the current request and keeps
   the independent session host and native agents running. It's refused for a
   connector Zerus can't prove it started.
-- Other machines cannot connect to the Windows computer as a peer: its local
-  sessions appear only in Zerus on that computer, and its folders in Projects are
-  not shared with other machines.
+- Other computers reach this one over Windows OpenSSH once local sessions are
+  enabled (`hgs session-host install`) and its alias is added to their
+  computers. PowerShell 5.1 and cmd work as login shells; see
+  [Windows as a remote computer](reference.md#windows).
 - No installer, code signing or self-update. **Settings → Updates**
   starts on the Stable channel; choose Nightly to hear about nightly builds too.
   It reports a release with a newer product version than the running zip, with
