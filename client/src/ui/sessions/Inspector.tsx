@@ -667,9 +667,12 @@ function SideTeamCard() {
 function ActivityChoices() {
   const shown = createMemo(() => ACTIVITY_FILTERS.filter((filter) => !filter.detailed));
   const detailed = createMemo(() => ACTIVITY_FILTERS.filter((filter) => filter.detailed));
-  const choice = (filter: ActivityFilter, disabled?: boolean) => (
-    <label class="check" classList={{ disabled }} title={tr(filter.hint)} data-activity-filter={filter.category}>
-      <input type="checkbox" checked={activityShows(filter.category)} disabled={disabled} onChange={(e) => setActivityShows(filter.category, e.currentTarget.checked)} /> {tr(filter.label)}
+  // `disabled` is an accessor: a plain value is read once when <For> builds
+  // the row, so Detailed output turned on later (or settings that load after
+  // the panel) left Thinking, Tool calls and Cache keep-warm turns locked.
+  const choice = (filter: ActivityFilter, disabled: () => boolean = () => false) => (
+    <label class="check" classList={{ disabled: disabled() }} title={tr(filter.hint)} data-activity-filter={filter.category}>
+      <input type="checkbox" checked={activityShows(filter.category)} disabled={disabled()} onChange={(e) => setActivityShows(filter.category, e.currentTarget.checked)} /> {tr(filter.label)}
     </label>
   );
   return <div class="side-checks">
@@ -682,7 +685,7 @@ function ActivityChoices() {
     <label class="check" title={tr("Show tool activity and collapsed reasoning alongside messages.")}>
       <input type="checkbox" checked={activityDetails()} onChange={(e) => setActivityDetails(e.currentTarget.checked)} /> {tr("Detailed output")}
     </label>
-    <div class="side-checks-sub"><For each={detailed()}>{(filter) => choice(filter, !activityDetails())}</For></div>
+    <div class="side-checks-sub"><For each={detailed()}>{(filter) => choice(filter, () => !activityDetails())}</For></div>
   </div>;
 }
 
