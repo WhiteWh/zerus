@@ -66,7 +66,15 @@ fn empty(state: &str) -> Value {
         "git_worktree_name":"","git_detached":false,"git_common_dir":"","git_metadata_state":state})
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many git processes this thread asked for.
+    static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn git(cwd: &str, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
+    #[cfg(test)]
+    GIT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let until = (Instant::now() + Duration::from_millis(200)).min(deadline);
     if Instant::now() >= until {
         return None;
@@ -169,6 +177,10 @@ pub(super) fn search_scopes(cwd: &str, deadline: Instant) -> Option<Value> {
         return None;
     }
     let canonical = crate::platform::canonical(Path::new(cwd)).ok();
+    // `git -C` in a folder that does not exist only fails.
+    if !Path::new(cwd).is_dir() {
+        return Some(json!({"cwd_canonical":canonical,"git_root":""}));
+    }
     let (ok, root) = git(cwd, &["rev-parse", "--show-toplevel"], deadline)?;
     Some(json!({"cwd_canonical":canonical,"git_root":if ok { root.trim() } else { "" }}))
 }
@@ -176,6 +188,14 @@ pub(super) fn search_scopes(cwd: &str, deadline: Instant) -> Option<Value> {
 fn cached(cwd: &str, deadline: Instant) -> Value {
     if !valid_path(cwd) {
         return empty("unavailable");
+    }
+    // A folder that does not exist is no repository. `git -C` fails there
+    // with the same row fields; deleted team and worktree folders and absent
+    // drives made every listing spawn it once their 15 s window passed.
+    // Nothing is cached, so a folder that appears again is checked by the
+    // next listing.
+    if !Path::new(cwd).is_dir() {
+        return empty("not_repo");
     }
     let path = root()
         .join("metadata-cache")
@@ -220,5 +240,23 @@ pub(super) fn enrich(rows: &mut [Value], live_cwds: &BTreeMap<String, String>) {
         if let (Some(target), Some(data)) = (row.as_object_mut(), value.as_object()) {
             target.extend(data.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_folder_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_folder_never_calls_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-worktree").to_string_lossy().into_owned();
+        GIT_CALLS.with(|calls| calls.set(0));
+        let far = Instant::now() + Duration::from_secs(60);
+        for _ in 0..3 {
+            assert_eq!(cached(&missing, far), empty("not_repo"));
+            assert_eq!(search_scopes(&missing, far).unwrap()["git_root"], "");
+        }
+        assert_eq!(GIT_CALLS.with(|calls| calls.get()), 0);
     }
 }
