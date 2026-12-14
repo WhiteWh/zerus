@@ -41,14 +41,17 @@ try {
     foreach ($control in @($banner, $body, $heading, $status, $track, $fill)) { $control.Add_Click({ $banner.Hide() }) }
     $banner.Show()
     [System.Windows.Forms.Application]::DoEvents()
-} catch { $banner = $null }
+} catch {
+    $banner = $null
+    if (!$Quiet) { Log "Could not show the update banner: $_" }
+}
 # Waits while the banner stays responsive.
 function Pump([int]$milliseconds) {
-    $until = (Get-Date).AddMilliseconds($milliseconds)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         if ($banner -and $banner.Visible) { [System.Windows.Forms.Application]::DoEvents() }
         Start-Sleep -Milliseconds 50
-    } while ((Get-Date) -lt $until)
+    } while ($clock.ElapsedMilliseconds -lt $milliseconds)
 }
 function Step([string]$text, [int]$percent) {
     if (-not $banner) { return }
@@ -70,21 +73,228 @@ function Finish([string]$text, [bool]$failed) {
     Pump $(if ($failed) { 10000 } else { 2500 })
     $banner.Close()
 }
-function WaitExit([int]$id, [int]$seconds) {
-    $deadline = (Get-Date).AddSeconds($seconds)
-    while ((Get-Process -Id $id -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Pump 200 }
+function WaitExit([int]$id, [int]$seconds, [string]$message = 'Waiting for Zerus to close.') {
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while ((Get-Process -Id $id -ErrorAction SilentlyContinue) -and $wait.Elapsed.TotalSeconds -lt $seconds) {
+        $remaining = [Math]::Max(0, [int][Math]::Ceiling($seconds - $wait.Elapsed.TotalSeconds))
+        Step "$remaining s remaining. $message" (10 + [int](10 * (1 - $remaining / $seconds)))
+        Pump 500
+    }
     -not (Get-Process -Id $id -ErrorAction SilentlyContinue)
 }
-# The new build counts as started once it runs 15 seconds. The banner leaves
-# as soon as its window is up; a build that exits later still reports.
-function Started($process) {
-    for ($second = 1; $second -le 15; $second++) {
-        Pump 1000
-        if ($process.HasExited) { return $false }
-        $process.Refresh()
-        if ($banner -and $banner.Visible -and $second -ge 2 -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
-            Step "Zerus build $Build is running." 100; Pump 1200; $banner.Hide()
-        } else { Step 'Starting Zerus...' (70 + 2 * $second) }
+# The file stays beside the installation through folder moves and junction
+# changes. Only the open handle owns the lock, including during rollback.
+function Get-UpdateLock([string]$path) {
+    try {
+        return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if (($cause.HResult -band 0xffff) -in 32, 33) {
+            Finish 'Another installer is already updating this installation.' $true
+        } else {
+            Log "Could not open the update lock at $path. $($cause.Message)"
+            Finish 'Could not lock the installation. The update did not start.' $true
+        }
+        exit 1
     }
-    -not $process.HasExited
+}
+# Snapshot only image paths, IDs and process birth times. Never inspect
+# arguments or signal holders. A name alone can cover several processes.
+function Get-InstallationHolders([string]$folder) {
+    $prefix = [IO.Path]::GetFullPath($folder).TrimEnd('\') + '\'
+    foreach ($process in (Get-Process -ErrorAction Stop | Sort-Object Id)) {
+        try {
+            $path = $process.Path
+            if (!$path -or !$path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $birth = try { $process.StartTime.ToFileTimeUtc() } catch { 'unknown' }
+            [pscustomobject]@{
+                label = "$([IO.Path]::GetFileName($path)) (PID $($process.Id))"
+                detail = "PID $($process.Id), birth $birth, image $path"
+            }
+        } finally { $process.Dispose() }
+    }
+}
+# The candidate inherits a one-launch correlation token. Only its qualified
+# catalog entry can settle this start. Window creation and cached rows do not.
+function StartQualifiedGui([string]$Path) {
+    $script:startupNonce = [Guid]::NewGuid().ToString('N')
+    $prior = $env:ZERUS_WINDOWS_UPDATE_PROOF
+    try {
+        $env:ZERUS_WINDOWS_UPDATE_PROOF = $script:startupNonce
+        Start-Process -FilePath $Path -PassThru
+    } finally {
+        $env:ZERUS_WINDOWS_UPDATE_PROOF = $prior
+    }
+}
+function HasStartupProof($process) {
+    if (-not $env:LOCALAPPDATA -or $process.HasExited) { return $false }
+    $path = Join-Path $env:LOCALAPPDATA 'hgdev\hgs-tray\hgs-tray.log'
+    $entry = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $entry -or $entry.PSIsContainer -or
+        ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $file = $null
+    try {
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+        $file = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        $size = [int][Math]::Min(65536, $file.Length)
+        [void]$file.Seek(-$size, [IO.SeekOrigin]::End)
+        $buffer = [byte[]]::new($size)
+        $count = 0
+        while ($count -lt $buffer.Length) {
+            $n = $file.Read($buffer, $count, $buffer.Length - $count)
+            if ($n -eq 0) { break }
+            $count += $n
+        }
+        $text = [Text.Encoding]::UTF8.GetString($buffer, 0, $count)
+        $proof = '(?m)^\d+ zerus-client: startup pid=' + $process.Id +
+            ' outcome=qualified reason=owned_live_catalog detail=' + $script:startupNonce + '\r?$'
+        return ($text -cmatch $proof) -and -not $process.HasExited
+    } catch { return $false } finally { if ($file) { $file.Dispose() } }
+}
+function Started($process) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.Elapsed.TotalSeconds -lt 85) {
+        if ($process.HasExited) { return $false }
+        if (HasStartupProof $process) { return $true }
+        Step 'Waiting for the live Zerus catalog...' (70 + [int]($watch.Elapsed.TotalSeconds / 5))
+        Pump 250
+    }
+    return $false
+}
+
+# Both host queries use the existing authenticated pipe. Neither starts a host.
+function Read-HostReply([string]$folder, [string]$arguments) {
+    $probe = New-Object Diagnostics.Process
+    $probe.StartInfo.FileName = Join-Path $folder 'hgs.exe'
+    $probe.StartInfo.Arguments = $arguments
+    $probe.StartInfo.UseShellExecute = $false
+    $probe.StartInfo.CreateNoWindow = $true
+    $probe.StartInfo.RedirectStandardOutput = $true
+    $probe.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $probe.StartInfo.RedirectStandardError = $true
+    try {
+        if (-not $probe.Start()) { throw 'Could not start the host query.' }
+        $output = $probe.StandardOutput.ReadToEndAsync()
+        $errors = $probe.StandardError.ReadToEndAsync()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (!$probe.HasExited -or !$output.IsCompleted -or !$errors.IsCompleted) {
+            if ($clock.Elapsed.TotalSeconds -ge 12) {
+                if (!$probe.HasExited) { $probe.Kill() } # Only this short-lived query.
+                throw 'Host query timed out.'
+            }
+            Pump 75
+        }
+        if ($probe.ExitCode -ne 0 -or !$output.Result -or $output.Result.Length -gt 2MB) {
+            throw 'Host query failed.'
+        }
+        $output.Result | ConvertFrom-Json
+    } finally { $probe.Dispose() }
+}
+function Get-SessionSnapshot([string]$folder) {
+    $reply = Read-HostReply $folder '__host status'
+    if ($reply.running -isnot [bool]) { throw 'No confirmed host status.' }
+    if (!$reply.running) {
+        if ($null -ne $reply.host -or $null -ne $reply.status) { throw 'Conflicting host status.' }
+        Log 'No session host is running.'
+        return $null
+    }
+    $count = $reply.status.sessions
+    if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or
+        ($reply.host.pid -isnot [int] -and $reply.host.pid -isnot [long]) -or $reply.host.pid -le 0) {
+        throw 'Incomplete host status.'
+    }
+    $owner = Get-Process -Id $reply.host.pid -ErrorAction Stop
+    [void]$owner.Handle
+    if ($owner.HasExited -or [string]$owner.StartTime.ToFileTimeUtc() -cne $reply.host.created) {
+        throw 'The session host changed during the check.'
+    }
+    $listing = (Read-HostReply $folder '__host call "{\"op\":\"list\"}"').ok
+    if ($owner.HasExited -or $listing.panes -isnot [array] -or $listing.sessions -isnot [array] -or
+        $listing.panes.Count -ne $count -or $listing.sessions.Count -ne $count) {
+        throw 'Incomplete session host listing.'
+    }
+    $sessions = @{}
+    foreach ($row in $listing.sessions) {
+        if ($row.id -isnot [string] -or !$row.id -or $row.name -isnot [string] -or !$row.name -or
+            $row.launch_id -isnot [string] -or !$row.launch_id -or $sessions.ContainsKey($row.id)) {
+            throw 'Invalid session identity.'
+        }
+        $sessions[$row.id] = $row
+    }
+    $panes = @{}
+    foreach ($pane in $listing.panes) {
+        $row = $sessions[$pane.session_id]
+        if (!$row -or $row.name -cne $pane.session -or $pane.pane -isnot [string] -or !$pane.pane -or
+            ($pane.pid -isnot [int] -and $pane.pid -isnot [long]) -or $pane.pid -le 0 -or
+            $pane.run_marker -isnot [string] -or $pane.dead -isnot [bool] -or $pane.dead -or
+            $panes.ContainsKey($row.id)) {
+            throw 'Incomplete or stopped terminal.'
+        }
+        $supervisor = Get-Process -Id $pane.pid -ErrorAction Stop
+        [void]$supervisor.Handle
+        if ($supervisor.HasExited) { throw 'Terminal supervisor exited.' }
+        $panes[$row.id] = [pscustomobject]@{
+            process = $supervisor
+            pane = $pane.pane
+            launch = $row.launch_id
+            run = $pane.run_marker
+        }
+    }
+    Log "Session host $($owner.Id), birth $($reply.host.created), $count terminals."
+    [pscustomobject]@{ owner = $owner; panes = $panes }
+}
+function Test-SessionContinuity([string]$folder, $original, [ref]$next) {
+    try {
+        $current = Get-SessionSnapshot $folder
+        if ($null -ne $next) { $next.Value = $current }
+        if (!$original -or !$original.panes.Count) { return $true }
+        if ($original.owner.HasExited) {
+            Log "Session host $($original.owner.Id) exited with code $($original.owner.ExitCode)."
+            return $false
+        }
+        if (!$current -or $current.owner.Id -ne $original.owner.Id) { return $false }
+        foreach ($key in $original.panes.Keys) {
+            $prior = $original.panes[$key]
+            $live = $current.panes[$key]
+            if (!$live -or $prior.process.HasExited -or $prior.process.Id -ne $live.process.Id -or
+                $prior.pane -cne $live.pane -or $prior.launch -cne $live.launch -or $prior.run -cne $live.run) {
+                Log "Terminal $key changed during the update."
+                return $false
+            }
+        }
+        return $true
+    } catch {
+        Log 'Could not confirm the session host and terminal inventory.'
+        return $false
+    }
+}
+# Resolve the CLI through the active folder each time. In a versioned
+# installation the same junction names a different build after the switch.
+function Get-InitialSessions([string]$folder) {
+    try {
+        Get-SessionSnapshot $folder
+    } catch {
+        Finish 'Could not verify the running session host. The current build is kept.' $true
+        exit 1
+    }
+}
+function Get-SessionsBeforeSwitch([string]$folder, $originals) {
+    # Include terminals opened while the owner was preparing to quit.
+    $beforeSwap = $null
+    if (-not (Test-SessionContinuity $folder $originals ([ref]$beforeSwap))) {
+        Start-Process -FilePath (Join-Path $folder 'hgs-tray.exe')
+        Finish 'Could not confirm terminal continuity. The previous build reopened.' $true
+        exit 1
+    }
+    $beforeSwap
+}
+function Confirm-UpdatedSessions([string]$folder, $beforeSwap, $started, [string]$rollback) {
+    if (-not (Test-SessionContinuity $folder $beforeSwap)) {
+        Finish "Could not confirm terminal continuity after startup. The previous build is kept at $rollback." $true
+        exit 1
+    }
+    if ($started.HasExited) {
+        Finish "Zerus exited during the terminal check. The previous build is kept at $rollback." $true
+        exit 1
+    }
 }

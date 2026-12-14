@@ -46,6 +46,10 @@ impl From<std::io::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) const USAGE: &str = r#"usage: hgs [@host] <cmd> [project] [-c [ID]] [-n tag] [-d] [--rc] [--dry-run] [-- args...]
+       hgs @host project-tool call --json  call a granted project tool
+       hgs project-tool profile put|show|grant|revoke --json   manage local project capability profiles
+       project-tool-v1
+       project-tool-mcp-v1
        hgs external register|checkpoint|handoff|inbox|ack|list --json   cooperative external chats (external-workstream-v1)
        hgs path-ref describe|validate|map   explicit lexical identity (JSON stdin)
        hgs mobile-peers --json        guarded direct-peer discovery (mobile-peer ABI 1)
@@ -1231,6 +1235,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
     } else {
         None
     };
+    if command == "project-tool" {
+        crate::host_access::gate::admit(&crate::host_access::runtime::current(), command, args, &state::state_root())?;
+        return crate::project_tool::dispatch(config, &target, args, dry);
+    }
     if let Some(result) = wsl_forward(&config, &target, command, args, dry) {
         return result;
     }
@@ -1963,6 +1971,16 @@ fn peer_session(command: &str, args: &[String]) -> String {
     )
 }
 fn peer_json_archives(config: &Config, peer: &str, archives: bool) -> Value {
+    let mut listing = read_peer_json_archives(config, peer, archives);
+    // The queried host can report a different hostname from our configured
+    // transport alias. The caller owns the alias, not the remote reply.
+    if let Some(fields) = listing.as_object_mut() {
+        fields.insert("peer_alias".into(), json!(peer));
+    }
+    listing
+}
+
+fn read_peer_json_archives(config: &Config, peer: &str, archives: bool) -> Value {
     if let Some(profile) = crate::wsl::profile(config, peer) { return crate::wsl::listing(profile, peer, archives); }
     // WhiteWh fork: a Windows peer answers through its lasting channel.
     if crate::windows_peer::is_windows(config, peer) {
@@ -4562,6 +4580,7 @@ struct LaunchOptions {
     model: Option<String>,
     effort: Option<String>,
     launch_id: Option<String>,
+    team_project: Option<(String, uuid::Uuid, uuid::Uuid)>,
     project: String,
     tag: String,
     fresh: bool,
@@ -4633,6 +4652,17 @@ impl LaunchOptions {
                     }
                     i += 1;
                 }
+                "--team-project-tools" => {
+                    let value = require(args, i + 1, "--team-project-tools needs a project and executor")?;
+                    let (project, executor, agent): (String, uuid::Uuid, uuid::Uuid) = serde_json::from_str(value)
+                        .map_err(|_| Error::new(1, "Invalid Team Project Tools binding"))?;
+                    if executor.is_nil() || agent.is_nil() || !crate::project_tool::valid_project_id(&project)
+                        || options.team_project.replace((project, executor, agent)).is_some()
+                    {
+                        return Err(Error::new(1, "Invalid Team Project Tools binding"));
+                    }
+                    i += 1;
+                }
                 "-d" => options.detached = true,
                 "-c" | "--resume" | "--continue" => {
                     options.resume = true;
@@ -4686,6 +4716,11 @@ impl LaunchOptions {
         }
         if options.launch_id.is_some() && !options.new_only {
             return Err(Error::new(1, "--launch-id requires --new"));
+        }
+        if options.team_project.is_some() && (options.launch_id.is_none() || !options.detached
+            || !options.new_only || options.resume || options.bare)
+        {
+            return Err(Error::new(1, "Team Project Tools requires a new detached Team launch"));
         }
         if options.resume_id.is_some() && options.fresh {
             return Err(Error::new(
@@ -4860,6 +4895,21 @@ fn launch(
         && (!options.new_only || !matches!(command_name.as_str(), "claude" | "codex" | "kimi"))
     {
         return Err(Error::new(1, state::launch_identity::WRITER_CLOSED));
+    }
+    if let Some((logical_project, executor, agent_machine)) = &options.team_project {
+        if !cfg!(windows) || !crate::project_tool::supports_native(&command_name)
+            || env::var("HGS_TRACKING").as_deref() == Ok("0")
+        {
+            return Err(Error::new(2, "This agent cannot start with Team Project Tools"));
+        }
+        crate::project_tool::check_team_receiver(config, *agent_machine)?;
+        crate::project_tool::check_team_peer(config, logical_project, *executor)?;
+        let folder = platform::canonical(&directory)?;
+        if folder.ancestors().any(|ancestor| {
+            ancestor.join(".git").symlink_metadata().is_ok()
+        }) {
+            return Err(Error::new(2, "Choose an agent launch folder outside a Git checkout"));
+        }
     }
     // This launch's own mode becomes the agent's native flag, which the
     // account default then leaves alone.
@@ -5379,6 +5429,11 @@ fn launch(
             1,
             "An OmniRoute test session requires local session tracking",
         ));
+    }
+    if let Some((project, executor, _)) = &options.team_project {
+        environment.push(format!("HGS_TEAM_PROJECT_TOOLS={}", serde_json::json!([project, executor])));
+    } else {
+        environment.push("HGS_TEAM_PROJECT_TOOLS=".into());
     }
     let allocation = tracked.then(state::launch_identity::Allocation::fresh);
     if creation.is_some() && !options.dry {

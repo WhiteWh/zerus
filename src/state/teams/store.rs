@@ -611,6 +611,7 @@ impl Store {
             }
             db.execute_batch(&"CREATE TABLE IF NOT EXISTS team_rule_members(team TEXT NOT NULL,member TEXT NOT NULL,host TEXT NOT NULL,name TEXT NOT NULL,run TEXT NOT NULL,conversation TEXT NOT NULL,launch TEXT NOT NULL,PRIMARY KEY(team,member));
                 CREATE INDEX IF NOT EXISTS team_rule_session ON team_rule_members(host,name,run,conversation);
+                CREATE INDEX IF NOT EXISTS team_rule_exact_run ON team_rule_members(name,run,conversation);
                 CREATE INDEX IF NOT EXISTS team_rule_launch ON team_rule_members(launch);
                 CREATE TRIGGER IF NOT EXISTS team_rules_delete AFTER DELETE ON teams BEGIN DELETE FROM team_rule_members WHERE team=OLD.id; END;
                 CREATE TRIGGER IF NOT EXISTS team_rules_update AFTER UPDATE OF payload ON teams WHEN {MEMBERS_CHANGED} BEGIN
@@ -1007,6 +1008,30 @@ impl Store {
             })
             .map(|member| member.id.clone());
         Ok(member.map(|member| (team, member)))
+    }
+
+    pub(crate) fn exact_session_teams(&self, name: &str, run: &str, conversation: &str) -> anyhow::Result<Vec<Team>> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='team_rule_members')", [], |row| row.get(0),
+        )?;
+        if !exists || [name, run, conversation].into_iter().any(str::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut query = self.db.prepare(
+            "SELECT DISTINCT t.id FROM team_rule_members m JOIN teams t ON t.id=m.team
+             WHERE m.name=?1 AND m.run=?2 AND m.conversation=?3 AND t.status IN ('running','paused')
+             LIMIT 2",
+        )?;
+        let ids = query.query_map(params![name, run, conversation], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        let mut teams = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(team) = self.load(&id)? {
+                teams.push(team);
+            }
+        }
+        Ok(teams)
     }
 
     /// Task #6 (team ede724c4): the active teams (planning, running, paused)
@@ -3600,7 +3625,7 @@ mod tests {
                             text: "Done".into(),
                             at: 6.0,
                             captured: true,
-                            replaced: vec![ReplacedReport { text: "Building".into(), at: 5.5 }],
+                            replaced: vec![ReplacedReport { text: "Building".into(), at: 5.5, result: None }],
                             ..Default::default()
                         }),
                         ..Default::default()

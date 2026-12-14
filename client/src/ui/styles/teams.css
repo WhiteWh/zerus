@@ -113,6 +113,11 @@
   .team-member-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .team-member-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .team-member-line.sub { font-size: 11px; color: var(--z-color-text-3); }
+  .team-workspace-refusal { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+  .team-workspace-action { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+  .team-workspace-action.ready { color: var(--z-color-text-3); }
+  .team-workspace-action .team-chip { flex: none; }
+  .team-workspace-next { flex: 1 1 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .team-member-text { min-width: 0; }
   /* Task 133: the latest pulse, at most three short lines. */
   .team-member-pulse { display: flex; flex-direction: column; min-width: 0; font-size: 11px; color: var(--z-color-muted); }

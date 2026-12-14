@@ -145,6 +145,10 @@ export const teamRead = (computer: ComputerId, team: string) =>
 /** Reads exactly one selected live or archived task, never the team history. */
 export const teamTaskRead = (computer: ComputerId, team: string, task: number) =>
   teamsOnly<import("./types").TeamTaskDetailView>("team_task_read", { computer, team, task });
+export const teamResultRead = (computer: ComputerId, team: string, task: number, attempt: string, result: string, kind: "diff" | "log") =>
+  teamsOnly<string>("team_result_read", { computer, team, task, attempt, result, kind });
+export const teamResultDownload = (computer: ComputerId, team: string, task: number, attempt: string, result: string, artifact: string) =>
+  teamsOnly<string | null>("team_result_download", { computer, team, task, attempt, result, artifact });
 /** Reads the watched team's feed page before the oldest event shown; false when there is none to read. */
 export const teamsOlder = (computer: ComputerId) => inTauri() ? invoke<boolean>("teams_older", { computer }) : Promise.resolve(false);
 /** Task 75: why this process is sandboxed, null on a normal desktop. */
@@ -1555,6 +1559,8 @@ export const sendMessage = (handle: number, rev: number, epoch: number, text: st
   desktop<SendReply>("send_message", { handle, rev, epoch, text, position, anchor });
 export const composerRemoveWaiting = (handle: number, requestId: string, intent?: import("./types").WaitingRemovalIntent) =>
   desktop<ComposerView>("composer_remove_waiting", intent ? { handle, request_id: requestId, intent } : { handle, request_id: requestId });
+export const composerConfirmWaiting = (handle: number, requestId: string) =>
+  desktop<ComposerView>("composer_confirm_waiting", { handle, request_id: requestId });
 export const composerCheckDelivery = (handle: number, requestId: string) =>
   desktop<import("./types").DeliveryObservation>("composer_check_delivery", { handle, request_id: requestId });
 export const sendPush = (handle: number, rev: number, epoch: number, text: string, position: number, anchor: number) =>

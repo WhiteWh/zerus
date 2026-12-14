@@ -502,6 +502,66 @@ old image once nothing runs them. When the test process itself runs inside a job
 that forbids breakaway, every host start fails with that reason; the survival cases
 also say where the test process runs.
 
+## Portable upgrade continuity
+
+Run this on Windows with Python 3.13 and two different trusted CLI builds
+from extracted packages. Leave each CLI beside its bundled ConPTY files.
+The example uses a local build of the repository's native test agent.
+
+```powershell
+cargo build --locked --example fake_agent
+python scripts/check-windows-terminal-upgrade.py C:\fixtures\old\hgs.exe C:\fixtures\new\hgs.exe
+```
+
+The check runs the maintained PowerShell helper in both the plain folder and
+versioned junction layouts. Each case gets its own profile, configuration,
+state, temporary files, staged host and stable CLI. A hidden stand-in supplies
+the desktop startup receipt. The test owns the host process directly for the
+duration of the test, even in a short-lived Windows job. This exercises an
+existing host across a package swap. Persistent launch and breakaway have
+separate coverage in the survival tests.
+
+The tracked terminal runs the real supervisor and native test agent with
+private hooks. Before and after the switch a guarded `hgs send` must reach
+the same run and conversation. A second terminal starts a background command
+that can finish only after another command reaches that shell. In the refusal
+case a third shell exits between the switch and the startup receipt. The
+helper must reject the upgrade, retain the previous build and leave the
+other terminals usable. The script prints the private fixture path and keeps
+it on failure.
+
+For diagnosis, compare a bounded tail of `host.log` in the session state
+folder with the desktop startup and updater logs. Host timestamps are Unix
+seconds and desktop startup timestamps are Unix milliseconds. The maintained
+helper logs UTC. Older helpers formatted local wall time with a literal `Z`,
+so check the time zone before correlating historical entries. Check Windows
+System restart events in the same local interval. A new host PID establishes
+a lifetime change. A missing exit record alone cannot establish its cause.
+
+## Windows broker during a portable update
+
+The companion check uses the same two extracted CLI builds. It runs the
+maintained plain helper with its WinForms banner on a private desktop.
+The desktop is never switched onto the interactive screen. Each case runs
+a real `hgs __peer broker` and an `hgs @fixture ls --json` caller. A local
+`HGS_SSH` fixture supplies the peer's binary greeting and delayed response.
+There is no external connection. The old desktop and candidate are test
+processes. The candidate provides the correlated startup receipt.
+
+```powershell
+python scripts/check-windows-peer-upgrade.py C:\fixtures\old\hgs.exe C:\fixtures\new\hgs.exe
+```
+
+Both cases check the visible countdown, compare the recorded process ID,
+birth and executable path with the original broker, and run a second
+installer against the same stage. They run concurrently in separate profiles
+with production deadlines. Use `--case idle` or `--case timeout` to select one.
+The first case releases a request after Quit and waits for natural idle
+exit before the switch. The second holds it beyond the 190-second deadline,
+checks that the old build reopened with the stage intact, then delivers the
+original answer. The Windows `fork_handoff` tests cover lock contention and
+recovery in both installation layouts.
+
 ## The bundled ConPTY pair
 
 A host uses the bundled ConPTY only when `conpty.dll` and `OpenConsole.exe` both

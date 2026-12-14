@@ -498,6 +498,11 @@ async fn walk(
         let (done, joined) = oneshot::channel();
         deliver(shared, computer, &source, epoch, &stop, CatalogValue::Finish { through, keys, done }).await?;
         tokio::time::timeout(RPC_WAIT, joined).await.map_err(|_| "catalog_view_timeout")?.map_err(|_| "catalog_invalidated")?;
+        #[cfg(windows)]
+        if computer.is_empty() && source.online && through.is_some()
+            && shared.current(computer, &source, epoch) {
+            crate::startup_proof::catalog(crate::startup_proof::Source::Service);
+        }
         Ok(())
     }.await;
     let drained = relay.close().await;

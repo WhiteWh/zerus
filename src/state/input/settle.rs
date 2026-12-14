@@ -53,6 +53,10 @@ pub(in crate::state) const WINDOW: Duration = Duration::from_secs(8);
 pub(in crate::state) const NO_SUBMISSION: &str = "Claude recorded no submission of this message";
 /// How long the settled composer must stay the same before Enter.
 const STABLE: Duration = Duration::from_millis(150);
+/// Qwen Code 0.29.9 on Windows consumes Return for 500 ms after a paste
+/// even when the complete text has already been painted. Start this grace
+/// period at the first matching frame and allow for a delayed render.
+const QWEN_WINDOWS_STABLE: Duration = Duration::from_millis(650);
 /// How often the composer or transcript is read again.
 const POLL: Duration = Duration::from_millis(50);
 /// The most composer text a receipt keeps.
@@ -606,6 +610,9 @@ fn settled(
     complete: bool,
 ) -> Option<(Option<String>, Option<String>)> {
     let (screen, x, y) = frame(terminal, claim)?;
+    if claim.agent == "qwen" {
+        return Some((qwen::paste_matches(&screen, x, y, pasted).then(|| pasted.to_owned()), None));
+    }
     let text = if complete {
         composer_full(claim.agent, &screen, y)
     } else {
@@ -672,6 +679,7 @@ pub(in crate::state) fn settle_complete(terminal: &dyn backend::TerminalBackend,
 }
 
 fn wait_settled(terminal: &dyn backend::TerminalBackend, claim: &backend::InputClaim, pasted: &str, deadline: Instant, complete: bool) -> std::result::Result<String, Option<String>> {
+    let stable = if cfg!(windows) && claim.agent == "qwen" { QWEN_WINDOWS_STABLE } else { STABLE };
     let mut seen: Option<(String, Instant)> = None;
     let mut last = None;
     loop {
@@ -679,7 +687,7 @@ fn wait_settled(terminal: &dyn backend::TerminalBackend, claim: &backend::InputC
             last = text.or(last);
             match (shown, &seen) {
                 (Some(text), Some((before, at))) if &text == before => {
-                    if at.elapsed() >= STABLE {
+                    if at.elapsed() >= stable {
                         return Ok(text);
                     }
                 }

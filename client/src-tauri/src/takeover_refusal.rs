@@ -9,6 +9,7 @@
 /// older lists do not already name.
 pub(crate) fn code(line: &str) -> Option<&'static str> {
     Some(match line {
+        "hgs: canonical frontend source is not verified clean" => "canonical_frontend_source_not_clean",
         "hgs: frontend binding unavailable" => "frontend_binding_unavailable",
         "hgs: frontend folders are not private" => "frontend_folders_not_private",
         "hgs: frontend binding names another hgs" => "frontend_binding_other_cli",
@@ -68,6 +69,7 @@ pub(crate) fn check(code: &str) -> &'static str {
         "agent_descended_frontend_refused" => "ancestry",
         "frontend_process_image_unavailable"
         | "frontend_process_identity_unavailable"
+        | "canonical_frontend_source_not_clean"
         | "canonical_frontend_evidence_unavailable"
         | "frontend_authentication_refused"
         | "frontend_identity_expired" => "identity",

@@ -34,6 +34,22 @@ fn frame(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+fn pump_output(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut chunk = [0; CHUNK];
+    loop {
+        let size = match input.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if size == 0 {
+            return Ok(());
+        }
+        output.write_all(&chunk[..size])?;
+        // Stdout is line-buffered. A binary peer greeting may contain no newline.
+        output.flush()?;
+    }
+}
+
 fn pump_input(mut out: Box<dyn Write + Send>, stop: Arc<AtomicBool>) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -112,12 +128,9 @@ pub(crate) fn run(mut args: Vec<String>) -> io::Result<i32> {
         let _ = sent.send((0, pump_input(input, input_stop)));
     });
     let sent = tx.clone();
-    let mut output = child.stdout.take().unwrap();
+    let output = child.stdout.take().unwrap();
     thread::spawn(move || {
-        let _ = sent.send((
-            1,
-            io::copy(&mut output, &mut io::stdout().lock()).map(|_| ()),
-        ));
+        let _ = sent.send((1, pump_output(output, io::stdout().lock())));
     });
     let mut error = child.stderr.take().unwrap();
     thread::spawn(move || {
@@ -193,6 +206,32 @@ pub(crate) fn run(mut args: Vec<String>) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_greeting_is_forwarded_before_input_closes() {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        thread::scope(|scope| {
+            let relay = scope.spawn(|| pump_output(&peer, io::LineWriter::new(&peer)));
+            let greeting = [1, 2, 3, 4];
+            let mut echoed = [0; 4];
+            let received = client
+                .write_all(&greeting)
+                .and_then(|()| client.read_exact(&mut echoed));
+            drop(client);
+            relay.join().unwrap().unwrap();
+            received.unwrap();
+            assert_eq!(echoed, greeting);
+        });
+    }
+
     #[test]
     fn frame_preserves_opaque_bytes_and_distinguishes_eof_from_lease() {
         let mut bytes = Vec::new();

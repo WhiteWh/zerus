@@ -48,6 +48,10 @@ fn checked_attempt<'a>(task: &'a Task, run: &StageRun) -> Option<&'a Attempt> {
 pub(crate) fn task_folder(team: &Team, task: &Task, run: &StageRun) -> anyhow::Result<String> {
     let implementer = checked_attempt(task, run).map(|attempt| attempt.member.clone()).unwrap_or_else(|| task.assignee.clone());
     let member = team.member(&implementer).context("The task's implementer is not in the team")?;
+    if let Some(scope) = checked_attempt(task, run).and_then(|attempt| attempt.workspace.as_ref()) {
+        return scope.historical_folder(&team.folder);
+    }
+    ensure!(member.project_tools.is_none(), "The checked attempt has no verified worktree receipt");
     member_folder_path(team, member)
 }
 
@@ -111,7 +115,9 @@ pub(crate) fn changed(task: &Task, run: &StageRun, folder: &str, git: bool) -> V
 pub(crate) fn report_files(team: &Team, task: &Task) -> Vec<Value> {
     let Some(attempt) = task.attempts.iter().rev().find(|attempt| attempt.state == AttemptState::Reported) else { return Vec::new() };
     let folder = task_folder(team, task, &StageRun { attempt: attempt.n, ..Default::default() }).unwrap_or_default();
-    reported_files(attempt).iter().map(|file| file_state(Path::new(&folder), file)).collect()
+    reported_files(attempt).iter().filter(|file| attempt.workspace.is_none()
+        || !folder.is_empty() && super::project_workspace::relative_file(&folder, file))
+        .map(|file| file_state(Path::new(&folder), file)).collect()
 }
 
 /// #538 N5: whether the task's test stage may need the implementer's
@@ -187,8 +193,19 @@ pub(crate) fn prepare(team: &Team, task_id: u32) -> anyhow::Result<Prepared> {
     // A detached checkout needs a commit the attempt recorded; its folder's
     // HEAD alone may be older than uncommitted work. The land check and the
     // command's environment use either, never HEAD at the stage's start.
-    let checked = recorded.clone();
-    let commit = recorded.clone().or_else(|| (!reported.is_empty()).then(|| reported.clone())).unwrap_or_default();
+    let scoped = checked_attempt(task, run).is_some_and(|attempt| attempt.workspace.is_some());
+    let checked = if scoped {
+        ensure!(super::project_workspace::revision(&reported), "The scoped Team report has no verified revision");
+        if run.kind == "review" || pipeline.folder != "checkout" {
+            ensure!(git_at(&folder, &["rev-parse", "HEAD"]).as_deref() == Some(reported.as_str())
+                && git_at(&folder, &["status", "--porcelain", "--untracked-files=no"]).as_deref() == Some(""),
+                "The held worktree does not match the reported revision");
+        }
+        Some(reported.clone())
+    } else {
+        recorded.clone()
+    };
+    let commit = checked.clone().or_else(|| (!reported.is_empty()).then(|| reported.clone())).unwrap_or_default();
     let mut prepared = Prepared { folder: folder.clone(), changed, commit, git, ..Default::default() };
     // A review reads the task's files and holds nothing.
     if run.kind == "review" {

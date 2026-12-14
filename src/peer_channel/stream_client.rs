@@ -14,33 +14,28 @@ pub(super) fn watch(config: &Config, alias: &str, args: &[String]) -> Option<Res
 }
 
 fn start(config: &Config, alias: &str, args: &[String]) -> Option<Result<PipeStream, String>> {
+    let managed = crate::project_tool::channel::enabled(config, alias);
     if !multiplex::watch_args(args)
         || std::env::var_os("HGS_PEER_CHANNEL").is_some_and(|v| v == "0")
-        || failed_recently(config, alias, None)
+        || refresh::failed(config, alias, managed)
     {
         return None;
     }
     let name = pipe_name(config, alias).ok()?;
     let deadline = Instant::now() + START;
-    let mut probe = connect(config, &name, alias, true, deadline)?;
-    // A v1 broker safely forwards this missing-argv probe to a v1 serve,
-    // which refuses it before spawning anything. Never probe with a watch.
-    let supported = {
-        let mut probe = DeadlineStream {
-            stream: &mut probe,
-            deadline,
-        };
-        write_frame(&mut probe, &json!({"channel":"capabilities"})).ok()?;
-        read_frame(&mut probe)
-            .ok()
-            .flatten()
-            .is_some_and(|hello| multiplex::streams(&hello))
+    let mut stream = if managed {
+        let (stream, hello) = refresh::current(config, &name, alias, deadline).ok()?;
+        multiplex::streams(&hello).then_some(stream)?
+    } else {
+        let mut probe = connect(config, &name, alias, true, deadline)?;
+        // A v1 broker refuses a capability probe before spawning work.
+        let mut pipe = DeadlineStream { stream: &mut probe, deadline };
+        write_frame(&mut pipe, &json!({"channel":"capabilities"})).ok()?;
+        let supported = read_frame(&mut pipe).ok().flatten().is_some_and(|hello| multiplex::streams(&hello));
+        probe.shutdown();
+        if !supported { return None; }
+        connect(config, &name, alias, false, deadline)?
     };
-    probe.shutdown();
-    if !supported {
-        return None;
-    }
-    let mut stream = connect(config, &name, alias, false, deadline)?;
     let accepted = {
         let mut timed = DeadlineStream {
             stream: &mut stream,

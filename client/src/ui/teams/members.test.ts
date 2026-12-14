@@ -83,6 +83,30 @@ describe("member menu (Qt memberMenu)", () => {
     expect(kimi).toMatchObject({ enabled: false, tip: "Only Claude and Codex members change account in place" });
     expect(ids(memberMenu({ ...t, status: "done" }, t.members[2]))).toEqual(["open", "message", "iron_rules", "pause", "relaunch", "remove"]);
   });
+
+  it("suppresses Relaunch for a project readiness stage or a reserved launch", () => {
+    const t = team();
+    const workspace = (stage: string, extra: Record<string, unknown> = {}) =>
+      ({ checkout: null, launch_folder: "", stage, action_text: `Next: ${stage}`, reserved: true, ...extra });
+    for (const stage of ["paused", "stopped", "catalog", "setup", "worktree", "launch", "access", "ready", "unknown"]) {
+      const menu = memberMenu(t, member("dev", {
+        session: stage === "stopped" ? session("claude/x/dev") : null, error: "blocked",
+        project_workspace: workspace(stage),
+      }));
+      const relaunch = menu.find((item) => item.id === "relaunch")!;
+      expect(relaunch.enabled, stage).toBe(false);
+      expect(relaunch.tip, stage).toBe(`Next: ${stage}`);
+    }
+    const reserved = memberMenu(t, member("dev", {
+      session: null, error: "blocked",
+      project_workspace: { checkout: null, launch_folder: "", reserved: true },
+    })).find((item) => item.id === "relaunch")!;
+    expect(reserved.enabled).toBe(false);
+    expect(reserved.tip).toContain("reserved");
+    // Legacy/plain failure keeps the old Relaunch behavior.
+    expect(memberMenu(t, member("qa", { session: null, error: "launch failed" }))
+      .find((item) => item.id === "relaunch")!.enabled).toBe(true);
+  });
 });
 
 describe("member card facts", () => {

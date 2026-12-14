@@ -222,14 +222,28 @@ fn actions() -> Vec<(TeamAction, &'static str, Value)> {
             json!({"role": "Backend", "agent": "codex", "count": 2, "model": "gpt-5"}),
         ),
         (
-            TeamAction::SwapMember { member: "api".into(), agent: String::new(), model: "opus".into(), effort: "high".into(), account: String::new(), fresh: false },
+            TeamAction::SwapMember { member: "api".into(), agent: String::new(), model: "opus".into(), effort: "high".into(), account: String::new(), fresh: false, session: None, previous_run_id: String::new() },
             "swap-member",
             json!({"member": "api", "model": "opus", "effort": "high"}),
         ),
         (
-            TeamAction::SwapMember { member: "api".into(), agent: String::new(), model: String::new(), effort: String::new(), account: String::new(), fresh: true },
+            TeamAction::SwapMember { member: "api".into(), agent: String::new(), model: String::new(), effort: String::new(), account: String::new(), fresh: true, session: None, previous_run_id: String::new() },
             "swap-member",
             json!({"member": "api", "fresh": true}),
+        ),
+        (
+            TeamAction::SwapMember {
+                member: "api".into(), agent: String::new(), model: String::new(), effort: String::new(),
+                account: String::new(), fresh: false, previous_run_id: "old-run".into(),
+                session: Some(zerus_client_core::teams::view::SessionView {
+                    host: "agent".into(), name: "qwen/project/worker".into(),
+                    run_id: "replacement-run".into(), conversation_id: "replacement-conversation".into(),
+                }),
+            },
+            "swap-member",
+            json!({"member":"api","previous_run_id":"old-run","session":{
+                "host":"agent","name":"qwen/project/worker","run_id":"replacement-run","conversation_id":"replacement-conversation"
+            }}),
         ),
         (
             TeamAction::MoveAccount { provider: "claude".into(), from_account: "native-claude".into(), to_account: "work".into() },
@@ -1386,7 +1400,7 @@ fn member_actions_ask_in_qt_words_and_refuse_bad_requests() {
         TeamAction::ReportsTo { member: "api".into(), parent: "api".into() },
         TeamAction::Scale { role: "Backend".into(), agent: "codex".into(), count: 0, model: empty(), effort: empty(), account: empty() },
         TeamAction::Scale { role: " ".into(), agent: "codex".into(), count: 1, model: empty(), effort: empty(), account: empty() },
-        TeamAction::SwapMember { member: "api".into(), agent: empty(), model: empty(), effort: empty(), account: empty(), fresh: false },
+        TeamAction::SwapMember { member: "api".into(), agent: empty(), model: empty(), effort: empty(), account: empty(), fresh: false, session: None, previous_run_id: empty() },
         TeamAction::MoveAccount { provider: "claude".into(), from_account: "work".into(), to_account: "work".into() },
         TeamAction::AddMember { member: json!({"role": "Tester"}) },
         TeamAction::AddMember { member: json!("qa") },

@@ -351,6 +351,11 @@ pub enum TeamAction {
     },
     /// Task 304 (hgs task #246): the owner dismisses a Waiting row in its
     /// current state; it returns when its state changes or on Restore.
+    ProjectJobCancel {
+        job: String,
+        attempt: String,
+        label: String,
+    },
     WaitingDismiss {
         id: String,
         state: String,
@@ -492,6 +497,10 @@ pub enum TeamAction {
         account: String,
         #[serde(default)]
         fresh: bool,
+        #[serde(default)]
+        session: Option<super::view::SessionView>,
+        #[serde(default)]
+        previous_run_id: String,
     },
     MoveAccount {
         provider: String,
@@ -722,6 +731,7 @@ impl TeamAction {
             Self::KeepWorkingMode => "keep-working-mode",
             Self::SeenLeadChanges => "seen-lead-changes",
             Self::RevertLeadChange { .. } => "revert-lead-change",
+            Self::ProjectJobCancel { .. } => "project-job-cancel",
             Self::WaitingDismiss { .. } | Self::WaitingRestore { .. } => "waiting",
             Self::Hold { .. } => "hold",
             Self::SkipStage { .. } => "skip-stage",
@@ -1016,8 +1026,28 @@ impl TeamAction {
                 }
                 Ok(())
             }
-            Self::SwapMember { member, agent, model, effort, account, fresh } => {
+            Self::SwapMember { member, agent, model, effort, account, fresh, session, previous_run_id } => {
                 word(member, "member id")?;
+                if let Some(session) = session {
+                    plain(&session.name, "The replacement session", 512)?;
+                    if !previous_run_id.is_empty() {
+                        plain(previous_run_id, "The previous run", 128)?;
+                        for (value, label) in [(&session.host, "The peer"), (&session.run_id, "The replacement run"),
+                            (&session.conversation_id, "The replacement conversation")] {
+                            if value.is_empty() {
+                                return Err(format!("{label} is required."));
+                            }
+                            plain(value, label, 512)?;
+                        }
+                    }
+                    if session.name.is_empty() {
+                        return Err("Choose the replacement session.".into());
+                    }
+                    if *fresh || [agent, model, effort, account].iter().any(|value| !value.is_empty()) {
+                        return Err("Choose the existing session on its own.".into());
+                    }
+                    return Ok(());
+                }
                 let mut changes = false;
                 for (value, what) in [(agent, "agent"), (model, "model"), (effort, "effort"), (account, "account")] {
                     if !value.is_empty() {
@@ -1188,6 +1218,14 @@ impl TeamAction {
             Self::SeenLeadChanges => Ok(()),
             Self::KeepWorkingMode => Ok(()),
             Self::RevertLeadChange { change } => word(change, "lead change id"),
+            Self::ProjectJobCancel { job, attempt, label } => {
+                if [job, attempt].into_iter().any(|value| {
+                    !uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == *value)
+                }) {
+                    return Err("Cancellation needs the exact registered job and Team attempt.".into());
+                }
+                plain(label, "A job label", 180)
+            }
             Self::WaitingDismiss { id, state, team } => {
                 word(id, "Waiting item id")?;
                 if state.trim().is_empty() {
@@ -1503,8 +1541,14 @@ impl TeamAction {
                     }
                 }
             }
-            Self::SwapMember { member, agent, model, effort, account, fresh } => {
+            Self::SwapMember { member, agent, model, effort, account, fresh, session, previous_run_id } => {
                 put("member", json!(member));
+                if let Some(session) = session {
+                    put("session", json!(session));
+                    if !previous_run_id.is_empty() {
+                        put("previous_run_id", json!(previous_run_id));
+                    }
+                }
                 for (key, value) in [("agent", agent), ("model", model), ("effort", effort), ("account", account)] {
                     if !value.is_empty() {
                         put(key, json!(value));
@@ -1637,6 +1681,11 @@ impl TeamAction {
             Self::KeepWorkingMode => put("by", json!("human")),
             Self::RevertLeadChange { change } => {
                 put("change", json!(change));
+                put("by", json!("human"));
+            }
+            Self::ProjectJobCancel { job, attempt, .. } => {
+                put("job", json!(job));
+                put("attempt", json!(attempt));
                 put("by", json!("human"));
             }
             Self::WaitingDismiss { id, state, team } => {
@@ -1783,6 +1832,16 @@ impl TeamAction {
             action: action.to_owned(),
         };
         match self {
+            Self::SwapMember { session: Some(session), previous_run_id, .. } if !previous_run_id.is_empty() => Some(ask(
+                "teamAttachReplacement", "Attach replacement session?",
+                format!("Attach {} on {} to the open attempt in {name}? Project Tools access transfers to this run in the same worktree.", session.name, session.host),
+                "Attach session",
+            )),
+            Self::ProjectJobCancel { label, .. } => Some(ask(
+                "teamProjectJobCancel", "Cancel project job?",
+                format!("Request cancellation of {label} on the project computer?"),
+                "Cancel job",
+            )),
             Self::Stop => Some(ask(
                 "teamStopConfirm",
                 "Stop team?",
@@ -2081,6 +2140,7 @@ pub fn classify(action: &TeamAction, request_id: &str, exit: Exit) -> TeamOutcom
                 TeamAction::DecideProposal { proposal, .. } => receipt
                     .get("proposal")
                     .is_none_or(|id| id.as_str() == Some(proposal.as_str())),
+                TeamAction::ProjectJobCancel { job, .. } => receipt["job_id"] == job.as_str(),
                 _ => true,
             };
             if matches {
@@ -2222,6 +2282,16 @@ mod tests {
         let mut this = row.clone();
         this["session"] = json!({"host":"","name":"claude/plan","run_id":"","conversation_id":""});
         assert_eq!(hgs_member(&this)["session"]["name"], "claude/plan");
+        this["directory"] = json!("D:/example/agent-launch");
+        this["project_tools"] = json!({"folder_id":"catalog-folder","peer":"fixture-peer",
+            "worktree":{"mode":"existing","id":"reviewed-tree"}});
+        this["project_tools_approval"] = json!({"revision":"private"});
+        this["project_tools_run"] = json!({"state":"granted"});
+        let placement = hgs_member(&this);
+        assert_eq!(placement["directory"], this["directory"]);
+        assert_eq!(placement["project_tools"], this["project_tools"]);
+        assert!(placement.get("project_tools_approval").is_none());
+        assert!(placement.get("project_tools_run").is_none());
         // A draft update's members list goes the same way; a worktree folder stays.
         let mut dev = row.clone();
         dev["id"] = json!("dev");

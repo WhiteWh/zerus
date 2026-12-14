@@ -21,6 +21,7 @@ pub(crate) mod composer;
 mod diagnostic;
 pub(in crate::state) mod outcome;
 mod refusal;
+pub(super) mod qwen;
 pub(crate) mod settle;
 pub(crate) mod task_refusal;
 
@@ -240,7 +241,21 @@ enum SendMode {
     DesktopNativeAccept,
 }
 
+// A Windows Codex launcher can be node.exe. The exact ConPTY session is
+// the delivery target; the launcher is not a native thread queue endpoint.
+#[cfg(windows)]
+fn single_codex_terminal(record: &Value) -> bool {
+    record["agent"] == "codex"
+        && !string(record, "conversation_id").is_empty()
+        && !string(record, "run_id").is_empty()
+        && !codex_tasks::multiple(record)
+}
+
 pub(super) fn supports_native_accept(record: &Value) -> bool {
+    #[cfg(windows)]
+    if single_codex_terminal(record) {
+        return true;
+    }
     match string(record, "agent") {
         "claude" => true,
         // Kimi Code uses ordered session wires. Older Python kimi-cli
@@ -252,6 +267,16 @@ pub(super) fn supports_native_accept(record: &Value) -> bool {
 }
 
 impl SendMode {
+    // A queued message may lose the race with a Team notification after
+    // the desktop checked readiness. Keep only a proven pre-input refusal
+    // waiting. The next offer still checks the previous input's receipt.
+    fn waits_for_previous_input(self, name: &str, gate: &Gate) -> bool {
+        matches!(gate, Gate::PendingInput(_))
+            && (self == Self::DesktopNativeAccept
+                || (name.starts_with("codex/")
+                    && matches!(self, Self::DesktopOutbox | Self::CodexQueue | Self::CodexOrderedTurn)))
+    }
+
     fn check_send_gate(self, record: &Value) -> std::result::Result<(), Gate> {
         // The native queue never types into the composer's current draft or dialog.
         if self == Self::CodexQueue {
@@ -266,6 +291,21 @@ impl SendMode {
                 terminal.capture_until(pane, backend::Capture::Styled, until, 512 * 1024)
             }, true);
         }
+        if cfg!(windows) && matches!(self, Self::DesktopOutbox | Self::DesktopNativeAccept)
+            && record["agent"] == "codex"
+            && !codex_tasks::multiple(record)
+        {
+            match input_queue::codex_waiting(record) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(Gate::Waiting {
+                        reason: "Codex has an earlier native message waiting to start".into(),
+                        dialog: None,
+                    });
+                }
+                Err(reason) => return Err(Gate::Waiting { reason, dialog: None }),
+            }
+        }
         checked_send_gate(record)
     }
 
@@ -279,6 +319,14 @@ impl SendMode {
                 && input_queue::codex_waiting(record) == Ok(false);
         }
         if self == Self::DesktopNativeAccept {
+            #[cfg(windows)]
+            if record["agent"] == "codex" {
+                return single_codex_terminal(record)
+                    && (idle_reminder_ready(record)
+                        || record["activity"] == "busy"
+                            && matches!(record["phase"].as_str(), Some("working" | "tool")))
+                    && codex_questions::outbox_questions_clear(record, read_marks::question_budget()) == Ok(true);
+            }
             return supports_native_accept(record);
         }
         if idle_reminder_ready(record) {
@@ -1006,6 +1054,9 @@ pub(super) struct TerminalStyle {
     underline: bool,
     /// A foreground colour other than the default.
     foreground: bool,
+    /// The secondary Ink color observed on Qwen's Windows placeholder.
+    qwen_secondary: bool,
+    qwen_padded_secondary: bool,
     /// Italic, as Hermes draws its empty prompt's placeholder.
     italic: bool,
 }
@@ -1037,13 +1088,21 @@ pub(super) fn styled_cells(row: &str, style: &mut TerminalStyle) -> Vec<(char, T
                                 "4" => style.underline = true,
                                 "24" | "4:0" => style.underline = false,
                                 code if code.starts_with("4:") => style.underline = true,
-                                "39" => style.foreground = false,
+                                "39" => {
+                                    style.foreground = false;
+                                    style.qwen_secondary = false;
+                                    style.qwen_padded_secondary = false;
+                                }
                                 "38" | "48" | "58" => {
                                     if parameters[i] == "48" {
                                         style.background = true;
                                     }
                                     if parameters[i] == "38" {
                                         style.foreground = true;
+                                        style.qwen_secondary = parameters.get(i + 1..i + 5)
+                                            == Some(&["2", "108", "112", "134"][..]);
+                                        style.qwen_padded_secondary = parameters.get(i + 1..i + 5)
+                                            == Some(&["2", "146", "146", "155"][..]);
                                     }
                                     i += if parameters.get(i + 1) == Some(&"2") {
                                         4
@@ -1061,7 +1120,9 @@ pub(super) fn styled_cells(row: &str, style: &mut TerminalStyle) -> Vec<(char, T
                                     (30..=37).contains(&code) || (90..=97).contains(&code)
                                 }) =>
                                 {
-                                    style.foreground = true
+                                    style.foreground = true;
+                                    style.qwen_secondary = false;
+                                    style.qwen_padded_secondary = false;
                                 }
                                 _ => {}
                             }
@@ -1212,18 +1273,47 @@ pub(super) fn hermes_draft(screen: &str, cursor_y: usize) -> Option<String> {
     None
 }
 
+const QWEN_PLACEHOLDERS: [&str; 4] = [
+    "Type your message or @path/to/file", "Введите сообщение или @путь/к/файлу",
+    "Enter a prompt or /usage", "Введите запрос или /usage",
+];
+
 fn qwen_prompt_empty(row: &str, previous: &str, cursor: usize) -> bool {
     let cells = styled_cells(row, &mut TerminalStyle::default());
-    let rule = !previous.starts_with(char::is_whitespace)
-        && previous.chars().count() >= 12
-        && previous.chars().all(|ch| "─━".contains(ch));
-    cursor == 2
-        && rule
-        // Shell mode (`!`) would run a message as a command: never ready.
-        && matches!(cells.first(), Some(('>' | '*', _)))
-        && cells.get(1).is_some_and(|(ch, _)| *ch == ' ')
-        && cells.get(2).is_some_and(|(ch, style)| *ch == ' ' && (style.underline || style.inverse))
-        && cells.iter().skip(3).all(|(ch, style)| ch.is_whitespace() || style.foreground || style.dim)
+    let Some(margin) = qwen_margin(previous) else { return false };
+    let Some([('>' | '*', _), (' ', _), (first, caret), rest @ ..]) = cells.get(margin..) else { return false };
+    if cursor != margin + 2 || !cells[..margin].iter().all(|(ch, _)| *ch == ' ')
+        || !(caret.underline || caret.inverse) {
+        return false;
+    }
+    let tail: String = rest.iter().map(|(ch, _)| ch).collect();
+    let secondary = |style: &TerminalStyle| {
+        (style.qwen_secondary || (margin == 2 && style.qwen_padded_secondary))
+            && !style.underline && !style.inverse && !style.background
+    };
+    if *first == ' ' {
+        return tail.trim().is_empty()
+            || (QWEN_PLACEHOLDERS.contains(&tail.trim())
+                && rest.iter().all(|(ch, style)| ch.is_whitespace() || secondary(style) || style.dim));
+    }
+    // Ink 0.29.1 draws the first suggestion character under its default-color
+    // caret and the rest in the secondary color. A colored draft or a caret
+    // without visible secondary text is insufficient.
+    !first.is_whitespace() && !first.is_control()
+        && caret.underline && !caret.inverse && !caret.foreground && !caret.dim && !caret.background
+        && !tail.trim().is_empty()
+        && rest.iter().all(|(ch, style)| ch.is_whitespace() || secondary(style))
+}
+
+// Ink 0.29.9 insets both borders and the prompt by two cells. Never trim
+// arbitrary whitespace: both borders and every input row must agree.
+fn qwen_margin(row: &str) -> Option<usize> {
+    let margin = if row.starts_with("  ") { 2 } else { 0 };
+    qwen_rule(&row[margin..]).then_some(margin)
+}
+
+fn qwen_rule(row: &str) -> bool {
+    row.chars().count() >= 12 && row.chars().all(|ch| "─━".contains(ch))
 }
 
 /// Kimi's startup progress frame: its spinner-led preparation banner is the
@@ -1668,7 +1758,23 @@ fn composer_empty_for_model(agent: &str, screen: &str, cursor_x: usize, cursor_y
     if agent == "codex" && lines.get(cursor_y + 1).is_some_and(|below| {
         codex_empty_between_rules(previous, row, below)
     }) {
+        // Keep the native border proof for clipped and wrapped layouts.
+        // Check a complete model + shortcuts footer for an overlay.
+        if let [_, status, shortcuts, ..] = &lines[cursor_y + 1..] {
+            if codex_status_row(&settle::plain(status), model) && !settle::plain(shortcuts).trim().is_empty() {
+                return codex_framed_footer(&lines[cursor_y + 3..]);
+            }
+        }
         return true;
+    }
+    if agent == "qwen" {
+        // A focused empty Qwen composer has exactly one row between its
+        // rules. Even a blank continuation can belong to a multiline draft.
+        return lines.get(cursor_y + 1).is_some_and(|bottom| {
+            let bottom = settle::plain(bottom);
+            let top = settle::plain(previous);
+            qwen_margin(&bottom) == qwen_margin(&top) && bottom.chars().count() == top.chars().count()
+        });
     }
     let prompt_cells = styled_row(row);
     let placeholder = prompt_cells
@@ -1776,6 +1882,28 @@ fn composer_empty_for_model(agent: &str, screen: &str, cursor_x: usize, cursor_y
         return false;
     }
     !boxed_kimi
+}
+
+fn codex_framed_footer(following: &[&str]) -> bool {
+    let [shortcuts, rest @ ..] = following else { return false; };
+    if !rest.iter().all(|row| settle::plain(row).trim().is_empty()) {
+        return false;
+    }
+    let mut style = TerminalStyle::default();
+    let shortcuts = styled_cells(shortcuts, &mut style);
+    if shortcuts.iter().any(|(ch, cell)| {
+        !ch.is_whitespace() && (cell.background || cell.inverse)
+    }) {
+        return false;
+    }
+    let shortcuts: String = shortcuts.iter().map(|(ch, _)| ch).collect();
+    let shortcuts = shortcuts.trim();
+    codex_warning_footer(shortcuts)
+        || match shortcuts.strip_prefix("? for shortcuts") {
+            Some("") => true,
+            Some(tail) => tail.starts_with(' ') && codex_warning_footer(tail),
+            None => codex_shortcuts_footer(shortcuts),
+        }
 }
 
 pub(super) fn checked_terminal(record: &Value, empty: bool) -> Result<()> {
@@ -1988,7 +2116,7 @@ fn terminal_gate_with_capture(
         // Read the cursor on both sides of the capture until they agree; a
         // screen that keeps moving is judged as one unstable frame.
         let (state, screen, settled) = match string(record, "agent") {
-            "kimi" => {
+            "kimi" | "qwen" => {
                 let (state, screen) = stable_frame(terminal, &claim, state, capture)?;
                 (state, screen, true)
             }
@@ -2307,22 +2435,51 @@ fn codex_placeholder_only(styled: &str, draft: &str) -> bool {
 /// the others after their two-column indent. None outside that frame, and for
 /// its empty prompt, whose placeholder is no draft.
 pub(super) fn qwen_draft(screen: &str, cursor_y: usize) -> Option<String> {
-    let rows: Vec<String> = screen.lines().map(|row| styled_row(row).iter().map(|(ch, _)| ch).collect()).collect();
-    let rule = |row: &str| !row.starts_with(char::is_whitespace) && row.chars().count() >= 12 && row.chars().all(|ch| "─━".contains(ch));
-    let glyph = |row: &str| ["> ", "* ", "! "].iter().find_map(|glyph| row.strip_prefix(glyph)).map(str::to_owned);
-    let cursor = cursor_y.min(rows.len().checked_sub(1)?);
-    let start = (1..=cursor).rev().take_while(|&index| !rule(&rows[index])).find(|&index| rule(&rows[index - 1]) && glyph(&rows[index]).is_some())?;
-    if composer_empty("qwen", screen, 2, start) {
+    qwen_composer(screen, cursor_y).map(|composer| composer.rows.join("\n"))
+}
+
+struct QwenComposer {
+    margin: usize,
+    agent_mode: bool,
+    last_row: usize,
+    columns: usize,
+    rows: Vec<String>,
+}
+
+fn qwen_composer(screen: &str, cursor_y: usize) -> Option<QwenComposer> {
+    let rows: Vec<String> = screen.lines().map(settle::plain).collect();
+    if cursor_y >= rows.len() {
         return None;
     }
-    let mut lines = vec![glyph(&rows[start])?.trim_end().to_owned()];
-    for row in &rows[start + 1..] {
-        if rule(row) {
-            let text = lines.join("
-").trim_end().to_owned();
-            return (!text.trim().is_empty()).then_some(text);
+    let glyph = |row: &str| ["> ", "* ", "! "].iter()
+        .find_map(|glyph| row.strip_prefix(glyph)).map(str::to_owned);
+    let start = (1..=cursor_y).rev().take_while(|&index| qwen_margin(&rows[index]).is_none())
+        .find(|&index| qwen_margin(&rows[index - 1]).is_some())?;
+    let margin = qwen_margin(&rows[start - 1])?;
+    let prompt = rows[start].strip_prefix(&"  "[..margin])?;
+    if composer_empty("qwen", screen, 2 + margin, start) {
+        return None;
+    }
+    // Ink appends one zero-width padding cell after its end-of-line caret.
+    let clean = |row: &str| {
+        let row = row.trim_end_matches(' ');
+        row.strip_suffix('\u{200b}').unwrap_or(row).trim_end_matches(' ').to_owned()
+    };
+    let mut lines = vec![clean(&glyph(prompt)?)];
+    for (index, row) in rows.iter().enumerate().skip(start + 1) {
+        if let Some(bottom_margin) = qwen_margin(row) {
+            let columns = row.chars().count() - bottom_margin;
+            return (index > cursor_y && bottom_margin == margin
+                && columns + margin == rows[start - 1].chars().count()
+                && lines.iter().any(|line| !line.trim().is_empty())).then(|| QwenComposer {
+                    margin,
+                    agent_mode: !prompt.starts_with('!'),
+                    last_row: index - 1,
+                    columns,
+                    rows: lines,
+                });
         }
-        lines.push(row.strip_prefix("  ").unwrap_or(row).trim_end().to_owned());
+        lines.push(clean(row.strip_prefix(&"    "[..margin + 2]).or_else(|| row.is_empty().then_some(""))?));
     }
     None
 }
@@ -2582,6 +2739,9 @@ fn confirm_late(name: &str, request_id: &str) -> Result<Value> {
         return Ok(receipt);
     }
     let record = read(name)?;
+    if record["agent"] == "qwen" {
+        return Err(qwen::UNCERTAIN.into());
+    }
     if !settle::applies(string(&record, "agent"))
         || string(&record, "run_id") != string(&receipt, "run_id")
         || string(&record, "conversation_id") != string(&receipt, "conversation_id")
@@ -3390,8 +3550,8 @@ fn submit_core(
     let gated = |typed: bool, gate: Gate| {
         let waiting = matches!(gate, Gate::Waiting { .. });
         let idle_refusal = matches!(gate, Gate::NotIdle);
-        let native_wait = mode == SendMode::DesktopNativeAccept
-            && (waiting || matches!(gate, Gate::PendingInput(_)));
+        let native_wait = (mode == SendMode::DesktopNativeAccept && waiting)
+            || mode.waits_for_previous_input(name, &gate);
         let dialog = gate.dialog().map(|d| d.name());
         let mut witness = witness(gate.reason(), waiting, dialog);
         witness.idle_refusal = idle_refusal;
@@ -3474,7 +3634,28 @@ fn submit_core(
         Origin::KeepWarm(id) => keep_warm::check_submission(&record, id).map_err(|e| refused(typed, e))?,
         Origin::Person | Origin::NamespaceLocal | Origin::Answer | Origin::TechnicalReview | Origin::Held => {}
     }
-    mode.check_send_gate(&record).map_err(|gate| gated(typed, gate))?;
+    if let Err(gate) = mode.check_send_gate(&record) {
+        // Only an admitted ordinary send may refocus. Readiness probes,
+        // terminal actions and approval routing must stay observation-only.
+        let restore = cfg!(windows) && mode == SendMode::Ordinary && !typed
+            && matches!(origin, Origin::Person | Origin::Held)
+            && matches!(gate, Gate::Waiting { dialog: None, .. })
+            && record["agent"] == "qwen" && request.expected_compaction_id.is_empty();
+        let Some(row) = restore.then(|| qwen::unfocused_prompt(&record, backend::current())).flatten() else {
+            return Err(gated(typed, gate));
+        };
+        if retain_refusal {
+            refusal::prepare(&witness(String::new(), false, None)).map_err(unknown)?;
+        }
+        typed = true;
+        qwen::restore_focus(&record, backend::current(), row).map_err(unknown)?;
+        let current = checked_record_gate(name, &request, &mut process, mode).map_err(|gate| gated(typed, gate))?;
+        if qwen::binding(&current) != qwen::binding(&record) || !qwen::focus_eligible(&current) {
+            return Err(unknown("Qwen changed while refocusing. Nothing was pasted.".into()));
+        }
+        mode.check_send_gate(&current).map_err(|gate| gated(typed, gate))?;
+        record = current;
+    }
     let attachments_root = root.join("attachments");
     private_dir(&attachments_root).map_err(|e| refused(typed, e))?;
     let attachments = tempfile::Builder::new()
@@ -3633,6 +3814,10 @@ fn submit_core(
     let mut receipt = json!({"request_id":request_id,"name":name,"run_id":request.expected_run_id,
         "conversation_id":string(&record,"conversation_id"),"first_message":string(&record,"conversation_id").is_empty(),"digest":digest,"status":"in_progress",
         "submitted_at":submitted_at,"submitted_text":text,"text":request.text.trim(),"attachments":paths,"transport":"terminal"});
+    let qwen_send = agent == "qwen";
+    if qwen_send {
+        receipt["qwen_binding"] = qwen::binding(&record);
+    }
     if queued {
         receipt["transport"] = json!("codex_queue");
     }
@@ -3684,6 +3869,9 @@ fn submit_core(
     let previous_codex_input = journal::codex_busy::previous_input(&record, &receipt);
     record["input_pending_at"] = json!(submitted_at);
     record["input_pending_request"] = json!(request_id);
+    if qwen_send {
+        record["qwen_input_request"] = json!(request_id);
+    }
     // Task 98: the composer was empty, so an earlier delivery's leftover
     // paste is gone.
     if let Some(fields) = record.as_object_mut() {
@@ -3700,7 +3888,7 @@ fn submit_core(
     }
     // zerus-iitw8: Claude needs native proof, and its waits release the state
     // lock (zerus-iitw8.5): this send's marker keeps other input out until then.
-    let native = settle::applies(string(&record, "agent"));
+    let native = qwen_send || settle::applies(string(&record, "agent"));
     if native {
         record[TYPING] = json!({"request_id": request_id, "until": submitted_at + TYPING_SECONDS});
     }
@@ -3713,7 +3901,7 @@ fn submit_core(
     // does not go, this hash is how Zerus later knows the leftover is its own.
     let mut pasted_draft: Option<String> = None;
     // Claude's transcript is read from here.
-    let mut transcript = native.then(|| settle::Transcript::of(&record)).flatten();
+    let mut transcript = (!qwen_send && native).then(|| settle::Transcript::of(&record)).flatten();
     // Where a later proof starts (`confirm_late`).
     let transcript_offset = transcript.as_ref().map(settle::Transcript::position);
     let claim = backend::InputClaim {
@@ -3770,6 +3958,9 @@ fn submit_core(
                 before = settle::before_paste(terminal, &claim);
             }
             if let Some((error, composer)) = before.refused() {
+                if qwen_send {
+                    return Err("Qwen's composer could not be verified empty right before the paste".into());
+                }
                 residue = composer.or_else(|| settle::residue(terminal, &claim));
                 return Err(error.into());
             }
@@ -3796,8 +3987,15 @@ fn submit_core(
             }
         }
         recheck_namespace_target(name, &request, &process)?;
+        if qwen_send {
+            checked_terminal(&record, true)?;
+        }
         pasted_at = now();
         terminal.paste(&buffer, pane, backend::Paste::Composer)?;
+        if qwen_send {
+            receipt["qwen_pasted_at"] = json!(pasted_at);
+            receipt_index::persist(&receipt_path, &receipt)?;
+        }
         deadline = std::time::Instant::now() + settle::WINDOW;
         if native {
             // Still under the lock: the marker's term starts with the window.
@@ -3809,6 +4007,9 @@ fn submit_core(
             guard = None;
             loop {
                 let shown = settle::settle(terminal, &claim, &pasted, deadline).map_err(|composer| {
+                    if qwen_send {
+                        return "Qwen did not show the complete pasted message; no Enter was pressed".to_string();
+                    }
                     residue = composer;
                     "Claude's composer never showed the pasted message settled; no Enter was pressed".to_string()
                 })?;
@@ -3861,6 +4062,9 @@ fn submit_core(
             return Err("The native desktop fresh-send authority expired before Enter".into());
         }
         recheck_namespace_target(name, &request, &process)?;
+        if qwen_send && !qwen::still_pasted(&record, terminal, &pasted) {
+            return Err("Qwen's composer changed after the paste; no Enter was pressed".into());
+        }
         let codex_activity = (matches!(origin, Origin::Person) && !process.fresh_clear())
             .then(|| acceptance::codex_terminal::BeforeEnter::capture(&record))
             .flatten();
@@ -3873,6 +4077,10 @@ fn submit_core(
                 .unwrap_or(false);
         let enter_clock = std::time::Instant::now();
         let enter_at = now();
+        if qwen_send {
+            receipt["qwen_enter_at"] = json!(enter_at);
+            receipt_index::persist(&receipt_path, &receipt)?;
+        }
         if let Some(witness) = &mut deferred {
             witness.enter_at = enter_at;
         }
@@ -3961,12 +4169,19 @@ fn submit_core(
         unknown(format!("delivery uncertain: {error}{shown}; inspect Terminal before retrying"))
     };
     if let Err(error) = result {
+        if qwen_send {
+            if let Some(accepted) = qwen::submitted(&receipt_path) {
+                end_typing(name, &record, &request_id, submitted_at, true);
+                crate::analytics::adapters::delivery(&root, &record, &accepted, crate::analytics::adapters::Delivery::Submitted);
+                return Ok(accepted);
+            }
+        }
         // Owner, 2026-11-15: a refusal before Enter (Claude's composer never
         // showed the paste settled) returned before the draft was read, so the
         // leftover was nobody's and blocked every later message, a whole team
         // included. The composer was empty before this paste, so a draft now
         // is this paste: record it, and the next delivery finishes it once.
-        if pasted_draft.is_none() && error.contains("no Enter was pressed") {
+        if !qwen_send && pasted_draft.is_none() && error.contains("no Enter was pressed") {
             // zerus-h45u: under a build's load one read often finds no
             // composer at all and the paste stayed nobody's; read again,
             // bounded, before giving up.
@@ -3982,7 +4197,13 @@ fn submit_core(
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
-        if let Some(hash) = &pasted_draft {
+        if qwen_send {
+            if receipt["qwen_pasted_at"].is_number() {
+                if let Some(hash) = qwen::remaining_draft(name, &receipt, terminal, &pasted) {
+                    record_unsent_paste(name, &receipt_path, &mut receipt, &request_id, &hash);
+                }
+            }
+        } else if let Some(hash) = &pasted_draft {
             record_unsent_paste(name, &receipt_path, &mut receipt, &request_id, hash);
         } else if error.contains("no Enter was pressed") {
             // A machine under load answered no terminal read for the whole
@@ -4005,6 +4226,23 @@ fn submit_core(
         if let Some(append_at) = witness.append_after(&text, enter_at, enter_clock) {
             let _ = journal::codex_busy::record_match(&record, &receipt, &turn, enter_at, append_at);
         }
+    }
+    if qwen_send {
+        drop(guard.take());
+        qwen::wait(&receipt_path, deadline);
+        let _guard = lock(None).map_err(unknown)?;
+        let accepted = qwen::submitted(&receipt_path);
+        end_typing(name, &record, &request_id, submitted_at, accepted.is_some());
+        if let Some(accepted) = accepted {
+            crate::analytics::adapters::delivery(&root, &record, &accepted, crate::analytics::adapters::Delivery::Submitted);
+            return Ok(accepted);
+        }
+        if let Some(hash) = qwen::remaining_draft(name, &receipt, terminal, &pasted) {
+            if pasted_draft.as_deref() == Some(hash.as_str()) {
+                record_unsent_paste(name, &receipt_path, &mut receipt, &request_id, &hash);
+            }
+        }
+        return Err(uncertain(&mut receipt, qwen::UNCERTAIN.into(), None));
     }
     if native {
         // Claude runs its UserPromptSubmit hook, which takes this lock, before
@@ -4111,6 +4349,9 @@ fn finish_leftover(name: &str, request: &Request) -> Result<()> {
     }
     let Ok((draft, hash)) = super::terminal::read_draft(&record) else { return Ok(()); };
     let Ok(delivery) = super::terminal::own_paste(&record, draft.as_deref(), &hash) else { return Ok(()); };
+    if record["agent"] == "qwen" {
+        return Err(qwen::WAITING.into());
+    }
     let pane = string(&record, "pane").to_owned();
     let Some(fields) = record.as_object_mut() else { return Ok(()); };
     fields.remove("unsent_paste");
@@ -5076,6 +5317,58 @@ and then stop"));
         ] {
             for y in [1, 2] {
                 assert!(!composer_empty("codex", &changed, 2, y), "{changed:?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_codex_outbox_accepts_a_busy_single_terminal_only() {
+        let mut record = json!({"agent":"codex","run_id":"run","conversation_id":"thread",
+            "activity":"busy","phase":"tool"});
+        assert!(supports_native_accept(&record));
+        assert!(!SendMode::DesktopOutbox.idle_input_ready(&record));
+        record["codex_native_tasks"] = json!({"run":"run","parent":"thread","unresolved":true});
+        assert!(!supports_native_accept(&record));
+        record["codex_native_tasks"] = json!({"run":"run","parent":"thread","threads":{"other":{}}});
+        assert!(!supports_native_accept(&record));
+        record["conversation_id"] = json!("");
+        assert!(!supports_native_accept(&record));
+    }
+
+    #[test]
+    fn codex_outbox_waits_for_an_interleaved_previous_input_only_before_typing() {
+        let name = "codex/fixture/lead";
+        for mode in [SendMode::DesktopOutbox, SendMode::CodexQueue, SendMode::CodexOrderedTurn] {
+            for reason in [UNCONFIRMED, TYPING_REFUSAL] {
+                let gate = Gate::PendingInput(reason.into());
+                assert!(mode.waits_for_previous_input(name, &gate));
+                assert!(!mode.waits_for_previous_input("claude/fixture/lead", &gate));
+                assert!(!SendMode::Ordinary.waits_for_previous_input(name, &gate));
+                assert!(!mode.waits_for_previous_input(name, &Gate::Other(reason.into())));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_framed_warning_can_replace_shortcuts_without_admitting_drafts() {
+        let rule = "─".repeat(298);
+        let prompt = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m";
+        let cwd = if cfg!(windows) { r"D:\fixture\project" } else { "/fixture/project" };
+        let status = format!("  GPT-6.3-Astra xhigh · {cwd} · Example · Main [default]");
+        let warning = "⚠ \x1b[38;5;179m5 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view";
+        for hint in ["", "? for shortcuts", "← for agents · ? for shortcuts"] {
+            let screen = format!("{rule}\n{prompt}\n{rule}\n{status}\n{hint:272}{warning}");
+            assert!(composer_empty("codex", &screen, 2, 1));
+            for invalid in [
+                screen.replace(prompt, "› actual draft"),
+                screen.replace("to view", "to approve"),
+                screen.replace("5 warnings", "0 warnings"),
+                screen.replace(warning, "Confirm input?"),
+                screen.replace(warning, &format!("\x1b[7m{warning}")),
+                format!("{screen}\n  continued draft"),
+            ] {
+                assert!(!composer_empty("codex", &invalid, 2, 1));
             }
         }
     }

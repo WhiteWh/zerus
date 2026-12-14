@@ -19,7 +19,7 @@ import { TeamFeed, TeamInbox } from "./TeamDrawers";
 import { problemTasks as planProblemTasks } from "./planTasks";
 import { TeamCatalogEditor } from "./TeamCatalogEditor";
 import { TeamSettingsDialog } from "./TeamSettingsDialog";
-import type { TeamBuildsView, TeamTestsView } from "../../types";
+import type { TeamBuildsView, TeamProjectActivityItem, TeamTestsView } from "../../types";
 import { ActivityView } from "../sessions/Activity";
 import { Composer } from "../sessions/Composer";
 import { QuestionCard } from "../sessions/QuestionCard";
@@ -155,11 +155,27 @@ function TeamWorkspace(props: { computer: ComputerId; team: TeamView; owner: boo
   };
   const [builds, setBuilds] = createSignal<TeamBuildsView | null>(null);
   const [buildsError, setBuildsError] = createSignal("");
+  const buildReads = new Set<string>();
+  const buildsKey = () => JSON.stringify([props.computer, props.team.id]);
   const loadBuilds = async () => {
-    try { setBuilds(await teamBuilds(props.computer, props.team.id)); setBuildsError(""); }
-    catch (cause) { setBuildsError(String(cause instanceof Error ? cause.message : cause)); }
+    const key = buildsKey();
+    if (buildReads.has(key)) return;
+    buildReads.add(key);
+    try {
+      const next = await teamBuilds(props.computer, props.team.id);
+      if (key === buildsKey()) { setBuilds(next); setBuildsError(""); }
+    } catch (cause) {
+      if (key === buildsKey()) setBuildsError(String(cause instanceof Error ? cause.message : cause));
+    } finally {
+      buildReads.delete(key);
+    }
   };
   const { model: actions } = useModel((changed) => new TeamActionsModel(windowPort, () => ({ computer: props.computer, team: props.team }), changed));
+  const cancelProjectJob = async (row: TeamProjectActivityItem) => {
+    const outcome = await actions.cancelProjectJob(row.id, row.attempt, row.label);
+    if (outcome && outcome !== "cancelled" && outcome.outcome === "done") void loadBuilds();
+    return outcome && outcome !== "cancelled" && outcome.outcome !== "done" ? actions.notice : "";
+  };
   const forceTest = async (suite: string) => {
     const outcome = await actions.forceTest(suite);
     if (outcome && outcome !== "cancelled" && outcome.outcome === "done") void loadTests(null);
@@ -299,6 +315,7 @@ function TeamWorkspace(props: { computer: ComputerId; team: TeamView; owner: boo
                 builds={builds()}
                 buildsError={buildsError()}
                 onLoadBuilds={() => void loadBuilds()}
+                onCancelProjectJob={props.owner ? cancelProjectJob : undefined}
                 onForceTest={forceTest}
                 profile={profile()}
                 tests={tests()}

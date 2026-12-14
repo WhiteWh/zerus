@@ -597,10 +597,38 @@ pub(super) fn paste_text_digest(text: &str) -> String {
 /// session record forgets the paste before the Enter goes, so a second
 /// request, or one after the person changed the draft, sends nothing.
 fn submit_own_paste(name: &str, request: &Request, path: &Path, hash: &str) -> Result<Value> {
-    let _guard = lock(None)?;
+    let guard = lock(None)?;
     let mut record = checked(name, request)?;
     let (draft, current) = read_draft(&record)?;
     let delivery = own_paste(&record, draft.as_deref(), &current)?;
+    if record["agent"] == "qwen" {
+        let original = input::qwen::claim_completion(&mut record, &delivery, &request.request_id)?;
+        let mut answer = identity(request, name, "claimed");
+        answer["request_hash"] = json!(hash);
+        answer["delivery"] = json!(delivery);
+        atomic(path, &answer.to_string())?;
+        let terminal = backend::current();
+        let delivered = input::checked_terminal(&record, false).and_then(|()| {
+            if !input::qwen::exact_draft(&record, terminal, draft.as_deref().unwrap_or("")) {
+                return Err(NOT_OWN_PASTE.into());
+            }
+            terminal.send(string(&record, "pane"), &[backend::Key::Named("Enter")])
+        });
+        drop(guard);
+        if delivered.is_ok() {
+            input::qwen::wait(&original, std::time::Instant::now() + input::settle::WINDOW);
+        }
+        let _guard = lock(None)?;
+        if input::qwen::submitted(&original).is_some() {
+            answer["status"] = json!("submitted");
+        } else {
+            answer["status"] = json!("uncertain");
+            answer["error"] = json!(delivered.err().unwrap_or_else(||
+                "Qwen has not recorded acceptance of the original request".into()));
+        }
+        atomic(path, &answer.to_string())?;
+        return Ok(answer);
+    }
     if let Some(fields) = record.as_object_mut() {
         fields.remove("unsent_paste");
     }
@@ -629,6 +657,14 @@ fn submit_own_paste(name: &str, request: &Request, path: &Path, hash: &str) -> R
         }
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_finish_paste(name: &str, action: Value) -> Result<Value> {
+    let request: Request = serde_json::from_value(action).map_err(|error| error.to_string())?;
+    validate(&request)?;
+    let path = absolute_root()?.join("terminal_receipts").join(format!("{}.json", request.request_id));
+    submit_own_paste(name, &request, &path, "fixture-request")
 }
 
 pub(super) fn dispatch(args: &[String]) -> Result<i32> {

@@ -45,6 +45,7 @@ function fakes(reply: SendReply = { kind: "sending" }, opened: ComposerView | nu
     pasteImage: async (_h, bytes) => { calls.push(`paste ${bytes.length}`); },
     send: async (_h, rev, _epoch, text) => { calls.push(`send ${rev} ${text}`); return reply; },
     removeWaiting: async () => { throw new Error("unexpected remove"); },
+    confirmWaiting: async () => { throw new Error("unexpected confirmation"); },
     push: async (_h, rev, _epoch, text, position, anchor) => { calls.push(`push ${rev} ${text} ${position} ${anchor}`); return reply; },
     sendNow: async (id) => { calls.push(`send-now ${id}`); return true; },
     answer: async (token, answer) => { calls.push(`answer ${token} ${JSON.stringify(answer)}`); return answerReply; },
@@ -1506,6 +1507,37 @@ describe("the Composer's Zerus queue", () => {
   });
 });
 
+
+it("confirms only the current expired head once and ignores a late reply after the queue advances", async () => {
+  const f = fakes();
+  const first = { request_id: "first", run_id: "run-1", conversation_id: "conv-1", state: "waiting" as const,
+    preview: "same", requires_confirmation: true };
+  const next = { ...first, request_id: "second" };
+  const transfer = held<ComposerView>();
+  const confirm = vi.fn(transfer.call);
+  await createRoot(async (dispose) => {
+    try {
+      const c = createComposer({ ...f.port, confirmWaiting: confirm }, f.timers);
+      for (const head of [{ ...first, state: "reserved" as const }, { ...first, state: "unknown" as const },
+        { ...first, state: "failed" as const }, { ...first, target_changed: true }, { ...first, requires_confirmation: false }]) {
+        c.apply(view({ waiting_in_zerus: [head, next] }));
+        await c.confirmWaiting(1, "first");
+      }
+      c.apply(view({ waiting_in_zerus: [first, next] }));
+      await c.confirmWaiting(2, "first");
+      await c.confirmWaiting(1, "second");
+      expect(confirm).not.toHaveBeenCalled();
+      const pending = c.confirmWaiting(1, "first");
+      await c.confirmWaiting(1, "first");
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(1, "first");
+      c.apply(view({ waiting_in_zerus: [next] }));
+      transfer.answer(view({ waiting_in_zerus: [first, next] }));
+      await pending;
+      expect(c.waitingMessages()).toEqual([next]);
+      expect(c.operationLocked()).toBe(false);
+    } finally { dispose(); }
+  });
+});
 
 it("forwards the exact native Skip intent once and preserves the queue after refusal", async () => {
   const f = fakes();

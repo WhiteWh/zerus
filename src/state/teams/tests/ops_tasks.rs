@@ -740,7 +740,7 @@ fn a_captured_report_is_replaced_by_the_members_report() {
     let captured = value.report.as_ref().unwrap();
     assert_eq!(captured.text, "Done: the tests pass.");
     assert!(!captured.captured);
-    assert_eq!(captured.replaced, vec![ReplacedReport { text: "Building and running the tests...".into(), at: 20.0 }]);
+    assert_eq!(captured.replaced, vec![ReplacedReport { text: "Building and running the tests...".into(), at: 20.0, result: None }]);
     assert_eq!(value.notice, Notice::Pending);
     assert_eq!(value.state, AttemptState::Reported);
     assert_eq!(team.task(1).unwrap().status, TaskStatus::Submitted);

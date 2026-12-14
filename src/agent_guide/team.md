@@ -12,6 +12,18 @@ Report once, when the task is done:
 Say what changed and how you checked it. A progress line is interim; only hgs team
 report reports, and a report on a task you did not take is refused.
 
+Use `hgs team recover --json` to read a Project Tools receipt from
+the same open attempt. Send team, attempt, a fresh request_id, and the
+original_request_id. The owner can attach an eligible replacement session
+to a paused member's verified worktree from the Team member menu.
+
+Use result_job in a scoped report to attach a registered job that ran on
+the reported revision. The owner, reviewer or assigned QA can read a
+result with `hgs team result --json` by sending team, task, attempt, the
+original report's request ID as result, a fresh request_id and kind (diff,
+log or artifact). For artifact, also send its attached relative path.
+The CLI returns verified artifact bytes as data_base64.
+
 Remove the builds, extra CARGO_TARGET_DIRs, worktrees and package folders you made for
 a task when you report (keep your target); never another's; rmdir a node_modules junction.
 

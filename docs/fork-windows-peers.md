@@ -51,7 +51,7 @@ one connection per Windows peer instead:
   pipe that only this user can open; the peer runs each as its own `hgs.exe`
   with the request's arguments, several at once, so no argument passes through
   `cmd.exe`;
-- the broker leaves after ten idle minutes without requests or streams, or when
+- the broker leaves after two idle minutes without requests or streams, or when
   its connection ends.
 
 Polling and JSON commands use it (`ls`, `inspect`, `archives`, `worktrees`,
@@ -67,8 +67,20 @@ The watch-v1 NDJSON bytes, input operations and desktop helper stay unchanged.
 The peer advertises `protocol: 2` and `streams: true` alongside `hello: 1`.
 The broker also answers a local capability probe, so a running protocol 1 broker
 or a protocol 1 peer keeps today's `--ssh-bytes-client` watch path without
-consuming stdin or submitting a watch as a probe. No running broker is stopped
-or replaced to negotiate a newer protocol.
+consuming stdin or submitting a watch as a probe.
+
+Managed Project tools check the broker generation before sending work. When
+Zerus updates, a current broker stops taking work and drains its original
+requests before releasing the alias. A broker that predates the refresh
+protocol can be retired after Windows verifies the exact installed executable,
+process birth, owner, pipe and peer alias. Already submitted work keeps its
+original result or an uncertain result on disconnect. The next connection uses
+the same broker path and leaves the native session and input with their host.
+A startup probe waits for the peer greeting within the connection's startup
+budget. Stable and portable CLI copies share the broker when their executable
+contents match.
+On a current connection, a changed pairing refreshes the authenticated routes
+in place. An old reverse pipe can finish closing before the new one binds.
 
 Stream requests carry `stream: true`; output frames carry an ID, a base64
 `chunk` and its `stdout` or `stderr` channel. Input frames carry the same ID and

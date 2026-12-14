@@ -205,7 +205,8 @@ banner in the lower right corner of the screen with each step and its progress
 2. moves the folder to `<installation>.previous` (the single rollback copy);
 3. moves the new build in and starts it again.
 
-The banner leaves once the new build's window is up. A failure stays on it for
+The banner reports success once the new build proves its live catalog and
+the helper verifies terminal continuity. A failure stays on the banner for
 ten seconds and goes to the log.
 
 Only tests pass the helper `-Quiet`; neither updater ever does. A quiet helper
@@ -213,15 +214,40 @@ shows no banner and starts every build with a hidden window, so
 `client/core/tests/fork_handoff.rs` runs the real helpers without anything
 appearing on the desktop, and checks that no window of theirs appeared.
 
-If the new build exits within 15 seconds, the helper restores the previous build,
-keeps the failed one as `<installation>.failed` and starts the previous build. If a
-program still runs from the folder after two minutes, the update waits for the
-next restart. The helper logs to `zerus-fork-update.log` beside the installation.
+If the candidate exits before startup qualification and its folder becomes
+idle, the helper keeps the failed build as `<installation>.failed-<id>` and
+reopens the previous build. Each installer holds an exclusive file handle
+from its first session check until completion or rollback. The lock stays
+outside the folders being switched, at `<installation>.update.lock` for a
+plain installation or `<root>\.update.lock` for a versioned installation.
+A second installer reports a conflict and leaves the stage intact. The empty
+file can remain after exit. Only an open handle holds the lock.
 
-Native agents and the session host run from `%USERPROFILE%\.local\bin\hgs.exe` and
-the staged host image, never from the portable folder, so updates do not stop
-them. On its first start, the new build refreshes the staged CLI through
-`session-host install` as any newer portable build does.
+The plain layout allows up to 240 seconds for Quit and then 190 seconds
+for programs running from the installation to exit. A peer broker may still
+be completing a request, including one whose local client has gone away.
+It exits naturally after two idle minutes. The banner shows the remaining
+time and a holder's program name and PID. The local `zerus-fork-update.log`
+records each change in holders with PID, process creation time in Windows
+ticks when available, and executable path. If the deadline expires, the
+helper reports failure, keeps the staged build, and reopens the previous
+build. It does not interrupt the broker, its connection or its requests.
+
+Both Windows layouts query the existing session host before waiting for Quit,
+immediately before switching and after startup qualification. The CLI comes
+from the active installation each time. The helper can proceed with a confirmed
+absence of a host. An unavailable or incomplete inventory blocks acceptance.
+For every live terminal, the original host and supervisor process handles
+must still be live and the session, pane, launch ID and run marker must match.
+The second inventory also protects terminals opened while waiting for Quit.
+
+If continuity fails before the switch, the installed files stay in place.
+If it fails after startup, the helper reports failure, keeps the previous
+build and skips cleanup. The candidate can still be running. Review the log
+before changing builds. The helper never starts a host to repair a missing
+one, sends input to a live user session or stops an agent. The new desktop
+refreshes the stable CLI through `session-host install`. See the
+[isolated upgrade check](windows-host-testing.md#portable-upgrade-continuity).
 
 The first fork build is installed by hand. Builds made elsewhere, including
 upstream releases, have no fork build number and never update this way.
@@ -250,7 +276,7 @@ waiting source tree only after its own build succeeds.
 
 ### Versioned root
 
-The plain layout above puts `.update`, `.previous`, `.failed` and the log next to
+The plain layout above puts `.update`, `.previous`, `.failed-<id>` and the log next to
 the installation, that is, in whatever folder holds it. A versioned root keeps all
 of it inside one folder and never moves the running build:
 
@@ -267,10 +293,11 @@ The updater uses it when `<root>\current` is a junction to the folder Zerus runs
 from, started either as `current\hgs-tray.exe` or from that build's own folder.
 After **Restart to finish update** the helper waits for Zerus to quit, moves the
 verified build to `<root>\app-<build>`, re-points `current` at it and starts it.
-Nothing has to stop running from the old build, so the two-minute wait of the
-plain layout never applies. A build that exits within 15 seconds hands `current`
-back to the previous one. After a successful start the two newest `app-*` builds
-stay and older ones are removed.
+The helper can switch while programs still use the old folder. If the candidate
+exits before qualification, the helper points `current` back to the previous
+build. It keeps the current and previous builds and removes older `app-*`
+folders only after startup and terminal checks succeed. Older folders with
+running programs are retained and recorded in `update.log`.
 
 When `current` points to another build than the one running, that build does not
 update at all: start Zerus from `current`.
@@ -281,15 +308,23 @@ The Tauri desktop has the same fork channel as the Qt GUI
 (`client/core/src/fork_update.rs`, `client/src-tauri/src/fork_updates.rs`): the
 fork build number and the feed from the build environment, the same feed and zip
 checks (schema 1, a newer build, an HTTPS release asset of this fork up to 1 GiB,
-the published size and SHA-256, `tar.exe`, `hgs-tray.exe`, `hgs.exe` and a
-`build-info.json` naming the feed's commit), the same `<stage>-next` rule, and on
-Restart the Qt updater's own PowerShell helper, byte for byte
-(`client/core/src/fork_update/*.ps1`, which a test compares with
-`tray/src/ForkUpdater.cpp`): the idle wait, the banner, the one rollback copy, the
-15-second start check and the restore. Restart quits Zerus as Quit does, so
-drafts are saved. A fork build checks two minutes after start and hourly; a
-locally made portable build checks only on request and offers the feed's build
-as a replacement it asks about first.
+the published size and SHA-256, \`tar.exe\`, \`hgs-tray.exe\`, \`hgs.exe\` and a
+\`build-info.json\` naming the feed's commit), and the same \`<stage>-next\` rule.
+Restart uses the maintained PowerShell helper in
+\`client/core/src/fork_update/*.ps1\`. It preserves the idle wait, the banner
+and the rollback copy. Restart quits Zerus as Quit does, so drafts are saved.
+
+The Tauri helper supplies a fresh token for the exact GUI process it starts.
+The app acknowledges that launch after native ownership or a verified service
+connection, a live local session catalog, and a current project catalog.
+The helper waits up to 85 seconds for that receipt. If startup fails and the
+candidate exits, the helper restores the previous build. If the candidate
+continues to hold its files, the helper keeps the previous build and reports
+that the upgrade is unconfirmed.
+
+A fork build checks two minutes after start and hourly. A locally made
+portable build checks only on request and asks before replacing itself with
+a build from the feed.
 
 Settings > Updates shows **Fork updates from WhiteWh/zerus**: the running fork
 build (or its commit), the status, **Check for updates from WhiteWh/zerus**,
@@ -380,7 +415,7 @@ Not carried over, and why:
 The Startup shortcut keeps working while it points at `current\hgs-tray.exe`.
 In the plain layout the Qt updater stopped the mobile connector before the
 helper ran; the Tauri updater does not, so a connector running from the
-installation folder makes the helper wait for it (up to two minutes, then the
+installation folder makes the helper wait for it (up to 190 seconds, then the
 update waits for the next restart). The versioned layout never waits for it.
 
 Switching an existing installation, with Zerus closed (`app` is its folder):

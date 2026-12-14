@@ -560,6 +560,8 @@ pub(crate) struct Composer {
     /// Any already-started inspection predates this hold.
     pub(crate) hold_after_inspect: u64,
     outbox: Vec<zerus_client_core::drafts::outbox::Entry>,
+    // A person's confirmation only lives in this process, for this queue head.
+    outbox_confirmation: Option<outbox::Confirmation>,
     terminal_only_outbox: VecDeque<(Target, outbox::TerminalReceiptView)>,
     outbox_damaged: bool,
     queue_editing: bool,
@@ -625,6 +627,7 @@ impl Composer {
             earlier_input_hold: None,
             hold_after_inspect: 0,
             outbox: Vec::new(),
+            outbox_confirmation: None,
             terminal_only_outbox: VecDeque::new(),
             outbox_damaged: false,
             queue_editing: false,
@@ -2239,7 +2242,7 @@ impl Composers {
                 && !session.earlier_input_held,
             previous_message_pending: session.previous_message_pending,
             earlier_input_held: session.earlier_input_held,
-            waiting_in_zerus: outbox::view(&composer.outbox, key, context.as_ref()),
+            waiting_in_zerus: outbox::view(composer, key, context.as_ref(), self.now(), hub.outbox_route_revision),
             queue_revision: composer.outbox_revision,
             queue_binding: context.as_ref().and_then(|ctx| self.queue_binding(hub, ctx)),
             skip_waiting: (hub.open_key.as_deref() == Some(key))

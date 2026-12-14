@@ -121,7 +121,7 @@ fn bound_of(message: &Message, urgent: f64) -> f64 {
 /// rung once (or put into a turn by the hook) past its bound. None: it rang
 /// twice (the lead's stall takes it from there).
 pub(crate) fn next_ring(message: &Message, last_ring: Option<f64>, urgent: f64) -> Option<f64> {
-    if message.safe_point == STARVED_DELIVERY {
+    if matches!(message.safe_point.as_str(), STARVED_DELIVERY | RECOVERED_HANDOUT) {
         return None;
     }
     match (message.rings, message.injected_at) {
@@ -286,8 +286,8 @@ pub(crate) fn unread(db: &Connection, team: &str, member: &str, now: f64) -> any
     Ok(found)
 }
 
-/// The message stored under a request id (a test reads what a doorbell stood for).
-#[cfg(test)]
+/// The original redacted handout, even if the caller lost its first read reply.
+/// Callers must also verify the team, member, message kind and expiry.
 pub(crate) fn by_request(db: &Connection, request_id: &str) -> anyhow::Result<Option<Message>> {
     match db.query_row(&format!("SELECT {COLUMNS} FROM working_messages WHERE request_id=?1"), params![request_id], row).optional() {
         Ok(found) => Ok(found),
@@ -298,6 +298,15 @@ pub(crate) fn by_request(db: &Connection, request_id: &str) -> anyhow::Result<Op
 
 /// Suppress automatic rings until the original starved notification is checked.
 pub(crate) const STARVED_DELIVERY: &str = "starved_delivery";
+pub(crate) const RECOVERED_HANDOUT: &str = "recovered_handout";
+
+pub(crate) fn keep_recovered_handout(tx: &Transaction, team: &str, member: &str, request: &str) -> anyhow::Result<()> {
+    tx.execute(
+        "UPDATE working_messages SET safe_point=?4 WHERE team=?1 AND to_member=?2 AND request_id=?3 AND kind='hand_out'",
+        params![team, member, request, RECOVERED_HANDOUT],
+    )?;
+    Ok(())
+}
 
 pub(crate) fn hold_starved_delivery(tx: &Transaction, request_id: &str) -> anyhow::Result<()> {
     tx.execute("UPDATE working_messages SET safe_point=?2 WHERE request_id=?1",
@@ -480,7 +489,8 @@ pub(crate) fn header_of(text: &str) -> &str {
 pub(crate) fn turn_context(list: &[Message], only_urgent: bool) -> Option<(String, Vec<String>)> {
     let mut text = String::new();
     let mut ids = Vec::new();
-    for message in list.iter().filter(|message| message.injected_at.is_none() && (!only_urgent || message.urgent())) {
+    for message in list.iter().filter(|message| message.injected_at.is_none()
+        && message.safe_point != RECOVERED_HANDOUT && (!only_urgent || message.urgent())) {
         let part = format!(
             "[Zerus team message {} \u{b7} from {} \u{b7} {}]\n{}\n",
             message.id,

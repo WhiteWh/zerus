@@ -58,7 +58,7 @@ fn a_hook_agent_gets_the_line_and_any_other_the_text_after_it() {
         let text = paste(agent, "", &list, false);
         assert!(!text.contains('\n') && !text.contains("Rebase"), "{agent}: {text}");
     }
-    for agent in ["kimi", "dsh", "opencode"] {
+    for agent in ["kimi", "dsh", "opencode", "qwen"] {
         let text = paste(agent, "", &list, false);
         assert!(text.lines().next().unwrap().contains("hgs team inbox") && text.contains("Rebase on main first"), "{agent}: {text}");
     }

@@ -150,6 +150,16 @@ beforeAll(async () => {
 afterAll(async () => { await server?.close(); });
 
 describe("Waiting for you and the Activity strip (task 116)", () => {
+  it("shows the native application owner route without an answer control", () => {
+    const row = item("project_confirmation", "open_team", "Task #4 needs editor confirmation",
+      { summary: "Answer the native dialog on Project host in D:/example/worktree. Remote implementer is waiting on attempt four." });
+    const html = renderPage({ items: [row], total: 1, more: false });
+    expect(html).toContain("Application confirmation");
+    expect(html).toContain("D:/example/worktree");
+    expect(html).toContain("Open team");
+    expect(html).not.toContain('data-permission="allow"');
+  });
+
   it("the page lists every kind with its answer control", () => {
     const items = fixture();
     const html = renderPage({ items, total: items.length, more: false, next: null });

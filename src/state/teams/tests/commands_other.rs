@@ -1533,7 +1533,7 @@ fn a_captured_report_is_replaced_through_the_report_operation() {
     let report = team.task(1).unwrap().attempts[0].report.as_ref().unwrap();
     assert!(!report.captured);
     assert_eq!(report.text, "Done: the tests pass.");
-    assert_eq!(report.replaced, vec![ReplacedReport { text: "Building and running...".into(), at: 20.0 }]);
+    assert_eq!(report.replaced, vec![ReplacedReport { text: "Building and running...".into(), at: 20.0, result: None }]);
     assert_eq!(events.last().unwrap().kind, "report_replaced");
 }
 

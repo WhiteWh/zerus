@@ -46,14 +46,33 @@ impl Output {
         if state.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
+        Self::enqueue(&mut state, id, frame);
+        changed.notify_all();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn try_put(&self, id: u64, frame: Value) -> io::Result<()> {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap();
+        if state.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if state.queues.get(&id).is_some_and(|queue| queue.len() >= QUEUED) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Self::enqueue(&mut state, id, frame);
+        changed.notify_all();
+        Ok(())
+    }
+
+    fn enqueue(state: &mut State, id: u64, frame: Value) {
         let queue = state.queues.entry(id).or_default();
         let was_empty = queue.is_empty();
         queue.push_back(frame);
         if was_empty {
             state.ready.push_back(id);
         }
-        changed.notify_all();
-        Ok(())
     }
 
     fn next(&self) -> Option<Value> {
@@ -151,20 +170,35 @@ pub(super) fn decode_chunk(value: &Value) -> io::Result<Vec<u8>> {
 
 type Inputs = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Option<Vec<u8>>>>>>;
 
-pub(super) fn serve(program: PathBuf) -> io::Result<()> {
-    serve_io(program, io::stdin(), io::stdout())
+pub(super) fn serve(program: PathBuf, config: Config) -> io::Result<()> {
+    serve_io(program, config, io::stdin(), io::stdout())
 }
 
 /// Kept independent of global stdin/stdout for isolated broker/serve tests.
-fn serve_io(
+pub(super) fn serve_io(
     program: PathBuf,
+    config: Config,
     input: impl Read + Send + 'static,
     mut writer: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    write_frame(
-        &mut writer,
-        &json!({"hello":1,"protocol":2,"streams":true,"version":env!("CARGO_PKG_VERSION")}),
-    )?;
+    let hello = json!({"hello":1,"protocol":2,"streams":true,"version":env!("CARGO_PKG_VERSION")});
+    #[cfg(windows)]
+    let (hello, local, enrollment_enabled) = {
+        let local = crate::project_tool::channel::hello(&config);
+        let mut hello = hello;
+        let enrollment_enabled = local.is_some() && crate::host::token::private_creation::prepare().is_ok();
+        if let Some(local) = &local {
+            hello["project_tools"] = json!(local);
+            hello["project_tools_refresh"] = json!(1);
+        }
+        if enrollment_enabled {
+            hello["project_tools_enrollment"] = json!(1);
+        }
+        (hello, local, enrollment_enabled)
+    };
+    #[cfg(not(windows))]
+    let _ = config;
+    write_frame(&mut writer, &hello)?;
     let output = Output::default();
     let writing = output.clone();
     let written = thread::spawn(move || writing.writer(writer));
@@ -208,6 +242,12 @@ fn serve_io(
     let mut replacement = None;
     let mut check = Instant::now() + Duration::from_secs(5);
     let mut result = Ok(());
+    #[cfg(windows)]
+    let mut reverse = None::<super::reverse::AgentPipe>;
+    #[cfg(windows)]
+    let mut reverse_negotiated = false;
+    #[cfg(windows)]
+    let mut pending_reverse: Option<(Arc<crate::project_tool::channel::Agent>, u8, Instant)> = None;
     loop {
         if Instant::now() >= check {
             let seen = executable
@@ -219,6 +259,20 @@ fn serve_io(
             replacement = seen;
             check = Instant::now() + Duration::from_secs(5);
         }
+        #[cfg(windows)]
+        if let Some((agent, attempts, next)) = pending_reverse.as_mut().filter(|(_, _, next)| Instant::now() >= *next) {
+            match super::reverse::AgentPipe::start(&config, agent.clone(), output.clone()) {
+                Ok(lane) => {
+                    reverse = Some(lane);
+                    pending_reverse = None;
+                }
+                Err(_) if *attempts > 1 => {
+                    *attempts -= 1;
+                    *next = Instant::now() + Duration::from_millis(500);
+                }
+                Err(_) => pending_reverse = None,
+            }
+        }
         let request = match frames.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -228,6 +282,70 @@ fn serve_io(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
         };
+        #[cfg(windows)]
+        if let Some(kind) = request["project_tools"].as_str() {
+            match kind {
+                "enroll" if enrollment_enabled => {
+                    use crate::project_tool::{enrollment, Refusal};
+                    let id = request["id"].as_u64().unwrap_or(0);
+                    if id == 0 { continue; }
+                    let result = (|| {
+                        let hello = local.as_ref().ok_or(Refusal::LocalUnavailable)?;
+                        let wire = serde_json::from_value(request["body"].clone())
+                            .map_err(|_| Refusal::InvalidRequest)?;
+                        let (ack, agent) = enrollment::receive(&config, hello, wire)?;
+                        if let Some(agent) = agent {
+                            if let Some(lane) = &reverse {
+                                if !lane.extend(&agent) { return Err(Refusal::PeerMismatch); }
+                            } else {
+                                let agent = match &pending_reverse {
+                                    Some((pending, _, _)) if pending.extend(&agent) => pending.clone(),
+                                    Some(_) => return Err(Refusal::PeerMismatch),
+                                    None => Arc::new(agent),
+                                };
+                                match super::reverse::AgentPipe::start(&config, agent.clone(), output.clone()) {
+                                    Ok(lane) => {
+                                        reverse = Some(lane);
+                                        pending_reverse = None;
+                                    }
+                                    Err(_) => {
+                                        // Preserve already admitted routes if the previous pipe is draining.
+                                        // Enrollment can acknowledge this commit once the lane is ready.
+                                        if pending_reverse.is_none() {
+                                            pending_reverse = Some((agent, 8, Instant::now() + Duration::from_millis(500)));
+                                        }
+                                        return Err(Refusal::LocalUnavailable);
+                                    }
+                                }
+                            }
+                            reverse_negotiated = true;
+                        }
+                        serde_json::to_value(ack).map_err(|_| Refusal::LocalUnavailable)
+                    })();
+                    let reply = result.unwrap_or_else(|reason| json!({"refusal":reason}));
+                    let _ = output.put(id, json!({"id":id,"code":0,"stdout":STANDARD.encode(reply.to_string()),"stderr":""}));
+                }
+                "offer" | "refresh" if kind == "refresh" || !reverse_negotiated => {
+                    reverse_negotiated = true;
+                    if let Some(agent) = local.as_ref().and_then(|hello| {
+                        crate::project_tool::channel::admit(&config, hello, request["body"].clone())
+                    }) {
+                        if let Some(lane) = &reverse {
+                            lane.refresh(&agent);
+                        } else {
+                            // A previous connection can still be releasing its
+                            // pipe. Retry only binding the authenticated lane.
+                            pending_reverse = Some((Arc::new(agent), 8, Instant::now()));
+                        }
+                    }
+                }
+                "reply" => {
+                    if let Some(lane) = &reverse { lane.deliver(request["body"].clone()); }
+                }
+                _ => {}
+            }
+            continue;
+        }
         let id = request["id"].as_u64().unwrap_or(0);
         if let Some(input) = request.get("input") {
             let mut table = inputs.lock().unwrap();
@@ -288,6 +406,8 @@ fn serve_io(
             }
         }
     }
+    #[cfg(windows)]
+    drop(reverse);
     drop(work);
     inputs.lock().unwrap().clear();
     // Accepted ordinary commands settle; an input EOF is never cancellation.

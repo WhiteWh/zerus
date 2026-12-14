@@ -264,7 +264,7 @@ pub(crate) mod session_state;
 pub(crate) mod slow_calls;
 mod switch_account;
 mod switch_provider;
-mod builds;
+pub(crate) mod builds;
 pub(crate) mod build_cache_server;
 pub(crate) mod build_dirs;
 pub(crate) mod subagent_lifecycle;
@@ -298,6 +298,7 @@ mod usage;
 mod usage_samples;
 mod workspace;
 mod git_status;
+pub(crate) use git_status::project_file_diff;
 pub(crate) mod repositories;
 mod launch_observation;
 pub(crate) mod team_provider_stop;
@@ -335,6 +336,7 @@ pub(crate) fn team_worktree_receipt_path(state: &Path, common: &Path, path: &Pat
     worktree_lifecycle::receipt_path_in(state, common, path)
 }
 pub(crate) mod launch_identity;
+pub(crate) mod project_worktrees;
 /// Evidence about original launch `launch` under this process's own state
 /// root (`HGS_STATE_DIR` or its default), read within `deadline`. A root that
 /// cannot be resolved without creating it is Unknown.
@@ -349,6 +351,10 @@ pub(crate) fn observe_own_launch(
     }
 }
 mod worktrees;
+#[cfg(all(test, windows))]
+pub(crate) fn fixture_create_worktree(args: &[String]) -> Result<Value> {
+    worktrees::create(args)
+}
 mod worktree_requests;
 // The creation worktree actor's only entry into the owned effect.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

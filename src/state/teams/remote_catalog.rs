@@ -41,6 +41,9 @@ const RETRY_RESET: Duration = Duration::from_secs(60);
 /// worker; anything else (times, tool details, samples) only updates the row.
 const STATE_FIELDS: &[&str] = &[
     "name",
+    "session_id",
+    "run_id",
+    "launch_id",
     "session_state",
     "state",
     "state_reason",
@@ -146,6 +149,9 @@ impl Catalog {
         if !listing.get("host").is_some_and(Value::is_string) {
             listing.insert("host".into(), json!(self.host.clone().unwrap_or_else(|| peer.to_owned())));
         }
+        // The follower was opened for this configured alias. The peer's
+        // catalog supplies its display hostname, not its local route.
+        listing.insert("peer_alias".into(), json!(peer));
         listing.insert("ok".into(), json!(true));
         listing.insert("sessions".into(), Value::Array(self.rows.values().cloned().collect()));
         Value::Object(listing)

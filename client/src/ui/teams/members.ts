@@ -1,6 +1,7 @@
 import { tr } from "../../i18n";
 import type { AccountsView, TeamMemberView, TeamTaskView } from "../../types";
 import { accountNameForId } from "../provider-selection";
+import { projectStageLabel } from "./team-model";
 
 // Task 199 (owner, 2026-11-07: Tauri parity with Qt): the side column's
 // members as Qt's TeamWorkspace draws them: the tree of sub-leads and their
@@ -8,7 +9,7 @@ import { accountNameForId } from "../provider-selection";
 // session runs on, the room for more members and the focus filter.
 
 type Member = Pick<TeamMemberView, "id" | "role" | "agent" | "state" | "error" | "lead" | "session"> &
-  Partial<Pick<TeamMemberView, "parent" | "sub" | "draining" | "account" | "session_account" | "computer">>;
+  Partial<Pick<TeamMemberView, "parent" | "sub" | "draining" | "account" | "session_account" | "computer" | "project_workspace">>;
 type Task = Pick<TeamTaskView, "id" | "assignee" | "status">;
 export interface MembersTeam { status: string; lead: string; members: Member[]; tasks: Task[]; settings: Record<string, unknown> }
 
@@ -101,7 +102,20 @@ export function memberMenu(team: MembersTeam, found: Member, moving = false): Me
     if (found.state === "paused") items.push({ id: "resume", text: tr("Resume member"), enabled: true });
     else items.push({ id: "pause", text: tr("Pause member"), enabled: true });
     const failed = !found.session && !!found.error;
-    items.push({ id: "relaunch", text: tr("Relaunch"), enabled: failed, tip: failed ? undefined : tr("Starts automatically with its first task") });
+    // Task #41: a project-managed member follows its readiness stage. A
+    // reserved worktree/native launch must never be launched again, and a
+    // stopped run is resumed in Session access, not relaunched.
+    const workspace = found.project_workspace;
+    const projectManaged = !!workspace?.stage;
+    const reserved = !!workspace?.reserved;
+    const relaunch = !projectManaged && !reserved && failed;
+    items.push({
+      id: "relaunch", text: tr("Relaunch"), enabled: relaunch,
+      tip: relaunch ? undefined
+        : projectManaged ? (workspace?.action_text || projectStageLabel(workspace?.stage) || tr("Follow the project readiness action"))
+        : reserved ? tr("The original launch is reserved; check its receipt before another launch")
+        : tr("Starts automatically with its first task"),
+    });
     if (active(team.status)) {
       const room = scaleRoom(team);
       const max = Number(team.settings.max_members ?? 0);
@@ -129,8 +143,13 @@ export function memberMenu(team: MembersTeam, found: Member, moving = false): Me
     const reports = reportsOf(team, found.id).length > 0;
     items.push({ id: "sub_lead", text: found.sub ? tr("Stop being a sub-lead") : tr("Make sub-lead"), enabled: !found.lead && !(found.sub && reports),
       tip: found.lead ? tr("Already the coordinator") : found.sub && reports ? tr("Move its reports to another lead first") : undefined });
-    items.push({ id: "swap", text: tr("Swap session, agent or model…"), enabled: true,
-      tip: tr("Keeps its role, tasks, folder and branch; an open task goes to the new session with what was done so far") });
+    if (found.project_workspace) {
+      items.push({ id: "swap", text: tr("Attach replacement session…"), enabled: found.state === "paused",
+        tip: tr("Pause the member and stop its previous session before attaching a replacement to the open attempt") });
+    } else {
+      items.push({ id: "swap", text: tr("Swap session, agent or model…"), enabled: true,
+        tip: tr("Keeps its role, tasks, folder and branch; an open task goes to the new session with what was done so far") });
+    }
     const remote = !!found.session?.host;
     const movable = movableAgent(found.agent) && !remote && !!found.session;
     items.push({ id: "move_account", text: tr("Move to another account…"), enabled: movable && !moving,

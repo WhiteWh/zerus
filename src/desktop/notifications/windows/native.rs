@@ -17,12 +17,7 @@ use ::windows::{
     },
 };
 use std::{collections::BTreeMap, mem::size_of, ptr};
-use windows_sys::Win32::{
-    Foundation::HANDLE,
-    System::{
-        Registry::*, RemoteDesktop::*, StationsAndDesktops::*, Threading::GetCurrentThreadId,
-    },
-};
+use windows_sys::Win32::System::Registry::*;
 use wire::{Action, Command, NativeId, Platform, Refusal, Session};
 
 const APPLICATION_KEY: &str = r"Software\Classes\AppUserModelId\com.hgdev.hgs-tray";
@@ -57,59 +52,6 @@ fn registry_string(key: &str, name: &str) -> Option<String> {
     String::from_utf16(&value).ok()
 }
 
-fn object_name(handle: HANDLE) -> Option<String> {
-    let mut name = [0u16; 128];
-    let mut bytes = 0;
-    if handle.is_null()
-        || unsafe {
-            GetUserObjectInformationW(handle, UOI_NAME, name.as_mut_ptr().cast(), 256, &mut bytes)
-        } == 0
-        || !(2..=256).contains(&bytes)
-        || !bytes.is_multiple_of(2)
-    {
-        return None;
-    }
-    let name = &name[..bytes as usize / 2];
-    if name.last() != Some(&0) {
-        return None;
-    }
-    String::from_utf16(&name[..name.len() - 1]).ok()
-}
-fn interactive_session() -> Option<u32> {
-    let id = host::token::windows_session().ok()?;
-    if id == 0 {
-        return None;
-    }
-    let (mut data, mut bytes) = (ptr::null_mut(), 0);
-    if unsafe {
-        WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            id,
-            WTSConnectState,
-            &mut data,
-            &mut bytes,
-        )
-    } == 0
-    {
-        return None;
-    }
-    let state = if !data.is_null() && bytes as usize == size_of::<WTS_CONNECTSTATE_CLASS>() {
-        Some(unsafe { ptr::read_unaligned(data.cast::<WTS_CONNECTSTATE_CLASS>()) })
-    } else {
-        None
-    };
-    if !data.is_null() {
-        unsafe { WTSFreeMemory(data.cast()) };
-    }
-    if state != Some(WTSActive)
-        || object_name(unsafe { GetProcessWindowStation() })?.as_str() != "WinSta0"
-        || object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) })?.as_str() != "Default"
-    {
-        return None;
-    }
-    Some(id)
-}
-
 struct Installation {
     configuration: String,
     sid: String,
@@ -136,14 +78,15 @@ impl Installation {
         Ok(Self {
             configuration: location.configuration,
             sid,
-            session: interactive_session().ok_or("interactive_session_unavailable")?,
+            session: host::token::interactive_desktop_session()
+                .ok_or("interactive_session_unavailable")?,
             image,
             command,
         })
     }
     fn check(&self) -> bool {
         host::token::user_sid().ok().as_ref() == Some(&self.sid)
-            && interactive_session() == Some(self.session)
+            && host::token::interactive_desktop_session() == Some(self.session)
             && self.registered(registry_string).is_ok()
     }
     /// The explicit registration, exactly, read through `read`. Otherwise the

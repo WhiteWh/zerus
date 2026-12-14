@@ -32,7 +32,7 @@ fn hex(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 fn provider(value: &str) -> bool {
-    matches!(value, "claude" | "codex" | "kimi" | "dsh" | "opencode")
+    matches!(value, "claude" | "codex" | "kimi" | "qwen" | "dsh" | "opencode")
 }
 impl DeliveryQuery {
     pub(in crate::state) fn validate(&self, name: &str) -> Result<()> {
@@ -49,6 +49,8 @@ impl DeliveryQuery {
             || !bounded_identity(&self.agent_id, 512)
             || self.agent_id.contains(['/', '\\'])
             || !provider(&self.provider)
+            || (self.provider == "qwen" && (self.schema != 1 || !name.starts_with("qwen/")
+                || self.expected_conversation_id.is_empty() || !self.agent_id.is_empty()))
             || !hex(&self.native_digest)
         {
             return Err("Invalid delivery receipt query".into());
@@ -131,6 +133,14 @@ struct GraphEndpoint {
 }
 
 #[derive(Deserialize, Serialize)]
+struct QwenBinding {
+    pane: String,
+    pid: u32,
+    process_start: String,
+    conversation_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Original {
     request_id: String,
     name: String,
@@ -167,6 +177,36 @@ struct Original {
     native: Value,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     native_input: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qwen_binding: Option<QwenBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qwen_pasted_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qwen_enter_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmed_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    delivery: Value,
+}
+
+// Only the authenticated UserPromptSubmit hook records this native marker.
+// A late hook may settle an uncertain paste even if Zerus never pressed Enter.
+fn qwen_submission(receipt: &Original) -> bool {
+    let Some(binding) = &receipt.qwen_binding else { return false };
+    let (Some(pasted), Some(confirmed)) = (receipt.qwen_pasted_at, receipt.confirmed_at) else {
+        return false;
+    };
+    receipt.native == "qwen_prompt_hook"
+        && receipt.graph_target.is_some()
+        && !receipt.first_message && !receipt.queued && receipt.native_queued_message_id.is_none()
+        && !receipt.conversation_id.is_empty() && receipt.agent_id.is_empty()
+        && binding.conversation_id == receipt.conversation_id
+        && !binding.pane.is_empty() && binding.pid > 0 && !binding.process_start.is_empty()
+        && receipt.submitted_at > 0.0 && pasted >= receipt.submitted_at && confirmed >= pasted
+        && match receipt.qwen_enter_at {
+            Some(entered) => entered >= pasted && entered <= confirmed,
+            None => receipt.delivery == "uncertain",
+        }
 }
 
 fn original(state: &Path, source: Source, id: &str) -> std::result::Result<Original, &'static str> {
@@ -500,7 +540,7 @@ pub(in crate::state) fn delivery_receipt(state: &Path, name: &str, query: &Deliv
         Ok(value) => value,
         Err(reason) => return fail(reason),
     };
-    let Some(binding) = receipt.delivery_binding else {
+    let Some(binding) = &receipt.delivery_binding else {
         return fail("binding_unavailable");
     };
     if let Some(target) = &receipt.graph_target {
@@ -551,6 +591,9 @@ pub(in crate::state) fn delivery_receipt(state: &Path, name: &str, query: &Deliv
     if !receipt.submitted_at.is_finite() || receipt.submitted_at < 0.0 {
         return fail("invalid_receipt");
     }
+    if query.provider == "qwen" && !qwen_submission(&receipt) {
+        return fail("not_submitted");
+    }
     // OpenCode allocates this exact provider ID before its first offer. Other
     // producers record no native message ID; unsupported metadata is not proof.
     let native_id_valid = match query.source() {
@@ -568,6 +611,9 @@ pub(in crate::state) fn delivery_receipt(state: &Path, name: &str, query: &Deliv
     proof["proof"] = json!("original_receipt");
     proof["submitted_at"] = json!(receipt.submitted_at);
     proof["queued"] = json!(receipt.queued);
+    if query.provider == "qwen" {
+        proof["native"] = json!("qwen_prompt_hook");
+    }
     if let Some(id) = receipt.native_message_id {
         proof["native_message_id"] = json!(id);
     }
@@ -582,6 +628,92 @@ mod tests {
         json!({"request_id":"11111111-1111-4111-8111-111111111111","name":"codex/example/read",
             "run_id":"run","conversation_id":"conversation","digest":"a".repeat(64),
             "status":"submitted","transport":"terminal","submitted_at":1.0})
+    }
+
+    #[test]
+    fn qwen_delivery_requires_the_original_bound_prompt_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().canonicalize().unwrap();
+        crate::platform::restrict_dir(&state).unwrap();
+        let dir = state.join(Source::Terminal.directory());
+        fs::create_dir(&dir).unwrap();
+        crate::platform::restrict_dir(&dir).unwrap();
+        let name = "qwen/fixture/worker";
+        let machine = uuid::Uuid::new_v4().to_string();
+        let session = uuid::Uuid::new_v4().to_string();
+        let mut value = receipt();
+        value["name"] = json!(name);
+        let record = json!({"agent":"qwen","session_id":session,"name":name,
+            "run_id":value["run_id"],"conversation_id":value["conversation_id"],
+            "account_id":"fixture","agent_home":"/private/fixture"});
+        let target = crate::state::session_graph::target_receipt_for_machine(&record, &machine).unwrap();
+        value["delivery_binding"] = delivery_binding(&record, &target).unwrap();
+        value["graph_target"] = target;
+        value["qwen_binding"] = json!({"pane":"%1","pid":1234,"process_start":"birth",
+            "conversation_id":"conversation","supervisor":null});
+        value["qwen_pasted_at"] = json!(2.0);
+        value["qwen_enter_at"] = json!(3.0);
+        value["confirmed_at"] = json!(4.0);
+        value["native"] = json!("qwen_prompt_hook");
+        value["submitted_text"] = json!("private fixture prompt");
+        let query = json!({"schema":1, "request_id":uuid::Uuid::new_v4(), "message_request_id":value["request_id"],
+            "expected_machine_id":machine,"expected_session_id":session,"expected_run_id":"run",
+            "expected_conversation_id":"conversation","provider":"qwen","native_digest":value["digest"]});
+        let path = dir.join(format!("{}.json", string(&value, "request_id")));
+        let read = |query: &Value| {
+            let query: DeliveryQuery = serde_json::from_value(query.clone()).unwrap();
+            query.validate(name).unwrap();
+            delivery_receipt(&state, name, &query)
+        };
+        persist(&path, &value).unwrap();
+        let proof = read(&query);
+        assert_eq!(proof["status"], "submitted", "{proof}");
+        assert_eq!(proof["proof"], "original_receipt");
+        assert_eq!(proof["native"], "qwen_prompt_hook");
+        assert_eq!(proof["queued"], false);
+        assert_eq!(proof["session_id"], session);
+        assert!(!proof.to_string().contains("private"));
+        for (field, wrong) in [
+            ("expected_run_id", json!("other")),
+            ("expected_conversation_id", json!("other")),
+            ("expected_machine_id", json!(uuid::Uuid::new_v4())),
+            ("expected_session_id", json!(uuid::Uuid::new_v4())),
+            ("message_request_id", json!(uuid::Uuid::new_v4())),
+            ("native_digest", json!("0".repeat(64))),
+        ] {
+            let mut mismatch = query.clone();
+            mismatch[field] = wrong;
+            assert_eq!(read(&mismatch)["status"], "unknown", "{field}");
+        }
+        for (field, wrong) in [
+            ("delivery_binding", Value::Null),
+            ("graph_target", Value::Null),
+            ("qwen_binding", Value::Null),
+            ("native", Value::Null),
+            ("native", json!("paste")),
+            ("native", json!("length")),
+            ("status", json!("in_progress")),
+            ("qwen_pasted_at", Value::Null),
+            ("qwen_enter_at", Value::Null),
+            ("confirmed_at", Value::Null),
+            ("confirmed_at", json!(1.5)),
+            ("queued", json!(true)),
+            ("transport", json!("codex_queue")),
+            ("first_message", json!(true)),
+        ] {
+            let mut mismatch = value.clone();
+            mismatch[field] = wrong;
+            persist(&path, &mismatch).unwrap();
+            assert_eq!(read(&query)["status"], "unknown", "{field}");
+        }
+        let mut different = value.clone();
+        different["qwen_binding"]["conversation_id"] = json!("other");
+        persist(&path, &different).unwrap();
+        assert_eq!(read(&query)["status"], "unknown");
+        value["qwen_enter_at"] = Value::Null;
+        value["delivery"] = json!("uncertain");
+        persist(&path, &value).unwrap();
+        assert_eq!(read(&query)["status"], "submitted");
     }
 
     #[test]

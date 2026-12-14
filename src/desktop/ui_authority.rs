@@ -1577,8 +1577,7 @@ fn authenticate_caller(
         reply,
         #[cfg(windows)]
         peer,
-    } = probe(location, &envelope.attempt, until)
-        .context("canonical frontend evidence unavailable")?;
+    } = probe(location, &envelope.attempt, until)?;
     let frontend = Process::read(frontend_pid)?;
     // The portable zip's bound app is proven for this exact process within the
     // same original deadline; the installer and adjacent images are unchanged.
@@ -2047,33 +2046,30 @@ struct Canonical {
     peer: Peer,
 }
 #[cfg(unix)]
-fn probe(location: &Location, attempt: &str, _until: Instant) -> Option<Canonical> {
+fn probe(location: &Location, attempt: &str, _until: Instant) -> Result<Canonical> {
     let (pid, reply) = zerus_client_core::desktop::probe_ui_request_at(
         &owner::instance_path(),
         attempt,
         &location.configuration,
-    )?;
-    Some(Canonical { pid, reply })
+    )
+    .context("canonical frontend evidence unavailable")?;
+    Ok(Canonical { pid, reply })
 }
 #[cfg(windows)]
-fn probe(location: &Location, attempt: &str, until: Instant) -> Option<Canonical> {
-    let name =
-        zerus_client_core::desktop::windows::activation_name("hgs-tray", &std::env::home_dir()?);
-    let (peer, reply) = zerus_client_core::desktop::windows::probe_ui_request_at(
-        &name,
-        attempt,
-        &location.configuration,
-        until,
-    )?;
-    Some(Canonical {
-        pid: peer.pid,
-        peer,
-        reply,
-    })
+fn probe(location: &Location, attempt: &str, until: Instant) -> Result<Canonical> {
+    use zerus_client_core::desktop::windows::{activation_name, probe_ui_request_checked, UiProbeRefusal};
+    let home = std::env::home_dir().context("canonical frontend evidence unavailable")?;
+    let name = activation_name("hgs-tray", &home);
+    let (peer, reply) = probe_ui_request_checked(&name, attempt, &location.configuration, until)
+        .map_err(|reason| anyhow::anyhow!(match reason {
+            UiProbeRefusal::Unavailable => "canonical frontend evidence unavailable",
+            UiProbeRefusal::UnverifiedSource => "canonical frontend source is not verified clean",
+        }))?;
+    Ok(Canonical { pid: peer.pid, peer, reply })
 }
 #[cfg(not(any(unix, windows)))]
-fn probe(_: &Location, _: &str, _: Instant) -> Option<Canonical> {
-    None
+fn probe(_: &Location, _: &str, _: Instant) -> Result<Canonical> {
+    anyhow::bail!("canonical frontend evidence unavailable")
 }
 
 #[cfg(target_os = "macos")]

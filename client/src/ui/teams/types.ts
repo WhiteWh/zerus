@@ -57,6 +57,12 @@ export interface DraftView {
   setting_offers?: Record<string, unknown>;
 }
 
+export interface TeamProjectTools {
+  folder_id: string;
+  peer: string;
+  worktree: { mode: "existing"; id: string } | { mode: "create" };
+}
+
 export interface DraftMember {
   id: string;
   role: string;
@@ -67,6 +73,8 @@ export interface DraftMember {
   permissions: string;
   computer: string;
   folder: string;
+  directory?: string;
+  project_tools?: TeamProjectTools;
   prompt: string;
   lead: boolean;
   session: SessionView | null;
@@ -97,6 +105,7 @@ export interface WorkingModeDraft {
 
 export interface NewTeamView {
   team: string;
+  project_id?: string;
   name: string;
   goal: string;
   /** Task #308 */

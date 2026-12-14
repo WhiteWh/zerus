@@ -564,7 +564,8 @@ pub(crate) fn enabled(team: &Team) -> bool {
     let said = overrides.is_some_and(|fields| fields.get("merge_queue").is_some())
         || std::fs::read_to_string(root.join(crate::test_discipline::config::FILE)).is_ok_and(|text| text.contains("merge_queue"));
     !said && team.members.iter().any(|member| {
-        member.id != team.lead && matches!(member.folder, super::model::MemberFolder::Worktree | super::model::MemberFolder::Clone)
+        member.id != team.lead && (member.project_tools.is_some()
+            || matches!(member.folder, super::model::MemberFolder::Worktree | super::model::MemberFolder::Clone))
     })
 }
 
@@ -581,7 +582,13 @@ pub(crate) fn entry(team: &Team, id: u32, by: &str, by_owner: bool, reason: &str
         return None;
     }
     let member = team.member(&attempt.member)?;
-    let folder = super::dispatcher::member_folder_path(team, member).ok()?;
+    let folder = if let Some(scope) = &attempt.workspace {
+        scope.checkout.path().to_str()?.to_owned()
+    } else if member.project_tools.is_some() {
+        return None;
+    } else {
+        super::dispatcher::member_folder_path(team, member).ok()?
+    };
     if folder.is_empty() || super::dispatcher::same_path(&folder, team.integration_folder()) {
         return None;
     }
@@ -591,6 +598,7 @@ pub(crate) fn entry(team: &Team, id: u32, by: &str, by_owner: bool, reason: &str
         commit: attempt.folder_head.clone(),
         branch: attempt.folder_branch.clone(),
         folder,
+        workspace: attempt.workspace.clone(),
         at: super::super::now(),
         by: by.to_owned(),
         by_owner,
@@ -677,6 +685,13 @@ fn git_text(folder: &str, args: &[&str]) -> Option<String> {
 /// merges do: hooks and the repository's code-running config off, a clone's
 /// branch fetched first; a conflict is aborted and its files named.
 pub(crate) fn merge(lead: &str, entry: &MergeEntry, message: &str, rejected: &[String]) -> Merged {
+    if let Some(scope) = &entry.workspace {
+        if !super::project_workspace::revision(&entry.commit)
+            || scope.historical_folder(lead).ok().as_deref() != Some(&entry.folder)
+        {
+            return Merged::Failed("The worktree recorded by the Team attempt changed".into());
+        }
+    }
     let listing = git_text(lead, &["config", "--list", "--show-scope"]).unwrap_or_default();
     if let Some(reason) = super::dispatcher::refused_repository_config(&listing) {
         return Merged::Failed(format!("This repository {reason}; Zerus does not merge in it"));

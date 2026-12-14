@@ -68,7 +68,7 @@ pub(super) fn selected_binding(name: &str, run: &str, conversation: Option<&str>
     if record["name"] != name
         || record["run_id"] != run
         || conversation.is_some_and(|id| string(&record, "conversation_id") != id)
-        || !matches!(string(&record, "agent"), "claude" | "codex" | "kimi")
+        || !matches!(string(&record, "agent"), "claude" | "codex" | "kimi" | "qwen")
     {
         return None;
     }

@@ -170,6 +170,29 @@ describe("the Builds tab (task #462)", () => {
     expect(host.querySelector('[data-artifact-job="synthetic-job"]')!.textContent).toContain("unknown");
     expect(host.textContent).toContain("review before starting a new job");
   });
+  it("shows exact project jobs, bounded log entries and native owner blockers", async () => {
+    const { BuildsPanel } = await import("./plan-panels");
+    const base = { id: "remote-job", kind: "registered", label: "Build editor", task: 4, attempt: "attempt-four",
+      member: "Remote implementer", project: "example", computer: "Project host", checkout: "D:/example/worktree",
+      run: "run-four", status: "running", exit: null, tail: "bounded remote log", reason: "", at: 1,
+      cancel_requested: false, cancellable: true, revision: "" };
+    const cancel = vi.fn(async () => "");
+    const view: TeamBuildsView = { ...builds, project_activity: {
+      jobs: [base, { ...base, id: "team-run", kind: "template", exit: 1, status: "ran", cancellable: false }],
+      blockers: [{ ...base, id: "native", kind: "blocker", label: "Test editor", status: "owner", cancellable: false }],
+    } };
+    dispose = render(() => createComponent(BuildsPanel, { builds: view, onCancelProjectJob: cancel }), host);
+    await settle();
+    expect(host.textContent).toContain("attempt-four");
+    expect(host.textContent).toContain("bounded remote log");
+    expect(host.textContent).toContain("Answer the native dialog on Project host");
+    expect(host.querySelector('[data-project-activity="template"]')!.textContent).toContain("Exit 1");
+    const buttons = [...host.querySelectorAll("button")].filter((entry) => entry.textContent === "Cancel job");
+    expect(buttons).toHaveLength(1);
+    buttons[0].click();
+    await settle();
+    expect(cancel).toHaveBeenCalledWith(base);
+  });
   it("is its own plan mode beside Tests", async () => {
     const { PlanModeBar } = await import("./plan-panels");
     dispose = render(() => createComponent(PlanModeBar, { mode: "tests", onMode: () => {} }), host);

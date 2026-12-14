@@ -227,8 +227,10 @@ pub(crate) fn evaluate(team: &Team, park: &Park, now: f64, last: f64, probes: &d
         }
         ParkCondition::Run { request } => {
             let member = team.member(&park.member)?;
-            let folder = super::dispatcher::member_folder_path(team, member).ok().filter(|folder| !folder.is_empty())?;
-            run_outcome(request, probes.run(std::path::Path::new(&folder), request))
+            let folder = super::project_execution::queue_for(team, member).or_else(|| {
+                super::dispatcher::member_folder_path(team, member).ok().filter(|folder| !folder.is_empty()).map(std::path::PathBuf::from)
+            })?;
+            run_outcome(request, probes.run(&folder, request))
         }
         ParkCondition::Build { version, build, commit, program } => {
             if now - last < BUILD_EVERY {

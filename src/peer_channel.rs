@@ -32,6 +32,25 @@ use std::{
 mod multiplex;
 #[cfg(windows)]
 mod stream_client;
+#[cfg(windows)]
+mod reverse;
+#[cfg(windows)]
+mod refresh;
+#[cfg(windows)]
+pub(crate) use reverse::open as open_project_tools;
+#[cfg(all(test, windows))]
+pub(crate) use refresh::offer_change as fixture_offer_change;
+#[cfg(all(test, windows))]
+pub(crate) fn fixture_pipe_name(config: &Config, alias: &str) -> String {
+    pipe_name(config, alias).unwrap()
+}
+#[cfg(all(test, windows))]
+pub(crate) fn fixture_hold_reverse(config: &Config, executor: uuid::Uuid) -> crate::host::pipe::PipeListener {
+    crate::host::pipe::PipeListener::bind_project_tools(
+        &reverse::pipe_name(config, executor).unwrap(),
+        &crate::host::token::Identity::current().unwrap(),
+    ).unwrap()
+}
 
 /// A negotiated watch stream. None proves no watch was submitted, so an old
 /// broker/peer can keep the existing SSH byte-client path.
@@ -71,7 +90,7 @@ fn failed_recently(config: &Config, alias: &str, since: Option<std::time::System
     }
 }
 
-fn write_frame(writer: &mut dyn Write, value: &Value) -> io::Result<()> {
+pub(crate) fn write_frame(writer: &mut dyn Write, value: &Value) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > MAX_FRAME {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "peer frame is too large"));
@@ -83,7 +102,7 @@ fn write_frame(writer: &mut dyn Write, value: &Value) -> io::Result<()> {
 }
 
 /// The next frame, or None at a clean end of the stream.
-fn read_frame(reader: &mut dyn Read) -> io::Result<Option<Value>> {
+pub(crate) fn read_frame(reader: &mut dyn Read) -> io::Result<Option<Value>> {
     let mut length = [0u8; 4];
     match reader.read_exact(&mut length) {
         Ok(()) => {}
@@ -142,9 +161,9 @@ pub struct Answer {
 /// Each individual pipe operation uses what remains of the same budget;
 /// partial frame reads/writes never restart the caller's deadline.
 #[cfg(windows)]
-struct DeadlineStream<'a> {
-    stream: &'a mut crate::host::pipe::PipeStream,
-    deadline: Instant,
+pub(crate) struct DeadlineStream<'a> {
+    pub(crate) stream: &'a mut crate::host::pipe::PipeStream,
+    pub(crate) deadline: Instant,
 }
 
 #[cfg(windows)]
@@ -227,11 +246,17 @@ fn request_with(config: &Config, alias: &str, args: &[String], stdin: Option<Vec
     if std::env::var_os("HGS_PEER_CHANNEL").is_some_and(|value| value == "0") {
         return None;
     }
-    if failed_recently(config, alias, None) {
+    let refresh = start && (crate::project_tool::channel::enabled(config, alias)
+        || args == [crate::project_tool::enrollment::COMMAND]);
+    if refresh::failed(config, alias, refresh) {
         return None;
     }
     let name = pipe_name(config, alias).ok()?;
-    let mut stream = connect(config, &name, alias, start, deadline)?;
+    let mut stream = if refresh {
+        refresh::connect_current(config, &name, alias, deadline).ok()?
+    } else {
+        connect(config, &name, alias, start, deadline)?
+    };
     let request = json!({"args": args, "stdin": stdin.map(|input| STANDARD.encode(input))});
     if Instant::now() >= deadline {
         return Some(Err(format!("connection to {alias} timed out before submission")));
@@ -285,7 +310,10 @@ fn connect(config: &Config, name: &str, alias: &str, start: bool, deadline: Inst
     if Instant::now() >= deadline {
         return None;
     }
-    match connect(name, deadline.min(Instant::now() + Duration::from_millis(500))) {
+    // A broker owns the pipe while waiting for its peer's greeting. A
+    // listening but busy instance can still be starting within START.
+    let deadline = deadline.min(Instant::now() + if start { START } else { Duration::from_millis(500) });
+    match connect(name, deadline) {
         Ok(stream) => return Some(stream),
         Err(ConnectError::NoHost) if start => {}
         Err(_) => return None,
@@ -305,7 +333,6 @@ fn connect(config: &Config, name: &str, alias: &str, start: bool, deadline: Inst
         .stderr(Stdio::null());
     let started = std::time::SystemTime::now();
     platform::spawn_detached(&mut command).ok()?;
-    let deadline = deadline.min(Instant::now() + START);
     while Instant::now() < deadline && !failed_recently(config, alias, Some(started)) {
         match connect(name, deadline.min(Instant::now() + Duration::from_millis(500))) {
             Ok(stream) => return Some(stream),
@@ -320,15 +347,14 @@ fn connect(config: &Config, name: &str, alias: &str, start: bool, deadline: Inst
 pub fn command(config: &Config, args: &[String]) -> crate::cli::Result<i32> {
     let failed = |error: String| crate::cli::Error::new(1, error);
     match args.first().map(String::as_str) {
-        Some("serve") => serve().map(|()| 0).map_err(|e| failed(e.to_string())),
+        Some("serve") => serve(config.clone()).map(|()| 0).map_err(|e| failed(e.to_string())),
         #[cfg(windows)]
         Some("broker") if args.len() == 2 => broker(config, &args[1]).map(|()| 0).map_err(|error| {
             let marker = failed_marker(config, &args[1]);
             if let Some(parent) = marker.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&marker, format!("{error}
-"));
+            let _ = std::fs::write(&marker, format!("{}\r\n{error}\r\n", refresh::generation().unwrap_or_default()));
             failed(error)
         }),
         _ => {
@@ -350,8 +376,47 @@ fn installed() -> PathBuf {
 }
 
 /// The peer's end: requests on stdin, answers on stdout, in any order.
-fn serve() -> io::Result<()> {
-    multiplex::serve(installed())
+fn serve(config: Config) -> io::Result<()> {
+    multiplex::serve(installed(), config)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn serve_fixture(
+    program: PathBuf, config: Config, input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> io::Result<()> {
+    multiplex::serve_io(program, config, input, output)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn desktop_fixture_peer(
+    config: &Config,
+    alias: &str,
+    calls: usize,
+    answer: impl Fn(Value) -> Value + Send + 'static,
+) -> thread::JoinHandle<()> {
+    let name = pipe_name(config, alias).unwrap();
+    let listener = crate::host::pipe::PipeListener::bind(
+        &name, &crate::host::token::Identity::current().unwrap(),
+    ).unwrap();
+    thread::spawn(move || {
+        for _ in 0..calls {
+            loop {
+                let mut stream = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let request = read_frame(&mut stream).unwrap().unwrap();
+                if request["channel"] == "capabilities" {
+                    write_frame(&mut stream, &json!({"hello":1,"protocol":2,"streams":true,
+                        "broker_generation":refresh::generation(),"project_tools_transport":true})).unwrap();
+                    continue;
+                }
+                write_frame(&mut stream, &answer(request)).unwrap();
+                break;
+            }
+        }
+        listener.close();
+    })
 }
 
 fn run(program: &PathBuf, request: &Value) -> Value {
@@ -473,11 +538,34 @@ fn relay_request<W: Write + Send + 'static>(
 #[cfg(windows)]
 fn broker(config: &Config, alias: &str) -> Result<(), String> {
     use crate::host::{pipe::PipeListener, token::Identity};
+    use crate::project_tool::{channel, enrollment};
     if !crate::windows_peer::is_windows(config, alias) || alias.starts_with('-') || alias.chars().any(char::is_whitespace) {
         return Err(format!("{alias} is not a Windows peer"));
     }
     let name = pipe_name(config, alias).map_err(|e| e.to_string())?;
-    let mut ssh = platform::ssh();
+    // Claim the alias before opening SSH. Concurrent clients can start
+    // helpers, but only the pipe owner can create a peer connection.
+    let listener = match PipeListener::bind(&name, &Identity::current().map_err(|e| e.to_string())?) {
+        Ok(listener) => Arc::new(listener),
+        Err(crate::host::pipe::BindError::InUse) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let generation = refresh::generation();
+    let executable = crate::swarm::Executable::current().map(Arc::new);
+    let pinned = crate::swarm::project_tool_peers(config).ok().and_then(|peers| {
+        peers.into_iter().find(|(peer, _)| peer == alias).map(|(_, machine)| machine)
+    });
+    let tools = pinned.is_some() || channel::enabled(config, alias);
+    let words = ["__peer".to_owned(), "serve".to_owned()];
+    let remote = if tools {
+        crate::remote_shell::hgs(config, alias, &words)
+    } else {
+        crate::windows_peer::command(&words)
+    }.map_err(|error| error.message)?;
+    let mut ssh = crate::ssh_bytes::command(&remote).map_err(|error| error.to_string())?;
+    if tools {
+        ssh.args(["-o", "StrictHostKeyChecking=yes"]);
+    }
     ssh.args(crate::machines::ssh_options(config, alias)).args([
         "-T",
         "-o",
@@ -490,7 +578,7 @@ fn broker(config: &Config, alias: &str) -> Result<(), String> {
         "ServerAliveCountMax=3",
         alias,
     ]);
-    ssh.arg(crate::windows_peer::command(&["__peer".into(), "serve".into()]).map_err(|e| e.message)?);
+    ssh.arg(remote);
     let mut child = platform::spawn_ssh(&mut ssh, true, true, true).map_err(|e| format!("cannot start ssh: {e}"))?;
     let mut from_peer = child.stdout.take().ok_or("ssh has no output")?;
     let to_peer = Arc::new(Mutex::new(child.stdin.take().ok_or("ssh has no input")?));
@@ -506,33 +594,61 @@ fn broker(config: &Config, alias: &str) -> Result<(), String> {
         let _ = greeted.send(first);
         from_peer
     });
-    let streams = match hello.recv_timeout(START) {
-        Ok(Ok(Some(hello))) if hello["hello"] == 1 => multiplex::streams(&hello),
+    let greeting = match hello.recv_timeout(START) {
+        Ok(Ok(Some(hello))) if hello["hello"] == 1 => hello,
         _ => {
             let _ = child.child.kill();
             return Err(format!("{alias} did not start its end of the channel"));
         }
     };
+    let streams = multiplex::streams(&greeting);
+    let hello: Option<channel::Hello> = serde_json::from_value(greeting["project_tools"].clone()).ok();
+    let executor = hello.as_ref().filter(|_| tools).and_then(|hello| channel::Executor::new(config, alias, hello)).map(Arc::new);
+    let enrollment = hello.as_ref().filter(|hello| greeting["project_tools_enrollment"] == 1
+        && pinned.as_ref().is_some_and(|machine| *machine == hello.machine_id.to_string()))
+        .zip(executor.as_ref()).map(|(hello, executor)| (hello.clone(), executor.clone()));
     let mut from_peer = reader.join().map_err(|_| "channel reader failed")?;
     let _ = std::fs::remove_file(failed_marker(config, alias));
-    let listener = match PipeListener::bind(&name, &Identity::current().map_err(|e| e.to_string())?) {
-        Ok(listener) => Arc::new(listener),
-        // Another broker for the same peer won the race.
-        Err(_) => {
-            let _ = child.child.kill();
-            return Ok(());
-        }
-    };
     let pending = Pending::default();
     let in_flight = InFlight::default();
     let active = Arc::new(AtomicUsize::new(0));
     let last = Arc::new(Mutex::new(Instant::now()));
+    let offer = executor.as_ref().zip(hello.as_ref()).and_then(|(executor, hello)| executor.initial_offer(hello));
+    if let Some(offer) = &offer {
+        write_frame(&mut *to_peer.lock().unwrap(), offer).map_err(|_| "project tool negotiation was disconnected")?;
+    }
+    if tools && greeting["project_tools_refresh"] == 1 {
+        if let Some((executor, hello)) = executor.as_ref().zip(hello.as_ref()) {
+            refresh::watch_pairing(executor.clone(), hello.clone(), offer, to_peer.clone(), listener.clone());
+        }
+    }
+    let reverse = executor;
     {
         let pending = pending.clone();
         let in_flight = in_flight.clone();
         let listener = listener.clone();
+        let (reverse_active, active, to_peer, last) = (Arc::new(AtomicUsize::new(0)), active.clone(), to_peer.clone(), last.clone());
         thread::spawn(move || {
             while let Ok(Some(answer)) = read_frame(&mut from_peer) {
+                if answer["project_tools"] == "request" {
+                    if let Some(executor) = &reverse {
+                        if reverse_active.load(Ordering::SeqCst) < reverse::PARALLEL_TOOLS {
+                            reverse_active.fetch_add(1, Ordering::SeqCst);
+                            active.fetch_add(1, Ordering::SeqCst);
+                            let (executor, reverse_active, active, to_peer, last) =
+                                (executor.clone(), reverse_active.clone(), active.clone(), to_peer.clone(), last.clone());
+                            thread::spawn(move || {
+                                if let Some(reply) = executor.answer(answer["body"].clone()) {
+                                    let _ = write_frame(&mut *to_peer.lock().unwrap(), &reply);
+                                }
+                                *last.lock().unwrap() = Instant::now();
+                                active.fetch_sub(1, Ordering::SeqCst);
+                                reverse_active.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let id = answer["id"].as_u64().unwrap_or(0);
                 let done = multiplex::terminal(&answer);
                 if done { in_flight.lock().unwrap().remove(&id); }
@@ -560,28 +676,67 @@ fn broker(config: &Config, alias: &str) -> Result<(), String> {
     }
     {
         let (active, last, listener, in_flight) = (active.clone(), last.clone(), listener.clone(), in_flight.clone());
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(15));
-            if active.load(Ordering::SeqCst) == 0 && in_flight.lock().unwrap().is_empty() && last.lock().unwrap().elapsed() >= IDLE {
-                listener.close();
-                return;
+        let executable = executable.clone();
+        thread::spawn(move || {
+            let mut replacement = None;
+            loop {
+                thread::sleep(Duration::from_secs(3));
+                let seen = executable.as_deref().and_then(crate::swarm::Executable::replacement);
+                if (seen.is_some() && seen == replacement)
+                    || active.load(Ordering::SeqCst) == 0 && in_flight.lock().unwrap().is_empty()
+                        && last.lock().unwrap().elapsed() >= IDLE
+                {
+                    listener.close();
+                    return;
+                }
+                replacement = seen;
             }
         });
     }
     let next = Arc::new(AtomicU64::new(1));
+    let enrollment = enrollment.map(Arc::new);
+    let config = Arc::new(config.clone());
+    let alias = Arc::new(alias.to_owned());
     while let Ok(mut stream) = listener.accept() {
         if active.load(Ordering::SeqCst) >= 64 {
             stream.shutdown();
             continue;
         }
         let (pending, in_flight, to_peer, next, active, last) = (pending.clone(), in_flight.clone(), to_peer.clone(), next.clone(), active.clone(), last.clone());
+        let (enrollment, config, alias, listener, generation, executable) =
+            (enrollment.clone(), config.clone(), alias.clone(), listener.clone(), generation.clone(), executable.clone());
         active.fetch_add(1, Ordering::SeqCst);
         thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
             if let Ok(Some(mut request)) = read_frame(&mut stream) {
                 if request["channel"] == "capabilities" {
-                    let _ = write_frame(&mut stream, &json!({"hello":1,"protocol":2,"streams":streams}));
+                    let _ = write_frame(&mut stream, &json!({"hello":1,"protocol":2,"streams":streams,
+                        "broker_generation":generation,"project_tools_transport":tools}));
+                } else if request["channel"] == "retire" {
+                    let replaced = executable.as_deref().and_then(crate::swarm::Executable::replacement).is_some();
+                    let newly_pinned = !tools && refresh::verified_peer(&config, &alias);
+                    let accepted = (replaced || newly_pinned) && request["broker_generation"] == json!(generation);
+                    if accepted { listener.close(); }
+                    let _ = write_frame(&mut stream, &json!({"retiring":accepted}));
+                } else if request["args"] == json!([enrollment::COMMAND]) {
+                    let wire = enrollment.as_ref().ok_or(crate::project_tool::Refusal::UnsupportedPeer)
+                        .and_then(|pair| enrollment::wire(&config, &alias, &pair.0, &pair.1, &bytes(&request["stdin"])));
+                    match wire {
+                        Ok(wire) => {
+                            let id = next.fetch_add(1, Ordering::SeqCst);
+                            let _ = relay_request(&mut stream,
+                                json!({"project_tools":"enroll","body":wire}),
+                                id, &pending, in_flight, to_peer);
+                        }
+                        Err(reason) => {
+                            let _ = write_frame(&mut stream, &json!({"code":0,
+                                "stdout":STANDARD.encode(json!({"refusal":reason}).to_string()),"stderr":""}));
+                        }
+                    }
                 } else {
+                    // Project control frames are made by the broker, not
+                    // forwarded from arbitrary local clients.
+                    if let Some(object) = request.as_object_mut() { object.remove("project_tools"); }
                     let id = next.fetch_add(1, Ordering::SeqCst);
                     if request["stream"] == true {
                         let _ = stream_client::relay(&mut stream, request, id, &pending, in_flight, to_peer, streams);
@@ -597,7 +752,8 @@ fn broker(config: &Config, alias: &str) -> Result<(), String> {
     }
     // Answers still on their way get a moment before ssh ends with this process.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while active.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+    while (active.load(Ordering::SeqCst) > 0 || !in_flight.lock().unwrap().is_empty())
+        && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
     }
     let _ = child.child.kill();

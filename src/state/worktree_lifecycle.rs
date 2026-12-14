@@ -119,6 +119,28 @@ fn owner_json(path: &Path) -> Verification<Option<Value>> {
         .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| OwnershipUnavailable))
         .transpose()
 }
+
+/// A present owner marker or receipt must satisfy the same ownership proof
+/// used by the lifecycle before granting a workspace.
+pub(super) fn workspace_owner(
+    state: &Path,
+    common: &Path,
+    path: &Path,
+    metadata: &Path,
+) -> Verification<Option<uuid::Uuid>> {
+    let receipt = receipt_path_in(state, common, path);
+    if owner_json(&receipt)?.is_none()
+        && owner_json(&metadata.join("zerus-owner.json"))?.is_none()
+    {
+        return Ok(None);
+    }
+    let owner = owned_receipt_with(&receipt, common, path, &|_| {
+        metadata.to_str().map(|path| path.as_bytes().to_vec()).ok_or(OwnershipUnavailable)
+    })?.ok_or(OwnershipUnavailable)?;
+    let id = owner["id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .filter(|id| !id.is_nil()).ok_or(OwnershipUnavailable)?;
+    Ok(Some(id))
+}
 fn owner_canonical(path: &Path) -> Verification<Option<PathBuf>> {
     match crate::platform::canonical(path) {
         Ok(path) => Ok(Some(path)),

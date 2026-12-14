@@ -175,6 +175,172 @@ fn an_unconfirmed_hand_off_is_never_sent_again() {
     assert!(!steps.iter().any(|s| matches!(s, Step::HandOut { .. })), "{steps:?}");
 }
 
+
+fn uncertain_qwen_handout() -> (Team, Seen, String) {
+    use crate::project_tool::team::{NativeRun, Selection, Worktree};
+    use crate::state::teams::project_workspace::RunReceipt;
+    let mut team = team();
+    team.id = uuid::Uuid::new_v4().to_string();
+    let recipient = SessionRef {
+        host: "peer".into(), name: "qwen/project/dev".into(),
+        run_id: "native-run".into(), conversation_id: "conversation".into(),
+    };
+    let mut found = session(&recipient.name, &recipient.run_id, true);
+    found.host = recipient.host.clone();
+    found.conversation_id = recipient.conversation_id.clone();
+    found.session_id = uuid::Uuid::new_v4().to_string();
+    let dev = team.members.iter_mut().find(|member| member.id == "dev").unwrap();
+    dev.agent = "qwen".into();
+    dev.state = MemberState::Active;
+    dev.computer = recipient.host.clone();
+    dev.session = Some(recipient.clone());
+    dev.project_tools = Some(Selection {
+        folder_id: "folder".into(), peer: uuid::Uuid::new_v4(),
+        worktree: Worktree::Existing { id: "tree".into() },
+    });
+    dev.project_tools_run = Some(RunReceipt::Granted { run: NativeRun {
+        session_id: found.session_id.clone(), name: recipient.name.clone(),
+        run_id: recipient.run_id.clone(), conversation_id: recipient.conversation_id.clone(),
+    }});
+    let task = team.task_mut(1).unwrap();
+    task.status = TaskStatus::Assigned;
+    let request = uuid::Uuid::new_v4().to_string();
+    task.attempts.push(Attempt { n: 1, id: request.clone(), member: "dev".into(), ..Default::default() });
+    reserve_handout_receipt(&mut team, "dev", &recipient, &request, "compact handout").unwrap();
+    let attempt = team.task_mut(1).unwrap().open_attempt_mut().unwrap();
+    attempt.state = AttemptState::Unconfirmed;
+    attempt.error = "timed out".into();
+    attempt.qwen_handout.as_mut().unwrap().check_at = 0.0;
+    (team, found, request)
+}
+
+fn qwen_proof(query: &Value) -> Value {
+    json!({"schema":1, "status":"submitted", "queued":false, "agent_id":"", "submitted_at":12.0,
+        "native":"qwen_prompt_hook", "proof":"original_receipt", "provider":"qwen",
+        "name":"qwen/project/dev", "request_id":query["request_id"], "message_request_id":query["message_request_id"],
+        "machine_id":query["expected_machine_id"], "session_id":query["expected_session_id"],
+        "run_id":query["expected_run_id"], "conversation_id":query["expected_conversation_id"],
+        "native_digest":query["native_digest"]})
+}
+
+#[test]
+fn scoped_qwen_late_proof_only_settles_the_original_submission_once() {
+    use sha2::{Digest, Sha256};
+    let (team, found, request) = uncertain_qwen_handout();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("teams.sqlite3");
+    let mut store = Store::open_at(&path, true).unwrap();
+    stored(&mut store, &team);
+    drop(store);
+    let mut store = Store::open_at(&path, true).unwrap();
+    let saved = store.load(&team.id).unwrap().unwrap();
+    let step = Step::CheckHandoutReceipt { task: 1, attempt: request.clone() };
+    assert!(steps(&saved, std::slice::from_ref(&found), now()).contains(&step));
+    let session = saved.member("dev").unwrap().session.as_ref().unwrap();
+    let prompt = hand_off_text_rules(&saved, saved.task(1).unwrap(), saved.task(1).unwrap().open_attempt().unwrap(),
+        "executor", "peer", "", "");
+    let query = json!({"team":team.id,"attempt":request});
+    assert!(prompt.contains(&format!("'{query}' | hgs team current --json")), "{prompt}");
+    let original = send_input(session, &request, "compact handout").to_string();
+    let expected = format!("{:x}", Sha256::digest(original.as_bytes()));
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = reads.clone();
+    set_fake_hgs(Some(Box::new(move |host, args, input| {
+        let query = input.unwrap();
+        assert_eq!(host, "peer");
+        assert_eq!(args, ["--expect-machine", query["expected_machine_id"].as_str().unwrap(),
+            "delivery", "receipt", "qwen/project/dev", "--json"]);
+        assert_eq!(query["native_digest"], expected);
+        counter.set(counter.get() + 1);
+        Ok(fake_output(0, &qwen_proof(query).to_string(), ""))
+    })));
+    run_step(&mut store, &saved, &step, "").unwrap();
+    run_step(&mut store, &saved, &step, "").unwrap();
+    set_fake_hgs(None);
+    let settled = store.load(&team.id).unwrap().unwrap();
+    let task = settled.task(1).unwrap();
+    assert_eq!(task.status, TaskStatus::InProgress);
+    assert_eq!(task.attempts.len(), 1);
+    assert_eq!(task.attempts[0].id, request);
+    assert_eq!(task.attempts[0].state, AttemptState::Delivered);
+    assert!(task.attempts[0].started_at.is_none());
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn scoped_qwen_late_proof_rejects_mismatches_and_bounds_reads_for_the_current_run() {
+    let (mut team, found, request) = uncertain_qwen_handout();
+    let receipt = team.task(1).unwrap().attempts[0].qwen_handout.as_deref().unwrap();
+    for field in ["schema", "status", "native", "proof", "queued", "name", "provider", "agent_id",
+        "submitted_at", "request_id", "message_request_id", "machine_id", "session_id", "run_id",
+        "conversation_id", "native_digest"] {
+        set_fake_hgs(Some(Box::new(move |_, _, input| {
+            let mut proof = qwen_proof(input.unwrap());
+            proof[field] = json!("mismatch");
+            Ok(fake_output(0, &proof.to_string(), ""))
+        })));
+        assert!(!qwen_submission(receipt, &request), "{field}");
+    }
+    set_fake_hgs(None);
+    let step = Step::CheckHandoutReceipt { task: 1, attempt: request.clone() };
+    let mut stale = found.clone();
+    stale.run_id = "different".into();
+    assert!(!steps(&team, &[stale], now()).contains(&step));
+    let mut status = json!(team);
+    crate::state::teams::commands::strip_stage_facts(&mut status);
+    assert!(status["tasks"][0]["attempts"][0].get("qwen_handout").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_at(&dir.path().join("teams.sqlite3"), true).unwrap();
+    stored(&mut store, &team);
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = reads.clone();
+    set_fake_hgs(Some(Box::new(move |_, args, _| {
+        assert_eq!(args[2], "delivery");
+        counter.set(counter.get() + 1);
+        Ok(fake_output(0, r#"{"status":"unknown"}"#, ""))
+    })));
+    for _ in 0..RECEIPT_READS {
+        run_step(&mut store, &team, &step, "").unwrap();
+        team = store.load(&team.id).unwrap().unwrap();
+        assert!(!steps(&team, std::slice::from_ref(&found), now()).contains(&step));
+        change(&mut store, &team.id, |team, _| {
+            team.task_mut(1).unwrap().attempts[0].qwen_handout.as_mut().unwrap().check_at = 0.0;
+            Ok(())
+        }).unwrap();
+    }
+    run_step(&mut store, &team, &step, "").unwrap();
+    assert_eq!(reads.get(), usize::from(RECEIPT_READS));
+    assert_eq!(store.load(&team.id).unwrap().unwrap().task(1).unwrap().attempts[0].state, AttemptState::Unconfirmed);
+    set_fake_hgs(None);
+}
+
+#[test]
+fn scoped_qwen_late_proof_never_overrides_the_owner_while_reading() {
+    let (team, _, request) = uncertain_qwen_handout();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("teams.sqlite3");
+    let mut store = Store::open_at(&path, true).unwrap();
+    stored(&mut store, &team);
+    let team_id = team.id.clone();
+    set_fake_hgs(Some(Box::new(move |_, args, input| {
+        assert_eq!(args[2], "delivery");
+        let mut concurrent = Store::open_at(&path, true).unwrap();
+        change(&mut concurrent, &team_id, |team, events| {
+            ops::apply(team, "check", &json!({"task":1, "outcome":"not_delivered"}),
+                &Actor::Human, &BTreeSet::new(), events)?;
+            Ok(())
+        }).unwrap();
+        Ok(fake_output(0, &qwen_proof(input.unwrap()).to_string(), ""))
+    })));
+    check_handout_receipt(&mut store, &team.id, 1, &request).unwrap();
+    set_fake_hgs(None);
+    let saved = store.load(&team.id).unwrap().unwrap();
+    let task = saved.task(1).unwrap();
+    assert_eq!(task.status, TaskStatus::Pending);
+    assert_eq!(task.attempts[0].state, AttemptState::Refused);
+    assert!(!event_kinds(&store, &team.id).iter().any(|event| event == "delivered"));
+}
+
 #[test]
 fn a_soft_dependency_starts_a_member_once_its_task_is_in_progress() {
     let mut team = team();

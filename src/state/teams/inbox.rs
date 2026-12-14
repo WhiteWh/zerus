@@ -644,6 +644,19 @@ pub(crate) fn all_items(team: &Team) -> Vec<Item> {
         .filter(|member| member.state != MemberState::Removed && !member.error.is_empty() && member.session.is_none())
     {
         let role = team.name_of(&member.id);
+        let reserved = member.project_tools.is_some()
+            && (!member.launch_id.is_empty() || member.project_tools_run.is_some());
+        let command = if reserved {
+            match &member.project_tools_run {
+                Some(super::project_workspace::RunReceipt::Blocked { retry_at: None, .. }) => {
+                    "Review the current run and its assigned worktree in Project tools > Session access, then retry the pending task.".into()
+                }
+                _ => "no action: the original Project Tools launch is reserved. Check its receipt before another launch.".into(),
+            }
+        } else {
+            format!("{} | hgs team relaunch --json",
+                json!({"request_id":PLACEHOLDER,"team":team.id,"member":member.id}))
+        };
         items.push(Item {
             subagents: Value::Null,
             kind: "member_error",
@@ -651,11 +664,12 @@ pub(crate) fn all_items(team: &Team) -> Vec<Item> {
             task: None,
             member: role.clone(),
             since: crate::state::now(),
-            summary: summary(&format!("{role} was not started: {}", member.error)),
-            command: format!(
-                "{} | hgs team relaunch --json",
-                json!({"request_id":PLACEHOLDER,"team":team.id,"member":member.id})
-            ),
+            summary: if reserved {
+                summary(&format!("{role} is waiting for Project Tools access: {}", member.error))
+            } else {
+                summary(&format!("{role} was not started: {}", member.error))
+            },
+            command,
             detail: member.error.clone(),
         });
     }
@@ -2782,6 +2796,23 @@ mod tests {
         let found = items.iter().find(|item| item["kind"] == "findings").unwrap();
         assert_eq!(found["count"], 1);
         assert!(found["summary"].as_str().unwrap_or_default().contains("1 findings deferred"));
+    }
+
+    #[test]
+    fn a_reserved_project_launch_does_not_offer_a_duplicate_relaunch() {
+        let mut team = team();
+        let dev = team.members.iter_mut().find(|member| member.id == "dev").unwrap();
+        dev.session = None;
+        dev.error = "Waiting for the original launch".into();
+        dev.launch_id = uuid::Uuid::new_v4().to_string();
+        dev.project_tools = Some(crate::project_tool::team::Selection {
+            folder_id: "fixture".into(),
+            peer: uuid::Uuid::new_v4(),
+            worktree: crate::project_tool::team::Worktree::Create,
+        });
+        let found = items(&team).into_iter().find(|item| item.kind == "member_error").unwrap();
+        assert!(!found.command.contains("relaunch"));
+        assert!(found.summary.contains("Project Tools"));
     }
 
     #[test]

@@ -17,8 +17,8 @@ export type MemberStateColor = "info" | "warn" | "danger" | "muted" | "dim";
 
 export function memberStateColor(kind: string): MemberStateColor {
   if (["working", "sent", "submitted", "in_review", "in_test", "planning"].includes(kind)) return "info";
-  if (["stuck", "no_report", "input_blocked", "asking"].includes(kind)) return "warn";
-  if (["answer", "failed", "unconfirmed"].includes(kind)) return "danger";
+  if (["stuck", "no_report", "input_blocked", "asking", "stopped", "catalog_busy", "project_setup", "worktree_conflict", "project_unknown"].includes(kind)) return "warn";
+  if (["answer", "failed", "unconfirmed", "access_missing"].includes(kind)) return "danger";
   if (["paused", "offline", "removed"].includes(kind)) return "muted";
   return "dim";
 }
@@ -70,6 +70,46 @@ function make(kind: string, text: string, short: string, tone: Tone, task = 0, p
   return { kind, text, short, tone, task, problem, icon: icon ?? ICONS[tone] };
 }
 
+/** Task #41: the core's project readiness stage, or "" for a legacy view. */
+export type ProjectStage = NonNullable<TeamMemberView["project_workspace"]>["stage"] | "";
+
+const PROJECT_STAGE_LABELS: Record<string, string> = {
+  paused: "Paused",
+  stopped: "Stopped",
+  catalog: "Catalog busy",
+  setup: "Project setup",
+  worktree: "Worktree conflict",
+  launch: "Launch pending",
+  access: "Access missing",
+  ready: "Ready",
+  unknown: "State unknown",
+};
+
+/** The stage word the card and its tests read; "" for an older daemon. */
+export function projectStageLabel(stage?: string): string {
+  const label = PROJECT_STAGE_LABELS[stage ?? ""];
+  return label ? tr(label) : "";
+}
+
+/** The session's own state, kept beside the project stage. */
+export function projectSessionState(member: TeamMemberView, stage?: string): "paused" | "stopped" | "live" | "none" | "unknown" {
+  if (member.state === "paused" || stage === "paused") return "paused";
+  if (stage === "stopped" || (member.session && member.live === false)) return "stopped";
+  if (!member.session) return "none";
+  if (member.live === true) return "live";
+  return "unknown";
+}
+
+export function projectSessionLabel(member: TeamMemberView, stage?: string): string {
+  switch (projectSessionState(member, stage)) {
+    case "paused": return tr("Session paused");
+    case "stopped": return tr("Session stopped");
+    case "live": return tr("Session live");
+    case "none": return tr("Not started");
+    default: return tr("Session state unknown");
+  }
+}
+
 /** One member's state as its row shows it (Qt's memberStatus). */
 export function memberStatus(team: TeamView, member: TeamMemberView, live: MemberLive = NO_LIVE): MemberStatus {
   const session = !!member.session;
@@ -83,6 +123,20 @@ export function memberStatus(team: TeamView, member: TeamMemberView, live: Membe
       : make("not_created", tr("Created on approval"), tr("Planned"), "dim");
   }
   if (member.state === "removed") return make("removed", tr("Removed"), tr("Removed"), "dim");
+  // Task #41: the project stage names the exact blocker before the generic
+  // Failed/Offline words; a paused project member stays Paused even with an
+  // old error. A plain member keeps the pre-#41 order (Failed, Not started,
+  // then Paused).
+  const stage = member.project_workspace?.stage ?? "";
+  if (member.state === "paused" && stage) return make("paused", tr("Paused"), tr("Paused"), "muted");
+  if (stage === "paused") return make("paused", tr("Paused"), tr("Paused"), "muted");
+  if (stage === "stopped") return make("stopped", tr("Stopped"), tr("Stopped"), "warn", 0, true, "pause");
+  if (stage === "catalog") return make("catalog_busy", tr("Catalog busy"), tr("Catalog busy"), "warn", 0, true, "clock");
+  if (stage === "setup") return make("project_setup", tr("Project setup"), tr("Setup"), "warn", 0, true, "wrench");
+  if (stage === "worktree") return make("worktree_conflict", tr("Worktree conflict"), tr("Worktree"), "warn", 0, true, "wrench");
+  if (stage === "access") return make("access_missing", tr("Access missing"), tr("Access"), "danger", 0, true, "circle-alert");
+  if (stage === "unknown") return make("project_unknown", tr("Project state unknown"), tr("Unknown"), "warn", 0, true, "circle-alert");
+  if (stage === "launch") return make("launch_pending", tr("Launch pending"), tr("Launch"), "dim", 0, false, "hourglass");
   if (member.error) return make("failed", tr("Failed to start"), tr("Failed"), "danger", 0, true);
   if (!session) {
     return team.status === "running" || team.status === "paused"

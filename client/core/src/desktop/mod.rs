@@ -104,6 +104,11 @@ pub struct Hello {
 }
 impl Hello {
     pub fn identity_matches(&self, nonce: &str, configuration: &str) -> bool {
+        self.matches_without_source_state(nonce, configuration)
+            && self.build.source_dirty == Some(false)
+    }
+
+    fn matches_without_source_state(&self, nonce: &str, configuration: &str) -> bool {
         self.abi == ABI
             && self.version == 1
             && canonical_uuid(nonce)
@@ -125,7 +130,6 @@ impl Hello {
                 .source_commit
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && self.build.source_dirty == Some(false)
     }
 }
 

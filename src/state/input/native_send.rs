@@ -675,6 +675,117 @@ mod tests {
         // any gate also fails this guard. before_input owns the common
         // post-publication refusal persistence for both kinds of gate.
         let mut original = format!("fn submit_core({body}");
+        // Project the exact Queue wait and Qwen focus, delivery and leftover
+        // guards back to their upstream forms before applying the existing seal.
+        for (now, before) in [
+            (r#"        let native_wait = (mode == SendMode::DesktopNativeAccept && waiting)
+            || mode.waits_for_previous_input(name, &gate);
+"#, r#"        let native_wait = mode == SendMode::DesktopNativeAccept
+            && (waiting || matches!(gate, Gate::PendingInput(_)));
+"#),
+            (r#"    if let Err(gate) = mode.check_send_gate(&record) {
+        // Only an admitted ordinary send may refocus. Readiness probes,
+        // terminal actions and approval routing must stay observation-only.
+        let restore = cfg!(windows) && mode == SendMode::Ordinary && !typed
+            && matches!(origin, Origin::Person | Origin::Held)
+            && matches!(gate, Gate::Waiting { dialog: None, .. })
+            && record["agent"] == "qwen" && request.expected_compaction_id.is_empty();
+        let Some(row) = restore.then(|| qwen::unfocused_prompt(&record, backend::current())).flatten() else {
+            return Err(gated(typed, gate));
+        };
+        if retain_refusal {
+            refusal::prepare(&witness(String::new(), false, None)).map_err(unknown)?;
+        }
+        typed = true;
+        qwen::restore_focus(&record, backend::current(), row).map_err(unknown)?;
+        let current = checked_record_gate(name, &request, &mut process, mode).map_err(|gate| gated(typed, gate))?;
+        if qwen::binding(&current) != qwen::binding(&record) || !qwen::focus_eligible(&current) {
+            return Err(unknown("Qwen changed while refocusing. Nothing was pasted.".into()));
+        }
+        mode.check_send_gate(&current).map_err(|gate| gated(typed, gate))?;
+        record = current;
+    }
+"#, "    mode.check_send_gate(&record).map_err(|gate| gated(typed, gate))?;\n"),
+            (r#"    let qwen_send = agent == "qwen";
+    if qwen_send {
+        receipt["qwen_binding"] = qwen::binding(&record);
+    }
+"#, ""),
+            (r#"    if qwen_send {
+        record["qwen_input_request"] = json!(request_id);
+    }
+"#, ""),
+            ("    let native = qwen_send || settle::applies(string(&record, \"agent\"));\n", "    let native = settle::applies(string(&record, \"agent\"));\n"),
+            ("    let mut transcript = (!qwen_send && native).then(|| settle::Transcript::of(&record)).flatten();\n", "    let mut transcript = native.then(|| settle::Transcript::of(&record)).flatten();\n"),
+            (r#"                if qwen_send {
+                    return Err("Qwen's composer could not be verified empty right before the paste".into());
+                }
+"#, ""),
+            (r#"        if qwen_send {
+            checked_terminal(&record, true)?;
+        }
+"#, ""),
+            (r#"        if qwen_send {
+            receipt["qwen_pasted_at"] = json!(pasted_at);
+            receipt_index::persist(&receipt_path, &receipt)?;
+        }
+"#, ""),
+            (r#"                    if qwen_send {
+                        return "Qwen did not show the complete pasted message; no Enter was pressed".to_string();
+                    }
+"#, ""),
+            (r#"        if qwen_send && !qwen::still_pasted(&record, terminal, &pasted) {
+            return Err("Qwen's composer changed after the paste; no Enter was pressed".into());
+        }
+"#, ""),
+            (r#"        if qwen_send {
+            receipt["qwen_enter_at"] = json!(enter_at);
+            receipt_index::persist(&receipt_path, &receipt)?;
+        }
+"#, ""),
+            (r#"        if qwen_send {
+            if let Some(accepted) = qwen::submitted(&receipt_path) {
+                end_typing(name, &record, &request_id, submitted_at, true);
+                crate::analytics::adapters::delivery(&root, &record, &accepted, crate::analytics::adapters::Delivery::Submitted);
+                return Ok(accepted);
+            }
+        }
+"#, ""),
+            ("        if !qwen_send && pasted_draft.is_none() && error.contains(\"no Enter was pressed\") {\n", "        if pasted_draft.is_none() && error.contains(\"no Enter was pressed\") {\n"),
+            (r#"        if qwen_send {
+            if receipt["qwen_pasted_at"].is_number() {
+                if let Some(hash) = qwen::remaining_draft(name, &receipt, terminal, &pasted) {
+                    record_unsent_paste(name, &receipt_path, &mut receipt, &request_id, &hash);
+                }
+            }
+        } else if let Some(hash) = &pasted_draft {
+"#, "        if let Some(hash) = &pasted_draft {\n"),
+            (r#"    if qwen_send {
+        drop(guard.take());
+        qwen::wait(&receipt_path, deadline);
+        let _guard = lock(None).map_err(unknown)?;
+        let accepted = qwen::submitted(&receipt_path);
+        end_typing(name, &record, &request_id, submitted_at, accepted.is_some());
+        if let Some(accepted) = accepted {
+            crate::analytics::adapters::delivery(&root, &record, &accepted, crate::analytics::adapters::Delivery::Submitted);
+            return Ok(accepted);
+        }
+        if let Some(hash) = qwen::remaining_draft(name, &receipt, terminal, &pasted) {
+            if pasted_draft.as_deref() == Some(hash.as_str()) {
+                record_unsent_paste(name, &receipt_path, &mut receipt, &request_id, &hash);
+            }
+        }
+        return Err(uncertain(&mut receipt, qwen::UNCERTAIN.into(), None));
+    }
+"#, ""),
+            (r#"    if record["agent"] == "qwen" {
+        return Err(qwen::WAITING.into());
+    }
+"#, ""),
+        ] {
+            assert_eq!(original.matches(now).count(), 1, "{now}");
+            original = original.replacen(now, before, 1);
+        }
         // Project only the exact additional Clear checks and scoped receipt
         // fields away before checking the pre-existing input body's seal.
         for addition in [

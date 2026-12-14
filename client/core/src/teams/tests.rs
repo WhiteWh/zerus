@@ -407,6 +407,29 @@ fn one_task_read_validates_its_identity_and_bounds_the_projected_report() {
 }
 
 #[test]
+fn report_review_checks_the_result_identity_and_artifact_bytes() {
+    use sha2::{Digest, Sha256};
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let result = uuid::Uuid::new_v4().to_string();
+    let read = TeamRead::ReviewResult {
+        team: TEAM.into(), task: 7, attempt: attempt.clone(), result: result.clone(),
+        kind: "artifact".into(), artifact: Some("fixture.bin".into()),
+    };
+    assert_eq!(invocation(&ComputerId::local(), &read).unwrap().args, ["team","result","--json"]);
+    let value = json!({"status":"ok","team":TEAM,"task":7,"attempt":attempt,"result":result,
+        "artifact":{"path":"fixture.bin","bytes":3,"sha256":format!("{:x}",Sha256::digest(b"abc"))},
+        "data_base64":"YWJj"});
+    let receipt = decode(&read, exit(&value)).unwrap();
+    assert_eq!(super::read::review_artifact(&receipt).unwrap(), b"abc");
+    let mut wrong = value.clone();
+    wrong["attempt"] = json!(uuid::Uuid::new_v4().to_string());
+    assert!(decode(&read, exit(&wrong)).is_err());
+    wrong = value;
+    wrong["data_base64"] = json!("eHl6");
+    assert!(super::read::review_artifact(&wrong).is_err());
+}
+
+#[test]
 fn task_40_status_carries_held_tasks_pipelines_widenings_and_sub_teams() {
     let status = json!({"id":"t1","name":"Checkout","status":"planning","lead":"lead",
         "members":[{"id":"lead","role":"Lead"},{"id":"api","role":"Backend","profile_widening":{"from":"auto","to":"bypass"}}],
@@ -682,6 +705,8 @@ fn replies(read: &TeamRead) -> Value {
         TeamRead::List => fixture("list"),
         TeamRead::Status { .. } => fixture("status"),
         TeamRead::Task { task, .. } => json!({"id":task}),
+        TeamRead::ReviewResult { team, task, attempt, result, .. } =>
+            json!({"status":"ok","team":team,"task":task,"attempt":attempt,"result":result}),
         TeamRead::Events { before: None, .. } => fixture("events"),
         TeamRead::Events {
             before: Some(_), ..
@@ -2100,6 +2125,19 @@ fn task_199_builds_are_read_and_bounded() {
     let remote=view::builds("t1",&json!({"deliveries":deliveries}));
     assert_eq!(remote.deliveries.len(),20);
     assert_eq!(remote.deliveries[0].phase,"unknown");
+    let job = "951bb217-da64-4ef2-8ca5-3fffedaa78ef";
+    let attempt = "9f62c087-7173-43f9-8fbb-032e69cc9954";
+    let activity = view::builds("t1", &json!({"project_activity":{
+        "jobs":vec![json!({"id":job,"attempt":attempt,"kind":"registered","run":"exact-run",
+            "tail":"x".repeat(5000),"cancellable":true});40],
+        "blockers":[{"status":"owner","attempt":attempt,"label":"editor"}]
+    }}));
+    assert_eq!(activity.project_activity.jobs.len(),32);
+    assert_eq!(activity.project_activity.jobs[0].tail.len(),4000);
+    assert_eq!(activity.project_activity.jobs[0].attempt,attempt);
+    let cancel = super::action::TeamAction::ProjectJobCancel { job:job.into(),attempt:attempt.into(),label:"Build editor".into() };
+    cancel.check().unwrap();
+    assert!(cancel.confirmation("Fixture").is_some());
     let empty = view::builds("t1", &json!({"folders":[]}));
     assert!(!empty.enabled && empty.folders.is_empty() && empty.deliveries.is_empty());
 }

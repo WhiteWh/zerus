@@ -17,6 +17,33 @@ fn a_profile_launch_puts_the_mode_after_the_separator() {
 }
 
 #[test]
+fn qwen_team_startup_prompt_keeps_the_session_interactive() {
+    let mut team = team();
+    let member = team.members.iter_mut().find(|member| member.id == "dev").unwrap();
+    member.agent = "qwen".into();
+    let args = launch_args(&team, team.member("dev").unwrap(), "E:/Work/Zerus");
+    let separator = args.iter().position(|arg| arg == "--").unwrap();
+    let prompt_flag = args.iter().position(|arg| arg == "--prompt-interactive").unwrap();
+    assert!(prompt_flag > separator);
+    assert_eq!(prompt_flag + 2, args.len());
+    assert!(args[prompt_flag + 1].ends_with("reply only: Ready."));
+}
+
+#[test]
+fn team_listing_uses_the_configured_peer_alias() {
+    let listing = json!([
+        {"host":"local", "peer_alias":"unused", "sessions":[{"name":"codex/local/lead"}]},
+        {"host":"example", "peer_alias":"example-peer", "sessions":[{"name":"qwen/Sample/member"}]},
+        {"host":"legacy-peer", "sessions":[{"name":"qwen/Legacy/member"}]},
+        {"host":"unreachable", "peer_alias":"offline-peer", "ok":false, "sessions":[]},
+    ]);
+    let sessions = seen(&listing);
+    assert_eq!(sessions.iter().map(|session| session.host.as_str()).collect::<Vec<_>>(),
+        ["", "example-peer", "legacy-peer"]);
+    assert_eq!(listed_hosts(&listing), BTreeSet::from(["".into(), "example-peer".into(), "legacy-peer".into()]));
+}
+
+#[test]
 fn one_worker_and_one_listing_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker.lock");
@@ -31,6 +58,78 @@ fn one_worker_and_one_listing_at_a_time() {
     });
     assert_eq!(first, Some(2));
     assert!(listing(|| 3).is_some());
+}
+
+#[test]
+fn app_open_waits_for_the_retiring_lock_then_starts_one_successor() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = WorkerFiles::new(dir.path().to_owned());
+    let lock = dir.path().join("worker.lock");
+    let mut retiring = worker_lock(&lock).unwrap();
+    assert!(retiring.is_some());
+    files.start();
+    files.request_stop(std::process::id());
+    let mut waits = 0;
+    let mut starts = 0;
+    handover_on_open(&files, Instant::now() + Duration::from_secs(15), |_| {
+        waits += 1;
+        match waits {
+            1 => files.finish("stop requested"),
+            2 => assert!(crate::status::locked(&lock), "the watchdog may have cleared only the PID files"),
+            3 => drop(retiring.take()),
+            _ => panic!("worker handover did not observe the lock release"),
+        }
+    }, || Ok(true), || {
+        let _successor = worker_lock(&lock)?.expect("the old worker must have released its lock");
+        starts += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!((waits, starts), (3, 1));
+}
+
+#[test]
+fn app_open_respects_a_healthy_worker_quit_and_inactive_teams() {
+    for case in ["healthy", "new owner", "quit", "no work"] {
+        let dir = tempfile::tempdir().unwrap();
+        let files = WorkerFiles::new(dir.path().to_owned());
+        let lock = dir.path().join("worker.lock");
+        let mut owner = worker_lock(&lock).unwrap();
+        assert!(owner.is_some());
+        if case == "healthy" {
+            files.start();
+            files.request_stop(0); // An earlier worker's request.
+        }
+        let mut waits = 0;
+        handover_on_open(&files, Instant::now() + Duration::from_secs(15), |_| {
+            waits += 1;
+            assert_eq!(waits, 1, "{case}");
+            match case {
+                "new owner" => files.start(),
+                "quit" => fs::write(dir.path().join("app-closed"), b"").unwrap(),
+                "no work" => drop(owner.take()),
+                _ => panic!("a healthy worker is already running"),
+            }
+        }, || {
+            assert_eq!(case, "no work");
+            Ok(false)
+        }, || panic!("must not launch for {case}")).unwrap();
+        assert_eq!(waits, usize::from(case != "healthy"));
+    }
+}
+
+#[test]
+fn a_stalled_worker_lock_times_out_without_cleanup_or_another_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = WorkerFiles::new(dir.path().to_owned());
+    let lock = dir.path().join("worker.lock");
+    let _owner = worker_lock(&lock).unwrap().unwrap();
+    files.start();
+    fs::remove_file(files.heartbeat_file()).unwrap();
+    let error = handover_on_open(&files, Instant::now(), |_| panic!("deadline elapsed"),
+        || Ok(true), || panic!("never launch through an occupied lock")).unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert_eq!(files.pid(), Some(std::process::id()));
+    assert!(crate::status::locked(&lock));
 }
 
 #[test]

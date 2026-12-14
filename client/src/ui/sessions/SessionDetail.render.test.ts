@@ -39,6 +39,7 @@ vi.mock("../../bridge", async (original) => {
     ...bridge,
     composerEdit: withDesktop(bridge.composerEdit), sendMessage: withDesktop(bridge.sendMessage),
     composerRemoveWaiting: withDesktop(bridge.composerRemoveWaiting),
+    composerConfirmWaiting: withDesktop(bridge.composerConfirmWaiting),
     composerDismissCompactionNotice: withDesktop(bridge.composerDismissCompactionNotice),
     runAction: withDesktop(bridge.runAction),
     queueSendNow: withDesktop(bridge.queueSendNow), localRetry: withDesktop(bridge.localRetry),
@@ -599,10 +600,15 @@ it.each(["en", "ru"] as const)("uses the same single Send for click and Enter in
   vi.mocked(bridge.composerOpen).mockImplementation(async (s) => s?.key === `run:${row.run_id}` ? initial : null);
   const commands: string[] = [];
   const removals: Array<Record<string, unknown> | undefined> = [];
+  const confirmations: Array<Record<string, unknown> | undefined> = [];
   let removedView: ComposerView | undefined;
   const localQueue: NonNullable<ComposerView["waiting_in_zerus"]> = [];
   transport.composer = (name, args) => {
     commands.push(name);
+    if (name === "composer_confirm_waiting") {
+      confirmations.push(args);
+      return { ...initial, text_epoch: 4, waiting_in_zerus: [...localQueue] };
+    }
     if (name === "composer_remove_waiting") {
       removals.push(args);
       return removedView;
@@ -664,6 +670,21 @@ it.each(["en", "ru"] as const)("uses the same single Send for click and Enter in
   expect(firstTime.textContent).toContain("14:08:09");
   expect(waitingRows()[1].querySelector("time")?.textContent).toContain("14:08:10");
   expect(waitingRows()[2].querySelector("time")).toBeNull();
+  const approve = () => host.querySelectorAll<HTMLButtonElement>("[data-confirm-waiting]");
+  expect(approve()).toHaveLength(0);
+  receive({ ...emptyBatch(), composer: { ...initial, text_epoch: 4,
+    waiting_in_zerus: localQueue.map(entry => ({ ...entry, requires_confirmation: true })) } });
+  await vi.waitFor(() => expect(approve()).toHaveLength(1));
+  expect(approve()[0].dataset.confirmWaiting).toBe(localQueue[0].request_id);
+  expect(approve()[0].textContent).toBe(lang === "ru" ? "Подтвердить отправку" : "Confirm send");
+  expect(waitingRows()[0].querySelector(".act-inbox-hint")?.textContent).toContain("15");
+  expect(confirmations).toHaveLength(0);
+  approve()[0].click();
+  await vi.waitFor(() => expect(approve()).toHaveLength(0));
+  expect(confirmations).toEqual([{ handle: initial.handle, request_id: localQueue[0].request_id }]);
+  expect(commands.filter(name => name === "send_message")).toHaveLength(3);
+  expect(commands).not.toContain("queue_send_now");
+  expect(visibleOrder()).toEqual(localQueue.map(item => `item-local-${item.request_id}`));
   expect(waitingRows()[0].querySelector(".act-stamp")?.textContent?.trim()).toBe(lang === "ru" ? "В очереди Zerus" : "Queued in Zerus");
   expect(host.querySelector(".cmp-draft-status summary")).toBeNull();
   expect(host.querySelector(".cmp-hint")).toBeNull();

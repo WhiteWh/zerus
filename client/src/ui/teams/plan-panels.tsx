@@ -1,9 +1,9 @@
-import { For, Show, createEffect, createSignal, on, untrack } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, untrack } from "solid-js";
 import type { JSX } from "solid-js";
 import { tr } from "../../i18n";
 import { Icon } from "../lib/icons";
 import { PROFILE_PREVIEW_ROWS, profileSectionFolded, setProfileSectionFolded, type ProfileSection } from "../../store/profileSections";
-import type { TeamBuildItem, TeamBuildsView, TeamProfileRole, TeamProfileView, TeamTestsView, TeamTimelineView, TeamView, TimelineLane } from "../../types";
+import type { TeamBuildItem, TeamBuildsView, TeamProjectActivityItem, TeamProfileRole, TeamProfileView, TeamTestsView, TeamTimelineView, TeamView, TimelineLane } from "../../types";
 import { createTimelineReads, defaultPhase, scopeChoices } from "./timeline";
 import type { PlacedNode } from "./plan";
 import { KIND_STYLES, keyName, lossKey, styleOf, swatchBackground } from "./profile-palette";
@@ -795,9 +795,78 @@ function seconds(value: number): string {
  * folders, what builds, waits and finished. Task #462 (owner, package 168): its
  * own plan mode, with Qt's building and waiting counts (TeamTests.cpp:674-690).
  */
-export function BuildsPanel(props: { builds?: TeamBuildsView | null; error?: string }): JSX.Element {
-  const building = () => (props.builds?.folders ?? []).reduce((total, folder) => total + folder.build_folders.reduce((sum, group) => sum + group.running.length, 0), 0);
-  const waiting = () => (props.builds?.folders ?? []).reduce((total, folder) => total + folder.build_folders.reduce((sum, group) => sum + group.queue.length, 0), 0);
+function ProjectActivityRow(props: {
+  item: TeamProjectActivityItem; blocker?: boolean;
+  onTask?: (id: number) => void;
+  onCancel?: (job: TeamProjectActivityItem) => Promise<string>;
+}): JSX.Element {
+  const [cancelling, setCancelling] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const cancel = async () => {
+    if (cancelling() || !props.onCancel) return;
+    setCancelling(true);
+    try { setError(await props.onCancel(props.item)); }
+    catch (cause) { setError(String(cause)); }
+    finally { setCancelling(false); }
+  };
+  const labels = () => ({
+    accepted: tr("Queued"), queued: tr("Queued"), running: tr("Running"), completed: tr("Completed"),
+    failed: tr("Failed"), cancelled: tr("Cancelled"), refused: tr("Refused"), unknown: tr("Outcome unknown"),
+    owner: tr("Needs your confirmation"), blocked: tr("Blocked"),
+    ran: props.item.exit === 0 ? tr("Completed") : tr("Failed"),
+  }) as Record<string, string>;
+  return <article class="pm-queue pm-project-activity" data-project-activity={props.item.kind} data-status={props.item.status}>
+    <div class="row">
+      <strong>{props.item.label}</strong>
+      <span>{props.item.member}</span>
+      <Show when={props.item.task}><button type="button" class="btn ghost small" onClick={() => props.onTask?.(props.item.task)}>
+        {tr("Task #%1", props.item.task)}
+      </button></Show>
+      <span class="pm-note">{labels()[props.item.status] ?? props.item.status}</span>
+      <Show when={props.item.exit !== null}><span class="mono">{tr("Exit %1", props.item.exit!)}</span></Show>
+    </div>
+    <Show when={props.item.reason}><p class="pm-note">{props.item.reason}</p></Show>
+    <Show when={props.blocker}>
+      <p>{props.item.status === "owner" ? tr("Answer the native dialog on %1", props.item.computer)
+        : tr("Check Project Tools on %1", props.item.computer)}</p>
+      <p class="mono">{props.item.checkout}</p>
+    </Show>
+    <Show when={props.item.cancel_requested}><p class="pm-note">{tr("Cancellation requested")}</p></Show>
+    <Show when={props.onCancel && props.item.kind === "registered" && props.item.cancellable}>
+      <button type="button" class="btn small" disabled={cancelling()} onClick={() => void cancel()}>{tr("Cancel job")}</button>
+    </Show>
+    <Show when={error()}><p role="alert" class="danger">{error()}</p></Show>
+    <details>
+      <summary>{props.item.tail ? tr("Details and log") : tr("Details")}</summary>
+      <dl>
+        <dt>{tr("Computer")}</dt><dd>{props.item.computer}</dd>
+        <dt>{tr("Checkout")}</dt><dd class="mono">{props.item.checkout}</dd>
+        <dt>{tr("Attempt")}</dt><dd class="mono">{props.item.attempt}</dd>
+        <dt>{tr("Agent run")}</dt><dd class="mono">{props.item.run}</dd>
+        <Show when={props.item.revision}><dt>{tr("Revision")}</dt><dd class="mono">{props.item.revision}</dd></Show>
+      </dl>
+      <Show when={props.item.tail}><pre class="pm-project-log">{props.item.tail}</pre></Show>
+    </details>
+  </article>;
+}
+
+function ProjectActivityRows(props: { rows: TeamProjectActivityItem[]; blocker?: boolean;
+  onTask?: (id: number) => void; onCancel?: (job: TeamProjectActivityItem) => Promise<string> }): JSX.Element {
+  const keyed = createMemo(() => new Map(props.rows.map((row) => [JSON.stringify([row.member, row.attempt, row.kind, row.id]), row])));
+  return <For each={[...keyed().keys()]}>{(key) => {
+    const initial = keyed().get(key)!;
+    return <ProjectActivityRow item={keyed().get(key) ?? initial} blocker={props.blocker}
+      onTask={props.onTask} onCancel={props.onCancel} />;
+  }}</For>;
+}
+
+export function BuildsPanel(props: { builds?: TeamBuildsView | null; error?: string; onTask?: (id: number) => void;
+  onCancelProjectJob?: (job: TeamProjectActivityItem) => Promise<string> }): JSX.Element {
+  const projectJobs = () => props.builds?.project_activity?.jobs ?? [];
+  const building = () => projectJobs().filter((job) => job.status === "running").length
+    + (props.builds?.folders ?? []).reduce((total, folder) => total + folder.build_folders.reduce((sum, group) => sum + group.running.length, 0), 0);
+  const waiting = () => projectJobs().filter((job) => job.status === "queued" || job.status === "accepted").length
+    + (props.builds?.folders ?? []).reduce((total, folder) => total + folder.build_folders.reduce((sum, group) => sum + group.queue.length, 0), 0);
   const line = (item: TeamBuildItem, kind: "running" | "queue" | "recent") => (
     <div class={`pm-queue pm-build pm-build-${kind}`} data-member={item.member}>
       <b>{item.member}</b>
@@ -821,6 +890,18 @@ export function BuildsPanel(props: { builds?: TeamBuildsView | null; error?: str
   );
   return (
     <div class="pm-builds" data-builds>
+      <Show when={(props.builds?.project_activity?.blockers.length ?? 0) > 0}>
+        <section aria-label={tr("Project blockers")}>
+          <h3>{tr("Project blockers")}</h3>
+          <ProjectActivityRows rows={props.builds?.project_activity?.blockers ?? []} blocker onTask={props.onTask} />
+        </section>
+      </Show>
+      <Show when={(props.builds?.project_activity?.jobs.length ?? 0) > 0}>
+        <section aria-label={tr("Project jobs")}>
+          <h3>{tr("Project jobs")}</h3>
+          <ProjectActivityRows rows={props.builds?.project_activity?.jobs ?? []} onTask={props.onTask} onCancel={props.onCancelProjectJob} />
+        </section>
+      </Show>
       <Show when={(props.builds?.deliveries?.length ?? 0) > 0}>
         <section data-artifact-deliveries>
           <h3>{tr("Remote artifact tests")}</h3>

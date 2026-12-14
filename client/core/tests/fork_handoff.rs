@@ -36,6 +36,12 @@ fn act_as_build() -> bool {
     if !exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("hgs-tray.exe")) {
         return false;
     }
+    static BECOME_BUILD: std::sync::Once = std::sync::Once::new();
+    BECOME_BUILD.call_once(|| run_stub(&exe));
+    true
+}
+
+fn run_stub(exe: &Path) -> ! {
     let folder = exe.parent().unwrap().to_path_buf();
     let mode = std::fs::read_to_string(folder.join("stub-mode")).unwrap_or_default();
     if mode.trim() == "exit" {
@@ -44,6 +50,39 @@ fn act_as_build() -> bool {
     // No console window stays open for the build.
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     let _ = std::fs::write(folder.join("stub.pid"), std::process::id().to_string());
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        if let Ok(records) = std::fs::read(local.join("fixture-catalog.json")) {
+            std::fs::write(folder.join("fixture-presented.json"), &records).unwrap();
+            let actual: serde_json::Value = serde_json::from_slice(&records).unwrap();
+            assert_eq!(actual["projects"][0]["id"], "fixture-project");
+            assert_eq!(actual["sessions"][0]["run_id"], "fixture-run");
+            if let Some(nonce) = std::env::var_os("ZERUS_WINDOWS_UPDATE_PROOF") {
+                let log = local.join("hgdev/hgs-tray/hgs-tray.log");
+                std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().append(true).create(true).open(log).unwrap();
+                if mode.trim() == "recovery" {
+                    // A second helper must still be excluded while the candidate
+                    // holds its files and the first helper may need to roll back.
+                    let root = local.parent().unwrap();
+                    let lock = if root.join("current").exists() { ".update.lock" } else { "app.update.lock" };
+                    if std::fs::File::open(root.join(lock)).is_err_and(|e| e.raw_os_error() == Some(32)) {
+                        std::fs::write(local.join("locked-during-recovery"), b"held").unwrap();
+                    }
+                    // A legacy first-live line and a long-lived recovery window
+                    // cannot substitute for the original launch's qualified receipt.
+                    writeln!(file,"1 zerus-client: startup pid={} outcome=phase reason=first_live_catalog detail=at_ms=1",std::process::id()).unwrap();
+                } else {
+                    writeln!(file,"1 zerus-client: startup pid={} outcome=qualified reason=owned_live_catalog detail={}",std::process::id(),nonce.to_string_lossy()).unwrap();
+                }
+            }
+        }
+    }
+    if mode.trim() == "recovery" {
+        std::thread::sleep(Duration::from_secs(17));
+        std::process::exit(4);
+    }
     std::thread::sleep(Duration::from_secs(120));
     std::process::exit(0);
 }
@@ -96,9 +135,21 @@ fn running(folder: &Path) -> Option<u32> {
 
 fn stop(folder: &Path) {
     if let Some(pid) = std::fs::read_to_string(folder.join("stub.pid")).ok().and_then(|text| text.trim().parse::<u32>().ok()) {
-        let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        // The folder is free once the process is gone.
-        std::thread::sleep(Duration::from_millis(500));
+        if let Ok(original) = zerus_client_core::desktop::windows::process::Original::open(pid) {
+            let expected = std::fs::canonicalize(folder.join("hgs-tray.exe")).unwrap();
+            let observed = std::fs::canonicalize(&original.image).ok();
+            if original.own && original.current()
+                && observed.as_ref().is_some_and(|image| image.as_os_str().eq_ignore_ascii_case(expected.as_os_str()))
+            {
+                // Retain the original kernel object while taskkill addresses its PID.
+                let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let until = Instant::now() + Duration::from_secs(3);
+                while !original.exited() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(original.exited(), "the original disposable process did not exit");
+            }
+        }
     }
     let _ = std::fs::remove_file(folder.join("stub.pid"));
 }
@@ -189,10 +240,24 @@ fn helper_windows(helper: u32, root: &Path) -> Vec<String> {
 /// no window of the helper or of the builds it starts may appear.
 fn run_helper(program: &Path, args: &[String], root: &Path) -> std::process::Output {
     let started = Instant::now();
+    let local = root.join("fixture-profile");
+    std::fs::create_dir_all(&local).unwrap();
+    let catalog = local.join("fixture-catalog.json");
+    if !catalog.exists() {
+        std::fs::write(&catalog, br#"{"projects":[{"id":"fixture-project","name":"Example"}],"sessions":[{"session_id":"fixture-session","run_id":"fixture-run","project":"fixture-project"}]}"#).unwrap();
+    }
     let child = Command::new(program)
         .args(args)
         .arg("-Quiet")
-        .current_dir(std::env::temp_dir())
+        .env("LOCALAPPDATA", &local)
+        .env("USERPROFILE", &local)
+        .env("HOME", &local)
+        .env("APPDATA", local.join("roaming"))
+        .env("HGS_CONFIG_DIR", local.join("config"))
+        .env("HGS_STATE_DIR", local.join("state"))
+        .env("FIXTURE_HOST_PID", std::process::id().to_string())
+        .env_remove("ZERUS_WINDOWS_UPDATE_PROOF")
+        .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -250,6 +315,7 @@ fn qt_installed_layout_hands_over_to_tauri_and_back() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let work = root.join("work");
+    let cli = fixture_cli(&root);
     // The installed Qt build: <root>\app-100 with current pointing at it.
     build(&root.join("app-100"), QT, "qt", "stay");
     junction(&root.join("current"), &root.join("app-100"));
@@ -257,6 +323,7 @@ fn qt_installed_layout_hands_over_to_tauri_and_back() {
     let zips = [("bad", TAURI_1, "exit"), ("101", TAURI_1, "stay"), ("102", TAURI_2, "stay")].map(|(name, commit, mode)| {
         let folder = work.join(name);
         build(&folder.join(TOP), commit, "tauri", mode);
+        std::fs::copy(&cli, folder.join(TOP).join("hgs.exe")).unwrap();
         let out = work.join(format!("{name}.zip"));
         zip(&folder, &out);
         out
@@ -307,17 +374,10 @@ fn qt_installed_layout_hands_over_to_tauri_and_back() {
     stage(&mut tauri, 102, TAURI_2, &zips[2]);
     let script = root.join("tauri-helper-102.ps1");
     let command = tauri.start_install(&script, gone_pid(), &system_root(), &std::env::temp_dir()).unwrap();
-    // Task #52 (team ede724c4): the Tauri helper is the Qt one but for its
-    // clean-up, which keeps the new and the previous build by name: a junction
-    // that names its target by an 8.3 short path (a hosted runner's TEMP,
-    // C:\Users\RUNNER~1) never matched Get-ChildItem's long names, and the
-    // rollback copy went.
-    let tauri_helper = qt_helper(true).replace(
-        "Where-Object { $_.FullName -ne $Target -and $_.FullName -ne $previous }",
-        "Where-Object { $_.Name -ne (Split-Path -Leaf $Target) -and $_.Name -ne (Split-Path -Leaf $previous) }",
-    );
-    assert_ne!(tauri_helper, qt_helper(true), "the Qt helper still has its clean-up");
-    assert_eq!(std::fs::read_to_string(&script).unwrap(), tauri_helper, "the Tauri app writes the Qt helper with its own clean-up");
+    let script_text = std::fs::read_to_string(&script).unwrap();
+    assert_eq!(script_text, fork_update::helper_script(true));
+    assert!(script_text.contains("owned_live_catalog"));
+    assert!(script_text.contains("Split-Path -Leaf $previous"));
     assert!(!command.args.iter().any(|arg| arg.eq_ignore_ascii_case("-Quiet")), "the updater never asks for quiet");
     let output = run_helper(&command.program, &command.args, &root);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -341,4 +401,223 @@ update.log:
 
     let _ = Command::new("cmd").args(["/c", "rmdir"]).arg(root.join("current")).status();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// A disposable CLI validates the real argument quoting and ties the
+// reported host and terminal to the test process's lifetime.
+fn fixture_cli(root: &Path) -> PathBuf {
+    let script = root.join("stub-cli.ps1");
+    std::fs::write(&script, r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -OutputAssembly (Join-Path $PSScriptRoot 'fixture-cli.exe') -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+public class Fixture {
+    public static int Main(string[] args) {
+        if (args.Length < 2 || args[0] != "__host") return 2;
+        var host = Process.GetProcessById(int.Parse(Environment.GetEnvironmentVariable("FIXTURE_HOST_PID")));
+        string mode = File.ReadAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "stub-mode")).Trim();
+        if (mode == "unavailable") return 4;
+        if (args[1] == "status") {
+            if (mode == "unknown") { Console.WriteLine("{}"); return 0; }
+            if (mode == "leaving") {
+                File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "stub-mode"), "absent");
+            }
+            if (mode == "late") {
+                File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "stub-mode"), "stay");
+                mode = "absent";
+            }
+            if (mode == "absent") Console.WriteLine("{\"running\":false}");
+            else Console.WriteLine("{\"running\":true,\"host\":{\"pid\":" + host.Id +
+                ",\"created\":\"" + host.StartTime.ToFileTimeUtc() + "\"},\"status\":{\"sessions\":1}}");
+            return 0;
+        }
+        if (args.Length != 3 || args[1] != "call" || args[2] != "{\"op\":\"list\"}") return 3;
+        if (mode == "empty") Console.WriteLine("{\"ok\":{\"sessions\":[],\"panes\":[]}}");
+        else Console.WriteLine("{\"ok\":{\"sessions\":[{\"id\":\"$1\",\"name\":\"terminal\",\"launch_id\":\"launch\"}]," +
+            "\"panes\":[{\"session_id\":\"$1\",\"session\":\"terminal\",\"pane\":\"%1\",\"dead\":false,\"pid\":" + host.Id +
+            ",\"run_marker\":\"" + (mode == "changed" ? "replacement" : "original") + "\"}]}}");
+        return 0;
+    }
+}
+'@
+"#).unwrap();
+    let output = Command::new(system_root().join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-File"])
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    root.join("fixture-cli.exe")
+}
+
+#[test]
+fn portable_gate_proves_populated_profile_and_rolls_back_a_recovery_only_build() {
+    if act_as_build() { return; }
+    let root = std::env::temp_dir().join(format!("zerus-portable-catalog-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let install = root.join("app");
+    build(&install, TAURI_1, "tauri", "stay");
+    let cli = fixture_cli(&root);
+    std::fs::copy(&cli, install.join("hgs.exe")).unwrap();
+    let layout = fork_update::layout_for(&install.join("hgs-tray.exe"));
+    assert!(!layout.versioned);
+
+    let script = root.join("maintained-installer.ps1");
+    std::fs::write(&script, fork_update::helper_script(false)).unwrap();
+    for (build_no, mode) in [(102, "stay"), (103, "recovery")] {
+        let unpacked = layout.stage.join(TOP);
+        build(&unpacked, TAURI_2, "tauri", mode);
+        std::fs::copy(&cli, unpacked.join("hgs.exe")).unwrap();
+        let command = fork_update::helper_command(&layout, &script, gone_pid(), &unpacked,
+                                                  build_no, &system_root(), &root);
+        let output = run_helper(&command.program, &command.args, &root);
+        assert_eq!(output.status.success(), mode == "stay", "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fork_update::source_commit(&install), TAURI_2);
+        assert_eq!(std::fs::read_to_string(install.join("stub-mode")).unwrap(), "stay");
+        assert!(running(&install).is_some());
+        let projected = std::fs::read(install.join("fixture-presented.json")).unwrap();
+        assert_eq!(projected, std::fs::read(root.join("fixture-profile/fixture-catalog.json")).unwrap());
+        if mode == "recovery" {
+            assert!(root.join("fixture-profile/locked-during-recovery").is_file());
+            let retained = std::fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok())
+                .find(|entry| entry.file_name().to_string_lossy().starts_with("app.failed-")).unwrap();
+            assert_eq!(std::fs::read_to_string(retained.path().join("stub-mode")).unwrap(), "recovery");
+        }
+        stop(&install);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn portable_gate_refuses_unverified_or_replaced_terminals() {
+    if act_as_build() { return; }
+    let root = std::env::temp_dir().join(format!("zerus-terminal-gate-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let cli = fixture_cli(&root);
+    let script = root.join("maintained-installer.ps1");
+    std::fs::write(&script, fork_update::helper_script(false)).unwrap();
+    for (before, after) in [
+        ("empty", "stay"),
+        ("unavailable", "stay"),
+        ("stay", "absent"),
+        ("stay", "changed"),
+        ("late", "absent"),
+    ] {
+        let case = root.join(format!("{before}-{after}"));
+        let install = case.join("app");
+        let layout = fork_update::layout_for(&install.join("hgs-tray.exe"));
+        let candidate = layout.stage.join(TOP);
+        build(&install, TAURI_1, "tauri", before);
+        build(&candidate, TAURI_2, "tauri", after);
+        std::fs::copy(&cli, install.join("hgs.exe")).unwrap();
+        std::fs::copy(&cli, candidate.join("hgs.exe")).unwrap();
+        let command = fork_update::helper_command(&layout, &script, gone_pid(), &candidate, 102, &system_root(), &case);
+        let output = run_helper(&command.program, &command.args, &case);
+        let log = std::fs::read_to_string(case.join("zerus-fork-update.log")).unwrap();
+        if matches!(before, "stay" | "late") {
+            stop(&install);
+            assert!(log.contains("after startup"), "{log}");
+            assert_eq!(fork_update::source_commit(&case.join("app.previous")), TAURI_1);
+        } else {
+            assert!(log.contains("Could not verify the running session host"), "{log}");
+            assert_eq!(fork_update::source_commit(&install), TAURI_1);
+        }
+        assert!(!output.status.success() && !log.contains("Updated to the build"), "{log}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn versioned_gate_queries_the_active_build_and_keeps_recovery_available() {
+    if act_as_build() { return; }
+    let root = std::env::temp_dir().join(format!("zerus-versioned-gate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let cli = fixture_cli(&root);
+    let script = root.join("maintained-installer.ps1");
+    std::fs::write(&script, fork_update::helper_script(true)).unwrap();
+    for (before, after, expected) in [
+        ("absent", "absent", "Updated: current is"),
+        ("unknown", "stay", "Could not verify the running session host"),
+        ("leaving", "stay", "Could not confirm terminal continuity. The previous build reopened."),
+        ("stay", "unavailable", "Could not confirm terminal continuity after startup"),
+        ("stay", "changed", "Terminal $1 changed during the update"),
+        ("late", "absent", "Could not confirm terminal continuity after startup"),
+        ("stay", "recovery", "Current points to"),
+    ] {
+        let case = root.join(format!("{before}-{after}"));
+        let old = case.join("app-101");
+        let link = case.join("current");
+        build(&old, TAURI_1, "tauri", before);
+        std::fs::copy(&cli, old.join("hgs.exe")).unwrap();
+        junction(&link, &old);
+        let layout = fork_update::layout_for(&link.join("hgs-tray.exe"));
+        assert!(layout.versioned);
+        let candidate = layout.stage.join(TOP);
+        build(&candidate, TAURI_2, "tauri", after);
+        std::fs::copy(&cli, candidate.join("hgs.exe")).unwrap();
+        let command = fork_update::helper_command(&layout, &script, gone_pid(), &candidate, 102, &system_root(), &case);
+        let output = run_helper(&command.program, &command.args, &case);
+        let accepted = before == "absent";
+        let refused_before_swap = matches!(before, "unknown" | "leaving");
+        let switched = !refused_before_swap && after != "recovery";
+        if before != "unknown" {
+            assert!(running(&link).is_some(), "the active build runs for {case:?}");
+            stop(&link);
+        }
+        let log = std::fs::read_to_string(case.join("update.log")).unwrap();
+        assert_eq!(output.status.success(), accepted, "{case:?} {log} {}", String::from_utf8_lossy(&output.stderr));
+        assert!(log.contains(expected), "{case:?} {log}");
+        assert_eq!(log.contains("Updated: current is"), accepted, "{log}");
+        assert_eq!(current(&case), if switched { "app-102" } else { "app-101" }, "{log}");
+        assert_eq!(fork_update::source_commit(&old), TAURI_1);
+        assert_eq!(layout.stage.exists(), !accepted);
+        assert_eq!(candidate.exists(), refused_before_swap);
+        if after == "recovery" {
+            assert!(case.join("fixture-profile/locked-during-recovery").is_file());
+            assert_eq!(fork_update::source_commit(&case.join("app-102")), TAURI_2);
+        }
+        std::fs::remove_dir(link).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn overlapping_helpers_leave_each_layout_and_its_staging_folder_intact() {
+    use std::os::windows::fs::OpenOptionsExt;
+    if act_as_build() { return; }
+    let root = std::env::temp_dir().join(format!("zerus-install-lock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    for versioned in [false, true] {
+        let case = root.join(if versioned { "versioned" } else { "plain" });
+        let initial = case.join(if versioned { "app-101" } else { "app" });
+        build(&initial, TAURI_1, "tauri", "stay");
+        let link = case.join("current");
+        if versioned { junction(&link, &initial); }
+        let layout = fork_update::layout_for(&initial.join("hgs-tray.exe"));
+        assert_eq!(layout.versioned, versioned);
+        let candidate = layout.stage.join(TOP);
+        build(&candidate, TAURI_2, "tauri", "stay");
+        let script = case.join("helper.ps1");
+        std::fs::write(&script, fork_update::helper_script(versioned)).unwrap();
+        let command = fork_update::helper_command(&layout, &script, gone_pid(), &candidate, 102, &system_root(), &case);
+        let lock = case.join(if versioned { ".update.lock" } else { "app.update.lock" });
+        let held = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&lock).unwrap();
+        let result = run_helper(&command.program, &command.args, &case);
+        let log = std::fs::read_to_string(case.join(if versioned { "update.log" } else { "zerus-fork-update.log" })).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{log}");
+        assert!(log.contains("Another installer is already updating"), "{log}");
+        assert!(!log.contains("Updated") && !initial.join("stub.pid").exists());
+        assert_eq!(fork_update::source_commit(&candidate), TAURI_2);
+        assert_eq!(fork_update::source_commit(&initial), TAURI_1);
+        assert!(!case.join("app.previous").exists() && !case.join("app-102").exists());
+        if versioned {
+            assert_eq!(current(&case), "app-101");
+            std::fs::remove_dir(link).unwrap();
+        }
+        drop(held);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

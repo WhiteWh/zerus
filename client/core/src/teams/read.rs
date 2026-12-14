@@ -35,6 +35,7 @@ pub enum TeamRead {
     Status { team: String },
     /// One live or archived task, selected by the store before decoding.
     Task { team: String, task: u32 },
+    ReviewResult { team: String, task: u32, attempt: String, result: String, kind: String, artifact: Option<String> },
     /// `team events` with `{team, limit, before?}`: one page of the team's
     /// journal, newest first; `before` is the previous page's `next_cursor`.
     Events { team: String, before: Option<i64> },
@@ -86,6 +87,7 @@ impl TeamRead {
         match self {
             Self::List => "list",
             Self::Status { .. } | Self::Task { .. } => "status",
+            Self::ReviewResult { .. } => "result",
             Self::Events { .. } => "events",
             Self::Inbox { .. } => "inbox",
             Self::Waiting { .. } => "waiting",
@@ -102,6 +104,7 @@ impl TeamRead {
         match self {
             Self::Status { team }
             | Self::Task { team, .. }
+            | Self::ReviewResult { team, .. }
             | Self::Events { team, .. }
             | Self::Inbox { team }
             | Self::Spans { team, .. }
@@ -120,6 +123,14 @@ impl TeamRead {
             Self::List => json!({"include_cancelled": true, "limit": LIST_LIMIT}),
             Self::Status { team } => json!({"team": team, "include_cancelled": true}),
             Self::Task { team, task } => json!({"team": team, "task": task}),
+            Self::ReviewResult { team, task, attempt, result, kind, artifact } => {
+                let mut request = json!({"team":team,"task":task,"attempt":attempt,"result":result,
+                    "kind":kind,"request_id":uuid::Uuid::new_v4().to_string()});
+                if let Some(artifact) = artifact {
+                    request["artifact"] = json!(artifact);
+                }
+                request
+            }
             Self::Events { team, before } => {
                 let mut request = json!({"team": team, "limit": FEED_PAGE});
                 if let Some(before) = before {
@@ -188,7 +199,7 @@ impl TeamRead {
                 &[("items", true)]
             }
             Self::Status { .. } => &[("id", false), ("members", true), ("tasks", true)],
-            Self::Task { .. } => &[],
+            Self::Task { .. } | Self::ReviewResult { .. } => &[],
             Self::Spans { .. } | Self::ScopedSpans { .. } => &[("tasks", true)],
             Self::Profile { .. } | Self::ScopedProfile { .. } => &[],
             Self::Catalog | Self::CatalogRoute { .. } => &[],
@@ -233,6 +244,19 @@ pub fn invocation(computer: &ComputerId, read: &TeamRead) -> Result<Invocation, 
     if matches!(read, TeamRead::Task { task: 0, .. }) {
         return Err(bad("not a positive task id"));
     }
+    if let TeamRead::ReviewResult { task, attempt, result, kind, artifact, .. } = read {
+        if *task == 0 || !super::action::canonical_uuid(attempt) || !super::action::canonical_uuid(result) {
+            return Err(bad("The Team result identity is incomplete"));
+        }
+        let valid = match (kind.as_str(), artifact) {
+            ("diff" | "log", None) => true,
+            ("artifact", Some(path)) => !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control),
+            _ => false,
+        };
+        if !valid {
+            return Err(bad("Choose one Team result"));
+        }
+    }
     let mut args: Vec<String> = computer
         .alias()
         .map(|alias| format!("@{alias}"))
@@ -276,6 +300,14 @@ pub fn decode(read: &TeamRead, exit: Exit) -> Result<Value, ReadError> {
             return Err(invalid("team status gives a different task"));
         }
     }
+    if let TeamRead::ReviewResult { team, task, attempt, result, artifact, .. } = read {
+        if value["status"] != "ok" || value["team"] != *team || value["task"] != *task
+            || value["attempt"] != *attempt || value["result"] != *result
+            || artifact.as_ref().is_some_and(|path| value["artifact"]["path"] != *path)
+        {
+            return Err(invalid("The reply belongs to a different Team result"));
+        }
+    }
     for (key, array) in read.required() {
         let fits = match object.get(*key) {
             Some(found) if *array => found.is_array(),
@@ -292,6 +324,21 @@ pub fn decode(read: &TeamRead, exit: Exit) -> Result<Value, ReadError> {
         return Err(invalid("team catalog gives no catalog"));
     }
     Ok(value)
+}
+
+pub fn review_artifact(value: &Value) -> Result<Vec<u8>, ReadError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    const LIMIT: u64 = 256 * 1024;
+    let size = value["artifact"]["bytes"].as_u64().filter(|size| *size <= LIMIT)
+        .ok_or_else(|| invalid("The artifact size is unavailable"))?;
+    let data = value["data_base64"].as_str().filter(|data| data.len() as u64 <= LIMIT.div_ceil(3) * 4)
+        .ok_or_else(|| invalid("The artifact exceeds the review download limit"))?;
+    let bytes = STANDARD.decode(data).map_err(|_| invalid("The artifact encoding is invalid"))?;
+    if bytes.len() as u64 != size || value["artifact"]["sha256"] != format!("{:x}", Sha256::digest(&bytes)) {
+        return Err(invalid("The artifact does not match its original fingerprint"));
+    }
+    Ok(bytes)
 }
 
 /// Runs one read through `hgs` and checks its reply. Blocks for at most the

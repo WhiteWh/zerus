@@ -4,7 +4,8 @@
 //! nothing and receipts keep their request identities. An agent whose hooks
 //! take added context at the turn start (Claude, Codex) gets the unread text
 //! from Zerus in that turn; any other agent gets the text after the doorbell
-//! line (the hand-out text), stored all the same.
+//! line (the hand-out text), stored all the same. A Project Tools Qwen
+//! hand-out instead fetches its exact assignment from the owning Team.
 use super::dispatcher::{hgs, send, Sent};
 use super::model::{AttemptState, Member, SessionRef, StageState, Team, UrgentInterrupt};
 use super::store::{Event, Store};
@@ -57,6 +58,24 @@ pub(crate) fn post_and_ring(
 
 type Reservation<'a> = &'a dyn Fn(&mut Team, &str) -> anyhow::Result<()>;
 
+fn qwen_handout(team: &Team, member_id: &str, session: &SessionRef, request_id: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        super::store::canonical_uuid(&team.id) && super::store::canonical_uuid(request_id)
+            && team.member(member_id).and_then(|member| member.session.as_ref()) == Some(session),
+        "The Team hand-out target changed"
+    );
+    let mut tasks = team.tasks.iter().filter(|task| {
+        task.assignee == member_id && task.open_attempt().is_some_and(|attempt| {
+            attempt.member == member_id && attempt.id == request_id && attempt.state == AttemptState::Delivering
+        })
+    });
+    let id = tasks.next().context("The Team hand-out is no longer pending delivery")?.id;
+    anyhow::ensure!(tasks.next().is_none(), "The Team hand-out is ambiguous");
+    // Only canonical UUIDs reach the single-quoted PowerShell argument.
+    let query = json!({"team":team.id,"attempt":request_id});
+    Ok(format!("[Zerus team \u{b7} task: #{id}] Fetch, execute and report. PowerShell: '{query}' | hgs team current --json"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_with_reservation(
     store: &mut Store, team_id: &str, member_id: &str, session: &SessionRef,
@@ -74,10 +93,25 @@ pub(crate) fn post_with_reservation(
         let new = NewMessage { request_id, by, to: member_id, kind, urgency, text: &text };
         // Zerus's own delivery journals as it always has (handed_out,
         // delivered, inbox_told...); the message adds no event of its own.
-        working::post(tx, team_id, &new, at)?;
-        let agent = team.member(member_id).map(|member| member.agent.clone()).unwrap_or_default();
+        let (stored, created) = working::post(tx, team_id, &new, at)?;
+        let member = team.member(member_id);
+        let agent = member.map(|member| member.agent.clone()).unwrap_or_default();
+        let pull = agent == "qwen" && member.is_some_and(|member| member.project_tools.is_some());
+        if pull && kind == "hand_out" {
+            // A crash after this transaction may have left an outstanding
+            // native send. Only the original receipt can settle it.
+            if !created {
+                return Ok(None);
+            }
+            let prompt = qwen_handout(team, member_id, session, request_id)?;
+            super::dispatcher::reserve_handout_receipt(team, member_id, session, request_id, &prompt)?;
+            working::keep_recovered_handout(tx, team_id, member_id, request_id)?;
+            working::refresh(tx, team, member_id, at)?;
+            return Ok(Some((vec![stored], agent, prompt, working::RECOVERED_HANDOUT)));
+        }
         let list: Vec<_> = working::unread(tx, team_id, member_id, at)?
-            .into_iter().filter(|message| message.safe_point != working::STARVED_DELIVERY).collect();
+            .into_iter().filter(|message| message.safe_point != working::STARVED_DELIVERY
+                && !(pull && message.safe_point == working::RECOVERED_HANDOUT)).collect();
         let rung = ringing(&list, request_id, working::urgent_bound(team), at);
         let prompt = paste(&agent, working::header_of(&text), &list, rung.iter().any(Message::urgent));
         if let Some(reserve) = reserve {
@@ -85,15 +119,16 @@ pub(crate) fn post_with_reservation(
             working::hold_starved_delivery(tx, request_id)?;
         }
         working::refresh(tx, team, member_id, at)?;
-        Ok((rung, agent, prompt))
+        Ok(Some((rung, agent, prompt, "idle")))
     });
-    let (rung, agent, prompt) = match posted {
-        Ok(found) => found,
+    let (rung, agent, prompt, safe_point) = match posted {
+        Ok(Some(found)) => found,
+        Ok(None) => return Sent::Uncertain("The original Team hand-out is already recorded. Check its receipt.".into()),
         Err(error) => return Sent::Refused(format!("the team message was not stored, so nothing was sent: {error:#}")),
     };
     let outcome = send(session, request_id, &prompt);
     if reserve.is_none() || !matches!(outcome, Sent::Uncertain(_)) {
-        settle(store, team_id, member_id, &agent, request_id, &rung, &outcome, "idle", false);
+        settle(store, team_id, member_id, &agent, request_id, &rung, &outcome, safe_point, false);
     }
     outcome
 }
@@ -156,7 +191,7 @@ fn settle(store: &mut Store, team_id: &str, member_id: &str, agent: &str, reques
             }
             Sent::Delivered | Sent::Uncertain(_) => {
                 working::rung(tx, &ids, safe_point, at)?;
-                if !turn_hook(agent) {
+                if !turn_hook(agent) && safe_point != working::RECOVERED_HANDOUT {
                     working::injected(tx, &ids, safe_point, at)?;
                 }
                 if journal {
@@ -186,7 +221,8 @@ pub(crate) fn ring(store: &mut Store, team: &Team, member_id: &str) -> anyhow::R
     let session = member.session.clone().context("the member has no session")?;
     let now = super::super::now();
     let list: Vec<_> = working::unread(store.connection(), &team.id, member_id, now)?
-        .into_iter().filter(|message| message.safe_point != working::STARVED_DELIVERY).collect();
+        .into_iter().filter(|message| !matches!(message.safe_point.as_str(),
+            working::STARVED_DELIVERY | working::RECOVERED_HANDOUT)).collect();
     anyhow::ensure!(!list.is_empty(), "nothing unread");
     let bound = working::urgent_bound(team);
     let last = working::last_ring(&list);

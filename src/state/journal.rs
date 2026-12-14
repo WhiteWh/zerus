@@ -1909,7 +1909,7 @@ pub(super) fn inspection_with(
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             { output["codex_ordered_manual_turn_send"] = json!(!codex_tasks::multiple(&record)); }
             output["codex_manual_turn_send"] = json!(!codex_tasks::multiple(&record));
-            output["codex_idle_outbox_supported"] = json!(true);
+            output["codex_idle_outbox_supported"] = json!(!input::supports_native_accept(&record));
         }
         if record["agent"] == "claude" {
             output["claude_outbox_supported"] = json!(true);

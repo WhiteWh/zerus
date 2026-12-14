@@ -48,6 +48,27 @@ pub(crate) fn items(teams: &[Team], now: f64) -> Vec<Value> {
             found["state"] = json!(state);
         }
     }
+    if teams.iter().any(|team| team.members.iter().any(|member| member.project_tools.is_some())) {
+        for (team_id, row) in crate::project_tool::activity::owner_interactions(&super::super::state_root(), teams) {
+            if let Some(team) = teams.iter().find(|team| team.id == team_id) {
+                let task = row["task"].as_u64().unwrap_or_default();
+                let subject = row["label"].as_str().unwrap_or_default();
+                let mut waiting = item(team, "project_confirmation",
+                    &format!("{}:{}",row["attempt"].as_str().unwrap_or_default(),row["id"].as_str().unwrap_or_default()),
+                    format!("Task #{task} needs {subject} confirmation"),
+                    row["at"].as_f64().unwrap_or(now), "open_team");
+                waiting["task"] = json!(task);
+                waiting["member"] = row["member"].clone();
+                waiting["member_id"] = row["member_id"].clone();
+                waiting["state"] = json!(format!("project-confirmation:{}:{}",row["id"],row["at"]));
+                waiting["summary"] = json!(format!("Answer the native dialog for {subject} on {} in {}. {} is waiting on attempt {}.",
+                    row["computer"].as_str().unwrap_or_default(),row["checkout"].as_str().unwrap_or_default(),
+                    row["member"].as_str().unwrap_or_default(),row["attempt"].as_str().unwrap_or_default()));
+                waiting["detail"] = row;
+                out.push(waiting);
+            }
+        }
+    }
     sorted(out)
 }
 
@@ -84,7 +105,7 @@ pub(crate) fn split(items: Vec<Value>, dismissals: &[Value]) -> (Vec<Value>, Vec
 fn blocking(item: &Value) -> bool {
     matches!(
         item["kind"].as_str().unwrap_or_default(),
-        "plan_draft" | "phase_draft" | "phase_acceptance" | "owner_word_asked" | "permission_escalated"
+        "plan_draft" | "phase_draft" | "phase_acceptance" | "owner_word_asked" | "permission_escalated" | "project_confirmation"
     )
 }
 

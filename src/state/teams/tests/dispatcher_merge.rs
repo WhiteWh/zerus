@@ -121,13 +121,13 @@ fn a_merge_uses_the_leads_own_branch_and_never_a_shared_folder() {
     std::fs::write(repo.join("lead.txt"), "l").unwrap();
     assert!(git(&["add", "."]) && git(&["commit", "-qm", "lead"]));
     let request = json!({"template":"git-merge-lead","args":{}});
-    let outcome = run_outcome(&t, &member, Path::new(&mine), &request).unwrap();
+    let outcome = run_outcome(&t, &member, Path::new(&mine), &request, None).unwrap();
     assert_eq!(outcome.exit, Some(0), "{outcome:?}");
     assert!(Path::new(&mine).join("lead.txt").exists(), "the lead's branch was not merged: {}", outcome.tail);
     // A shared member works in the team's own checkout: Zerus merges nothing there.
     let shared = Member { folder: MemberFolder::Shared, ..member.clone() };
     let shared_team = folder_team(&repo, shared.clone());
-    let error = run_outcome(&shared_team, &shared, &repo, &request).unwrap_err().to_string();
+    let error = run_outcome(&shared_team, &shared, &repo, &request, None).unwrap_err().to_string();
     assert!(error.contains("shared folder"), "{error}");
 }
 
@@ -434,10 +434,10 @@ fn git_merge_lead_merges_the_named_line_from_a_detached_lead_folder() {
     let request = json!({"template":"git-merge-lead","args":{}});
     // No line named at all (the recorded line_branch is a fallback too).
     team.line_branch.clear();
-    let error = run_outcome(&team, &member, &repo.member, &request).unwrap_err().to_string();
+    let error = run_outcome(&team, &member, &repo.member, &request, None).unwrap_err().to_string();
     assert!(error.contains("manual_line"), "names the one setting that gets through: {error}");
     team.settings.manual_line = "line".into();
-    let outcome = run_outcome(&team, &member, &repo.member, &request).unwrap();
+    let outcome = run_outcome(&team, &member, &repo.member, &request, None).unwrap();
     assert_eq!(outcome.exit, Some(0), "{outcome:?}");
     assert!(repo.member.join("c.txt").exists(), "the line's commit was merged: {}", outcome.tail);
 }

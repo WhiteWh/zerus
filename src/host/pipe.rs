@@ -57,6 +57,51 @@ use windows_sys::{
 
 /// The advisory size of each direction's pipe buffer.
 const BUFFER: u32 = 64 * 1024;
+pub(crate) const PROJECT_TOOLS_PIPE_PREFIX: &str = r"\\.\pipe\hgs-project-tools-";
+
+mod project_tools;
+
+fn project_tools_name(name: &str) -> bool {
+    name.strip_prefix(PROJECT_TOOLS_PIPE_PREFIX).is_some_and(|digest| {
+        digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static DENY_SERVER_PROCESS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_denied_server_process_for_test<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DENY_SERVER_PROCESS_OPEN.set(self.0);
+        }
+    }
+    let _restore = Restore(DENY_SERVER_PROCESS_OPEN.replace(true));
+    run()
+}
+
+/// Only the High broker needs to accept the same user's Medium session.
+fn project_tools_floor(host: &Identity) -> io::Result<u32> {
+    match host.integrity.rid {
+        Integrity::HIGH => Ok(Integrity::MEDIUM),
+        rid if rid >= Integrity::MEDIUM => Ok(rid),
+        _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+    }
+}
+
+fn verify_client_identity(host: &Identity, client: &Identity, floor: u32) -> Result<(), AuthError> {
+    if client.user != host.user {
+        return Err(AuthError::OtherUser);
+    }
+    if client.integrity.rid < floor {
+        return Err(AuthError::LowerIntegrity(client.integrity.clone()));
+    }
+    Ok(())
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
@@ -272,6 +317,16 @@ impl PipeStream {
     /// static tracking, which fixes the identity when the pipe is opened. The
     /// thread reverts to itself before this returns, on every path.
     pub fn authenticate(&self, host: &Identity) -> Result<Client, AuthError> {
+        self.authenticate_at(host, host.integrity.rid)
+    }
+
+    /// Authenticate a client of the local project-tool lane. The same user SID
+    /// is required even when the broker and native session differ in integrity.
+    pub(crate) fn authenticate_project_tools(&self, host: &Identity) -> Result<Client, AuthError> {
+        self.authenticate_at(host, project_tools_floor(host).map_err(AuthError::Io)?)
+    }
+
+    fn authenticate_at(&self, host: &Identity, floor: u32) -> Result<Client, AuthError> {
         let token = {
             let _impersonation = Impersonation::begin(self.raw()).map_err(AuthError::Io)?;
             Token::of_thread().map_err(AuthError::Io)?
@@ -279,12 +334,7 @@ impl PipeStream {
         let token =
             token.ok_or_else(|| AuthError::Io(io::Error::other("the client token is missing")))?;
         let client = token.identity().map_err(AuthError::Io)?;
-        if client.user != host.user {
-            return Err(AuthError::OtherUser);
-        }
-        if client.integrity.rid < host.integrity.rid {
-            return Err(AuthError::LowerIntegrity(client.integrity));
-        }
+        verify_client_identity(host, &client, floor)?;
         let mut pid = 0;
         // SAFETY: a server end of a connected pipe and an out pointer to a local.
         if unsafe { GetNamedPipeClientProcessId(self.raw(), &mut pid) } == 0 {
@@ -316,6 +366,10 @@ impl PipeStream {
         // SAFETY: a client end of a connected pipe and an out pointer to a local.
         if unsafe { GetNamedPipeServerProcessId(self.raw(), &mut pid) } == 0 {
             return Err(unverified(io::Error::last_os_error()));
+        }
+        #[cfg(test)]
+        if DENY_SERVER_PROCESS_OPEN.get() {
+            return Err(unverified(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)));
         }
         // SAFETY: plain call; a handle is returned only on success.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -509,6 +563,25 @@ impl std::error::Error for ConnectError {}
 /// Nothing has been sent yet. The client allows identification only, so a
 /// server can check who connects but cannot act as the client.
 pub fn connect(name: &str, deadline: Instant) -> Result<PipeStream, ConnectError> {
+    let stream = open_client(name, deadline)?;
+    stream.verify_server()?;
+    Ok(stream)
+}
+
+/// Verify the local, dedicated endpoint on the connected handle. A filtered
+/// client can read this descriptor even when it cannot open the broker process.
+pub(crate) fn connect_project_tools(name: &str, deadline: Instant) -> Result<PipeStream, ConnectError> {
+    if !project_tools_name(name) {
+        return Err(ConnectError::Refused("invalid project-tool pipe name".into()));
+    }
+    let stream = open_client(name, deadline)?;
+    project_tools::verify(&stream).map_err(|error| {
+        ConnectError::Refused(format!("cannot verify the project-tool pipe: {error}"))
+    })?;
+    Ok(stream)
+}
+
+fn open_client(name: &str, deadline: Instant) -> Result<PipeStream, ConnectError> {
     let name = wide(name);
     loop {
         // SAFETY: `name` is NUL-terminated; no security attributes or template.
@@ -525,10 +598,8 @@ pub fn connect(name: &str, deadline: Instant) -> Result<PipeStream, ConnectError
         };
         if handle != INVALID_HANDLE_VALUE {
             // SAFETY: CreateFileW returned a handle that nothing else owns.
-            let stream = PipeStream::new(unsafe { OwnedHandle::from_raw_handle(handle) })
-                .map_err(ConnectError::Io)?;
-            stream.verify_server()?;
-            return Ok(stream);
+            return PipeStream::new(unsafe { OwnedHandle::from_raw_handle(handle) })
+                .map_err(ConnectError::Io);
         }
         // SAFETY: plain call right after the failure.
         match unsafe { GetLastError() } {
@@ -625,7 +696,7 @@ impl std::error::Error for BindError {}
 
 /// The server side of the host pipe: byte-mode duplex instances that refuse
 /// remote clients, protected by a DACL that grants access to the host's user
-/// alone and, for an elevated host, a high mandatory label (`pipe_sddl`).
+/// alone. `bind` uses the session host's mandatory label.
 pub struct PipeListener {
     name: Vec<u16>,
     security: SecurityDescriptor,
@@ -639,8 +710,23 @@ impl PipeListener {
     /// must not exist yet, so nobody else can have prepared it.
     pub fn bind(name: &str, host: &Identity) -> Result<Self, BindError> {
         let user = host.user.text().map_err(BindError::Io)?;
-        let security = SecurityDescriptor::from_sddl(&pipe_sddl(&user, host.integrity.rid))
-            .map_err(BindError::Io)?;
+        Self::bind_descriptor(name, &pipe_sddl(&user, host.integrity.rid))
+    }
+
+    /// A distinct local pipe with an explicit integrity floor matching the
+    /// project-tool client check. Privileged listeners use `bind` instead.
+    pub(crate) fn bind_project_tools(name: &str, host: &Identity) -> Result<Self, BindError> {
+        if !project_tools_name(name) {
+            return Err(BindError::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        let floor = project_tools_floor(host).map_err(BindError::Io)?;
+        let user = host.user.text().map_err(BindError::Io)?;
+        let dacl = pipe_sddl(&user, Integrity::MEDIUM);
+        Self::bind_descriptor(name, &format!("O:{user}{dacl}S:(ML;;NWNR;;;S-1-16-{floor})"))
+    }
+
+    fn bind_descriptor(name: &str, sddl: &str) -> Result<Self, BindError> {
+        let security = SecurityDescriptor::from_sddl(sddl).map_err(BindError::Io)?;
         let name = wide(name);
         let first = create_instance(&name, &security, true).map_err(|error| {
             // FILE_FLAG_FIRST_PIPE_INSTANCE fails with ERROR_ACCESS_DENIED while the
@@ -1020,6 +1106,174 @@ mod tests {
             assert_eq!(*mask, 3, "no write up, no read up");
             assert_eq!(sid.text().unwrap(), "S-1-16-12288");
         }
+    }
+
+    #[test]
+    fn project_tools_pipe_applies_the_medium_label_for_a_high_broker() {
+        let current = Identity::current().unwrap();
+        // The developer test process can be Medium itself. Exercise the real
+        // pipe descriptor and impersonation with the reported broker identity.
+        let high = Identity {
+            user: current.user.clone(),
+            integrity: Integrity::from_rid(Integrity::HIGH),
+        };
+        let name = format!(
+            "{PROJECT_TOOLS_PIPE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let listener = PipeListener::bind_project_tools(&name, &high).unwrap();
+        let client = with_denied_server_process_for_test(|| {
+            let host_name = unique_name();
+            let _host_listener = PipeListener::bind(&host_name, &current).unwrap();
+            assert!(matches!(
+                connect(&host_name, Instant::now() + LIMIT),
+                Err(ConnectError::Refused(_))
+            ));
+            connect_project_tools(&name, Instant::now() + LIMIT).unwrap()
+        });
+        let server = listener.accept().unwrap();
+        limit(&client);
+        limit(&server);
+
+        let mut dacl = std::ptr::null_mut();
+        let mut labels = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: the connected handle has READ_CONTROL and these outputs
+        // remain valid through the call.
+        let code = unsafe {
+            GetSecurityInfo(
+                client.raw(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                &mut labels,
+                &mut descriptor,
+            )
+        };
+        assert_eq!(code, ERROR_SUCCESS);
+        let _descriptor = SecurityDescriptor(descriptor);
+        let access = aces(dacl);
+        assert_eq!(access.len(), 1);
+        let (kind, mask, sid) = &access[0];
+        assert_eq!(*kind, 0);
+        assert!(*mask == GENERIC_ALL || mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS);
+        assert_eq!(*sid, high.user);
+        let mandatory = aces(labels);
+        assert_eq!(mandatory.len(), 1);
+        let (kind, mask, sid) = &mandatory[0];
+        assert_eq!((*kind, *mask), (0x11, 3));
+        assert_eq!(sid.text().unwrap(), "S-1-16-8192");
+
+        (&client).write_all(&[1]).unwrap();
+        (&server).read_exact(&mut [0]).unwrap();
+        if current.integrity.rid < Integrity::HIGH {
+            assert!(matches!(
+                server.authenticate(&high),
+                Err(AuthError::LowerIntegrity(_))
+            ));
+        }
+        let accepted = server.authenticate_project_tools(&high).unwrap();
+        assert_eq!(accepted.pid, std::process::id());
+        assert_eq!(accepted.integrity, current.integrity);
+        let other = Identity {
+            user: Sid::local_system(),
+            integrity: high.integrity.clone(),
+        };
+        assert!(matches!(
+            server.authenticate_project_tools(&other),
+            Err(AuthError::OtherUser)
+        ));
+        assert!(Token::of_thread().unwrap().is_none());
+        assert!(matches!(
+            PipeListener::bind_project_tools(&unique_name(), &high),
+            Err(BindError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[test]
+    fn project_tools_pipe_rejects_a_replacement_with_weaker_security() {
+        let host = Identity::current().unwrap();
+        let user = host.user.text().unwrap();
+        let name = format!(
+            "{PROJECT_TOOLS_PIPE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        {
+            let _listener = PipeListener::bind_project_tools(&name, &host).unwrap();
+            let client = connect_project_tools(&name, Instant::now() + LIMIT).unwrap();
+            // Check the real kernel owner against a foreign identity.
+            let error = project_tools::verify_owner(&client, &Sid::local_system()).unwrap_err();
+            assert!(error.to_string().contains("owner is not the current user"));
+        }
+        for (sddl, reason) in [
+            (
+                format!("O:{user}D:(A;;GA;;;{user})S:(ML;;NWNR;;;ME)"),
+                "not protected and owner-only",
+            ),
+            (
+                format!("O:{user}D:P(A;;GA;;;{user})(A;;GR;;;WD)S:(ML;;NWNR;;;ME)"),
+                "not protected and owner-only",
+            ),
+            (
+                format!("O:{user}D:P(A;;GA;;;{user})S:(ML;;NW;;;ME)"),
+                "required Medium integrity label",
+            ),
+            (
+                format!("O:{user}D:P(A;;GA;;;{user})S:(ML;;NWNR;;;LW)"),
+                "required Medium integrity label",
+            ),
+        ] {
+            let _replacement = PipeListener::bind_descriptor(&name, &sddl).unwrap();
+            match connect_project_tools(&name, Instant::now() + LIMIT) {
+                Err(ConnectError::Refused(message)) => assert!(message.contains(reason), "{message}"),
+                Err(error) => panic!("unexpected result for replacement pipe: {error}"),
+                Ok(_) => panic!("accepted replacement pipe without {reason}"),
+            }
+        }
+    }
+
+    #[test]
+    fn project_tools_pipe_refuses_low_integrity_and_a_different_user() {
+        let user = Identity::current().unwrap().user;
+        let high = Identity {
+            user: user.clone(),
+            integrity: Integrity::from_rid(Integrity::HIGH),
+        };
+        let floor = project_tools_floor(&high).unwrap();
+        let medium = Identity {
+            user: user.clone(),
+            integrity: Integrity::from_rid(Integrity::MEDIUM),
+        };
+        assert!(verify_client_identity(&high, &medium, floor).is_ok());
+        assert!(matches!(
+            verify_client_identity(&high, &medium, high.integrity.rid),
+            Err(AuthError::LowerIntegrity(_))
+        ));
+
+        let low = Identity {
+            user,
+            integrity: Integrity::from_rid(Integrity::LOW),
+        };
+        assert!(matches!(
+            verify_client_identity(&high, &low, floor),
+            Err(AuthError::LowerIntegrity(_))
+        ));
+        assert!(project_tools_floor(&low).is_err());
+        let other = Identity {
+            user: Sid::local_system(),
+            integrity: Integrity::from_rid(Integrity::MEDIUM),
+        };
+        assert!(matches!(
+            verify_client_identity(&high, &other, floor),
+            Err(AuthError::OtherUser)
+        ));
+        let system = Identity {
+            user: high.user,
+            integrity: Integrity::from_rid(Integrity::SYSTEM),
+        };
+        assert_eq!(project_tools_floor(&system).unwrap(), Integrity::SYSTEM);
     }
 
     /// Type, mask and SID of every ACE of `acl`; access and mandatory label ACEs

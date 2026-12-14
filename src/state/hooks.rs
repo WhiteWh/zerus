@@ -2606,6 +2606,8 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
     let seen_before = record["input_seen_at"].clone();
     let person_before = person_turn::before(&record);
     let acceptance_allowed = input::acceptance::allows_hook(&record, &event);
+    let qwen_accepted = input::qwen::observe(&mut record, &event, acceptance_allowed)?;
+    let acceptance_allowed = qwen_accepted.unwrap_or(acceptance_allowed);
     hook_mark("before_activity");
     journal::update_activity(&mut record, &event);
     hook_mark("activity");
@@ -2631,7 +2633,8 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
     let codex_terminal_request = main_codex
         .then(|| input::acceptance::codex_terminal_prompt(&record, &event, &seen_before))
         .flatten();
-    if record["input_seen_at"] != seen_before || first_context || claude_outbox_request.is_some() {
+    if record["input_seen_at"] != seen_before || first_context || claude_outbox_request.is_some()
+        || qwen_accepted == Some(true) {
         write(&mut record)?;
     }
     if resumed_clear_end {

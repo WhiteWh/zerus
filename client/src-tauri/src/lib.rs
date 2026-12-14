@@ -211,6 +211,8 @@ mod startup_error;
 mod second_start;
 mod applog;
 mod startup_log;
+#[cfg(all(windows, feature = "live"))]
+mod startup_proof;
 // Task #440: the window leaves startup recovery by itself.
 #[allow(dead_code)]
 mod startup_relaunch;
@@ -539,6 +541,8 @@ pub fn run() {
     let mut native_recovery = None;
     #[cfg(all(windows, feature = "live"))]
     let mut canonical_recovery = None;
+    #[cfg(all(windows, feature = "live"))]
+    startup_proof::begin();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let instance = match identity.instance_name(identity::flag("ZERUS_CLIENT_SINGLE_INSTANCE")) {
         None => {
@@ -731,6 +735,23 @@ pub fn run() {
         eprintln!("zerus-client: native ownership helper changed before GUI startup");
         startup_error::show(context);
         return;
+    }
+
+    #[cfg(all(windows, feature = "live"))]
+    if startup_proof::requested() {
+        let replay = std::env::var_os("ZERUS_CLIENT_REPLAY").is_some_and(|list| !list.is_empty());
+        if replay || !identity.is_switch() || native_recovery.is_some() {
+            startup_log::record("failed", "updater_has_no_verified_frontend", None);
+            return;
+        }
+        if native_ownership.is_some() {
+            startup_proof::arm(startup_proof::Source::Native);
+        } else if desktop_service::mode() {
+            startup_proof::arm(startup_proof::Source::Service);
+        } else {
+            startup_log::record("failed", "updater_has_no_verified_frontend", None);
+            return;
+        }
     }
     #[cfg(target_os = "macos")]
     platform::macos::raise_main_thread_qos();
@@ -945,6 +966,8 @@ fn launch(context: tauri::Context<tauri::Wry>, startup: Startup) {
             app.manage(MainWindow::default());
             // The one source of the client's data directory (Decision 5).
             app.manage(identity);
+            #[cfg(all(windows, feature = "live"))]
+            startup_proof::quit_if_unqualified(app.handle().clone());
             #[cfg(all(feature = "live", any(target_os = "linux", target_os = "macos", windows)))]
             if let Some(proof) = native_ownership {
                 // Task #440: a start whose native takeover succeeded starts
@@ -1912,6 +1935,9 @@ fn flush_drafts(app: &AppHandle) {
     let _ = app;
 }
 
+#[cfg(feature = "live")]
+mod project_tools;
+
 /// The commands the frontend may call. The session actions need the core's
 /// `hgs` runner, so they exist only with the `live` feature.
 fn main_commands(
@@ -2098,6 +2124,8 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         teams::team_action,
         teams::team_read,
         teams::team_task_read,
+        teams::team_result_read,
+        teams::team_result_download,
         teams::team_role_models,
         teams::iron_rules,
         teams::project_memory,
@@ -2210,6 +2238,11 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         worktree_cleanup::manual::worktree_manual_stop,
         worktree_cleanup::manual::worktree_manual_inspect,
         organization::overview::worktree_overview_open,
+        project_tools::project_tools_request,
+        project_tools::project_tools_enrollment,
+        project_tools::project_tools_review_import,
+        project_tools::project_tools_confirm,
+        project_tools::project_tools_cancel,
         organization::swarm_dialog::project_swarm_open,
         organization::swarm_dialog::project_swarm_view,
         organization::swarm_dialog::project_swarm_preview,
@@ -2376,6 +2409,7 @@ fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
         composer::saved::draft_recover,
         composer::saved::draft_restore,
         composer::send::send_message,
+        composer::outbox::composer_confirm_waiting,
         composer::outbox::composer_remove_waiting,
         composer::outbox::composer_check_delivery,
         composer::queue::queue_send_now,
