@@ -2351,6 +2351,100 @@ fn track(name: String, token: String, event: Value, output: &mut impl std::io::W
     result
 }
 
+fn apply_main_binding(
+    record: &mut Value,
+    event: &Value,
+    successor: Option<&codex_clear_recovery::Rollout>,
+) {
+    let sid = string(event, "session_id");
+    if sid != string(record, "conversation_id") {
+        // The agent's own id wins: a resume or compaction may continue in a
+        // new transcript, and the record follows it (H7).
+        clear_context::follow(record, event);
+        codex_tasks::main_changed(record, sid);
+        for key in [
+            "clear_context_request",
+            "compact_context_request",
+            "prompt",
+            "last_message",
+            "subagents",
+            "subagent_retirements",
+            "subagents_ended_pruned",
+            "active_tools",
+            "last_error",
+            "subagent_groups",
+            "subagent_groups_complete",
+            "subagents_completed_pruned",
+            "kimi_native_roster",
+            "task_lists",
+            "pending_task_updates",
+            "shell_jobs",
+            "pending_settings",
+            "resume_settings",
+            "effort_source_path",
+            "effort_source_offset",
+            "model_source_path",
+            "model_source_offset",
+        ] {
+            if key != "clear_context_request" || !clear_context::cleanup_pending(record) {
+                record.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
+    record.as_object_mut().unwrap().remove("expected_id");
+    record.as_object_mut().unwrap().remove("session_end");
+    if successor.is_some() { record.as_object_mut().unwrap().remove("error"); }
+    record
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_task_updates");
+    record["conversation_id"] = json!(sid);
+    record["conversation_state"] = json!("active");
+    record["activity"] = json!("idle");
+    record["phase"] = json!("idle");
+    record["main_done"] = json!(true);
+    if !string(event, "cwd").is_empty() {
+        record["cwd"] = event["cwd"].clone();
+    }
+    record["transcript"] = successor.map_or_else(|| event["transcript_path"].clone(),
+        |proof| json!(proof.transcript));
+}
+
+/// The receipt must still belong to this exact old run and request. Only the
+/// held successor's own turn can subsequently settle it. Never replay input.
+fn ended_pending(record: &Value) -> bool {
+    input::input_unconfirmed(record)
+        && record["input_pending_at"].as_f64().is_some_and(|at|
+            at > record["session_end"]["at"].as_f64().unwrap_or(f64::INFINITY) && at <= now())
+        && !string(record, "input_pending_digest").is_empty()
+        && !string(record, "input_pending_text_sha256").is_empty()
+        && input::acceptance::pending_receipt_of(record).is_some_and(|receipt|
+            receipt["conversation_id"] == record["conversation_id"]
+            && receipt["transport"] == "terminal"
+            && matches!(string(&receipt, "status"), "submitted" | "uncertain"))
+}
+
+/// Apply an already proved native thread change in memory. Retain the earlier
+/// Activity chain like a native reset, without manufacturing a SessionStart.
+pub(super) fn apply_ended_successor(
+    record: &mut Value,
+    event: &Value,
+    proof: &codex_clear_recovery::Rollout,
+) {
+    if ended_pending(record) {
+        record["codex_binding_recovery"] = json!({
+            "from":record["conversation_id"],"to":event["session_id"],"run_id":record["run_id"],
+            "pending_request":record["input_pending_request"],"pending_at":record["input_pending_at"],
+            "at":now(),"source":"original_native_prompt","replayed":false
+        });
+    }
+    let transition = json!({"session_id":event["session_id"],"source":"clear"});
+    let boundary = record["clear_context_request"]["at"].clone();
+    apply_main_binding(record, &transition, Some(proof));
+    // Discovery can lag the actual reset by hours.
+    record["session_clear"]["at"] = boundary;
+}
+
 fn track_inner(name: String, token: String, mut event: Value, output: &mut impl std::io::Write) -> Result<i32> {
     if nonempty_env("HGS_AGENT").as_deref() == Some("claude") {
         if let std::borrow::Cow::Owned(prompt) = journal::pasted_text(string(&event, "prompt")) {
@@ -2405,7 +2499,9 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
         // credit the old request; this different fresh prompt cannot do so.
         input::acceptance::reconcile_locked(&mut record)?;
     }
-    if let Some(scoped) = external_agents::route(&mut record, &event) {
+    let ended = codex_clear_recovery::observe_ended_hook(&record, &event);
+    let scoped = ended.is_none().then(|| external_agents::route(&mut record, &event)).flatten();
+    if let Some(scoped) = scoped {
         if scoped["hgs_retired_external_hook"] == true { return Ok(0); }
         processes::observe(&mut record, &scoped);
         journal::update_activity(&mut record, &scoped);
@@ -2467,7 +2563,8 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
         eprintln!("hgs is pausing this session; retry after resuming");
         return Ok(2);
     }
-    let successor = codex_clear_recovery::observe(&record, &event)
+    let recovered_end = ended.is_some();
+    let successor = ended.or_else(|| codex_clear_recovery::observe(&record, &event))
         .or_else(|| codex_clear_recovery::terminal_start(&record, &event));
     let main_start = (kind == "SessionStart" && string(&event, "agent_id").is_empty())
         || successor.is_some()
@@ -2509,57 +2606,12 @@ fn track_inner(name: String, token: String, mut event: Value, output: &mut impl 
         if !background {
             clear_context::send::accept_start(&mut record, &event);
         }
-        if sid != string(&record, "conversation_id") {
-            // The agent's own id wins: a resume or compaction may continue in a
-            // new transcript, and the record follows it (H7).
-            clear_context::follow(&mut record, &event);
-            codex_tasks::main_changed(&mut record, sid);
-            for key in [
-                "clear_context_request",
-                "compact_context_request",
-                "prompt",
-                "last_message",
-                "subagents",
-                "subagent_retirements",
-                "subagents_ended_pruned",
-                "active_tools",
-                "last_error",
-                "subagent_groups",
-                "subagent_groups_complete",
-                "subagents_completed_pruned",
-                "kimi_native_roster",
-                "task_lists",
-                "pending_task_updates",
-                "shell_jobs",
-                "pending_settings",
-                "resume_settings",
-                "effort_source_path",
-                "effort_source_offset",
-                "model_source_path",
-                "model_source_offset",
-            ] {
-                if key != "clear_context_request" || !clear_context::cleanup_pending(&record) {
-                    record.as_object_mut().unwrap().remove(key);
-                }
-            }
+        if let Some(proof) = successor.as_ref().filter(|_| recovered_end) {
+            apply_ended_successor(&mut record, &event, proof);
+            input::acceptance::reconcile_locked(&mut record)?;
+        } else {
+            apply_main_binding(&mut record, &event, successor.as_ref());
         }
-        record.as_object_mut().unwrap().remove("expected_id");
-        record.as_object_mut().unwrap().remove("session_end");
-        if successor.is_some() { record.as_object_mut().unwrap().remove("error"); }
-        record
-            .as_object_mut()
-            .unwrap()
-            .remove("pending_task_updates");
-        record["conversation_id"] = json!(sid);
-        record["conversation_state"] = json!("active");
-        record["activity"] = json!("idle");
-        record["phase"] = json!("idle");
-        record["main_done"] = json!(true);
-        if !string(&event, "cwd").is_empty() {
-            record["cwd"] = event["cwd"].clone();
-        }
-        record["transcript"] = successor.as_ref().map_or_else(|| event["transcript_path"].clone(),
-            |proof| json!(proof.transcript));
     } else if sid != string(&record, "conversation_id") {
         let Some(rollout) = codex_clear_recovery::first_end(&record, &event) else {
             return Ok(0);

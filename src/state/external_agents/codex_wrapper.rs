@@ -46,7 +46,7 @@ fn matches_package(node: &ProcessImage, native: &ProcessImage, targets: &[Target
     if platform::program_name(Path::new(&node.executable)).as_deref() != Some("node") {
         return false;
     }
-    let (Some([_, script, forwarded @ ..]), Some([_, args @ ..])) =
+    let (Some([_, script, forwarded @ ..]), Some([original, args @ ..])) =
         (node.argv.as_deref(), native.argv.as_deref())
     else {
         return false;
@@ -76,6 +76,23 @@ fn matches_package(node: &ProcessImage, native: &ProcessImage, targets: &[Target
             .join(target)
             .join("bin")
             .join(executable);
+        // npm on Windows renames a package with a still-running binary
+        // before installing its replacement. argv[0] keeps the launch path.
+        // Require the exact old package layout under the same scope, the
+        // identical target and forwarded arguments, and a canonical sibling.
+        if cfg!(windows) && image.ends_with(&suffix) {
+            let nested = Path::new("node_modules/@openai").join(name).join(&suffix);
+            let moved = image.strip_prefix(scope).is_ok_and(|relative| {
+                let Some(dir) = relative.iter().next().and_then(|d| d.to_str()) else { return false; };
+                let Some(tag) = dir.strip_prefix(".codex-") else { return false; };
+                tag.len() == 8
+                    && tag.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    && relative == Path::new(dir).join(&nested)
+            });
+            if moved && Path::new(original) == package.join(&nested) {
+                return true;
+            }
+        }
         image.ends_with(&suffix)
             && [
                 package.to_owned(),
@@ -125,6 +142,22 @@ mod tests {
             targets
         ));
 
+        #[cfg(windows)]
+        {
+            let moved = |dir: &str, arg: &str| {
+                let tail = format!("node_modules/@openai/codex-win32-x64/vendor/{target}/bin/codex.exe");
+                let original = make(&format!("node_modules/@openai/codex/{tail}"));
+                let mut process = child(original, arg);
+                process.executable = make(&format!("node_modules/@openai/{dir}/{tail}"));
+                process
+            };
+            let mut retired = moved(".codex-Ab_c12-d", "/clear");
+            assert!(matches_package(&wrapper, &retired, targets));
+            retired.argv.as_mut().unwrap()[0] = retired.executable.clone();
+            assert!(!matches_package(&wrapper, &retired, targets));
+            assert!(!matches_package(&wrapper, &moved(".codex-Ab_c12-d", "other"), targets));
+            assert!(!matches_package(&wrapper, &moved(".codex-unrelated", "/clear"), targets));
+        }
         let elsewhere = make(&format!("other/vendor/{target}/bin/codex.exe"));
         assert!(!matches_package(
             &wrapper,

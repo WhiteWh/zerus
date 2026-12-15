@@ -4512,6 +4512,11 @@ to an hour, and the next full list starts over. A lead in its own turn, or
 asking on its screen, is not reminded, and one tick still sends the lead at
 most one message.
 
+After all tasks are decided, previously announced terminal input blocks stay
+visible in the inbox and on member cards. They no longer cause periodic
+reminders or raise the urgency of other reminders. A new block or a change
+in the refusal reason still triggers a notification.
+
 The lead's inbox message reaches a lead in its own turn the same way: for a
 Claude or Codex lead it is stored at once (`InboxWaits`, journal
 `message_waits`) and never typed. A Claude lead takes an urgent one at its next
@@ -6717,6 +6722,18 @@ The desktop shows the reason as the tooltip of the disabled **Clear context**,
 **Clear session** and **Compact and continue** actions, and as a line in the
 cold-cache confirmation.
 Hosts from before these fields leave the actions disabled without a reason.
+
+If the old Codex thread finishes after a clear has opened its successor,
+Zerus can follow a later main prompt from the same supervised process.
+The old history must be closed and the matching new user history open.
+For an already missed Windows handoff with a pending terminal message,
+run `hgs repair-codex-binding --check NAME SESSION RUN OLD CLEAR_REQUEST PENDING_REQUEST NEW TRANSCRIPT`
+with the exact IDs and absolute successor transcript path. Only a matching
+native acknowledgement qualifies. From the owner's local terminal,
+`--apply` repeats the checks and backs up the session record before replacing
+the binding. Neither operation sends input.
+
+
 **Clear session** requires confirmation naming the session and host, preserves
 unsent drafts and rechecks identity. While Claude shows an approval, question or
 another chooser, **Clear session** asks for a separate **Dismiss and clear**

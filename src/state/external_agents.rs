@@ -75,6 +75,57 @@ fn caller(record: &Value) -> Option<Caller> {
     ancestry(u32::try_from(record["pid"].as_u64()?).ok()?, crate::platform::parent_process_id(), crate::platform::parent_and_argv)
 }
 
+/// Re-establish the supervised interactive executable, including a persistent
+/// npm wrapper. Never select one of several children by name or age.
+pub(super) fn supervised_codex(record: &Value) -> Option<u32> {
+    checked_codex(record).ok()
+}
+
+pub(super) fn checked_codex(record: &Value) -> Result<u32> {
+    use crate::platform;
+    let id = |value: &Value| value["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()).ok_or("Missing process ID");
+    let root = id(record)?;
+    let supervisor = &record["supervisor"];
+    let parent = id(supervisor)?;
+    if record["agent"] != "codex" || !process_alive(record) {
+        return Err("Codex launch identity changed".into());
+    }
+    if parent <= 1 || string(supervisor, "start").is_empty()
+        || process_start(parent) != string(supervisor, "start")
+        || platform::process_identity(root).is_none_or(|p| p.parent != parent)
+    {
+        return Err("Codex supervisor identity changed".into());
+    }
+    let image = platform::describe(root).ok_or("Cannot inspect launch image")?;
+    let pid = match platform::program_name(Path::new(&image.executable)).as_deref() {
+        Some("codex") => root,
+        Some("node") => {
+            let table = platform::process_table()?;
+            let mut children = table.values().filter(|row| row.parent == root);
+            let pid = children.next().ok_or("Missing native process")?.pid;
+            if children.next().is_some() {
+                return Err("Ambiguous npm wrapper children".into());
+            }
+            if !codex_wrapper::owns(root, pid) {
+                return Err("Cannot verify npm package and forwarded arguments".into());
+            }
+            pid
+        }
+        _ => return Err("Unrecognized launch image".into()),
+    };
+    let (_, argv) = platform::parent_and_argv(pid).ok_or("Missing native arguments")?;
+    let source = native_caller(pid, &argv).ok_or("Unrecognized native arguments")?;
+    if source.provider != "codex" || source.headless || !process_alive(record) {
+        return Err("Not the original interactive Codex process".into());
+    }
+    Ok(pid)
+}
+
+pub(super) fn codex_hook_pid(record: &Value) -> Option<u32> {
+    let source = caller(record)?;
+    (source.provider == "codex" && !source.headless && !source.nested).then_some(source.pid)
+}
+
 pub(super) fn main_codex_hook(record: &Value) -> bool {
     // A nested interactive Codex may inherit the token and open files, but it
     // cannot speak for the original supervised process's clear transition.

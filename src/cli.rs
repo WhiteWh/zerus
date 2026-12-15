@@ -1066,6 +1066,10 @@ fn dispatch_normal(mut args: Vec<String>) -> Result<i32> {
         }
         error
     })?;
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "repair-codex-binding") {
+        return state::codex_binding_repair::command(&args[1..]).map_err(|e| Error::new(1, e));
+    }
     // WhiteWh fork: both ends of the lasting channel to a Windows peer.
     if args.first().is_some_and(|a| a == "__peer") {
         return crate::peer_channel::command(&config, &args[1..]);

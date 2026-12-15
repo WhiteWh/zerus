@@ -1821,7 +1821,7 @@ pub(crate) fn steps_with(team: &Team, seen: &[Seen], now: f64, listed: Option<&B
         let interval = team.settings.inbox_interval_seconds as f64;
         if new + again > 0 && (team.inbox.told_at == 0.0 || now - team.inbox.told_at >= interval) {
             steps.push(if lead_ready { Step::Inbox } else { Step::InboxWaits });
-        } else if lead_ready && new + again == 0 && inbox::reminder_due(&team.inbox, items.len(), team.settings.inbox_reminder_minutes, now) {
+        } else if lead_ready && new + again == 0 && inbox::reminder_due(&team.inbox, reminder_items(team, &items).count(), team.settings.inbox_reminder_minutes, now) {
             steps.push(Step::InboxReminder);
         }
     }
@@ -4341,7 +4341,9 @@ fn input_blocked(store: &mut Store, team_id: &str, member_id: &str, session: &Se
     let own = receipt["status"].as_str().filter(|status| matches!(*status, "submitted" | "uncertain")).map(str::to_owned);
     let count = member.input_block.as_ref().map_or(0, |block| block.count) + u32::from(own.is_none());
     let raise = own.is_none() && count >= InputBlock::RAISE_AFTER && !member.input_block.as_ref().is_some_and(|block| block.raised);
-    let screen = if raise {
+    let reason = refused.lines().next().unwrap_or_default().split(" [trace:").next().unwrap_or_default().trim().to_owned();
+    let changed = own.is_none() && member.input_block.as_ref().is_some_and(|b| b.raised && b.reason != reason);
+    let screen = if raise || changed {
         let snapshot = json!({"request_id":uuid::Uuid::new_v4().to_string(),"action":"snapshot",
             "expected_run_id":session.run_id,"expected_conversation_id":session.conversation_id});
         hgs(&session.host, &["terminal", &session.name, "--json"], Some(&snapshot), Duration::from_secs(30))
@@ -4353,7 +4355,6 @@ fn input_blocked(store: &mut Store, team_id: &str, member_id: &str, session: &Se
     } else {
         Vec::new()
     };
-    let reason = refused.lines().next().unwrap_or_default().split(" [trace:").next().unwrap_or_default().trim().to_owned();
     change(store, team_id, |team, events| {
         let role = team.role_of(member_id);
         let found = team.members.iter_mut().find(|found| found.id == member_id).context("unknown member")?;
@@ -4372,10 +4373,17 @@ fn input_blocked(store: &mut Store, team_id: &str, member_id: &str, session: &Se
             }
             None => {
                 let block = found.input_block.get_or_insert_with(|| InputBlock { since: at, ..Default::default() });
+                // Repeated observations of the same cause only update its
+                // counters. A new episode or a changed cause needs one alert,
+                // even if the previous episode is in closed-item memory.
+                let changed = block.raised && block.reason != reason;
                 block.count = count;
                 block.at = at;
                 block.reason = reason.clone();
-                if raise {
+                if raise || changed {
+                    let key = format!("input_blocked:{member_id}");
+                    team.inbox.told.retain(|known| known != &key);
+                    team.inbox.closed.retain(|known| known.key != key);
                     block.raised = true;
                     block.screen = screen.clone();
                     events.push(Event::new("input_blocked", json!({"member":role,"count":count,"reason":reason})));
@@ -10422,6 +10430,14 @@ fn tell_lead_inbox(store: &mut Store, team: &Team, ring: bool) -> anyhow::Result
     })
 }
 
+/// A terminal refusal stays visible until a successful hand-out. Once all
+/// work is decided it cannot block delivery, so it must not wake the lead
+/// every hour. New items still use the ordinary inbox notification path.
+fn reminder_items<'a>(team: &Team, items: &'a [inbox::Item]) -> impl Iterator<Item = &'a inbox::Item> {
+    let work_left = team.tasks.iter().any(|task| !task.status.finished());
+    items.iter().filter(move |item| work_left || item.kind != "input_blocked")
+}
+
 /// Owner, 2026-11-17: remind the free lead that its told items still wait.
 /// Composed from the team as it is now: an inbox emptied meanwhile, or a new
 /// item that the full list will name, sends nothing.
@@ -10431,18 +10447,18 @@ fn remind_lead_inbox(store: &mut Store, team: &Team) -> anyhow::Result<()> {
     let lead = team.member(&team.lead).and_then(|m| m.session.clone()).context("the lead has no session")?;
     let items = inbox::items(team);
     let at = now();
+    let open = reminder_items(team, &items).count();
     if items.iter().any(|item| !team.inbox.knows(&item.key, at))
-        || !inbox::reminder_due(&team.inbox, items.len(), team.settings.inbox_reminder_minutes, at)
+        || !inbox::reminder_due(&team.inbox, open, team.settings.inbox_reminder_minutes, at)
     {
         return Ok(());
     }
-    let text = inbox::reminder_text(team, items.len());
+    let text = inbox::reminder_text(team, open);
     let request_id = uuid::Uuid::new_v4().to_string();
-    let outcome = super::doorbell::post_and_ring(store, &team.id, &team.lead, &lead, &request_id, "inbox", "zerus", inbox::urgency(items.iter()), &text);
+    let outcome = super::doorbell::post_and_ring(store, &team.id, &team.lead, &lead, &request_id, "inbox", "zerus", inbox::urgency(reminder_items(team, &items)), &text);
     if matches!(outcome, Sent::Refused(_)) {
         return Ok(());
     }
-    let open = items.len();
     change(store, &team.id, |team, events| {
         team.inbox.told_at = at;
         team.inbox.reminded = team.inbox.reminded.saturating_add(1);

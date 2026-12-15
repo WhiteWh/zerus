@@ -29,6 +29,8 @@ mod computer_files;
 pub(crate) mod voice;
 mod interrupt;
 mod clear_context;
+#[cfg(windows)]
+pub(crate) mod codex_binding_repair;
 mod codex_clear_recovery;
 mod codex_fork_history;
 mod codex_sqlite;
